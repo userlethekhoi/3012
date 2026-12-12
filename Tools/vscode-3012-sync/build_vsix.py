@@ -59,7 +59,7 @@ def main() -> int:
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", CONTENT_TYPES_XML)
         zf.writestr("extension.vsixmanifest", manifest_xml)
-        for fname in ("package.json", "extension.js", "README.md"):
+        for fname in ("package.json", "extension.js", "sync_review.js", "README.md"):
             fpath = os.path.join(here, fname)
             zf.write(fpath, f"extension/{fname}")
 

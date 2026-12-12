@@ -18,6 +18,8 @@ public struct PCSyncCompanionSheet: View {
     @State private var showRemoteTerminal: Bool = false
     @State private var showActivityLogs: Bool = false
     @State private var cliPlatform: Int = 0 // 0 = Windows PowerShell, 1 = macOS / Linux / Git Bash
+    @State private var showOutgoingReview = false
+    @State private var showIncomingReview = false
 
     public init(
         pcSync: PCSyncService,
@@ -76,6 +78,8 @@ public struct PCSyncCompanionSheet: View {
             .onAppear {
                 pcSync.attachWorkspace(workspace)
             }
+            .sheet(isPresented: $showOutgoingReview) { OutgoingSyncReviewSheet(service: pcSync) }
+            .sheet(isPresented: $showIncomingReview) { SyncReviewSheet(workspace: workspace) }
         }
     }
 
@@ -281,7 +285,7 @@ public struct PCSyncCompanionSheet: View {
             .padding(.vertical, 4)
 
             Toggle(preferences.tr("Tự động kết nối khi mở app (Zero-Touch)", "Auto-connect on launch (Zero-Touch)"), isOn: $pcSync.autoConnectEnabled)
-            Toggle(preferences.tr("Đồng bộ 2 chiều tức thì khi sửa & lưu", "Instant 2-way sync on edit & save"), isOn: $pcSync.autoSyncEdits)
+            Toggle(preferences.tr("Xếp hàng thay đổi khi lưu để duyệt", "Queue saved changes for review"), isOn: $pcSync.autoSyncEdits)
         } header: {
             Text(preferences.tr("Kết nối nhanh qua build.kaydus.xyz", "Quick Connect via build.kaydus.xyz"))
         }
@@ -399,6 +403,10 @@ public struct PCSyncCompanionSheet: View {
 
     private var manualAndOutboxSection: some View {
         Section {
+            Button("Xem trước Outbox (\(pcSync.pendingOutboxCount))") { showOutgoingReview = true }
+            Button("Duyệt thay đổi nhận về (\(workspace.syncReviews.count))") { showIncomingReview = true }
+            Text("Thay đổi khi lưu được xếp hàng; cần duyệt trước khi gửi/nhận. Cập nhật extension hoặc dùng script mới được tạo trong app.")
+                .font(.footnote).foregroundColor(.secondary)
             pullPushButtonsRow
             clearOutboxButtonRow
             manualOverridesDisclosure
@@ -426,11 +434,12 @@ public struct PCSyncCompanionSheet: View {
             IDEActionButton(prominence: .secondary, tint: .accentColor, fullWidth: true, compact: true) {
                 Task { () -> Void in
                     await pcSync.pushFullWorkspaceToPC()
+                    showOutgoingReview = true
                 }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.up.doc")
-                    Text(preferences.tr("Đẩy lên PC", "Push to PC"))
+                    Text(preferences.tr("Xếp hàng để duyệt", "Queue for review"))
                 }
             }
             .disabled(!pcSync.isConnected)

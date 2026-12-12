@@ -42,6 +42,16 @@ jobs:
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
           python3 -m unittest discover -s Tests -p test_codex_bridge.py -v
 
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+      - name: Test editor restart and reviewed sync protocol
+        run: |
+          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          build/editor-continuity-tests build/generated-companion.mjs
+          node Tests/sync_review.test.cjs build/generated-companion.mjs
+          node --check Tools/vscode-3012-sync/extension.js
+
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
     needs: runtime-linux
@@ -92,6 +102,16 @@ jobs:
             Tests/CommonJSRuntimeTests.swift \
             -o build/commonjs-runtime-tests
           build/commonjs-runtime-tests
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+      - name: Test editor journal and generated PC companion
+        run: |
+          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          build/editor-continuity-tests build/generated-companion.mjs
+          node Tests/sync_review.test.cjs build/generated-companion.mjs
+          node --check Tools/vscode-3012-sync/extension.js
 
       - name: Prepare Citadel Local Package for iOS 15.0+
         run: |

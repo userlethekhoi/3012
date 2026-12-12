@@ -817,9 +817,12 @@ public struct OpenTab: Identifiable, Equatable {
     public var selectedRangeLength: Int = 0
     public var languageOverride: CodeLanguage? = nil
     public var isPinned: Bool = false
+    public var isRecoveredDraft = false
+    public var recoveryDiskBaseline: String? = nil
+    public var requiresDiskReview = false
 
     public var title: String { fileURL.lastPathComponent }
-    public var isDirty: Bool { content != savedContent }
+    public var isDirty: Bool { isRecoveredDraft || content != savedContent }
     public var language: CodeLanguage {
         if let languageOverride {
             return languageOverride

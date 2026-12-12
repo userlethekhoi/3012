@@ -87,6 +87,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var showSSHQuickSheet: Bool = false
     @State private var showDaemonManagerSheet: Bool = false
     @State private var showPCSyncSheet: Bool = false
+    @State private var showSyncReviewSheet = false
     @State private var showLiveShareSheet: Bool = false
     @State private var showPowerToolsSheet: Bool = false
     @State private var showOpenFolderHubSheet: Bool = false
@@ -143,6 +144,7 @@ public struct MainIDEWorkspaceView: View {
                         if !isFullScreenZenMode {
                             // 1. Ultra-Slim Top Header Bar (Responsive down to 320pt iPad Slide Over & 375pt iPhone 7/8)
                             topHeaderBar(palette: palette, containerWidth: geo.size.width)
+                            continuityStatusBar
 
                             // 2. Dedicated VS Code File Tab Bar Row (Newest on Left -> Older pushed Right)
                             if !workspace.openTabs.isEmpty {
@@ -351,6 +353,10 @@ public struct MainIDEWorkspaceView: View {
                 scheduleDebouncedSaveSideEffects(fileURL: fileURL, content: updatedText)
             }
             pcSyncService.attachWorkspace(workspace)
+            workspace.validateIncomingPCReview = { [weak pcSyncService] item in
+                guard let pcSyncService else { throw EditorContinuityFailure.stale }
+                try await pcSyncService.verifyIncomingReview(item)
+            }
             theosService.onOpenTerminalForLiveMake = {
                 bottomTab = .terminal
                 withAnimation { showBottomPanel = true }
@@ -385,12 +391,14 @@ public struct MainIDEWorkspaceView: View {
             case .active:
                 pcSyncService.autoConnectIfConfigured()
             case .inactive, .background:
+                workspace.flushEditorSession()
                 aiService.flushHistoryToDisk()
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
                     workspace.saveAllTabs()
                     flushPendingSaveSideEffects()
                 }
+                workspace.flushEditorSession()
             @unknown default:
                 break
             }
@@ -400,6 +408,9 @@ public struct MainIDEWorkspaceView: View {
             NativeDocumentPickerPresenter.shared.presentSaveFailure(message) {
                 if workspace.saveAllTabs() { workspace.saveErrorMessage = nil }
             }
+        }
+        .sheet(isPresented: $showSyncReviewSheet) {
+            SyncReviewSheet(workspace: workspace)
         }
         .onChange(of: workspace.fileTree) { updatedTree in
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
@@ -670,6 +681,33 @@ public struct MainIDEWorkspaceView: View {
     }
 
     // MARK: - Central Editor + Floating Live Autocomplete + Markdown/Mermaid View
+    @ViewBuilder
+    private var continuityStatusBar: some View {
+        Group {
+            if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
+                HStack(spacing: 8) {
+                    Button {
+                        if workspace.syncReviews.isEmpty && pcSyncService.pendingOutboxCount > 0 { showPCSyncSheet = true }
+                        else { showSyncReviewSheet = true }
+                    } label: {
+                        Label(workspace.syncReviews.isEmpty ? (pcSyncService.pendingOutboxCount > 0 ? "Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))" : "Bản nháp & Đồng bộ") : "Duyệt đồng bộ (\(workspace.syncReviews.count))",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    Spacer(minLength: 0)
+                    if workspace.syncReviews.isEmpty {
+                        Button {
+                            workspace.editorRecoveryMessage = nil
+                            workspace.syncReviewError = nil
+                        } label: { Image(systemName: "xmark") }
+                    }
+                }
+                .padding(.horizontal, 12).frame(minHeight: 36)
+                .background(Color.orange.opacity(0.12))
+            }
+        }
+    }
+
     @ViewBuilder
     private func centralEditorAndPreviewArea(activeTab: OpenTab, palette: IDEColorPalette, isWide: Bool) -> some View {
         let showMarkdownSplit = (activeTab.language == .markdown && markdownMode == .split)

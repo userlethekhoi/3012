@@ -1,0 +1,175 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const net = require("node:net");
+const { spawn } = require("node:child_process");
+const { makeSyncReview, syncHasDirtyDocuments } = require("../Tools/vscode-3012-sync/sync_review");
+
+const folder = fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-review-"));
+const other = fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-outside-"));
+let child, socket;
+function request(review, change) {
+  const paths = change.kind === "rename" ? [change.oldPath, change.path] : [change.path];
+  return { root: review.root, change, expected: Object.fromEntries(review.read(paths).map(x => [x.path, x.revision])) };
+}
+function coreCases() {
+  const review = makeSyncReview(fs, path, crypto, folder);
+  fs.writeFileSync(path.join(folder, "main.py"), "print('Tiếng Việt 🙂')");
+  const first = request(review, { kind: "upsert", path: "main.py", content: "updated" });
+  fs.writeFileSync(path.join(folder, "main.py"), "changed");
+  assert.throws(() => review.apply(first), /changed/);
+  assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "changed");
+  const alias = path.join(other, "alias");
+  fs.symlinkSync(folder, alias, "dir");
+  assert(syncHasDirtyDocuments(fs, path, [{ isDirty: true, uri: { fsPath: path.join(alias, "main.py") } }], [path.join(folder, "main.py")]));
+  assert(!syncHasDirtyDocuments(fs, path, [{ isDirty: false, uri: { fsPath: path.join(alias, "main.py") } }], [path.join(folder, "main.py")]));
+  fs.unlinkSync(alias);
+  const fresh = request(review, first.change);
+  assert.throws(() => review.apply({ ...fresh, root: other }), /workspace changed/);
+  const dirty = makeSyncReview(fs, path, crypto, folder, () => false);
+  assert.throws(() => dirty.apply(fresh), /Unsaved/);
+  assert.equal(review.apply(fresh).success, true);
+  assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "updated");
+  const backups = fs.readdirSync(path.join(folder, ".3012", "sync-backups"));
+  assert(backups.some(id => fs.readFileSync(path.join(folder, ".3012", "sync-backups", id, "0"), "utf8") === "changed"));
+  for (const invalid of ["../outside", "/absolute", "a/../b", ".git/config", ".3012/token", "a\\b"]) {
+    assert.throws(() => review.read([invalid]));
+  }
+  fs.writeFileSync(path.join(other, "secret"), "outside");
+  fs.symlinkSync(other, path.join(folder, "escape"), "dir");
+  assert.throws(() => review.read(["escape/secret"]), /Symlinks/);
+  fs.unlinkSync(path.join(folder, "escape"));
+  fs.mkdirSync(path.join(folder, "tree"));
+  fs.writeFileSync(path.join(folder, "tree", "a"), "one");
+  const rename = request(review, { kind: "rename", oldPath: "tree", path: "renamed" });
+  fs.writeFileSync(path.join(folder, "tree", "a"), "two");
+  assert.throws(() => review.apply(rename), /changed/);
+  review.apply(request(review, rename.change));
+  assert.equal(fs.readFileSync(path.join(folder, "renamed", "a"), "utf8"), "two");
+  fs.writeFileSync(path.join(folder, "exists"), "keep");
+  assert.throws(() => review.apply(request(review, { kind: "rename", oldPath: "main.py", path: "exists" })), /destination exists/);
+  assert.equal(fs.readFileSync(path.join(folder, "exists"), "utf8"), "keep");
+  const deletion = request(review, { kind: "delete", path: "renamed" });
+  review.apply(deletion);
+  assert.equal(fs.existsSync(path.join(folder, "renamed")), false);
+  review.apply(request(review, { kind: "mkdir", path: "empty/sub" }));
+  assert(fs.statSync(path.join(folder, "empty", "sub")).isDirectory());
+  fs.writeFileSync(path.join(folder, "large"), Buffer.alloc(1048577));
+  assert.throws(() => review.read(["large"]), /limit/);
+  fs.unlinkSync(path.join(folder, "large"));
+  fs.writeFileSync(path.join(folder, "binary"), Buffer.from([0, 255]));
+  assert.equal(review.read(["binary"])[0].content, null);
+  fs.writeFileSync(path.join(folder, "same-size"), "aaa");
+  const state = request(review, { kind: "upsert", path: "same-size", content: "ccc" });
+  const times = fs.statSync(path.join(folder, "same-size"));
+  fs.writeFileSync(path.join(folder, "same-size"), "bbb");
+  fs.utimesSync(path.join(folder, "same-size"), times.atime, times.mtime);
+  assert.throws(() => review.apply(state), /changed/);
+}
+
+function frame(value) {
+  const body = Buffer.from(JSON.stringify(value));
+  const mask = crypto.randomBytes(4);
+  let head;
+  if (body.length < 126) head = Buffer.from([0x81, 0x80 | body.length]);
+  else { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 0xfe; head.writeUInt16BE(body.length, 2); }
+  const encoded = Buffer.from(body);
+  for (let i = 0; i < encoded.length; i++) encoded[i] ^= mask[i % 4];
+  return Buffer.concat([head, mask, encoded]);
+}
+async function companionCases(script) {
+  const server = net.createServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  child = spawn(process.execPath, [script, "--dir", folder, "--port", String(port), "--key", "test-review", "--relay", "http://127.0.0.1:1"],
+    { stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  child.stdout.on("data", d => { log += d; });
+  child.stderr.on("data", d => { log += d; });
+  for (let i = 0; i < 100; i++) {
+    if (child.exitCode !== null) throw new Error("Companion failed: " + log);
+    try {
+      socket = await new Promise((resolve, reject) => {
+        const stream = net.connect(port, "127.0.0.1", () => resolve(stream));
+        stream.on("error", reject);
+      });
+      break;
+    } catch { await new Promise(r => setTimeout(r, 30)); }
+  }
+  assert(socket, "Companion did not start: " + log);
+  let buffer = Buffer.alloc(0), upgraded = false;
+  const received = [];
+  socket.on("data", chunk => {
+    buffer = Buffer.concat([buffer, chunk]);
+    if (!upgraded) {
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      assert(buffer.subarray(0, end).toString().includes("101"));
+      buffer = buffer.subarray(end + 4);
+      upgraded = true;
+    }
+    while (buffer.length >= 2) {
+      let size = buffer[1] & 0x7f, offset = 2;
+      if (size === 126) { if (buffer.length < 4) return; size = buffer.readUInt16BE(2); offset = 4; }
+      if (size === 127) { if (buffer.length < 10) return; size = Number(buffer.readBigUInt64BE(2)); offset = 10; }
+      if (buffer.length < offset + size) return;
+      const opcode = buffer[0] & 15;
+      const data = buffer.subarray(offset, offset + size);
+      buffer = buffer.subarray(offset + size);
+      if (opcode === 1) received.push(JSON.parse(data));
+    }
+  });
+  socket.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + crypto.randomBytes(16).toString("base64") + "\r\n\r\n");
+  async function wait(type, id) {
+    for (let i = 0; i < 150; i++) {
+      const index = received.findIndex(x => x.type === type && (!id || x.id === id));
+      if (index >= 0) return received.splice(index, 1)[0];
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error("Missing " + type + ": " + log);
+  }
+  while (!upgraded) await new Promise(r => setTimeout(r, 10));
+  socket.write(frame({ type: "hello", token: "test-review" }));
+  const welcome = await wait("welcome");
+  assert.equal(welcome.reviewProtocol, 1);
+  const peerID = welcome.reviewPeerID;
+  assert(peerID);
+  socket.write(frame({ type: "review_read", peerID, id: "read-1", paths: ["main.py"] }));
+  const before = await wait("review_state", "read-1");
+  fs.writeFileSync(path.join(folder, "main.py"), "external edit");
+  socket.write(frame({ type: "review_apply", peerID, id: "apply-stale", root: before.root,
+    change: { kind: "upsert", path: "main.py", content: "new from mobile" },
+    expected: { "main.py": before.entries[0].revision } }));
+  assert.equal((await wait("review_result", "apply-stale")).success, false);
+  assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "external edit");
+  socket.write(frame({ type: "review_read", peerID, id: "read-2", paths: ["main.py"] }));
+  const current = await wait("review_state", "read-2");
+  socket.write(frame({ type: "review_apply", peerID: "wrong-instance", id: "wrong-instance", root: current.root,
+    change: { kind: "upsert", path: "main.py", content: "must not write" }, expected: { "main.py": current.entries[0].revision } }));
+  assert.equal((await wait("review_result", "wrong-instance")).success, false);
+  assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "external edit");
+  socket.write(frame({ type: "review_apply", peerID, id: "apply-ok", root: current.root,
+    change: { kind: "upsert", path: "main.py", content: "new from mobile" },
+    expected: { "main.py": current.entries[0].revision } }));
+  assert.equal((await wait("review_result", "apply-ok")).success, true);
+  assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "new from mobile");
+}
+(async () => {
+  try {
+    coreCases();
+    if (process.argv[2]) await companionCases(path.resolve(process.argv[2]));
+    console.log("Sync review passed: stale bytes, dirty-buffer gate, root binding, backups, folders, collisions, symlinks, budgets and generated-companion WebSocket protocol.");
+  } finally {
+    if (socket) socket.destroy();
+    if (child && child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => { child.once("exit", resolve); setTimeout(resolve, 1500).unref(); });
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+    fs.rmSync(folder, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

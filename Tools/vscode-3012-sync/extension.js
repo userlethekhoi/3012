@@ -9,6 +9,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
+const { makeSyncReview, syncHasDirtyDocuments } = require("./sync_review");
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SECRET_STORAGE_KEY = "3012sync.permanentKey";
@@ -393,7 +394,9 @@ class SyncController {
       replyFn({
         type: "welcome",
         projectName: root ? path.basename(root) : "VS Code Workspace",
-        rootDir: root,
+        rootDir: root ? fs.realpathSync(root) : root,
+        reviewProtocol: 1,
+        reviewPeerID: this.clientId,
         lanUrl: `ws://${getLanIP()}:${this.lanPort}`,
         lanToken: this.permanentKey,
         issuedPermanentKey: isPinRoom ? this.permanentKey : undefined
@@ -408,6 +411,24 @@ class SyncController {
     }
     if (msg.type === "request_snapshot") {
       replyFn({ type: "snapshot", files: this.collectSnapshot() });
+      return;
+    }
+    if (msg.type === "review_read" || msg.type === "review_apply") {
+      try {
+        if (!root) throw new Error("Open a workspace first");
+        if (msg.peerID !== this.clientId) throw new Error("PC instance changed; reconnect and preview again");
+        const review = makeSyncReview(fs, path, crypto, root, targets =>
+          !syncHasDirtyDocuments(fs, path, vscode.workspace.textDocuments, targets));
+        if (msg.type === "review_read") {
+          replyFn({ type: "review_state", id: msg.id, peerID: this.clientId, root: review.root, entries: review.read(msg.paths) });
+        } else {
+          for (const rel of [msg.change?.path, msg.change?.oldPath].filter(Boolean)) this.suppressEcho(rel);
+          const result = review.apply(msg);
+          replyFn({ type: "review_result", id: msg.id, peerID: this.clientId, root: review.root, ...result });
+        }
+      } catch (error) {
+        replyFn({ type: msg.type === "review_read" ? "review_state" : "review_result", id: msg.id, success: false, error: String(error.message || error) });
+      }
       return;
     }
     if (msg.type === "push_snapshot" && msg.files && typeof msg.files === "object") {

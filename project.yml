@@ -50,13 +50,15 @@ targets:
         buildPhase: resources
       - path: Sources/Resources/CodexBridge/codex_bridge.py
         buildPhase: resources
+      - path: Tools/vscode-3012-sync/sync_review.js
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "5.8.2"
-        CURRENT_PROJECT_VERSION: "34"
+        MARKETING_VERSION: "5.9.0"
+        CURRENT_PROJECT_VERSION: "35"
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"

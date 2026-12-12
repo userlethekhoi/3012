@@ -2,7 +2,7 @@
   "name": "vscode-3012-sync",
   "displayName": "3012 Mobile IDE Sync",
   "description": "Dong bo code 2 chieu theo thoi gian thuc giua VS Code (PC) va 3012 iOS Mobile IDE qua 4G/5G (E2EE AES-256-GCM Relay) va Wi-Fi LAN.",
-  "version": "5.1.0",
+  "version": "5.9.0",
   "publisher": "app3012",
   "license": "SEE LICENSE IN ../../LICENSE",
   "engines": {

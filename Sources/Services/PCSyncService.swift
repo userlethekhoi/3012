@@ -129,7 +129,19 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var pingTimer: Timer?
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var reconnectTask: Task<Void, Never>?
-    private var outbox: [SyncOutboxItem] = []
+    private var outbox: [SyncOutboxItem] = [] { didSet { outgoingReviewItems = outbox } }
+    @Published private(set) var outgoingReviewItems: [SyncOutboxItem] = []
+    @Published private(set) var outboxPreview: [PCReviewPath] = []
+    @Published private(set) var reviewProtocolAvailable = false
+    @Published private(set) var reviewBusy = false
+    private var previewOutboxID: UUID?
+    private var previewRoot: String?
+    private var previewGeneration: UInt64?
+    private var boundWorkspaceStorageKey: String?
+    private var remoteWorkspaceIdentity: String?
+    private var reviewOrigin: String?
+    private var remoteReviewPeerID: String?
+    private var pendingReviewContinuations: [String: CheckedContinuation<PCReviewReply, Error>] = [:]
     private var pendingCommandContinuations: [String: CheckedContinuation<(Int, String), Never>] = [:]
     private var shouldStayConnected: Bool = false
 
@@ -169,28 +181,25 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     public func attachWorkspace(_ manager: WorkspaceManager) {
         self.workspaceManager = manager
-        self.boundWorkspaceCanonicalPath = WorkspaceManager.canonicalPath(manager.rootURL)
+        handleWorkspaceRootChanged(to: manager.rootURL)
     }
 
     public func handleWorkspaceRootChanged(to newRoot: URL) {
         let newCanon = WorkspaceManager.canonicalPath(newRoot)
-        guard let previous = boundWorkspaceCanonicalPath else {
-            boundWorkspaceCanonicalPath = newCanon
-            return
-        }
+        let previous = boundWorkspaceCanonicalPath
         guard previous != newCanon else { return }
+        if boundWorkspaceStorageKey != nil { saveOutboxToDisk() }
         boundWorkspaceCanonicalPath = newCanon
+        boundWorkspaceStorageKey = workspaceManager?.editorSessionStorageKey
         for (_, task) in debounceTasks { task.cancel() }
         debounceTasks.removeAll()
-        if !outbox.isEmpty {
-            outbox.removeAll()
-            saveOutboxToDisk()
-        }
+        outbox = []
+        loadOutboxFromDisk()
         if isConnected || isConnecting {
             disconnectInternal(keepDesired: false)
             isConnecting = false
             statusMessage = "Đã đổi Workspace — tạm ngắt PC Sync cũ để tránh ghi đè chéo dự án."
-            appendLog("SYS", "Đổi Workspace sang \(newRoot.lastPathComponent): đã xoá Outbox cũ và ngắt phiên PC Sync trước đó.")
+            appendLog("SYS", "Đổi Workspace: giữ Outbox riêng từng project và ngắt phiên PC Sync cũ.")
         }
     }
 
@@ -455,6 +464,14 @@ public final class PCSyncService: NSObject, ObservableObject {
         }
 
         transportMode = .disconnected
+        reviewProtocolAvailable = false
+        reviewOrigin = nil
+        workspaceManager?.incomingSyncOrigin = nil
+        outboxPreview = []
+        previewOutboxID = nil
+        let reviews = pendingReviewContinuations
+        pendingReviewContinuations.removeAll()
+        for continuation in reviews.values { continuation.resume(throwing: EditorContinuityFailure.invalid("PC Sync disconnected")) }
         statusMessage = "Không thể kết nối PC Sync. Thay đổi vẫn được lưu trong Outbox (\(outbox.count))."
         scheduleReconnectIfNeeded()
     }
@@ -750,9 +767,8 @@ public final class PCSyncService: NSObject, ObservableObject {
                 self.appendLog("SYS", "Đã tự nâng cấp lên kết nối Wi-Fi LAN <5ms.")
                 self.startReceiveLoop(for: lanTask, generation: lanGen)
                 self.startPingLoop(generation: lanGen)
-                if !self.outbox.isEmpty {
-                    await self.flushOutbox()
-                }
+                self.reviewProtocolAvailable = false
+                _ = await self.sendProtocolJSON(["type": "hello"], on: lanTask)
             } catch {
                 lanTask.cancel()
                 lanSession.invalidateAndCancel()
@@ -918,6 +934,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         modeForWelcome: PCSyncTransportMode
     ) {
         guard generation == connectionGeneration,
+              workspaceManager?.editorSessionStorageKey == boundWorkspaceStorageKey,
               let type = obj["type"] as? String else { return }
 
         switch type {
@@ -944,6 +961,15 @@ public final class PCSyncService: NSObject, ObservableObject {
             }
 
             transportMode = modeForWelcome
+            reviewProtocolAvailable = (obj["reviewProtocol"] as? Int) == 1
+            remoteWorkspaceIdentity = obj["rootDir"] as? String
+            remoteReviewPeerID = obj["reviewPeerID"] as? String
+            if let remoteWorkspaceIdentity, let remoteReviewPeerID {
+                let secret = permanentSyncKey.isEmpty ? effectiveAuthToken() : permanentSyncKey
+                let digest = SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
+                reviewOrigin = remoteReviewPeerID + "|" + remoteWorkspaceIdentity + "#" + digest
+                workspaceManager?.incomingSyncOrigin = reviewOrigin
+            }
             activeHandshakeCompleted = true
             let modeDesc = isSessionRelay ? "4G/5G E2EE Relay" : modeForWelcome.badgeLabel
             statusMessage = remoteProjectName.isEmpty
@@ -951,18 +977,14 @@ public final class PCSyncService: NSObject, ObservableObject {
                 : "Đang đồng bộ '\(remoteProjectName)' (\(modeDesc))"
             appendLog("SYS", "Kết nối thành công (\(modeDesc))")
 
-            // Strict Outbox-First Handshake: flush offline edits BEFORE requesting snapshot!
+            // Receive a preview first. Never flush offline changes without an explicit review.
             Task { @MainActor [weak self] () -> Void in
                 guard let self, self.connectionGeneration == generation else { return }
-                if !self.outbox.isEmpty {
-                    await self.flushOutbox()
-                }
                 guard self.connectionGeneration == generation,
                       self.isConnected,
-                      self.outbox.isEmpty,
                       let task = self.webSocketTask else { return }
                 _ = await self.sendProtocolJSON(["type": "request_snapshot"], on: task)
-                self.appendLog("OUT", "Đồng bộ xong Outbox -> yêu cầu snapshot PC")
+                self.appendLog("OUT", "Yêu cầu snapshot để xem trước; Outbox chưa gửi.")
 
                 if self.isSessionRelay && self.isOnWiFi && !lanURL.isEmpty {
                     let probeTok = lanToken.isEmpty ? self.effectiveAuthToken() : lanToken
@@ -985,34 +1007,28 @@ public final class PCSyncService: NSObject, ObservableObject {
             break
 
         case "snapshot":
-            if !outbox.isEmpty || isFlushingOutbox {
-                appendLog("SYS", "Bỏ qua snapshot ban đầu để bảo vệ \(outbox.count) thay đổi trong Outbox.")
-                return
-            }
             if let files = obj["files"] as? [String: String] {
                 workspaceManager?.applyRemoteFullSnapshot(files)
-                syncedFilesCount += files.count
-                appendLog("IN", "Nhận snapshot toàn bộ \(files.count) file từ PC")
+                appendLog("IN", "Snapshot \(files.count) file: thay đổi chờ duyệt, chưa ghi đè.")
             }
 
         case "upsert":
             if let path = obj["path"] as? String, let content = obj["content"] as? String {
                 workspaceManager?.applyRemoteUpsert(relativePath: path, content: content, recordConflictTimeline: true)
-                syncedFilesCount += 1
-                appendLog("IN", "PC cập nhật: \(path)")
+                appendLog("IN", "Chờ duyệt PC cập nhật: \(path)")
             }
 
         case "delete":
             if let path = obj["path"] as? String {
                 workspaceManager?.applyRemoteDelete(relativePath: path)
-                appendLog("IN", "PC xóa: \(path)")
+                appendLog("IN", "Chờ duyệt PC xóa: \(path)")
             }
 
         case "rename":
             if let oldPath = obj["oldPath"] as? String,
                let newPath = (obj["path"] as? String) ?? (obj["newPath"] as? String) {
                 workspaceManager?.applyRemoteRename(oldRelativePath: oldPath, newRelativePath: newPath)
-                appendLog("IN", "PC đổi tên: \(oldPath) -> \(newPath)")
+                appendLog("IN", "Chờ duyệt PC đổi tên: \(oldPath) -> \(newPath)")
             }
 
         case "mkdir":
@@ -1028,6 +1044,15 @@ public final class PCSyncService: NSObject, ObservableObject {
                 let out = (obj["stdout"] as? String ?? "") + (obj["stderr"] as? String ?? "")
                 let result: (Int, String) = (code, out)
                 cont.resume(returning: result)
+            }
+        case "review_state", "review_result":
+            if let id = obj["id"] as? String, let continuation = pendingReviewContinuations.removeValue(forKey: id) {
+                do {
+                    let data = try JSONSerialization.data(withJSONObject: obj)
+                    let reply = try JSONDecoder().decode(PCReviewReply.self, from: data)
+                    if let error = reply.error { throw EditorContinuityFailure.invalid(error) }
+                    continuation.resume(returning: reply)
+                } catch { continuation.resume(throwing: error) }
             }
 
         default:
@@ -1118,13 +1143,12 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func pushFullWorkspaceToPC() async {
-        guard let task = webSocketTask, isConnected, let workspaceManager else { return }
+        guard isConnected, let workspaceManager, workspaceManager.saveAllTabs() else { return }
         let files = workspaceManager.collectAllSyncableTextFiles()
-        let ok = await sendProtocolJSON(["type": "push_snapshot", "files": files], on: task)
-        if ok {
-            syncedFilesCount += files.count
-            appendLog("OUT", "Đã đẩy toàn bộ \(files.count) file từ Mobile sang PC")
+        for path in files.keys.sorted() {
+            await enqueueOrSend(SyncOutboxItem(kind: "upsert", path: path, oldPath: nil, content: files[path], isDir: false))
         }
+        statusMessage = "Đã xếp hàng; mở Xem trước Outbox để duyệt trước khi ghi lên PC."
     }
 
     public func executeCommandOnPC(_ command: String, timeoutSeconds: TimeInterval = 35) async -> (exitCode: Int, output: String) {
@@ -1156,6 +1180,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     private func enqueueOrSend(_ item: SyncOutboxItem) async {
+        let previous = outbox
         if item.kind == "upsert" {
             outbox.removeAll { $0.kind == "upsert" && $0.path == item.path }
         } else if item.kind == "delete" {
@@ -1166,44 +1191,173 @@ public final class PCSyncService: NSObject, ObservableObject {
             }
         }
         outbox.append(item)
+        guard outbox.count <= 512, outbox.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 else {
+            outbox = previous
+            statusMessage = "Outbox vượt 8 MiB/512 mục; file local vẫn giữ nguyên. Duyệt bớt hàng đợi trước."
+            return
+        }
         saveOutboxToDisk()
 
-        if isConnected {
-            await flushOutbox()
-        }
     }
 
     public func flushOutbox() async {
-        guard !isFlushingOutbox, let task = webSocketTask, isConnected, !outbox.isEmpty else { return }
-        isFlushingOutbox = true
-        defer { isFlushingOutbox = false }
-
-        var sentCount = 0
-        while let item = outbox.first {
-            guard self.webSocketTask === task, self.isConnected else { break }
-            var payload: [String: Any] = ["type": item.kind, "path": item.path]
-            if let old = item.oldPath { payload["oldPath"] = old }
-            if let content = item.content { payload["content"] = content }
-            if let isDir = item.isDir { payload["isDir"] = isDir }
-            if await sendProtocolJSON(payload, on: task) {
-                if let idx = outbox.firstIndex(where: { $0.id == item.id }) {
-                    outbox.remove(at: idx)
-                }
-                sentCount += 1
-                syncedFilesCount += 1
-                appendLog("OUT", "\(item.kind): \(item.path)")
-            } else {
-                break
-            }
-        }
-        if sentCount > 0 {
-            saveOutboxToDisk()
-        }
+        statusMessage = "Mở Xem trước Outbox để duyệt từng thay đổi. Không tự ghi đè PC."
     }
 
     public func clearOutbox() {
         outbox.removeAll()
         saveOutboxToDisk()
+    }
+
+    var hasLegacyOutbox: Bool {
+        let file = outboxFileURL.deletingLastPathComponent().appendingPathComponent("outbox.json")
+        return FileManager.default.fileExists(atPath: file.path)
+    }
+
+    func importLegacyOutbox() {
+        do {
+            let file = outboxFileURL.deletingLastPathComponent().appendingPathComponent("outbox.json")
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: 16 * 1024 * 1024 + 1) ?? Data()
+            guard data.count <= 16 * 1024 * 1024 else { throw EditorContinuityFailure.limit }
+            let items = try JSONDecoder().decode([SyncOutboxItem].self, from: data)
+            let combined = outbox + items.filter { item in !outbox.contains(where: { $0.id == item.id }) }
+            guard combined.count <= 512, combined.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 else { throw EditorContinuityFailure.limit }
+            outbox = combined
+            saveOutboxToDisk()
+            statusMessage = "Đã nhập Outbox cũ vào project này để xem trước; chưa gửi PC."
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    private func requestPCReview(_ payload: [String: Any]) async throws -> PCReviewReply {
+        guard reviewProtocolAvailable, isConnected, let peer = remoteReviewPeerID, let socket = webSocketTask else {
+            throw EditorContinuityFailure.invalid("Cập nhật VSIX từ Release hoặc dùng script companion mới do app tạo. Companion cũ chưa hỗ trợ kiểm tra phiên bản file.")
+        }
+        let id = UUID().uuidString
+        var request = payload
+        request["id"] = id
+        request["peerID"] = peer
+        return try await withCheckedThrowingContinuation { continuation in
+            pendingReviewContinuations[id] = continuation
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !(await self.sendProtocolJSON(request, on: socket)) {
+                    self.pendingReviewContinuations.removeValue(forKey: id)?.resume(throwing: EditorContinuityFailure.invalid("Cannot send PC review request"))
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+                self.pendingReviewContinuations.removeValue(forKey: id)?.resume(throwing: EditorContinuityFailure.invalid("PC chưa xác nhận. Outbox được giữ lại; kiểm tra lại trạng thái trước khi thử tiếp."))
+            }
+        }
+    }
+
+    func previewOutgoing(_ id: UUID) async {
+        guard !reviewBusy, let item = outbox.first(where: { $0.id == id }) else { return }
+        reviewBusy = true
+        defer { reviewBusy = false }
+        outboxPreview = []
+        previewOutboxID = nil
+        let generation = connectionGeneration
+        let key = boundWorkspaceStorageKey
+        do {
+            let paths = item.kind == "rename" ? [item.oldPath ?? "", item.path] : [item.path]
+            let reply = try await requestPCReview(["type": "review_read", "paths": paths])
+            guard generation == connectionGeneration, key == boundWorkspaceStorageKey,
+                  workspaceManager?.editorSessionStorageKey == key,
+                  outbox.contains(item), let entries = reply.entries, let root = reply.root, root == remoteWorkspaceIdentity,
+                  reply.peerID == remoteReviewPeerID,
+                  entries.count == paths.count, Set(entries.map(\.path)) == Set(paths),
+                  entries.allSatisfy({ $0.revision.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }) else {
+                throw EditorContinuityFailure.stale
+            }
+            outboxPreview = entries
+            previewOutboxID = id
+            previewRoot = root
+            previewGeneration = generation
+            statusMessage = "Đã lấy bản PC để so sánh. Chỉ ghi khi bạn xác nhận; PC sẽ kiểm tra lại phiên bản."
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    func sendReviewedOutgoing(_ id: UUID) async {
+        guard !reviewBusy, previewOutboxID == id, previewGeneration == connectionGeneration,
+              let root = previewRoot, let item = outbox.first(where: { $0.id == id }),
+              let manager = workspaceManager else { statusMessage = "Xem trước thay đổi này trước khi gửi."; return }
+        reviewBusy = true
+        defer { reviewBusy = false }
+        let generation = connectionGeneration
+        let key = boundWorkspaceStorageKey
+        do {
+            guard manager.editorSessionStorageKey == key else { throw EditorContinuityFailure.stale }
+            let local = try ProjectFileAccess.target(item.path, root: manager.rootURL)
+            if item.kind == "upsert" {
+                guard let text = item.content, try String(contentsOf: local, encoding: .utf8) == text,
+                      manager.openTabs.first(where: { WorkspaceManager.canonicalPath($0.fileURL) == WorkspaceManager.canonicalPath(local) }).map({ $0.content == text }) ?? true else {
+                    throw EditorContinuityFailure.stale
+                }
+            } else if item.kind == "delete" {
+                guard !FileManager.default.fileExists(atPath: local.path) else { throw EditorContinuityFailure.stale }
+            } else {
+                guard FileManager.default.fileExists(atPath: local.path) else { throw EditorContinuityFailure.stale }
+            }
+            var change: [String: Any] = ["kind": item.kind, "path": item.path]
+            change["oldPath"] = item.oldPath
+            change["content"] = item.content
+            change["isDir"] = item.isDir
+            let expected = Dictionary(uniqueKeysWithValues: outboxPreview.map { ($0.path, $0.revision) })
+            let reply = try await requestPCReview(["type": "review_apply", "root": root, "change": change, "expected": expected])
+            guard generation == connectionGeneration, key == boundWorkspaceStorageKey,
+                  manager.editorSessionStorageKey == key,
+                  reply.success == true, reply.root == root, reply.peerID == remoteReviewPeerID else { throw EditorContinuityFailure.stale }
+            outbox.removeAll { $0.id == item.id }
+            saveOutboxToDisk()
+            if let origin = reviewOrigin {
+                manager.discardPCReviewsAfterSending(paths: [item.path, item.oldPath].compactMap { $0 }, origin: origin)
+            }
+            previewOutboxID = nil
+            outboxPreview = []
+            syncedFilesCount += 1
+            statusMessage = "PC đã xác nhận áp dụng \(item.path)."
+            appendLog("OUT", "PC xác nhận \(item.kind): \(item.path)")
+        } catch {
+            previewOutboxID = nil
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func isOutgoingPreviewReady(_ id: UUID) -> Bool {
+        previewOutboxID == id && previewGeneration == connectionGeneration && !outboxPreview.isEmpty
+    }
+
+    func discardOutgoing(_ id: UUID) {
+        outbox.removeAll { $0.id == id }
+        saveOutboxToDisk()
+        if previewOutboxID == id { previewOutboxID = nil; outboxPreview = [] }
+    }
+
+    func verifyIncomingReview(_ item: EditorSyncReview) async throws {
+        guard isConnected, let origin = reviewOrigin, item.origin == origin,
+              let root = remoteWorkspaceIdentity else {
+            throw EditorContinuityFailure.invalid("Kết nối lại đúng PC/project đã gửi thay đổi này; không áp dụng dữ liệu từ phiên khác.")
+        }
+        let generation = connectionGeneration
+        let paths = item.newPath.map { [item.path, $0] } ?? [item.path]
+        let reply = try await requestPCReview(["type": "review_read", "paths": paths])
+        guard generation == connectionGeneration, origin == reviewOrigin, reply.root == root, reply.peerID == remoteReviewPeerID,
+              let entries = reply.entries, Set(entries.map(\.path)) == Set(paths),
+              let source = entries.first(where: { $0.path == item.path }) else { throw EditorContinuityFailure.stale }
+        switch item.operation {
+        case .upsert:
+            guard source.type == "file", source.content == item.incoming else { throw EditorContinuityFailure.stale }
+        case .delete:
+            guard source.type == "missing" else { throw EditorContinuityFailure.stale }
+        case .rename:
+            guard source.type == "missing", let path = item.newPath,
+                  let destination = entries.first(where: { $0.path == path }), destination.type != "missing" else { throw EditorContinuityFailure.stale }
+        case .mkdir:
+            guard source.type == "directory" else { throw EditorContinuityFailure.stale }
+        case .recovery: throw EditorContinuityFailure.stale
+        }
     }
 
     // MARK: - Transport Encoding (Direct JSON or AES-256-GCM Relay Envelope)
@@ -1233,20 +1387,25 @@ public final class PCSyncService: NSObject, ObservableObject {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = appSupport.appendingPathComponent("3012PCSync", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("outbox.json")
+        return dir.appendingPathComponent("outbox-" + (boundWorkspaceStorageKey ?? "unbound") + ".json")
     }
 
     private func saveOutboxToDisk() {
         pendingOutboxCount = outbox.count
-        if let data = try? JSONEncoder().encode(outbox) {
-            try? data.write(to: outboxFileURL, options: .atomic)
-        }
+        guard boundWorkspaceStorageKey != nil else { return }
+        do { try JSONEncoder().encode(outbox).write(to: outboxFileURL, options: .atomic) }
+        catch { statusMessage = "Không lưu được Outbox: " + error.localizedDescription }
     }
 
     private func loadOutboxFromDisk() {
-        if let data = try? Data(contentsOf: outboxFileURL),
-           let items = try? JSONDecoder().decode([SyncOutboxItem].self, from: data) {
-            outbox = items
+        guard boundWorkspaceStorageKey != nil else { return }
+        if let handle = try? FileHandle(forReadingFrom: outboxFileURL) {
+            defer { try? handle.close() }
+            if let data = try? handle.read(upToCount: 16 * 1024 * 1024 + 1), data.count <= 16 * 1024 * 1024,
+               let items = try? JSONDecoder().decode([SyncOutboxItem].self, from: data), items.count <= 512,
+               items.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 {
+                outbox = items
+            } else { statusMessage = "Outbox cũ không đọc được; giữ nguyên file để phục hồi." }
         }
         pendingOutboxCount = outbox.count
     }
@@ -1259,325 +1418,15 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     // MARK: - Zero-Dependency Node.js Companion Script (Matches GET https://build.kaydus.xyz/sync.mjs)
-    private static func jsStringLiteral(_ value: String) -> String {
-        if let data = try? JSONSerialization.data(withJSONObject: [value]),
-           let arr = String(data: data, encoding: .utf8),
-           arr.hasPrefix("["), arr.hasSuffix("]") {
-            return String(arr.dropFirst().dropLast())
-        }
-        return "\"\""
-    }
-
     public static func generateCompanionScript(
         port: Int = 30120,
         suggestedToken: String,
         relayBaseURL: String = defaultRelayBaseURL
     ) -> String {
-        let keyLiteral = suggestedToken.isEmpty ? "3012-replace-with-your-key" : suggestedToken
-        let relayClean = relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let relayDefault = relayClean.isEmpty ? defaultRelayBaseURL : relayClean
-        let keyJS = jsStringLiteral(keyLiteral)
-        let relayJS = jsStringLiteral(relayDefault)
-        return """
-        #!/usr/bin/env node
-        // 3012 Zero-Dependency PC <-> Mobile 2-Way E2EE Companion (Node.js 18+)
-        // Auto-generated offline fallback — official latest script: \(relayDefault)/sync.mjs
-        import fs from "node:fs";
-        import path from "node:path";
-        import http from "node:http";
-        import net from "node:net";
-        import tls from "node:tls";
-        import os from "node:os";
-        import crypto from "node:crypto";
-        import { spawn } from "node:child_process";
-
-        const args = process.argv.slice(2);
-        const getArg = (name, fallback = "") => {
-          const prefix = `--${name}=`;
-          for (let i = 0; i < args.length; i++) {
-            if (args[i].startsWith(prefix)) return args[i].slice(prefix.length);
-            if (args[i] === `--${name}` && args[i + 1]) return args[i + 1];
-          }
-          return fallback;
-        };
-
-        const ROOT = path.resolve(getArg("dir", process.cwd()));
-        const PORT = Number(getArg("port", "\(port)"));
-        const RELAY_BASE = getArg("relay", \(relayJS)).replace(/\\/+$/, "");
-        const PERMANENT_KEY = getArg("key", getArg("token", \(keyJS))).trim();
-        const QUICK_PIN = getArg("pin", "").trim();
-        const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        const IGNORED = new Set([".git", "node_modules", ".next", "dist", "build", ".DS_Store", ".3012"]);
-        const CLIENT_ID = "pc-" + crypto.randomBytes(6).toString("hex");
-
-        function deriveRoom(secret) {
-          return crypto.createHash("sha256").update("3012-room-v1:" + String(secret || "").trim(), "utf8").digest("hex");
-        }
-        function deriveAESKey(secret) {
-          return crypto.createHash("sha256").update("3012-e2ee-v1:" + String(secret || "").trim(), "utf8").digest();
-        }
-        function encryptE2EE(obj, aesKey) {
-          const iv = crypto.randomBytes(12);
-          const cipher = crypto.createCipheriv("aes-256-gcm", aesKey, iv);
-          const enc = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
-          return Buffer.concat([iv, enc, cipher.getAuthTag()]).toString("base64");
-        }
-        function decryptE2EE(b64, aesKey) {
-          const raw = Buffer.from(b64, "base64");
-          if (raw.length < 28) return null;
-          const decipher = crypto.createDecipheriv("aes-256-gcm", aesKey, raw.subarray(0, 12));
-          decipher.setAuthTag(raw.subarray(raw.length - 16));
-          const dec = Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]);
-          return JSON.parse(dec.toString("utf8"));
-        }
-        function safeResolve(rel) {
-          const clean = String(rel || "").replace(/\\\\/g, "/").replace(/^\\/+/, "");
-          if (!clean || clean === "." || clean.split("/").some((s) => s === ".." || s === "")) return null;
-          const resolved = path.resolve(ROOT, clean);
-          if (resolved !== ROOT && !resolved.startsWith(ROOT + path.sep)) return null;
-          try {
-            let probe = resolved;
-            while (probe !== ROOT && !fs.existsSync(probe)) {
-              probe = path.dirname(probe);
-            }
-            const realProbe = fs.realpathSync(probe);
-            const realRoot = fs.realpathSync(ROOT);
-            if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) return null;
-          } catch {
-            return null;
-          }
-          return resolved;
-        }
-        function isTextBuffer(buf) {
-          const limit = Math.min(buf.length, 4096);
-          for (let i = 0; i < limit; i++) if (buf[i] === 0) return false;
-          return true;
-        }
-        function collectSnapshot() {
-          const files = {};
-          const walk = (dir) => {
-            let entries;
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-            for (const entry of entries) {
-              if (IGNORED.has(entry.name) || entry.name.startsWith(".3012") || entry.isSymbolicLink()) continue;
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) walk(full);
-              else if (entry.isFile()) {
-                try {
-                  const st = fs.statSync(full);
-                  if (st.size <= 512 * 1024) {
-                    const buf = fs.readFileSync(full);
-                    if (isTextBuffer(buf)) files[path.relative(ROOT, full).split(path.sep).join("/")] = buf.toString("utf8");
-                  }
-                } catch {}
-              }
-            }
-          };
-          walk(ROOT);
-          return files;
-        }
-        const suppressedEcho = new Map();
-        const suppress = (rel) => suppressedEcho.set(rel, Date.now() + 900);
-        const isSuppressed = (rel) => {
-          const exp = suppressedEcho.get(rel);
-          if (!exp) return false;
-          if (Date.now() > exp) { suppressedEcho.delete(rel); return false; }
-          return true;
-        };
-        function getLanIP() {
-          const nets = os.networkInterfaces();
-          for (const list of Object.values(nets)) {
-            for (const netInfo of list || []) {
-              if (netInfo.family === "IPv4" && !netInfo.internal) return netInfo.address;
-            }
-          }
-          return "127.0.0.1";
-        }
-        function encodeWsFrame(opcode, payloadBuf, mask = false) {
-          const len = payloadBuf.length;
-          let hdr;
-          if (len < 126) { hdr = Buffer.alloc(2); hdr[0] = 0x80 | opcode; hdr[1] = (mask ? 0x80 : 0) | len; }
-          else if (len < 65536) { hdr = Buffer.alloc(4); hdr[0] = 0x80 | opcode; hdr[1] = (mask ? 0x80 : 0) | 126; hdr.writeUInt16BE(len, 2); }
-          else { hdr = Buffer.alloc(10); hdr[0] = 0x80 | opcode; hdr[1] = (mask ? 0x80 : 0) | 127; hdr.writeBigUInt64BE(BigInt(len), 2); }
-          if (!mask) return Buffer.concat([hdr, payloadBuf]);
-          const m = crypto.randomBytes(4);
-          const out = Buffer.allocUnsafe(len);
-          for (let i = 0; i < len; i++) out[i] = payloadBuf[i] ^ m[i % 4];
-          return Buffer.concat([hdr, m, out]);
-        }
-        function attachWsDecoder(sock, onMsg, onClose) {
-          let buf = Buffer.alloc(0);
-          let fragChunks = [];
-          let closed = false;
-          const finish = () => { if (!closed) { closed = true; onClose && onClose(); } };
-          sock.on("data", (chunk) => {
-            buf = Buffer.concat([buf, chunk]);
-            while (buf.length >= 2) {
-              const fin = (buf[0] & 0x80) !== 0;
-              const opcode = buf[0] & 0x0f;
-              const masked = (buf[1] & 0x80) !== 0;
-              let payloadLen = buf[1] & 0x7f;
-              let off = 2;
-              if (payloadLen === 126) { if (buf.length < 4) break; payloadLen = buf.readUInt16BE(2); off = 4; }
-              else if (payloadLen === 127) { if (buf.length < 10) break; payloadLen = Number(buf.readBigUInt64BE(2)); off = 10; }
-              const maskLen = masked ? 4 : 0;
-              if (buf.length < off + maskLen + payloadLen) break;
-              let payload = Buffer.from(buf.subarray(off + maskLen, off + maskLen + payloadLen));
-              if (masked) { const mk = buf.subarray(off, off + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= mk[i % 4]; }
-              buf = buf.subarray(off + maskLen + payloadLen);
-              if (opcode === 0x8) { finish(); sock.end(); return; }
-              if (opcode === 0x9) { try { sock.write(encodeWsFrame(0xA, payload, !masked)); } catch {} continue; }
-              if (opcode === 0xA) continue;
-              fragChunks.push(payload);
-              if (fin) { const full = Buffer.concat(fragChunks); fragChunks = []; onMsg(full); }
-            }
-          });
-          sock.on("close", finish);
-          sock.on("error", finish);
-        }
-        const clients = new Set();
-        const relayWorkers = [];
-        function broadcastAll(obj, exceptSock = null) {
-          for (const c of clients) {
-            if (c.authed && c.sock !== exceptSock && !c.sock.destroyed) {
-              try { c.sock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8"), false)); } catch {}
-            }
-          }
-          for (const rw of relayWorkers) rw.ready && rw.sendApp(obj);
-        }
-        function handleMsg(msg, replyFn, exceptSock = null, isPinRoom = false) {
-          if (!msg || typeof msg !== "object") return;
-          if (msg.type === "hello") {
-            replyFn({ type: "welcome", projectName: path.basename(ROOT), rootDir: ROOT, lanUrl: `ws://${getLanIP()}:${PORT}`, lanToken: PERMANENT_KEY, issuedPermanentKey: isPinRoom ? PERMANENT_KEY : undefined });
-          } else if (msg.type === "ping") {
-            replyFn({ type: "pong", ts: msg.ts });
-          } else if (msg.type === "request_snapshot") {
-            replyFn({ type: "snapshot", files: collectSnapshot() });
-          } else if (msg.type === "push_snapshot" && msg.files) {
-            for (const [rel, body] of Object.entries(msg.files)) {
-              const abs = safeResolve(rel);
-              if (abs && typeof body === "string") { suppress(rel); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, body, "utf8"); }
-            }
-          } else if (msg.type === "upsert" && msg.path && typeof msg.content === "string") {
-            const abs = safeResolve(msg.path);
-            if (abs) { suppress(msg.path); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, msg.content, "utf8"); broadcastAll(msg, exceptSock); }
-          } else if (msg.type === "delete" && msg.path) {
-            const abs = safeResolve(msg.path);
-            if (abs && fs.existsSync(abs)) { suppress(msg.path); fs.rmSync(abs, { recursive: true, force: true }); broadcastAll(msg, exceptSock); }
-          } else if (msg.type === "rename" && msg.oldPath && msg.path) {
-            const s = safeResolve(msg.oldPath), d = safeResolve(msg.path);
-            if (s && d && fs.existsSync(s)) { suppress(msg.oldPath); suppress(msg.path); fs.mkdirSync(path.dirname(d), { recursive: true }); fs.renameSync(s, d); broadcastAll(msg, exceptSock); }
-          } else if (msg.type === "mkdir" && msg.path) {
-            const abs = safeResolve(msg.path);
-            if (abs) { fs.mkdirSync(abs, { recursive: true }); broadcastAll(msg, exceptSock); }
-          } else if (msg.type === "exec_cmd" && msg.command) {
-            const ch = spawn(msg.command, { cwd: ROOT, shell: true });
-            let out = "", err = "";
-            const t = setTimeout(() => { try { ch.kill("SIGTERM"); } catch {} }, 30000);
-            ch.stdout.on("data", (d) => out += d.toString("utf8"));
-            ch.stderr.on("data", (d) => err += d.toString("utf8"));
-            ch.on("close", (code) => { clearTimeout(t); replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code ?? 0, stdout: out, stderr: err }); });
-          }
-        }
-        const server = http.createServer((_, res) => { res.writeHead(200); res.end("3012 PC Sync Ready\\n"); });
-        server.on("upgrade", (req, sock) => {
-          const k = req.headers["sec-websocket-key"];
-          if (!k) return sock.destroy();
-          const accept = crypto.createHash("sha1").update(k + WS_GUID).digest("base64");
-          sock.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "\\r\\n"].join("\\r\\n"));
-          const c = { sock, authed: false };
-          clients.add(c);
-          const reply = (o) => !sock.destroyed && sock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false));
-          attachWsDecoder(sock, (buf) => {
-            let msg; try { msg = JSON.parse(buf.toString("utf8")); } catch { return; }
-            if (!c.authed) {
-              if (msg.type === "hello" && (msg.token === PERMANENT_KEY || (QUICK_PIN && msg.token === QUICK_PIN))) { c.authed = true; handleMsg(msg, reply, sock, QUICK_PIN && msg.token === QUICK_PIN); }
-              else { reply({ type: "error", message: "Unauthorized" }); sock.end(); }
-              return;
-            }
-            handleMsg(msg, reply, sock, false);
-          }, () => clients.delete(c));
-        });
-        function startRelay(secret, isPin) {
-          if (!secret) return null;
-          const wsRaw = RELAY_BASE.replace(/^http/i, "ws");
-          const u = new URL(wsRaw);
-          if (!u.pathname || u.pathname === "/") u.pathname = "/v1/sync";
-          const pathWithQuery = u.pathname + (u.search || "");
-          const isTLS = u.protocol === "wss:", p = Number(u.port || (isTLS ? 443 : 80));
-          const room = deriveRoom(secret), aesKey = deriveAESKey(secret);
-          const rw = { ready: false, closed: false, sock: null, sendApp: () => {}, close: () => {} };
-          relayWorkers.push(rw);
-          const connectOnce = () => {
-            if (rw.closed) return;
-            const s = isTLS ? tls.connect({ host: u.hostname, port: p, servername: u.hostname }) : net.connect({ host: u.hostname, port: p });
-            rw.sock = s;
-            let hdrDone = false, hBuf = Buffer.alloc(0);
-            const rawSend = (o) => !s.destroyed && s.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), true));
-            rw.sendApp = (o) => rw.ready && rawSend({ type: "relay_packet", p: encryptE2EE(o, aesKey) });
-            const pt = setInterval(() => rw.ready && rawSend({ type: "relay_ping", ts: Date.now() }), 20000);
-            rw.close = () => { rw.closed = true; rw.ready = false; clearInterval(pt); try { s.destroy(); } catch {} };
-            s.on("connect", () => s.write([`GET ${pathWithQuery} HTTP/1.1`, `Host: ${u.host}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "\\r\\n"].join("\\r\\n")));
-            const onD = (chunk) => {
-              if (hdrDone) return;
-              hBuf = Buffer.concat([hBuf, chunk]);
-              const i = hBuf.indexOf("\\r\\n\\r\\n");
-              if (i < 0) return;
-              const head = hBuf.subarray(0, i).toString("latin1");
-              const left = hBuf.subarray(i + 4);
-              s.removeListener("data", onD);
-              if (!/^HTTP\\/1\\.[01]\\s+101\\b/i.test(head)) { s.destroy(); return; }
-              hdrDone = true;
-              rw.ready = true;
-              rawSend({ type: "relay_join", room, role: "pc", clientId: CLIENT_ID });
-              attachWsDecoder(s, (b) => {
-                let env; try { env = JSON.parse(b.toString("utf8")); } catch { return; }
-                if (env.type === "relay_packet" && typeof env.p === "string") {
-                  let msg; try { msg = decryptE2EE(env.p, aesKey); } catch { return; }
-                  if (msg) {
-                    handleMsg(msg, rw.sendApp, null, isPin);
-                    if (isPin && msg.type === "hello") setTimeout(() => rw.close(), 1500);
-                  }
-                }
-              }, () => { clearInterval(pt); rw.ready = false; });
-              if (left.length) s.emit("data", left);
-            };
-            s.on("data", onD);
-            s.on("close", () => { clearInterval(pt); rw.ready = false; if (!rw.closed) setTimeout(connectOnce, 3500); });
-            s.on("error", () => {});
-          };
-          connectOnce();
-          return rw;
-        }
-        fs.watch(ROOT, { recursive: true }, (_, filename) => {
-          if (!filename) return;
-          const rel = String(filename).split(path.sep).join("/");
-          if (rel.split("/").some((p) => IGNORED.has(p) || p.startsWith(".3012")) || isSuppressed(rel)) return;
-          const abs = safeResolve(rel);
-          if (!abs) return;
-          setTimeout(() => {
-            try {
-              if (!fs.existsSync(abs)) broadcastAll({ type: "delete", path: rel, isDir: false });
-              else {
-                const st = fs.lstatSync(abs);
-                if (!st.isSymbolicLink() && st.isFile() && st.size <= 512 * 1024) {
-                  const b = fs.readFileSync(abs);
-                  if (isTextBuffer(b)) broadcastAll({ type: "upsert", path: rel, content: b.toString("utf8") });
-                }
-              }
-            } catch {}
-          }, 120);
-        });
-        server.listen(PORT, "0.0.0.0", () => {
-          console.log("\\n[3012 PC SYNC E2EE READY] ->", RELAY_BASE);
-          console.log("Key :", PERMANENT_KEY);
-          if (QUICK_PIN) console.log("PIN :", QUICK_PIN);
-          startRelay(PERMANENT_KEY, false);
-          if (QUICK_PIN) {
-            const pinWorker = startRelay(QUICK_PIN, true);
-            if (pinWorker) setTimeout(() => pinWorker.close(), 180000);
-          }
-        });
-        """
+        let reviewSupport = Bundle.main.url(forResource: "sync_review", withExtension: "js")
+            .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            ?? "throw new Error('Sync review support missing; reinstall 3012');"
+        return PCSyncCompanionScript.make(port: port, suggestedToken: suggestedToken,
+            relayBaseURL: relayBaseURL, reviewSupport: reviewSupport)
     }
 }

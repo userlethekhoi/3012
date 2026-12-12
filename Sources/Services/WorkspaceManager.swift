@@ -61,8 +61,22 @@ public final class WorkspaceManager: ObservableObject {
     @Published public var lastFolderOpenError: String? = nil
     @Published public var lastFolderOpenSucceeded: Bool = false
     @Published public private(set) var fileTree: [FileNode] = []
-    @Published public var openTabs: [OpenTab] = []
-    @Published public var activeTabID: URL?
+    @Published public var openTabs: [OpenTab] = [] { didSet { scheduleEditorSession() } }
+    @Published public var activeTabID: URL? { didSet { scheduleEditorSession() } }
+    @Published private(set) var syncReviews: [EditorSyncReview] = [] { didSet { scheduleEditorSession() } }
+    @Published var editorRecoveryMessage: String?
+    @Published var syncReviewError: String?
+    private var continuityReady = false
+    private var continuityPaused = false
+    private var continuityTask: Task<Void, Never>?
+    private var continuityLastQueued = Date.distantPast
+    private var resourceCache: [URL: EditorResource] = [:]
+    private var applyingReviewedSync = false
+    var incomingSyncOrigin: String?
+    var validateIncomingPCReview: ((EditorSyncReview) async throws -> Void)?
+    private let continuityStore = EditorContinuityStore(directory:
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("3012EditorSessions", isDirectory: true))
     @Published public private(set) var recentlyClosedTabs: [ClosedTabRecord] = []
     @Published public var searchQuery: String = ""
     @Published public var searchResults: [(url: URL, line: Int, preview: String)] = []
@@ -70,7 +84,7 @@ public final class WorkspaceManager: ObservableObject {
 
     public var canReopenClosedTab: Bool { !recentlyClosedTabs.isEmpty }
 
-    private static let ignoredStatusNames: Set<String> = [".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".theos", "node_modules", ".build", "DerivedData", "__pycache__"]
+    private static let ignoredStatusNames: Set<String> = [".git", ".3012", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".theos", "node_modules", ".build", "DerivedData", "__pycache__"]
     private func tracksStatus(for path: String) -> Bool {
         !path.split(separator: "/").contains { Self.ignoredStatusNames.contains(String($0)) }
     }
@@ -82,6 +96,7 @@ public final class WorkspaceManager: ObservableObject {
     private var directScopedRootURL: URL? = nil
     private var directRootHasSecurityScope: Bool = false
     private var externalSingleFileURLs: [String: (url: URL, hasScope: Bool)] = [:]
+    private var continuityExternalReconnect = false
 
     private func releaseExternalSingleFileScopes() {
         for entry in externalSingleFileURLs.values where entry.hasScope {
@@ -128,10 +143,14 @@ public final class WorkspaceManager: ObservableObject {
         self.rootURL = defaultWorkspace
         self.workspaceDisplayName = defaultWorkspace.lastPathComponent
         bootstrapDefaultWorkspaceIfNeeded(at: defaultWorkspace)
-        loadOrInitializeBaseline(at: defaultWorkspace)
-        reloadTree()
+        if !restoreLastEditorSession() {
+            loadOrInitializeBaseline(at: defaultWorkspace)
+            reloadTree()
+            openPreferredEntryFile()
+        }
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
+        continuityReady = true
+        scheduleEditorSession()
     }
 
     public func refreshAvailableWorkspaces() {
@@ -209,9 +228,17 @@ public final class WorkspaceManager: ObservableObject {
         let ext = tab.fileURL.pathExtension.lowercased()
         guard !isArchiveOrBinaryExtension(ext) else { return !tab.isDirty }
         do {
-            try tab.content.write(to: tab.fileURL, atomically: true, encoding: .utf8)
+            if tab.requiresDiskReview { throw EditorContinuityFailure.stale }
+            if tab.isRecoveredDraft {
+                try TextFileTransaction.validate(at: tab.fileURL, expected: tab.recoveryDiskBaseline, buffer: nil, savedBuffer: nil)
+            }
+            try TextFileTransaction.write(tab.content, to: tab.fileURL)
             try syncFileChangeBackToExternalMirror(localFileURL: tab.fileURL, content: tab.content)
         } catch {
+            if tab.isRecoveredDraft, !tab.requiresDiskReview {
+                stageRecoveryReview(tab)
+                if let index = openTabs.firstIndex(where: { $0.id == tab.id }) { openTabs[index].requiresDiskReview = true }
+            }
             reportSaveError(error, at: tab.fileURL)
             return false
         }
@@ -483,7 +510,7 @@ public final class WorkspaceManager: ObservableObject {
             switchWorkspaceFolder(to: url)
             return
         }
-        if let existing = openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+        if let existing = openTabs.first(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }) {
             activeTabID = existing.id
             return
         }
@@ -570,6 +597,8 @@ public final class WorkspaceManager: ObservableObject {
         guard let idx = openTabs.firstIndex(where: { $0.id == id }) else { return true }
         guard persistTabContentIfTextFile(openTabs[idx]) else { return false }
         openTabs[idx].savedContent = openTabs[idx].content
+        openTabs[idx].isRecoveredDraft = false
+        openTabs[idx].requiresDiskReview = false
         if relativePathIfInsideRoot(openTabs[idx].fileURL) != nil {
             updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: openTabs[idx].content)
         }
@@ -597,6 +626,8 @@ public final class WorkspaceManager: ObservableObject {
                 continue
             }
             openTabs[idx].savedContent = openTabs[idx].content
+            openTabs[idx].isRecoveredDraft = false
+            openTabs[idx].requiresDiskReview = false
             updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: openTabs[idx].content)
             onAnyTabSavedWithURL?(openTabs[idx].fileURL, openTabs[idx].content)
             didSaveAny = true
@@ -1130,6 +1161,13 @@ public final class WorkspaceManager: ObservableObject {
             lastFolderOpenError = saveErrorMessage
             return
         }
+        guard flushEditorSession() else {
+            if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
+            lastFolderOpenError = editorRecoveryMessage
+            return
+        }
+        continuityPaused = true
+        defer { continuityPaused = false; scheduleEditorSession() }
 
         let fm = FileManager.default
         let docsCanonical = canonicalPath(documentsDirectory)
@@ -1161,14 +1199,20 @@ public final class WorkspaceManager: ObservableObject {
             let mirrorContainer = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
             try? fm.createDirectory(at: mirrorContainer, withIntermediateDirectories: true)
             let localMirror = mirrorContainer.appendingPathComponent("\(safeFolderName)-\(stableShortHash(targetCanonical))", isDirectory: true)
+            let retainedMirror = fm.fileExists(atPath: localMirror.path)
             let mirrorResult = mirrorExternalDirectory(from: externalURL, to: localMirror)
             if mirrorResult.success {
                 releaseActiveFolderSecurityScopes()
                 releaseExternalSingleFileScopes()
                 self.rootURL = localMirror
                 self.workspaceDisplayName = safeFolderName
-                self.externalMirroredFolderURL = externalURL
-                self.externalMirrorHasSecurityScope = acquiredScope
+                self.externalMirroredFolderURL = retainedMirror ? nil : externalURL
+                self.externalMirrorHasSecurityScope = retainedMirror ? false : acquiredScope
+                if retainedMirror {
+                    if acquiredScope { externalURL.stopAccessingSecurityScopedResource() }
+                    continuityExternalReconnect = true
+                    editorRecoveryMessage = "Đã giữ cache và bản nháp cũ. Ghi về thư mục ngoài đang tắt; xuất bản sao hoặc chọn từng file để đối chiếu trước."
+                }
                 self.directScopedRootURL = nil
                 self.directRootHasSecurityScope = false
             } else if (try? fm.contentsOfDirectory(at: externalURL, includingPropertiesForKeys: nil, options: [])) != nil {
@@ -1199,12 +1243,15 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         self.openTabs.removeAll()
+        self.syncReviews.removeAll()
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
         loadOrInitializeBaseline(at: self.rootURL)
         reloadTree()
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
+        if let previous = try? continuityStore.load(key: editorSessionKey) {
+            _ = restoreEditorSession(previous, reopenRoot: false)
+        } else { openPreferredEntryFile() }
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = true
         statusBannerMessage = "Đã mở thư mục: \(self.workspaceDisplayName)"
@@ -1368,7 +1415,7 @@ public final class WorkspaceManager: ObservableObject {
         // External standalone file (or Inbox copy) from Files.app / iCloud Drive / Downloads:
         // Copy into active workspace so Live Server, 1-Tap Run, Terminal & AI Agent work immediately,
         // and retain security scope (when not temporary) so edits sync back to the original external file on save.
-        let dest = rootURL.appendingPathComponent(externalURL.lastPathComponent)
+        var dest = rootURL.appendingPathComponent(externalURL.lastPathComponent)
         if canonicalPath(externalURL) == canonicalPath(dest) {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
             reloadTree()
@@ -1391,6 +1438,14 @@ public final class WorkspaceManager: ObservableObject {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
             statusBannerMessage = "Không đọc được file: \(externalURL.lastPathComponent)"
             return
+        }
+
+        // Import never replaces a same-named project file or its unsaved buffer.
+        if FileManager.default.fileExists(atPath: dest.path) || openTabs.contains(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(dest) }) {
+            let stem = dest.deletingPathExtension().lastPathComponent
+            let suffix = dest.pathExtension
+            let name = stem + "-import-" + UUID().uuidString + (suffix.isEmpty ? "" : "." + suffix)
+            dest = rootURL.appendingPathComponent(name)
         }
 
         do {
@@ -1447,7 +1502,10 @@ public final class WorkspaceManager: ObservableObject {
             try fm.createDirectory(at: tempCopy, withIntermediateDirectories: true)
             try copyDirectoryContentsRecursively(from: sourceDir, to: tempCopy)
             if fm.fileExists(atPath: localMirror.path) {
-                try? fm.removeItem(at: localMirror)
+                // Existing mirrors may contain offline edits. Merge new paths only.
+                try copyDirectoryContentsRecursively(from: tempCopy, to: localMirror, preserveExisting: true)
+                try? fm.removeItem(at: tempCopy)
+                return
             }
             try fm.createDirectory(at: localMirror.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.moveItem(at: tempCopy, to: localMirror)
@@ -1482,7 +1540,7 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
-    private func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL) throws {
+    private func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL, preserveExisting: Bool = false) throws {
         let fm = FileManager.default
         let items = try fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
         for item in items {
@@ -1491,13 +1549,21 @@ public final class WorkspaceManager: ObservableObject {
             let dstItem = dstDir.appendingPathComponent(name)
             let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
             if vals?.isSymbolicLink == true { continue }
+            if (try? dstItem.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+            if preserveExisting, fm.fileExists(atPath: dstItem.path) {
+                if vals?.isDirectory == true,
+                   (try? dstItem.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: true)
+                }
+                continue
+            }
             let isDir = vals?.isDirectory ?? false
             if vals?.isUbiquitousItem == true && vals?.ubiquitousItemDownloadingStatus != .current {
                 try? fm.startDownloadingUbiquitousItem(at: item)
             }
             if isDir {
                 try fm.createDirectory(at: dstItem, withIntermediateDirectories: true)
-                try copyDirectoryContentsRecursively(from: item, to: dstItem)
+                try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: preserveExisting)
             } else {
                 try fm.copyItem(at: item, to: dstItem)
             }
@@ -1827,6 +1893,10 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func applyRemoteUpsert(relativePath rel: String, content: String, recordConflictTimeline: Bool = true) {
+        if !applyingReviewedSync {
+            stageSyncReview(operation: .upsert, path: rel, content: content)
+            return
+        }
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteUpsert(relativePath: rel, content: content, recordConflictTimeline: recordConflictTimeline) }
             return
@@ -1862,6 +1932,8 @@ public final class WorkspaceManager: ObservableObject {
             pendingAutoSaves[openTabs[idx].id] = nil
             openTabs[idx].content = content
             openTabs[idx].savedContent = content
+            openTabs[idx].isRecoveredDraft = false
+            openTabs[idx].requiresDiskReview = false
             openTabs[idx].selectedRangeLocation = clampedLoc
             openTabs[idx].selectedRangeLength = 0
         }
@@ -1871,6 +1943,10 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func applyRemoteDelete(relativePath rel: String) {
+        if !applyingReviewedSync {
+            stageSyncReview(operation: .delete, path: rel)
+            return
+        }
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteDelete(relativePath: rel) }
             return
@@ -1885,6 +1961,10 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func applyRemoteRename(oldRelativePath: String, newRelativePath: String) {
+        if !applyingReviewedSync {
+            stageSyncReview(operation: .rename, path: oldRelativePath, newPath: newRelativePath)
+            return
+        }
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteRename(oldRelativePath: oldRelativePath, newRelativePath: newRelativePath) }
             return
@@ -2013,6 +2093,10 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func applyRemoteCreateDirectory(relativePath rel: String) {
+        if !applyingReviewedSync {
+            stageSyncReview(operation: .mkdir, path: rel)
+            return
+        }
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteCreateDirectory(relativePath: rel) }
             return
@@ -2024,6 +2108,13 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func applyRemoteFullSnapshot(_ files: [String: String]) {
+        if !applyingReviewedSync {
+            for path in files.keys.sorted() {
+                stageSyncReview(operation: .upsert, path: path, content: files[path])
+            }
+            _ = flushEditorSession()
+            return
+        }
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteFullSnapshot(files) }
             return
@@ -2197,6 +2288,7 @@ public final class WorkspaceManager: ObservableObject {
         let pending = deferredAgentMutations
         deferredAgentMutations.removeAll()
         for mutation in pending { mutation() }
+        scheduleEditorSession()
     }
 
     func finishCheckpointMutation(_ changes: [ProjectFileChange], restoring: Bool) {
@@ -2258,5 +2350,376 @@ public final class WorkspaceManager: ObservableObject {
             saveDeletedGhostsMeta()
             recomputeAllFileStatuses()
         }
+    }
+}
+
+extension WorkspaceManager {
+    var editorSessionStorageKey: String { editorSessionKey }
+
+    func syncBackupSummaries() -> [EditorSyncBackupSummary] {
+        (try? continuityStore.backupSummaries()) ?? []
+    }
+
+    func exportLastSyncBackup(id: UUID? = nil) -> URL? {
+        do {
+            let item: EditorSyncReview
+            if let id { item = try continuityStore.loadBackup(id) }
+            else if let latest = try continuityStore.latestBackup() { item = latest }
+            else { throw EditorContinuityFailure.invalid("Chưa có bản sao trước đồng bộ / No sync backup yet") }
+            let folder = documentsDirectory.appendingPathComponent("SyncRecovery", isDirectory: true)
+                .appendingPathComponent(item.id.uuidString + "-" + String(UUID().uuidString.prefix(8)), isDirectory: true)
+            let diskFolder = folder.appendingPathComponent("Disk", isDirectory: true)
+            let draftFolder = folder.appendingPathComponent("Drafts", isDirectory: true)
+            try FileManager.default.createDirectory(at: diskFolder, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: draftFolder, withIntermediateDirectories: true)
+            for entry in item.disk.entries where entry.kind != .missing {
+                let path = entry.path.isEmpty ? (entry.kind == .directory ? nil : URL(fileURLWithPath: item.path).lastPathComponent) : entry.path
+                guard let path else { continue }
+                let target = try ProjectFileAccess.target(path, root: diskFolder)
+                if entry.kind == .directory { try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true) }
+                else if let data = entry.data {
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: target, options: .atomic)
+                }
+            }
+            for buffer in item.buffers {
+                let target = try ProjectFileAccess.target(buffer.path, root: draftFolder)
+                try TextFileTransaction.write(buffer.text, to: target)
+            }
+            return folder
+        } catch { syncReviewError = error.localizedDescription; return nil }
+    }
+
+    private func editorResource(_ url: URL) -> EditorResource {
+        let std = url.standardizedFileURL
+        if let cached = resourceCache[std] { return cached }
+        let docs = documentsDirectory.standardizedFileURL.path
+        let canonicalDocs = Self.canonicalPath(documentsDirectory)
+        let canonical = Self.canonicalPath(std)
+        let value: EditorResource
+        if std.path == docs {
+            value = EditorResource(documentsPath: "", externalURL: nil, bookmark: nil)
+        } else if std.path.hasPrefix(docs + "/") {
+            value = EditorResource(documentsPath: String(std.path.dropFirst(docs.count + 1)), externalURL: nil, bookmark: nil)
+        } else if canonical == canonicalDocs {
+            value = EditorResource(documentsPath: "", externalURL: nil, bookmark: nil)
+        } else if canonical.hasPrefix(canonicalDocs + "/") {
+            value = EditorResource(documentsPath: String(canonical.dropFirst(canonicalDocs.count + 1)), externalURL: nil, bookmark: nil)
+        } else {
+            value = EditorResource(documentsPath: nil, externalURL: std.absoluteString,
+                bookmark: try? std.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil))
+        }
+        resourceCache[std] = value
+        return value
+    }
+
+    private func resolveEditorResource(_ value: EditorResource, root: Bool = false) throws -> URL {
+        if let path = value.documentsPath {
+            return try EditorResource.documentsURL(path, base: documentsDirectory, allowRoot: root)
+        }
+        if let bookmark = value.bookmark {
+            var stale = false
+            let url = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
+            let scoped = url.startAccessingSecurityScopedResource()
+            let key = url.standardizedFileURL.path
+            if root {
+                directScopedRootURL = url
+                directRootHasSecurityScope = scoped
+            } else if externalSingleFileURLs[key] == nil {
+                externalSingleFileURLs[key] = (url, scoped)
+            } else if scoped { url.stopAccessingSecurityScopedResource() }
+            resourceCache[url.standardizedFileURL] = value
+            return url
+        }
+        throw EditorContinuityFailure.invalid("Chọn lại file/thư mục ngoài trong Files / Reselect external file in Files")
+    }
+
+    private var editorSessionKey: String {
+        let value = editorResource(rootURL)
+        let identity = value.documentsPath.map { "documents/" + $0 } ?? ("external/" + (value.externalURL ?? ""))
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func editorSnapshot() throws -> EditorSessionSnapshot {
+        let textTabs = openTabs.filter { !isArchiveOrBinaryExtension($0.fileURL.pathExtension.lowercased()) }
+        let tabs = textTabs.map { tab in
+            EditorDraftTab(resource: editorResource(tab.fileURL), text: tab.content,
+                baseline: tab.isRecoveredDraft ? tab.recoveryDiskBaseline : tab.savedContent,
+                language: tab.languageOverride?.rawValue, pinned: tab.isPinned,
+                cursor: tab.selectedRangeLocation, selection: tab.selectedRangeLength)
+        }
+        let snapshot = EditorSessionSnapshot(key: editorSessionKey, root: editorResource(rootURL),
+            mirror: externalMirroredFolderURL.map { editorResource($0) }, tabs: tabs,
+            activeIndex: textTabs.firstIndex(where: { $0.id == activeTabID }), reviews: syncReviews,
+            externalReconnectRequired: continuityExternalReconnect || externalMirroredFolderURL != nil || !externalSingleFileURLs.isEmpty)
+        try snapshot.validate()
+        return snapshot
+    }
+
+    private func scheduleEditorSession() {
+        guard continuityReady, !continuityPaused, !isApplyingAgentCheckpoint else { return }
+        guard continuityTask == nil else { return }
+        let delay = max(0.15, 1 - Date().timeIntervalSince(continuityLastQueued))
+        continuityTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
+            guard let self else { return }
+            self.continuityTask = nil
+            self.continuityLastQueued = Date()
+            do {
+                let snapshot = try self.editorSnapshot()
+                self.continuityStore.enqueue(snapshot) { [weak self] error in
+                    guard let error else { return }
+                    Task { @MainActor [weak self] in self?.editorRecoveryMessage = error }
+                }
+            } catch { self.editorRecoveryMessage = error.localizedDescription }
+        }
+    }
+
+    @discardableResult
+    func flushEditorSession() -> Bool {
+        continuityTask?.cancel()
+        continuityTask = nil
+        continuityLastQueued = Date()
+        do { try continuityStore.save(editorSnapshot()); return true }
+        catch { editorRecoveryMessage = error.localizedDescription; return false }
+    }
+
+    private func restoreLastEditorSession() -> Bool {
+        do {
+            guard let snapshot = try continuityStore.loadLast() else { return false }
+            return restoreEditorSession(snapshot)
+        } catch {
+            editorRecoveryMessage = "Không đọc được phiên cũ; dữ liệu journal được giữ lại. / Previous session retained: " + error.localizedDescription
+            return false
+        }
+    }
+
+    private func restoreEditorSession(_ snapshot: EditorSessionSnapshot, reopenRoot: Bool = true) -> Bool {
+        if reopenRoot, let resolved = try? resolveEditorResource(snapshot.root, root: true),
+           (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            rootURL = resolved
+            workspaceDisplayName = resolved.lastPathComponent
+        } else if reopenRoot {
+            editorRecoveryMessage = "Không mở được thư mục cũ. Bản nháp vẫn được giữ; chọn lại thư mục ngoài trong Files."
+        }
+        if reopenRoot, snapshot.mirror != nil || snapshot.externalReconnectRequired == true {
+            continuityExternalReconnect = true
+            editorRecoveryMessage = "Đã giữ bản nháp/cache local. Ghi tự động về Files/iCloud đang tắt sau khôi phục; chọn lại từng file để mở bản ngoài riêng và đối chiếu trước."
+        }
+        loadOrInitializeBaseline(at: rootURL)
+        reloadTree()
+        syncReviews = snapshot.key == editorSessionKey ? snapshot.reviews : []
+        var restored: [OpenTab] = []
+        for draft in snapshot.tabs {
+            var target: URL
+            var disk: String?
+            var fallback = false
+            do {
+                target = try resolveEditorResource(draft.resource)
+                let state = try EditorDiskSnapshot.capture(target)
+                if !state.missing && state.text == nil { throw EditorContinuityFailure.invalid("Unreadable text file") }
+                disk = state.text
+            } catch {
+                let name = URL(string: draft.resource.externalURL ?? "")?.lastPathComponent ?? "Recovered.txt"
+                target = documentsDirectory.appendingPathComponent("RecoveredDrafts", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true).appendingPathComponent(name)
+                disk = nil
+                fallback = true
+                editorRecoveryMessage = "Có file ngoài chưa được cấp quyền. Bản nháp mở thành bản sao local; chọn lại file gốc trong Files."
+            }
+            let value = EditorRecoveredText.choose(draft: draft, disk: disk)
+            var tab = OpenTab(fileURL: target, content: value.text,
+                languageOverride: draft.language.flatMap(CodeLanguage.init(rawValue:)), isPinned: draft.pinned)
+            tab.savedContent = value.baseline ?? ""
+            tab.isRecoveredDraft = value.dirty
+            tab.recoveryDiskBaseline = fallback ? nil : value.baseline
+            tab.requiresDiskReview = !fallback && value.needsReview
+            let length = (tab.content as NSString).length
+            tab.selectedRangeLocation = min(max(0, draft.cursor), length)
+            tab.selectedRangeLength = min(max(0, draft.selection), length - tab.selectedRangeLocation)
+            if !restored.contains(where: { $0.id == tab.id }) { restored.append(tab) }
+        }
+        openTabs = restored
+        if let index = snapshot.activeIndex, restored.indices.contains(index) { activeTabID = restored[index].id }
+        else { activeTabID = restored.first?.id }
+        for tab in restored where tab.requiresDiskReview {
+            stageRecoveryReview(tab)
+        }
+        if editorRecoveryMessage == nil {
+            editorRecoveryMessage = "Đã khôi phục \(restored.count) tab, \(restored.filter(\.isRecoveredDraft).count) bản nháp. File gốc chưa bị ghi đè."
+        }
+        return true
+    }
+
+    private func reviewURL(_ item: EditorSyncReview) throws -> URL {
+        if item.operation == .recovery, let resource = item.resource {
+            return try resolveEditorResource(resource)
+        }
+        return try ProjectFileAccess.target(item.path, root: rootURL)
+    }
+
+    private func reviewBuffers(path: String, url: URL, recovery: Bool = false) -> [EditorReviewBuffer] {
+        let canonical = Self.canonicalPath(url)
+        let prefix = canonical + "/"
+        return openTabs.filter { Self.canonicalPath($0.fileURL) == canonical || Self.canonicalPath($0.fileURL).hasPrefix(prefix) }.map { tab in
+            EditorReviewBuffer(path: recovery ? path : relativePath(for: tab.fileURL), text: tab.content)
+        }.sorted { $0.path < $1.path }
+    }
+
+    private func normalizeReviewedTabs(_ url: URL) throws {
+        let canonical = Self.canonicalPath(url)
+        for index in openTabs.indices {
+            let old = openTabs[index]
+            let path = Self.canonicalPath(old.fileURL)
+            guard path == canonical || path.hasPrefix(canonical + "/") else { continue }
+            let target = try ProjectFileAccess.target(relativePath(for: old.fileURL), root: rootURL)
+            guard target != old.fileURL else { continue }
+            var replacement = OpenTab(fileURL: target, content: old.content, languageOverride: old.languageOverride, isPinned: old.isPinned)
+            replacement.savedContent = old.savedContent
+            replacement.selectedRangeLocation = old.selectedRangeLocation
+            replacement.selectedRangeLength = old.selectedRangeLength
+            replacement.isRecoveredDraft = old.isRecoveredDraft
+            replacement.recoveryDiskBaseline = old.recoveryDiskBaseline
+            replacement.requiresDiskReview = old.requiresDiskReview
+            if let scoped = externalSingleFileURLs.removeValue(forKey: old.fileURL.path) { externalSingleFileURLs[target.path] = scoped }
+            pendingAutoSaves[old.id]?.cancel()
+            pendingAutoSaves[old.id] = nil
+            openTabs[index] = replacement
+            if activeTabID == old.id { activeTabID = replacement.id }
+        }
+    }
+
+    private func stageRecoveryReview(_ tab: OpenTab) {
+        do {
+            let disk = try EditorDiskSnapshot.capture(tab.fileURL)
+            let resource = editorResource(tab.fileURL)
+            syncReviews.removeAll { $0.operation == .recovery && $0.resource == resource }
+            syncReviews.append(EditorSyncReview(source: "Khôi phục bản nháp / Disk recovery", operation: .recovery,
+                path: tab.fileURL.lastPathComponent, resource: resource, incoming: disk.text, disk: disk,
+                buffers: [EditorReviewBuffer(path: tab.fileURL.lastPathComponent, text: tab.content)]))
+        } catch { syncReviewError = error.localizedDescription }
+    }
+
+    func stageSyncReview(operation: EditorSyncReview.Operation, path: String, newPath: String? = nil,
+                         content: String? = nil, source: String = "PC Sync") {
+        do {
+            let url = try ProjectFileAccess.target(path, root: rootURL)
+            let disk = try EditorDiskSnapshot.capture(url)
+            let buffers = reviewBuffers(path: path, url: url)
+            if operation == .upsert, disk.text == content, buffers.allSatisfy({ $0.text == content }) { return }
+            if operation == .delete, disk.missing && buffers.isEmpty { return }
+            if operation == .mkdir, disk.entries.first?.kind == .directory { return }
+            let destination = try newPath.map { try EditorDiskSnapshot.capture(ProjectFileAccess.target($0, root: rootURL)) }
+            let item = EditorSyncReview(source: source, origin: source == "PC Sync" ? incomingSyncOrigin : nil,
+                operation: operation, path: path, newPath: newPath,
+                incoming: content, disk: disk, destination: destination, buffers: buffers)
+            let previous = syncReviews
+            syncReviews.removeAll { $0.path == path && $0.source == source && $0.operation == operation }
+            syncReviews.append(item)
+            do { try editorSnapshot().validate() }
+            catch { syncReviews = previous; throw error }
+            statusBannerMessage = "Có thay đổi chờ duyệt / Incoming changes need review"
+        } catch { syncReviewError = error.localizedDescription }
+    }
+
+    func refreshSyncReview(_ id: UUID) {
+        guard let index = syncReviews.firstIndex(where: { $0.id == id }) else { return }
+        do {
+            let item = syncReviews[index]
+            let url = try reviewURL(item)
+            syncReviews[index].disk = try EditorDiskSnapshot.capture(url)
+            syncReviews[index].buffers = reviewBuffers(path: item.path, url: url, recovery: item.operation == .recovery)
+            if let path = item.newPath {
+                syncReviews[index].destination = try EditorDiskSnapshot.capture(ProjectFileAccess.target(path, root: rootURL))
+            }
+            if item.operation == .recovery { syncReviews[index].incoming = syncReviews[index].disk.text }
+            syncReviewError = nil
+        } catch { syncReviewError = error.localizedDescription }
+    }
+
+    func keepLocalSyncReview(_ id: UUID) {
+        guard let item = syncReviews.first(where: { $0.id == id }) else { return }
+        do {
+            if item.operation == .recovery {
+                let url = try reviewURL(item)
+                try item.validate(disk: EditorDiskSnapshot.capture(url), destination: nil,
+                    buffers: reviewBuffers(path: item.path, url: url, recovery: true))
+                try continuityStore.backup(item)
+                if let index = openTabs.firstIndex(where: { $0.fileURL == url }) {
+                    openTabs[index].requiresDiskReview = false
+                    openTabs[index].recoveryDiskBaseline = item.disk.text
+                    openTabs[index].savedContent = item.disk.text ?? ""
+                }
+            }
+            syncReviews.removeAll { $0.id == id }
+            syncReviewError = nil
+            _ = flushEditorSession()
+        } catch { syncReviewError = error.localizedDescription }
+    }
+
+    func applySyncReview(_ id: UUID) async {
+        guard !isApplyingAgentCheckpoint, !applyingReviewedSync,
+              let item = syncReviews.first(where: { $0.id == id }) else { return }
+        do {
+            let key = editorSessionKey
+            if item.source == "PC Sync" {
+                guard let validateIncomingPCReview else { throw EditorContinuityFailure.invalid("Kết nối lại đúng PC để xác nhận bản nhận về.") }
+                try await validateIncomingPCReview(item)
+                guard editorSessionKey == key, syncReviews.contains(item), !isApplyingAgentCheckpoint else { throw EditorContinuityFailure.stale }
+            }
+            let url = try reviewURL(item)
+            let destination = try item.newPath.map { try EditorDiskSnapshot.capture(ProjectFileAccess.target($0, root: rootURL)) }
+            try item.validate(disk: EditorDiskSnapshot.capture(url), destination: destination,
+                buffers: reviewBuffers(path: item.path, url: url, recovery: item.operation == .recovery))
+            if item.operation == .rename, destination?.missing != true {
+                throw EditorContinuityFailure.invalid("Đích đã tồn tại; giữ cả hai bản. Đổi tên hoa/thường bằng Explorer. / Destination exists.")
+            }
+            guard flushEditorSession() else { return }
+            try continuityStore.backup(item)
+            if item.operation != .recovery { try normalizeReviewedTabs(url) }
+            applyingReviewedSync = true
+            defer { applyingReviewedSync = false }
+            switch item.operation {
+            case .recovery:
+                if let index = openTabs.firstIndex(where: { $0.fileURL == url }) {
+                    if let text = item.incoming {
+                        openTabs[index].content = text
+                        openTabs[index].savedContent = text
+                        openTabs[index].isRecoveredDraft = false
+                        openTabs[index].requiresDiskReview = false
+                    } else {
+                        openTabs.remove(at: index)
+                        if activeTabID == url { activeTabID = openTabs.first?.id }
+                    }
+                }
+            case .upsert:
+                applyRemoteUpsert(relativePath: item.path, content: item.incoming ?? "")
+                guard try EditorDiskSnapshot.capture(url).text == item.incoming else { throw EditorContinuityFailure.stale }
+            case .delete:
+                applyRemoteDelete(relativePath: item.path)
+                guard !FileManager.default.fileExists(atPath: url.path) else { throw EditorContinuityFailure.stale }
+            case .rename:
+                guard let path = item.newPath else { throw EditorContinuityFailure.stale }
+                applyRemoteRename(oldRelativePath: item.path, newRelativePath: path)
+                let target = try ProjectFileAccess.target(path, root: rootURL)
+                guard !FileManager.default.fileExists(atPath: url.path), FileManager.default.fileExists(atPath: target.path) else { throw EditorContinuityFailure.stale }
+            case .mkdir:
+                applyRemoteCreateDirectory(relativePath: item.path)
+                guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { throw EditorContinuityFailure.stale }
+            }
+            syncReviews.removeAll { $0.id == id }
+            syncReviewError = nil
+            statusBannerMessage = "Đã áp dụng thay đổi đã duyệt / Reviewed change applied"
+            _ = flushEditorSession()
+        } catch { syncReviewError = error.localizedDescription }
+    }
+
+    func discardPCReviewsAfterSending(paths: [String], origin: String) {
+        syncReviews.removeAll { item in
+            item.source == "PC Sync" && item.origin == origin && paths.contains {
+                item.path == $0 || item.path.hasPrefix($0 + "/") || $0.hasPrefix(item.path + "/")
+            }
+        }
+        _ = flushEditorSession()
     }
 }

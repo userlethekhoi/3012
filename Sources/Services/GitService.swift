@@ -1131,7 +1131,7 @@ public final class GitService: ObservableObject {
                     return false
                 }
             }
-            let (updatedCount, archiveRelPaths) = try copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline)
+            let (updatedCount, archiveRelPaths) = try copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline, workspace: workspace)
 
             // Remove tracked files that were deleted upstream ONLY when they have no local uncommitted edits
             var removedCount = 0
@@ -1322,7 +1322,7 @@ public final class GitService: ObservableObject {
         }
     }
 
-    private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL, baseline: [String: String]) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
+    private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL, baseline: [String: String], workspace: WorkspaceManager?) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
         let fm = FileManager.default
         let rootPath = WorkspaceManager.canonicalPath(extractedRoot)
         let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
@@ -1336,6 +1336,7 @@ public final class GitService: ObservableObject {
         var updatedCount = 0
         var archivePaths = Set<String>()
         var updates: [(source: URL, destination: URL)] = []
+        var conflict: Error?
         for case let srcURL as URL in enumerator {
             let values = try? srcURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true { throw ProjectAgentFailure.invalidPath(srcURL.lastPathComponent) }
@@ -1356,7 +1357,13 @@ public final class GitService: ObservableObject {
 
             let newData = try Data(contentsOf: srcURL)
             let existingData = fm.fileExists(atPath: dstURL.path) ? try Data(contentsOf: dstURL) : nil
-            try TextFileTransaction.validatePull(existing: existingData, baseline: baseline[rel], incoming: newData, path: rel)
+            do { try TextFileTransaction.validatePull(existing: existingData, baseline: baseline[rel], incoming: newData, path: rel) }
+            catch {
+                if let text = String(data: newData, encoding: .utf8) {
+                    workspace?.stageSyncReview(operation: .upsert, path: rel, content: text, source: "Git Pull")
+                }
+                conflict = error
+            }
             updates.append((srcURL, dstURL))
         }
         // Preflight the entire archive and upstream deletions before changing any file.
@@ -1364,8 +1371,13 @@ public final class GitService: ObservableObject {
             let localURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
             if fm.fileExists(atPath: localURL.path),
                try Data(contentsOf: localURL) != Data(oldText.utf8) {
-                throw ProjectAgentFailure.conflict(rel)
+                workspace?.stageSyncReview(operation: .delete, path: rel, source: "Git Pull")
+                conflict = ProjectAgentFailure.conflict(rel)
             }
+        }
+        if let conflict {
+            workspace?.flushEditorSession()
+            throw conflict
         }
         for (srcURL, dstURL) in updates {
             let newData = try Data(contentsOf: srcURL)
