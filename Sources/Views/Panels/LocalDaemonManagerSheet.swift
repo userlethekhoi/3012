@@ -40,8 +40,8 @@ public struct LocalDaemonManagerSheet: View {
                                     .font(.system(size: 14, weight: .bold))
 
                                 Text(preferences.tr(
-                                    "Chạy trực tiếp trên iPhone/iPad của bạn — không dùng VPS ngoài, tắt màn hình vẫn hoạt động miễn còn pin & mạng.",
-                                    "Runs 100% locally on your own iPhone/iPad — zero external VPS needed; stays alive while screen is off as long as battery & network hold."
+                                    "Chạy JavaScript trực tiếp trên iPhone/iPad. iOS có thể tạm dừng app khi khóa máy; dùng VPS Agent cho tác vụ cần chạy lâu.",
+                                    "Runs JavaScript on your iPhone/iPad. iOS may suspend the app when locked; use VPS Agent for durable tasks."
                                 ))
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
