@@ -122,6 +122,7 @@ enum CoreRegressionTests {
         defer { try? FileManager.default.removeItem(at: base) }
         let root = base.appendingPathComponent("project")
         let copy = base.appendingPathComponent("copy")
+        assert(AgentTestSnapshot.suggestedCommand(root: root).isEmpty)
         try TextFileTransaction.write("source", to: root.appendingPathComponent("src/main.py"))
         try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env"))
         try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env.production"))

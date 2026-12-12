@@ -388,6 +388,9 @@ enum AgentTestSnapshot {
         if has("pytest.ini") || has("pyproject.toml") { return "python3 -m pytest" }
         if has("CMakeLists.txt") { return "cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure" }
         if has("Makefile") { return "make test" }
-        return "python3 -m unittest discover -v"
+        if has("requirements.txt") || has("setup.py") { return "python3 -m pytest" }
+        // An unknown project must not get a misleading successful zero-test run.
+        // In particular, an iOS Xcode project cannot be validated by Python on Linux.
+        return ""
     }
 }

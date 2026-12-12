@@ -76,6 +76,7 @@ struct ProjectAgentToolsSheet: View {
                 }
             }
             .navigationTitle("Project Agent")
+            .onChange(of: draft) { _ in memorySaved = false }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng / Close") { dismiss() } } }
             .task(id: workspace.rootURL) {
                 let root = workspace.rootURL
