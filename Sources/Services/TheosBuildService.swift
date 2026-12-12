@@ -832,7 +832,10 @@ public final class TheosBuildService: ObservableObject {
             return
         }
 
-        workspace?.saveAllTabs()
+        guard workspace?.saveAllTabs() != false else {
+            buildStatusText = L10n.tr("Chưa lưu được mã nguồn", "Source files were not saved")
+            return
+        }
         onBeforeRemoteMake?()
 
         buildStatusText = "Đang quét mã băm SHA-256 dự án..."
@@ -1444,7 +1447,10 @@ public final class TheosBuildService: ObservableObject {
         let dirtyBeforeSave: [(URL, String)] = workspace?.openTabs
             .filter(\.isDirty)
             .map { ($0.fileURL, $0.content) } ?? []
-        workspace?.saveAllTabs()
+        guard workspace?.saveAllTabs() != false else {
+            buildStatusText = L10n.tr("Chưa lưu được mã nguồn", "Source files were not saved")
+            return nil
+        }
         onBeforeRemoteMake?()
 
         if let mountedRemote = sshService.remoteDirectoryBound(to: workspaceRoot) {

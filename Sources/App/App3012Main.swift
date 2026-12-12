@@ -57,6 +57,7 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var aiService: AIAgentService
+    @StateObject private var projectAgent = ProjectAgentService()
     @ObservedObject var gitService: GitService
     @ObservedObject var sshService: SSHWorkspaceService
     @ObservedObject var extStore: ExtensionStoreService
@@ -320,6 +321,8 @@ public struct MainIDEWorkspaceView: View {
                                 workspace: workspace,
                                 runner: runner,
                                 preferences: preferences,
+                                projectAgent: projectAgent,
+                                sshService: sshService,
                                 intelligence: intelligence,
                                 gitService: gitService,
                                 onClose: {
@@ -338,6 +341,8 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         .onAppear {
+            aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
+            Task { await projectAgent.activate(workspace.rootURL) }
             workspace.onFileSavedOrChanged = { [weak liveServer] in
                 liveServer?.notifyFileChanged()
             }
@@ -379,18 +384,28 @@ public struct MainIDEWorkspaceView: View {
             case .active:
                 pcSyncService.autoConnectIfConfigured()
             case .inactive, .background:
+                aiService.flushHistoryToDisk()
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
                     workspace.saveAllTabs()
+                    flushPendingSaveSideEffects()
                 }
             @unknown default:
                 break
+            }
+        }
+        .onChange(of: workspace.saveErrorMessage) { message in
+            guard let message else { return }
+            NativeDocumentPickerPresenter.shared.presentSaveFailure(message) {
+                if workspace.saveAllTabs() { workspace.saveErrorMessage = nil }
             }
         }
         .onChange(of: workspace.fileTree) { updatedTree in
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
         }
         .onChange(of: workspace.rootURL) { newRoot in
+            aiService.activateProject(WorkspaceManager.canonicalPath(newRoot))
+            Task { await projectAgent.activate(newRoot) }
             liveServer.updateRootDirectory(newRoot)
             pcSyncService.handleWorkspaceRootChanged(to: newRoot)
             sshService.refreshActiveMountedStatus(for: newRoot)
@@ -413,6 +428,9 @@ public struct MainIDEWorkspaceView: View {
                 recomputeFindMatches(jumpToFirst: false)
             }
             refreshIntelligenceForActiveTab()
+        }
+        .onChange(of: preferences.enableAutoSave) { enabled in
+            if !enabled { workspace.cancelPendingAutoSaves() }
         }
         .onChange(of: preferences.enableLiveDiagnostics) { enabled in
             if enabled {
@@ -820,6 +838,8 @@ public struct MainIDEWorkspaceView: View {
             workspace: workspace,
             runner: runner,
             preferences: preferences,
+            projectAgent: projectAgent,
+            sshService: sshService,
             intelligence: intelligence,
             gitService: gitService,
             onClose: {
@@ -878,6 +898,7 @@ public struct MainIDEWorkspaceView: View {
                 text: activeTab.content,
                 language: activeTab.language,
                 preferences: preferences,
+                isEditable: !workspace.isApplyingAgentCheckpoint,
                 highlightedRanges: mergedHighlightedRanges(for: activeTab),
                 ghostSuggestion: preferences.enableCodeCompletion ? intelligence.completions.first : nil,
                 completionRequest: completionRequest,
@@ -2654,7 +2675,7 @@ public struct MainIDEWorkspaceView: View {
     private func saveActiveTabWithCheckpoint() {
         flushPendingSaveSideEffects()
         applyFormatOnSaveIfEnabled()
-        workspace.saveActiveTab()
+        guard workspace.saveActiveTab() else { return }
         flushPendingSaveSideEffects()
         if let active = workspace.activeTab {
             timelineService.recordSnapshot(for: active.fileURL, content: active.content, label: "Saved")
@@ -2664,7 +2685,7 @@ public struct MainIDEWorkspaceView: View {
 
     private func exportWorkspaceAsZipAndShare() {
         flushPendingSaveSideEffects()
-        workspace.saveAllTabs()
+        guard workspace.saveAllTabs() else { return }
         if let zipURL = timelineService.exportProjectZip(
             workspaceRoot: workspace.rootURL,
             preferredArchiveName: workspace.workspaceDisplayName
@@ -2832,7 +2853,7 @@ public struct MainIDEWorkspaceView: View {
     private func triggerSmartRun() {
         flushPendingSaveSideEffects()
         applyFormatOnSaveIfEnabled()
-        workspace.saveActiveTab()
+        guard workspace.saveActiveTab() else { return }
         flushPendingSaveSideEffects()
         guard let active = workspace.activeTab else { return }
 
@@ -2849,7 +2870,7 @@ public struct MainIDEWorkspaceView: View {
                 activeFileURL: active.fileURL,
                 workspaceRoot: workspace.rootURL
             ) ?? workspace.rootURL
-            workspace.saveAllTabs()
+            guard workspace.saveAllTabs() else { return }
             bottomTab = (theosService.buildMode == .directVPSTerminal) ? .terminal : .output
             withAnimation { showBottomPanel = true }
             theosService.startBuild(
@@ -2869,7 +2890,7 @@ public struct MainIDEWorkspaceView: View {
                 showXtoolBuilderSheet = true
                 return
             }
-            workspace.saveAllTabs()
+            guard workspace.saveAllTabs() else { return }
             bottomTab = .output
             withAnimation { showBottomPanel = true }
             xtoolService.startBuild(

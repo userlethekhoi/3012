@@ -44,6 +44,17 @@ jobs:
           fi
           xcodegen --version
 
+      - name: Run Swift Core Regression Tests
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 -warnings-as-errors \
+            Sources/Services/TextFileTransaction.swift \
+            Sources/Services/BoundedLineDiff.swift \
+            Sources/Services/ProjectAgentCore.swift \
+            Tests/CoreRegressionTests.swift \
+            -o build/core-regression-tests
+          build/core-regression-tests
+
       - name: Prepare Citadel Local Package for iOS 15.0+
         run: |
           rm -rf VendorPackages/Citadel
@@ -206,7 +217,7 @@ jobs:
           retention-days: 30
 
       - name: Publish 3012-Unsigned.ipa to GitHub Releases
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

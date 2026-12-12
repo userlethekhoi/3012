@@ -108,8 +108,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     private func presentAlertWhenReady(
         _ alert: UIAlertController,
         retries: Int = 24,
-        onAborted: (() -> Void)? = nil
+        onAborted: (() -> Void)? = nil,
+        shouldPresent: (() -> Bool)? = nil
     ) {
+        guard shouldPresent?() != false else { return }
         guard !alert.isBeingPresented, alert.presentingViewController == nil else {
             return
         }
@@ -125,7 +127,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
 
         if retries > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] () -> Void in
-                self?.presentAlertWhenReady(alert, retries: retries - 1, onAborted: onAborted)
+                self?.presentAlertWhenReady(alert, retries: retries - 1, onAborted: onAborted, shouldPresent: shouldPresent)
             }
         } else {
             onAborted?()
@@ -151,6 +153,25 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     }
 
     // MARK: - System Files / Folders / Archives Picker
+    public func presentSSHTrustPrompt(title: String, message: String, changed: Bool,
+                                      onDecision: @escaping (Bool) -> Void) -> () -> Void {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.tr("Hủy", "Cancel"), style: .cancel) { _ in onDecision(false) })
+        alert.addAction(UIAlertAction(title: L10n.tr("Tin cậy khóa này", "Trust this key"),
+                                     style: changed ? .destructive : .default) { _ in onDecision(true) })
+        var cancelled = false
+        presentAlertWhenReady(alert, onAborted: { onDecision(false) }, shouldPresent: { !cancelled })
+        return { cancelled = true; alert.dismiss(animated: true) }
+    }
+
+    public func presentSaveFailure(_ message: String, onRetry: @escaping () -> Void) {
+        let alert = UIAlertController(title: L10n.tr("Chưa lưu được file", "File was not saved"),
+                                      message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: L10n.tr("Đóng", "Close"), style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("Thử lưu lại", "Retry save"), style: .default) { _ in onRetry() })
+        presentAlertWhenReady(alert)
+    }
+
     public func presentPicker(
         mode: WorkspaceDocumentPickerMode,
         initialDelay: TimeInterval = 0.08,

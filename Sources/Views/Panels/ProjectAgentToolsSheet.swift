@@ -1,0 +1,115 @@
+import SwiftUI
+
+struct ProjectAgentToolsSheet: View {
+    @ObservedObject var projectAgent: ProjectAgentService
+    @ObservedObject var workspace: WorkspaceManager
+    @ObservedObject var ai: AIAgentService
+    @ObservedObject var ssh: SSHWorkspaceService
+    let initialCommand: String?
+    var onTestResult: (AgentSSHTestResult) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ProjectMemory()
+    @State private var draftRoot: URL?
+    @State private var command = ""
+    @State private var sendResultToAgent = true
+    @State private var confirmTest = false
+    @State private var restoreID: UUID?
+    @State private var memorySaved = false
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            Form {
+                Section(header: Text("Project • \(workspace.workspaceDisplayName)")) {
+                    if let error = projectAgent.errorMessage { Text(error).foregroundColor(.red).font(.caption) }
+                    Text("Bộ nhớ riêng project được gửi lại khi đổi model. / Project memory follows model switches.")
+                        .font(.caption).foregroundColor(.secondary)
+                    TextField("Mục tiêu / Goal", text: $draft.goal)
+                    memoryField("Kế hoạch / Plan", text: $draft.plan)
+                    memoryField("Quyết định / Decisions", text: $draft.decisions)
+                    memoryField("Ghi chú / Notes", text: $draft.notes)
+                    Button(memorySaved ? "Đã lưu / Saved" : "Lưu bộ nhớ / Save memory") {
+                        guard draftRoot == workspace.rootURL else { return }
+                        Task {
+                            await projectAgent.saveMemory(draft, project: workspace.rootURL)
+                            memorySaved = projectAgent.errorMessage == nil
+                        }
+                    }
+                    .disabled(projectAgent.isApplying || projectAgent.isRunningTest)
+                }
+                Section(header: Text("Checkpoint nhiều file / Multi-file checkpoints")) {
+                    if projectAgent.checkpoints.isEmpty { Text("Chưa có checkpoint. Checkpoint được tạo trước khi áp dụng AI.").font(.caption) }
+                    ForEach(projectAgent.checkpoints) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.label).font(.subheadline)
+                            Text("\(item.count) files • \(item.state.rawValue)").font(.caption).foregroundColor(.secondary)
+                            Text(item.date, style: .date).font(.caption2)
+                            if item.state != .restored {
+                                Button("Khôi phục cả lượt / Restore batch") { restoreID = item.id }
+                                    .disabled(projectAgent.isApplying)
+                            }
+                        }
+                    }
+                }
+                Section(header: Text("Agent • SSH test")) {
+                    Text(ssh.connectedProfile.map { "SSH: \($0.username)@\($0.host)" } ?? "Chưa kết nối VPS SSH / SSH disconnected")
+                        .font(.caption)
+                    TextEditor(text: $command).font(.system(.caption, design: .monospaced)).frame(minHeight: 90)
+                    Text("Chạy bản sao source trong thư mục tạm trên VPS, bằng quyền tài khoản SSH. Lệnh tối đa 180 giây; tự loại cache, .env và một số tệp khóa. Kiểm tra source trước khi gửi. Phụ thuộc cần được cài qua lệnh bạn duyệt.")
+                        .font(.caption).foregroundColor(.secondary)
+                    Toggle("Gửi kết quả cho Agent / Send result to Agent", isOn: $sendResultToAgent)
+                    Button(projectAgent.isRunningTest ? "Đang chạy / Running…" : "Duyệt và chạy SSH test / Review and run") { confirmTest = true }
+                        .disabled(!ssh.isConnected || projectAgent.isRunningTest || projectAgent.isApplying || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let result = projectAgent.lastTest {
+                        Text("Exit code: \(result.exitCode)").foregroundColor(result.exitCode == 0 ? .green : .red)
+                        ScrollView { Text(result.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            .frame(maxHeight: 220)
+                    }
+                }
+                Section(header: Text("Bằng chứng gần đây / Recent evidence")) {
+                    ForEach(Array(projectAgent.memory.events.suffix(8).reversed().enumerated()), id: \.offset) { _, event in
+                        VStack(alignment: .leading) {
+                            Text(event.kind).font(.caption.bold())
+                            Text(event.detail).font(.caption).lineLimit(6)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Project Agent")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng / Close") { dismiss() } } }
+            .task(id: workspace.rootURL) {
+                let root = workspace.rootURL
+                await projectAgent.activate(root)
+                guard root == workspace.rootURL else { return }
+                draft = projectAgent.memory
+                draftRoot = root
+                command = initialCommand ?? AgentTestSnapshot.suggestedCommand(root: root)
+            }
+            .alert("Chạy lệnh trên VPS? / Run on VPS?", isPresented: $confirmTest) {
+                Button("Chạy / Run") {
+                    let approved = command
+                    Task {
+                        if let result = await projectAgent.runTest(command: approved, workspace: workspace, ssh: ssh), sendResultToAgent {
+                            dismiss()
+                            onTestResult(result)
+                        }
+                    }
+                }
+                Button("Hủy / Cancel", role: .cancel) {}
+            } message: { Text(command) }
+            .alert("Khôi phục checkpoint? / Restore checkpoint?", isPresented: Binding(get: { restoreID != nil }, set: { if !$0 { restoreID = nil } })) {
+                Button("Khôi phục / Restore", role: .destructive) {
+                    if let id = restoreID { Task { await projectAgent.restore(id, workspace: workspace, ai: ai) } }
+                    restoreID = nil
+                }
+                Button("Hủy / Cancel", role: .cancel) { restoreID = nil }
+            } message: { Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.") }
+        }
+    }
+
+    private func memoryField(_ title: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading) {
+            Text(title).font(.caption).foregroundColor(.secondary)
+            TextEditor(text: text).frame(minHeight: 65)
+        }
+    }
+}

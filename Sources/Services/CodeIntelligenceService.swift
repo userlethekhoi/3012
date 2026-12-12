@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import UIKit
 import JavaScriptCore
 import Runestone
@@ -138,6 +139,8 @@ public final class CodeIntelligenceService: ObservableObject {
     private var symbolTask: Task<Void, Never>?
     private var analysisGeneration: Int = 0
     private var workspaceSymbols: [WorkspaceIndexedSymbol] = []
+    private var workspaceIndexTask: Task<Void, Never>?
+    private var workspaceIndexGeneration = 0
     private var recentAcceptedLabels: [String] = []
 
     private final class RegexBox: @unchecked Sendable {
@@ -204,31 +207,52 @@ public final class CodeIntelligenceService: ObservableObject {
 
     // MARK: - Cross-File Workspace Symbol & Signature Indexer
     public func reindexWorkspaceFiles(_ fileURLs: [URL]) {
+        workspaceIndexTask?.cancel()
+        workspaceIndexGeneration &+= 1
+        let generation = workspaceIndexGeneration
         let urls = Array(fileURLs.prefix(80))
-        Task.detached(priority: .utility) {
+        workspaceSymbols = []
+        workspaceIndexTask = Task.detached(priority: .utility) { [weak self] () -> Void in
+            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
             var collected: [WorkspaceIndexedSymbol] = []
             var seen = Set<String>()
+            var bytesRead = 0
             for url in urls {
-                guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                guard !Task.isCancelled else { return }
+                guard bytesRead < 8 * 1024 * 1024, collected.count < 10_000 else { break }
+                // Bound actual reads as well as metadata: files can grow during indexing.
+                let content: String? = autoreleasepool {
+                    guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                          info.isRegularFile == true, info.isSymbolicLink != true,
+                          let size = info.fileSize, size <= 512_000,
+                          let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+                    defer { try? handle.close() }
+                    guard let data = try? handle.read(upToCount: 512_001), data.count <= 512_000,
+                          !data.contains(0) else { return nil }
+                    bytesRead += data.count
+                    return String(data: data, encoding: .utf8)
+                }
+                guard let content else { continue }
                 let lang = CodeLanguage.detect(from: url, contentSample: String(content.prefix(600)))
                 let docSyms = CodeIntelligenceService.extractSymbols(from: content, language: lang)
+                guard !Task.isCancelled else { return }
                 let fName = url.lastPathComponent
-                for s in docSyms {
-                    let key = "\(s.name)|\(fName)"
+                for symbol in docSyms {
+                    let key = "\(symbol.name)|\(url.path)"
                     if seen.insert(key).inserted {
-                        let k: CompletionKind = s.systemIcon == "function" ? .function : .type
-                        collected.append(WorkspaceIndexedSymbol(
-                            name: s.name,
-                            signature: s.signature,
-                            kind: k,
-                            fileName: fName
-                        ))
+                        let kind: CompletionKind = symbol.systemIcon == "function" ? .function : .type
+                        collected.append(WorkspaceIndexedSymbol(name: symbol.name, signature: symbol.signature,
+                                                               kind: kind, fileName: fName))
                     }
+                    if collected.count >= 10_000 { break }
                 }
             }
-            let finalCollected = collected
+            let result = collected
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                self?.workspaceSymbols = finalCollected
+                guard let self, self.workspaceIndexGeneration == generation else { return }
+                self.workspaceSymbols = result
+                self.workspaceIndexTask = nil
             }
         }
     }

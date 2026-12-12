@@ -419,7 +419,7 @@ public struct XtoolBuilderSheet: View {
     }
 
     private func executeXtoolBuild() {
-        workspace.saveAllTabs()
+        guard workspace.saveAllTabs() else { return }
         xtoolService.startBuild(
             workspaceRoot: workspace.rootURL,
             sshService: sshService,

@@ -6,6 +6,8 @@ public struct AIAgentSidePanel: View {
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject var projectAgent: ProjectAgentService
+    @ObservedObject var sshService: SSHWorkspaceService
     var intelligence: CodeIntelligenceService?
     var gitService: GitService?
     var onClose: () -> Void
@@ -13,6 +15,8 @@ public struct AIAgentSidePanel: View {
     @State private var promptInput: String = ""
     @State private var pendingImages: [AIAttachmentImage] = []
     @State private var attachmentNotice: String? = nil
+    @State private var showProjectTools = false
+    @State private var proposedCommand: String?
     @State private var showConfigSheet: Bool = false
     @State private var showSkillCreatorSheet: Bool = false
     @State private var newSkillCmd: String = ""
@@ -24,6 +28,8 @@ public struct AIAgentSidePanel: View {
         workspace: WorkspaceManager,
         runner: CodeRunnerService,
         preferences: EditorPreferences,
+        projectAgent: ProjectAgentService,
+        sshService: SSHWorkspaceService,
         intelligence: CodeIntelligenceService? = nil,
         gitService: GitService? = nil,
         onClose: @escaping () -> Void
@@ -32,6 +38,8 @@ public struct AIAgentSidePanel: View {
         self.workspace = workspace
         self.runner = runner
         self.preferences = preferences
+        self.projectAgent = projectAgent
+        self.sshService = sshService
         self.intelligence = intelligence
         self.gitService = gitService
         self.onClose = onClose
@@ -133,7 +141,7 @@ public struct AIAgentSidePanel: View {
                     }
                     if !aiService.sessions.isEmpty {
                         Section(preferences.tr("Lịch sử phiên chat", "Chat Sessions")) {
-                            ForEach(aiService.sessions) { session in
+                            ForEach(aiService.projectSessions) { session in
                                 Button {
                                     aiService.switchSession(to: session.id)
                                 } label: {
@@ -166,6 +174,14 @@ public struct AIAgentSidePanel: View {
                 }
 
                 Spacer(minLength: 4)
+                Button {
+                    proposedCommand = nil
+                    showProjectTools = true
+                } label: {
+                    Image(systemName: "square.stack.3d.up")
+                        .foregroundColor(Color(hex: palette.accent))
+                }
+                .accessibilityLabel("Project memory, checkpoints and SSH tests")
 
                 Button {
                     aiService.clearConversation()
@@ -352,6 +368,14 @@ public struct AIAgentSidePanel: View {
                     .background(Color(hex: palette.headerBackground))
             }
 
+            if let historyError = aiService.historySaveError {
+                Text(preferences.tr("Chưa lưu được lịch sử chat: ", "Chat history was not saved: ") + historyError)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+            }
+
             Divider().overlay(Color.white.opacity(0.1))
 
             // Composer Input Row
@@ -456,6 +480,12 @@ public struct AIAgentSidePanel: View {
         .background(Color(hex: palette.sidebarBackground))
         .task {
             await aiService.refreshStaleModelsIfNeeded()
+        }
+        .sheet(isPresented: $showProjectTools) {
+            ProjectAgentToolsSheet(projectAgent: projectAgent, workspace: workspace, ai: aiService,
+                                   ssh: sshService, initialCommand: proposedCommand) { result in
+                submitPrompt("Phân tích kết quả SSH test thực tế dưới đây, tiếp tục công việc và đề xuất sửa lỗi nếu cần. / Analyze this actual SSH test result and propose fixes if needed.\n\n" + result.evidence)
+            }
         }
         .sheet(isPresented: $showConfigSheet) {
             AIProviderSettingsSheet(aiService: aiService)
@@ -687,9 +717,8 @@ public struct AIAgentSidePanel: View {
             if pendingEditsCount > 1 {
                 HStack(spacing: 8) {
                     Button {
-                        aiService.acceptAllEdits(in: msg.id) { rel, body in
-                            workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
-                        }
+                        let pending = msg.proposedEdits.filter { $0.state == .pending }
+                        Task { await projectAgent.apply(pending, messageID: msg.id, workspace: workspace, ai: aiService) }
                     } label: {
                         Label(preferences.tr("Accept All (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"), systemImage: "checkmark.circle.fill")
                             .font(.system(size: 10.5, weight: .bold))
@@ -714,6 +743,21 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
+            if let command = msg.proposedTestCommand {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(command).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    Button("Duyệt SSH test / Review SSH test") {
+                        proposedCommand = command
+                        showProjectTools = true
+                    }
+                    .disabled(msg.proposedEdits.contains(where: { $0.state == .pending }) ||
+                              msg.workspacePath != WorkspaceManager.canonicalPath(workspace.rootURL))
+                    if msg.proposedEdits.contains(where: { $0.state == .pending }) {
+                        Text("Áp dụng hoặc bỏ qua diff trước khi test / Resolve pending edits before testing").font(.caption2)
+                    }
+                }
+            }
+            if let error = projectAgent.errorMessage { Text(error).font(.caption).foregroundColor(.orange) }
             ForEach(msg.proposedEdits) { edit in
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
             }
@@ -752,16 +796,8 @@ public struct AIAgentSidePanel: View {
                                 aiService.revertAppliedEdit(
                                     messageID: messageID,
                                     editID: edit.id,
-                                    restoreHandler: { rel, prev in
-                                        workspace.applyAgentFileEdit(relativePath: rel, newContent: prev)
-                                    },
-                                    deleteHandler: { rel in
-                                        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
-                                        let rootPrefix = rootCanon.hasSuffix("/") ? rootCanon : rootCanon + "/"
-                                        let targetURL = workspace.rootURL.appendingPathComponent(rel)
-                                        if WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) {
-                                            workspace.deleteItem(at: targetURL)
-                                        }
+                                    restoreHandler: { edit in
+                                        workspace.applyProposedAgentEdit(edit, reverting: true)
                                     }
                                 )
                             } label: {
@@ -804,8 +840,7 @@ public struct AIAgentSidePanel: View {
             if edit.state == .pending {
                 HStack(spacing: 8) {
                     Button {
-                        workspace.applyAgentFileEdit(relativePath: edit.relativePath, newContent: edit.newContent)
-                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .applied)
+                        Task { await projectAgent.apply([edit], messageID: messageID, workspace: workspace, ai: aiService) }
                     } label: {
                         Label("Accept & Save", systemImage: "checkmark.circle.fill")
                             .font(.system(size: 11, weight: .bold))
@@ -833,9 +868,21 @@ public struct AIAgentSidePanel: View {
         .padding(8)
         .background(Color(hex: palette.currentLineBackground))
         .cornerRadius(8)
+        .disabled(projectAgent.isApplying)
     }
 
     private func submitPrompt(_ text: String, images: [AIAttachmentImage] = []) {
+        if images.isEmpty, ["/config", "/model"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+            showConfigSheet = true
+            return
+        }
+        let localCommand = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if images.isEmpty, ["/memory", "/checkpoints", "/test"].contains(localCommand.lowercased()) {
+            proposedCommand = nil
+            showProjectTools = true
+            return
+        }
+        let generationRoot = workspace.rootURL
         let activePath = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
         let activeCode = workspace.activeTab?.content
         let snippet = workspace.selectedSnippetInActiveTab()
@@ -853,6 +900,9 @@ public struct AIAgentSidePanel: View {
         }()
 
         Task {
+            await projectAgent.activate(generationRoot)
+            guard workspace.rootURL == generationRoot else { return }
+            await projectAgent.record("request", text, project: generationRoot)
             await aiService.sendPrompt(
                 userPrompt: text,
                 workspaceTree: tree,
@@ -863,8 +913,11 @@ public struct AIAgentSidePanel: View {
                 attachedImages: images,
                 diagnosticsSummary: diagText,
                 gitDiffSummary: gitText,
+                workspaceRootPath: WorkspaceManager.canonicalPath(generationRoot),
+                projectMemoryContext: projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000),
                 existingFileReader: { relPath in
-                    guard WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
+                    guard workspace.rootURL == generationRoot,
+                          WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
                     let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
                     let url = workspace.rootURL.appendingPathComponent(clean)
                     let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -876,6 +929,10 @@ public struct AIAgentSidePanel: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }
             )
+            if workspace.rootURL == generationRoot, let reply = aiService.messages.last, reply.role == .assistant, !reply.isStreaming {
+                let paths = reply.proposedEdits.map(\.relativePath).joined(separator: ", ")
+                await projectAgent.record("agent response", String(reply.text.prefix(1800)) + "\nProposed files: " + paths, project: generationRoot)
+            }
         }
     }
 }

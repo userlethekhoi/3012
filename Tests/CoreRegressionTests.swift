@@ -1,0 +1,233 @@
+import Foundation
+
+@main
+enum CoreRegressionTests {
+    static func main() async throws {
+        try testFileConflictsAndWriteFailures()
+        testDiff()
+        try await testProjectMemory()
+        try await testCheckpoints()
+        try testTestSnapshotAndProtocol()
+        #if os(Linux)
+        try testLinuxRunner()
+        #endif
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots and SSH test protocol.")
+    }
+
+    static func expectFailure(_ operation: () throws -> Void) {
+        do {
+            try operation()
+            fatalError("Expected the operation to fail")
+        } catch { /* Expected failure. */ }
+    }
+
+    static func expectAsyncFailure(_ operation: () async throws -> Void) async {
+        do { try await operation(); fatalError("Expected failure") } catch { }
+    }
+
+    static func fixture() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("3012-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func testProjectMemory() async throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let first = ProjectAgentRepository(root: base.appendingPathComponent("a"), directory: base.appendingPathComponent("store-a"))
+        let other = ProjectAgentRepository(root: base.appendingPathComponent("b"), directory: base.appendingPathComponent("store-b"))
+        var memory = ProjectMemory()
+        memory.goal = "Finish the editor"
+        memory.plan = "Fix, test, inspect"
+        memory.decisions = "Keep Swift; use SSH"
+        for number in 0..<40 { memory.record("test", "Evidence \(number)") }
+        try await first.saveMemory(memory)
+        let reloaded = ProjectAgentRepository(root: base.appendingPathComponent("a"), directory: base.appendingPathComponent("store-a"))
+        let loaded = try await reloaded.memory()
+        let isolated = try await other.memory()
+        assert(loaded.goal == memory.goal && loaded.decisions == memory.decisions)
+        assert(loaded.events.count == 30 && loaded.events.last?.detail == "Evidence 39")
+        assert(isolated.goal.isEmpty && isolated.events.isEmpty)
+        assert(loaded.context(maxCharacters: 350).count <= 350)
+        assert(loaded.context(maxCharacters: 0).isEmpty)
+        assert(loaded.context().contains("Keep Swift"))
+        _ = try await first.recordEvent("SSH test", "Exit code: 7; actual failure")
+        let withEvidence = try await reloaded.memory()
+        assert(withEvidence.context().contains("Exit code: 7"))
+        // A corrupt disk record must be surfaced, not silently replaced with empty memory.
+        try Data("broken".utf8).write(to: base.appendingPathComponent("store-a/memory.json"))
+        await expectAsyncFailure { _ = try await first.memory() }
+    }
+
+    static func testCheckpoints() async throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = ProjectAgentRepository(root: root, directory: base.appendingPathComponent("store"))
+        let a = root.appendingPathComponent("a.swift")
+        let b = root.appendingPathComponent("nested/new.swift")
+        try TextFileTransaction.write("old a", to: a)
+        let changes = [ProjectFileChange(path: "a.swift", before: "old a", after: "new a"),
+                       ProjectFileChange(path: "nested/new.swift", before: nil, after: "new b")]
+        let checkpoint = try await store.apply(changes: changes, label: "AI batch", messageID: UUID(), editIDs: [UUID(), UUID()])
+        let newA = try ProjectFileAccess.text(at: a)
+        assert(newA == "new a")
+        // A later manual edit blocks the whole restore, protecting every file.
+        try TextFileTransaction.write("manual", to: b)
+        await expectAsyncFailure { _ = try await store.restore(checkpoint.id) }
+        let unchangedA = try ProjectFileAccess.text(at: a)
+        assert(unchangedA == "new a")
+        try TextFileTransaction.write("new b", to: b)
+        let restored = try await store.restore(checkpoint.id)
+        let oldA = try ProjectFileAccess.text(at: a)
+        assert(restored.state == .restored && oldA == "old a" && !FileManager.default.fileExists(atPath: b.path))
+        await expectAsyncFailure { _ = try await store.restore(checkpoint.id) }
+        await expectAsyncFailure { _ = try await store.apply(changes: changes + changes, label: "duplicates", messageID: nil, editIDs: []) }
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "../outside", before: nil, after: "x")], label: "bad", messageID: nil, editIDs: [])
+        }
+        let outside = base.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "link/file", before: nil, after: "x")], label: "symlink", messageID: nil, editIDs: [])
+        }
+        // A second-file write failure rolls back the first file and leaves a journal.
+        try TextFileTransaction.write("block", to: root.appendingPathComponent("blocked"))
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [changes[0], ProjectFileChange(path: "blocked/file", before: nil, after: "x")], label: "rollback", messageID: nil, editIDs: [])
+        }
+        let rolledBack = try ProjectFileAccess.text(at: a)
+        let journals = try await store.checkpoints()
+        assert(rolledBack == "old a" && journals.contains(where: { $0.state == .recoveryRequired }))
+        if let pending = journals.first(where: { $0.state == .recoveryRequired }) { _ = try await store.restore(pending.id) }
+        // An oversized new file must be rejected before mutation; otherwise Undo could not read it.
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "large", before: nil, after: String(repeating: "x", count: 2 * 1024 * 1024 + 1))], label: "large", messageID: nil, editIDs: [])
+        }
+        assert(!FileManager.default.fileExists(atPath: root.appendingPathComponent("large").path))
+    }
+
+    static func testTestSnapshotAndProtocol() throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("project")
+        let copy = base.appendingPathComponent("copy")
+        try TextFileTransaction.write("source", to: root.appendingPathComponent("src/main.py"))
+        try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env"))
+        try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env.production"))
+        try TextFileTransaction.write("key", to: root.appendingPathComponent("private.pem"))
+        try TextFileTransaction.write("cache", to: root.appendingPathComponent("node_modules/module.js"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: base)
+        let files = try AgentTestSnapshot.create(root: root, destination: copy)
+        assert(files == ["src/main.py"])
+        let copied = try ProjectFileAccess.text(at: copy.appendingPathComponent("src/main.py"))
+        assert(copied == "source")
+        let parsed = try AgentTestScript.parse("log\n__marker:7\n", marker: "__marker:")
+        assert(parsed.0 == 7 && parsed.1 == "log")
+        expectFailure { _ = try AgentTestScript.parse("No exit code", marker: "__marker:") }
+        let proposal = AgentTestProposal.extract(from: "Try this\n<test_command>python3 -m pytest</test_command>")
+        assert(proposal.command == "python3 -m pytest" && proposal.text == "Try this")
+        assert(AgentTestProposal.extract(from: "No command").command == nil)
+    }
+
+    #if os(Linux)
+    static func testLinuxRunner() throws {
+        func run(_ command: String, seconds: Int = 5) throws -> (Int, String) {
+            let directory = try fixture().appendingPathComponent("space ' quote")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+            let marker = "__test_" + UUID().uuidString + ":"
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = ["-c", AgentTestScript.command(directory: directory.path, command: command, marker: marker, timeoutSeconds: seconds)]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            assert(process.terminationStatus == 0)
+            return try AgentTestScript.parse(String(decoding: data, as: UTF8.self), marker: marker)
+        }
+        let failed = try run("printf 'actual failure'; exit 7")
+        assert(failed.0 == 7 && failed.1.contains("actual failure"))
+        let noisy = try run("head -c 200000 /dev/zero | tr '\\0' x; exit 3")
+        assert(noisy.0 == 3 && noisy.1.utf8.count == 65536)
+        let timed = try run("sleep 10", seconds: 1)
+        assert(timed.0 == 124)
+    }
+    #endif
+
+    static func testFileConflictsAndWriteFailures() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("source.swift")
+        try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil)
+        try TextFileTransaction.write("original", to: file)
+        try TextFileTransaction.validate(at: file, expected: "original", buffer: nil, savedBuffer: nil)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil) }
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "stale", buffer: nil, savedBuffer: nil) }
+        // A proposal based on a dirty editor is valid while disk still matches its saved baseline.
+        try TextFileTransaction.validate(at: file, expected: "draft", buffer: "draft", savedBuffer: "original")
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "draft", buffer: "new typing", savedBuffer: "original") }
+        try TextFileTransaction.write("external change", to: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "draft", buffer: "draft", savedBuffer: "original") }
+        // Undo must reject newer user edits, including an existing empty file.
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "AI result", buffer: nil, savedBuffer: nil) }
+        try TextFileTransaction.write("", to: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil) }
+        try TextFileTransaction.validate(at: file, expected: "", buffer: nil, savedBuffer: nil)
+        let blockedParent = directory.appendingPathComponent("not-a-directory")
+        try "keep me".write(to: blockedParent, atomically: true, encoding: .utf8)
+        expectFailure { try TextFileTransaction.write("new", to: blockedParent.appendingPathComponent("file")) }
+        let preserved = try String(contentsOf: blockedParent, encoding: .utf8)
+        assert(preserved == "keep me")
+        try FileManager.default.removeItem(at: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "original", buffer: nil, savedBuffer: nil) }
+    }
+
+    static func testDiff() {
+        func check(_ old: String, _ new: String, added: Int, removed: Int) {
+            let (preview, a, r) = BoundedLineDiff.preview(oldText: old, newText: new)
+            assert(a == added && r == removed, "Wrong counts: \(a)/\(r), expected \(added)/\(removed)")
+            assert(preview.count <= 55)
+            assert(preview.allSatisfy { $0.hasPrefix("+ ") || $0.hasPrefix("- ") })
+        }
+        check("", "", added: 0, removed: 0)
+        check("", "a\nb", added: 2, removed: 0)
+        check("a\nb", "", added: 0, removed: 2)
+        check("a\nb", "b\na", added: 1, removed: 1)
+        check("a\na\nb", "a\nb\nb", added: 1, removed: 1)
+        check("a\r\nb", "a\nb", added: 0, removed: 0)
+        check("🙂\nTiếng Việt", "🙂\n日本語", added: 1, removed: 1)
+        let large = (0..<20_000).map { "line \($0)" }
+        var modified = large
+        modified[10_000] = "changed"
+        check(large.joined(separator: "\n"), modified.joined(separator: "\n"), added: 1, removed: 1)
+        check(Array(repeating: "a", count: 1000).joined(separator: "\n"),
+              Array(repeating: "b", count: 1000).joined(separator: "\n"), added: 1000, removed: 1000)
+        check("a", Array(repeating: "b", count: 10_000).joined(separator: "\n"), added: 10_000, removed: 1)
+        // Compare with the standard library on all short binary sequences.
+        var sequences: [[String]] = [[]]
+        for length in 1...4 {
+            for bits in 0..<(1 << length) {
+                sequences.append((0..<length).map { (bits & (1 << $0)) == 0 ? "a" : "b" })
+            }
+        }
+        for old in sequences {
+            for new in sequences {
+                let difference = new.difference(from: old)
+                var added = 0, removed = 0
+                for change in difference {
+                    switch change {
+                    case .insert: added += 1
+                    case .remove: removed += 1
+                    }
+                }
+                check(old.joined(separator: "\n"), new.joined(separator: "\n"), added: added, removed: removed)
+            }
+        }
+    }
+}

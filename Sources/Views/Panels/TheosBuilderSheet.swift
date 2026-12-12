@@ -417,7 +417,7 @@ public struct TheosBuilderSheet: View {
     }
 
     private func executeBuild() {
-        workspace.saveAllTabs()
+        guard workspace.saveAllTabs() else { return }
         let shouldDismissToTerminal = (theosService.buildMode == .directVPSTerminal && sshService.isConnected)
         theosService.startBuild(
             workspaceRoot: effectiveProjectRoot,

@@ -67,6 +67,7 @@ public struct EditorQuickActionRequest: Equatable {
 }
 
 public struct RunestoneEditorView: UIViewRepresentable {
+    public var isEditable: Bool
     public let fileURL: URL
     public let text: String
     public let language: CodeLanguage
@@ -91,6 +92,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         text: String,
         language: CodeLanguage,
         preferences: EditorPreferences,
+        isEditable: Bool = true,
         highlightedRanges: [HighlightedRange] = [],
         ghostSuggestion: CompletionCandidate? = nil,
         completionRequest: CompletionReplacementRequest? = nil,
@@ -106,6 +108,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         onTriggerFindBar: (() -> Void)? = nil,
         onEditingChanged: ((Bool) -> Void)? = nil
     ) {
+        self.isEditable = isEditable
         self.fileURL = fileURL
         self.text = text
         self.language = language
@@ -132,6 +135,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
     public func makeUIView(context: Context) -> TextView {
         let textView = TextView()
+        textView.isEditable = isEditable
         textView.editorDelegate = context.coordinator
         textView.autocorrectionType = .no
         textView.autocapitalizationType = .none
@@ -211,6 +215,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
     public func updateUIView(_ textView: TextView, context: Context) {
         context.coordinator.parent = self
+        textView.isEditable = isEditable
         applyAppearance(to: textView)
 
         let signature = "\(preferences.themeSignature)|\(preferences.fontName)|\(Int(preferences.fontSize * 2))"

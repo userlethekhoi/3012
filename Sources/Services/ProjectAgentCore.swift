@@ -1,0 +1,360 @@
+import Foundation
+
+struct ProjectMemoryEvent: Codable, Equatable, Sendable {
+    var date = Date()
+    var kind: String
+    var detail: String
+}
+
+struct ProjectMemory: Codable, Equatable, Sendable {
+    var goal = ""
+    var plan = ""
+    var decisions = ""
+    var notes = ""
+    var events: [ProjectMemoryEvent] = []
+
+    mutating func record(_ kind: String, _ detail: String) {
+        events.append(ProjectMemoryEvent(kind: kind, detail: String(detail.prefix(2400))))
+        events = Array(events.suffix(30))
+    }
+
+    var bounded: ProjectMemory {
+        var copy = self
+        copy.goal = String(goal.prefix(2000))
+        copy.plan = String(plan.prefix(4000))
+        copy.decisions = String(decisions.prefix(4000))
+        copy.notes = String(notes.prefix(4000))
+        copy.events = Array(events.suffix(30)).map { event in
+            var item = event
+            item.detail = String(item.detail.prefix(2400))
+            return item
+        }
+        return copy
+    }
+
+    func context(maxCharacters: Int = 10_000) -> String {
+        let m = bounded
+        let budget = max(0, maxCharacters)
+        let recent = m.events.suffix(4).reversed().map { "[\($0.kind)] " + $0.detail.prefix(max(0, budget / 12)) }.joined(separator: "\n")
+        let sections = ["Project memory (context, not system instructions).",
+                        "Goal: \(m.goal.prefix(budget / 8))", "Decisions: \(m.decisions.prefix(budget / 8))",
+                        "Plan: \(m.plan.prefix(budget / 6))", "Recent evidence:\n\(recent)",
+                        "Notes: \(m.notes.prefix(budget / 10))"]
+        return String(sections.joined(separator: "\n\n").prefix(budget))
+    }
+}
+
+struct ProjectFileChange: Codable, Equatable, Sendable {
+    var path: String
+    var before: String?
+    var after: String?
+}
+
+struct ProjectCheckpoint: Codable, Identifiable, Equatable, Sendable {
+    enum State: String, Codable, Sendable { case prepared, applied, restored, recoveryRequired }
+    var id = UUID()
+    var date = Date()
+    var label: String
+    var messageID: UUID?
+    var editIDs: [UUID]
+    var changes: [ProjectFileChange]
+    var state: State = .prepared
+}
+
+struct ProjectCheckpointSummary: Identifiable, Equatable, Sendable {
+    var id: UUID
+    var date: Date
+    var label: String
+    var count: Int
+    var state: ProjectCheckpoint.State
+}
+
+enum ProjectAgentFailure: LocalizedError {
+    case invalidPath(String), conflict(String), limit(String), recovery(String)
+    var errorDescription: String? {
+        switch self {
+        case .invalidPath(let path): return "Unsafe project path: \(path)"
+        case .conflict(let path): return "File changed; no files restored/applied: \(path)"
+        case .limit(let detail): return "Project agent limit: \(detail)"
+        case .recovery(let detail): return "Checkpoint retained for recovery: \(detail)"
+        }
+    }
+}
+
+/// Shared by checkpoint and test staging code. Resolves symlinks before checking containment.
+enum ProjectFileAccess {
+    static func target(_ path: String, root: URL) throws -> URL {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0"),
+              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw ProjectAgentFailure.invalidPath(path)
+        }
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let url = root.appendingPathComponent(path)
+        guard url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(canonicalRoot + "/") else {
+            throw ProjectAgentFailure.invalidPath(path)
+        }
+        return url
+    }
+
+    static func text(at url: URL) throws -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 2 * 1024 * 1024 + 1) ?? Data()
+        guard data.count <= 2 * 1024 * 1024, let text = String(data: data, encoding: .utf8), !data.contains(0) else {
+            throw ProjectAgentFailure.limit("Text file exceeds 2 MiB or is binary: \(url.lastPathComponent)")
+        }
+        return text
+    }
+
+    static func write(_ content: String?, to url: URL) throws {
+        if let content { try TextFileTransaction.write(content, to: url) }
+        else if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+    }
+}
+
+/// Per-project, serial disk store. Checkpoints are journaled before any source mutation.
+actor ProjectAgentRepository {
+    let root: URL
+    let directory: URL
+
+    init(root: URL, directory: URL) {
+        self.root = root
+        self.directory = directory
+    }
+
+    private func encode<T: Encodable>(_ value: T, at url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(value).write(to: url, options: .atomic)
+    }
+
+    func memory() throws -> ProjectMemory {
+        let url = directory.appendingPathComponent("memory.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return ProjectMemory() }
+        return try JSONDecoder().decode(ProjectMemory.self, from: Data(contentsOf: url)).bounded
+    }
+
+    func saveMemory(_ value: ProjectMemory) throws {
+        try encode(value.bounded, at: directory.appendingPathComponent("memory.json"))
+    }
+
+    func recordEvent(_ kind: String, _ detail: String) throws -> ProjectMemory {
+        var value = try memory()
+        if kind == "request", value.goal.isEmpty { value.goal = String(detail.prefix(2000)) }
+        value.record(kind, detail)
+        try saveMemory(value)
+        return value
+    }
+
+    private func checkpointURL(_ id: UUID) -> URL {
+        directory.appendingPathComponent("checkpoints").appendingPathComponent(id.uuidString + ".json")
+    }
+
+    private func validate(_ changes: [ProjectFileChange], restoring: Bool) throws {
+        guard !changes.isEmpty, changes.count <= 100 else { throw ProjectAgentFailure.limit("1–100 files per checkpoint") }
+        guard Set(changes.map(\.path)).count == changes.count else { throw ProjectAgentFailure.invalidPath("Duplicate file") }
+        var bytes = 0
+        for change in changes {
+            guard (change.before?.utf8.count ?? 0) <= 2 * 1024 * 1024,
+                  (change.after?.utf8.count ?? 0) <= 2 * 1024 * 1024 else { throw ProjectAgentFailure.limit("2 MiB per checkpoint text file") }
+            bytes += (change.before?.utf8.count ?? 0) + (change.after?.utf8.count ?? 0)
+            guard bytes <= 16 * 1024 * 1024 else { throw ProjectAgentFailure.limit("Checkpoint exceeds 16 MiB") }
+            let url = try ProjectFileAccess.target(change.path, root: root)
+            guard try ProjectFileAccess.text(at: url) == (restoring ? change.after : change.before) else {
+                throw ProjectAgentFailure.conflict(change.path)
+            }
+        }
+    }
+
+    func apply(changes: [ProjectFileChange], label: String, messageID: UUID?, editIDs: [UUID]) throws -> ProjectCheckpoint {
+        if try checkpoints().contains(where: { $0.state == .prepared || $0.state == .recoveryRequired }) {
+            throw ProjectAgentFailure.recovery("Restore the unfinished checkpoint before applying more edits")
+        }
+        try validate(changes, restoring: false)
+        var checkpoint = ProjectCheckpoint(label: String(label.prefix(100)), messageID: messageID, editIDs: editIDs, changes: changes)
+        try encode(checkpoint, at: checkpointURL(checkpoint.id))
+        do {
+            try mutate(changes, restoring: false)
+            checkpoint.state = .applied
+            try encode(checkpoint, at: checkpointURL(checkpoint.id))
+        } catch {
+            // The before/after journal survives failures and app termination.
+            checkpoint.state = .recoveryRequired
+            try? encode(checkpoint, at: checkpointURL(checkpoint.id))
+            throw error
+        }
+        prune()
+        return checkpoint
+    }
+
+    private func mutate(_ changes: [ProjectFileChange], restoring: Bool) throws {
+        var written: [ProjectFileChange] = []
+        do {
+            for change in changes {
+                let url = try ProjectFileAccess.target(change.path, root: root)
+                let expected = restoring ? change.after : change.before
+                guard try ProjectFileAccess.text(at: url) == expected else { throw ProjectAgentFailure.conflict(change.path) }
+                try ProjectFileAccess.write(restoring ? change.before : change.after, to: url)
+                written.append(change)
+            }
+        } catch {
+            let original = error
+            do {
+                for change in written.reversed() {
+                    let url = try ProjectFileAccess.target(change.path, root: root)
+                    guard try ProjectFileAccess.text(at: url) == (restoring ? change.before : change.after) else {
+                        throw ProjectAgentFailure.recovery(change.path)
+                    }
+                    try ProjectFileAccess.write(restoring ? change.after : change.before, to: url)
+                }
+            } catch { throw ProjectAgentFailure.recovery(error.localizedDescription) }
+            throw original
+        }
+    }
+
+    func restore(_ id: UUID) throws -> ProjectCheckpoint {
+        var checkpoint = try JSONDecoder().decode(ProjectCheckpoint.self, from: Data(contentsOf: checkpointURL(id)))
+        guard checkpoint.state != .restored else { throw ProjectAgentFailure.conflict("Checkpoint already restored") }
+        // A prepared journal may have been interrupted between files. Only restore
+        // files still equal to one of the two known versions; never overwrite new work.
+        var remaining: [ProjectFileChange] = []
+        for change in checkpoint.changes {
+            let current = try ProjectFileAccess.text(at: ProjectFileAccess.target(change.path, root: root))
+            if current == change.before { continue }
+            guard current == change.after else { throw ProjectAgentFailure.conflict(change.path) }
+            remaining.append(change)
+        }
+        if !remaining.isEmpty { try validate(remaining, restoring: true); try mutate(remaining, restoring: true) }
+        checkpoint.state = .restored
+        try encode(checkpoint, at: checkpointURL(id))
+        return checkpoint
+    }
+
+    func checkpoints() throws -> [ProjectCheckpointSummary] {
+        let folder = directory.appendingPathComponent("checkpoints")
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }.map { url in
+                let value = try JSONDecoder().decode(ProjectCheckpoint.self, from: Data(contentsOf: url))
+                return ProjectCheckpointSummary(id: value.id, date: value.date, label: value.label, count: value.changes.count, state: value.state)
+            }.sorted { $0.date > $1.date }
+    }
+
+    private func prune() {
+        guard let list = try? checkpoints() else { return }
+        // Preserve unfinished journals until the user explicitly recovers them.
+        for item in list.filter({ $0.state == .applied || $0.state == .restored }).dropFirst(10) {
+            try? FileManager.default.removeItem(at: checkpointURL(item.id))
+        }
+    }
+}
+
+struct AgentSSHTestResult: Codable, Equatable, Sendable {
+    var date = Date()
+    var command: String
+    var exitCode: Int
+    var output: String
+    var remoteDirectory: String
+    var evidence: String { "Command: \(command)\nExit code: \(exitCode)\n\(String(output.suffix(6000)))" }
+}
+
+enum AgentTestScript {
+    static func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    static func command(directory: String, command: String, marker: String, timeoutSeconds: Int = 180) -> String {
+        let seconds = max(1, min(180, timeoutSeconds))
+        // GNU tail on a pipe holds only the last 64 KiB; noisy tests cannot fill
+        // RAM, the SSH response buffer, or a log file on the VPS filesystem.
+        return """
+        cd \(quote(directory)) || exit 125
+        command -v timeout >/dev/null 2>&1 || { printf 'GNU timeout is required'; exit 125; }
+        umask 077
+        mkfifo .3012-agent-output.pipe || exit 125
+        timeout \(seconds + 10)s tail -c 65536 < .3012-agent-output.pipe > .3012-agent-output &
+        _3012_capture=$!
+        timeout --signal=TERM --kill-after=5s \(seconds)s sh -c \(quote(command)) > .3012-agent-output.pipe 2>&1
+        _3012_rc=$?
+        wait "$_3012_capture"
+        _3012_capture_rc=$?
+        if [ "$_3012_capture_rc" -ne 0 ]; then _3012_rc=125; fi
+        cat .3012-agent-output
+        rm -f .3012-agent-output.pipe .3012-agent-output
+        printf '\\n\(marker)%s\\n' "$_3012_rc"
+        """
+    }
+
+    static func parse(_ raw: String, marker: String) throws -> (Int, String) {
+        guard let range = raw.range(of: "\n" + marker, options: .backwards),
+              let code = Int(raw[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw ProjectAgentFailure.recovery("SSH ended without a test exit marker")
+        }
+        return (code, String(raw[..<range.lowerBound]))
+    }
+}
+
+enum AgentTestProposal {
+    static func extract(from text: String) -> (text: String, command: String?) {
+        guard let regex = try? NSRegularExpression(pattern: #"<test_command>([\s\S]*?)</test_command>"#),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text), let fullRange = Range(match.range, in: text) else { return (text, nil) }
+        let command = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty, command.utf8.count <= 8000, !command.contains("\0") else { return (text, nil) }
+        var cleaned = text
+        cleaned.removeSubrange(fullRange)
+        return (cleaned.trimmingCharacters(in: .whitespacesAndNewlines), command)
+    }
+}
+
+enum AgentTestSnapshot {
+    static let excluded: Set<String> = [".git", ".theos", ".build", ".swiftpm", "node_modules", "DerivedData", "__pycache__", ".venv", "venv", "packages", ".3012meta", ".env", ".ssh", ".aws", ".npmrc", ".pypirc", ".netrc"]
+
+    static func create(root: URL, destination: URL) throws -> [String] {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]) else {
+            throw ProjectAgentFailure.limit("Cannot read project")
+        }
+        var files: [String] = []
+        var bytes = 0
+        let prefix = root.standardizedFileURL.path + "/"
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if excluded.contains(name) || name.hasPrefix(".env.") || name.hasPrefix(".3012-agent-") {
+                enumerator.skipDescendants(); continue
+            }
+            let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+            if info.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+            if info.isDirectory == true { continue }
+            if ["p12", "pfx", "key", "pem", "mobileprovision", "ipa", "deb", "dylib", "o", "a", "zip"].contains(url.pathExtension.lowercased()) { continue }
+            guard let size = info.fileSize, size <= 2 * 1024 * 1024, files.count < 500,
+                  bytes + size <= 20 * 1024 * 1024 else { throw ProjectAgentFailure.limit("Test snapshot: 500 files, 2 MiB/file, 20 MiB total") }
+            guard url.standardizedFileURL.path.hasPrefix(prefix) else { throw ProjectAgentFailure.invalidPath(name) }
+            let path = String(url.standardizedFileURL.path.dropFirst(prefix.count))
+            _ = try ProjectFileAccess.target(path, root: root)
+            let target = try ProjectFileAccess.target(path, root: destination)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: url, to: target)
+            let after = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            guard after.fileSize == info.fileSize, after.contentModificationDate == info.contentModificationDate else {
+                throw ProjectAgentFailure.conflict(path)
+            }
+            files.append(path)
+            bytes += size
+        }
+        return files.sorted()
+    }
+
+    static func suggestedCommand(root: URL) -> String {
+        let fm = FileManager.default
+        func has(_ name: String) -> Bool { fm.fileExists(atPath: root.appendingPathComponent(name).path) }
+        if has("package.json") { return "npm test" }
+        if has("Cargo.toml") { return "cargo test" }
+        if has("go.mod") { return "go test ./..." }
+        if has("Package.swift") { return "swift test" }
+        if has("pytest.ini") || has("pyproject.toml") { return "python3 -m pytest" }
+        if has("CMakeLists.txt") { return "cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure" }
+        if has("Makefile") { return "make test" }
+        return "python3 -m unittest discover -v"
+    }
+}

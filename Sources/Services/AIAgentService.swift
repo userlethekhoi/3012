@@ -1,6 +1,7 @@
 import Foundation
+import Combine
 
-public struct AgentSkill: Identifiable, Codable, Equatable {
+public struct AgentSkill: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public var slashCommand: String
     public var title: String
@@ -93,8 +94,8 @@ public struct AgentSkill: Identifiable, Codable, Equatable {
     ]
 }
 
-public struct AgentProposedEdit: Identifiable, Codable, Equatable {
-    public enum DecisionState: String, Codable, Equatable {
+public struct AgentProposedEdit: Identifiable, Codable, Equatable, Sendable {
+    public enum DecisionState: String, Codable, Equatable, Sendable {
         case pending
         case applied
         case rejected
@@ -109,6 +110,7 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
     public let removedCount: Int
     public var state: DecisionState
     public let existedBeforeEdit: Bool
+    public var workspacePath: String? = nil
 
     public init(relativePath: String, oldContent: String?, newContent: String) {
         self.id = UUID()
@@ -135,79 +137,16 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
         self.removedCount = try container.decode(Int.self, forKey: .removedCount)
         self.state = try container.decode(DecisionState.self, forKey: .state)
         self.existedBeforeEdit = try container.decodeIfPresent(Bool.self, forKey: .existedBeforeEdit) ?? (prev != nil)
+        self.workspacePath = try container.decodeIfPresent(String.self, forKey: .workspacePath)
     }
 
     private static func computeOrderedDiff(oldText: String, newText: String) -> ([String], Int, Int) {
-        let oldLines = oldText.isEmpty ? [] : oldText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        let newLines = newText.isEmpty ? [] : newText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-
-        if oldLines.isEmpty {
-            let addLines = newLines.prefix(40).map { "+ " + $0 }
-            return (addLines, newLines.count, 0)
-        }
-        if newLines.isEmpty {
-            let remLines = oldLines.prefix(40).map { "- " + $0 }
-            return (remLines, 0, oldLines.count)
-        }
-
-        if oldLines.count * newLines.count > 800_000 {
-            var preview: [String] = []
-            for l in oldLines.prefix(15) { preview.append("- " + l) }
-            for l in newLines.prefix(25) { preview.append("+ " + l) }
-            return (preview, newLines.count, oldLines.count)
-        }
-
-        let m = oldLines.count
-        let n = newLines.count
-        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
-        for i in stride(from: m - 1, through: 0, by: -1) {
-            for j in stride(from: n - 1, through: 0, by: -1) {
-                if oldLines[i] == newLines[j] {
-                    dp[i][j] = dp[i + 1][j + 1] + 1
-                } else {
-                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
-                }
-            }
-        }
-
-        var preview: [String] = []
-        var added = 0
-        var removed = 0
-        var i = 0
-        var j = 0
-        while i < m && j < n {
-            if oldLines[i] == newLines[j] {
-                i += 1
-                j += 1
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                removed += 1
-                if preview.count < 55 { preview.append("- " + oldLines[i]) }
-                i += 1
-            } else {
-                added += 1
-                if preview.count < 55 { preview.append("+ " + newLines[j]) }
-                j += 1
-            }
-        }
-        while i < m {
-            removed += 1
-            if preview.count < 55 { preview.append("- " + oldLines[i]) }
-            i += 1
-        }
-        while j < n {
-            added += 1
-            if preview.count < 55 { preview.append("+ " + newLines[j]) }
-            j += 1
-        }
-        if preview.isEmpty {
-            preview = newLines.prefix(10).map { "  " + $0 }
-        }
-        return (preview, added, removed)
+        BoundedLineDiff.preview(oldText: oldText, newText: newText)
     }
 }
 
-public struct AIChatMessage: Identifiable, Codable, Equatable {
-    public enum Role: String, Codable, Equatable {
+public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
+    public enum Role: String, Codable, Equatable, Sendable {
         case user
         case assistant
         case system
@@ -218,6 +157,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     public var text: String
     public var attachedImages: [AIAttachmentImage]
     public var proposedEdits: [AgentProposedEdit]
+    public var proposedTestCommand: String? = nil
+    public var workspacePath: String? = nil
     public var isStreaming: Bool
     public var modelLabel: String?
     public let timestamp: Date
@@ -243,7 +184,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
-public struct AIChatSession: Identifiable, Codable, Equatable {
+public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
+    public var workspacePath: String? = nil
     public let id: UUID
     public var title: String
     public let createdAt: Date
@@ -282,7 +224,7 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var sessions: [AIChatSession] = []
     @Published public var activeSessionID: UUID?
     @Published public var messages: [AIChatMessage] = [AIAgentService.defaultWelcomeMessage] {
-        didSet { syncMessagesToActiveSession() }
+        didSet { scheduleSessionSync() }
     }
     @Published public private(set) var isThinking: Bool = false
     @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
@@ -293,6 +235,11 @@ public final class AIAgentService: ObservableObject {
     private var generationTask: Task<Void, Never>?
     private var activeGenerationID = UUID()
     private var isLoadingSession = false
+    public private(set) var currentProjectPath: String?
+    public var projectSessions: [AIChatSession] { sessions.filter { $0.workspacePath == currentProjectPath || $0.workspacePath == nil } }
+    private var sessionCheckpointTask: Task<Void, Never>?
+    private let sessionIOQueue = DispatchQueue(label: "com.dev.app3012.ai-history", qos: .utility)
+    @Published public private(set) var historySaveError: String?
 
     public var allSkills: [AgentSkill] {
         AgentSkill.builtInSkills + customSkills
@@ -354,15 +301,45 @@ public final class AIAgentService: ObservableObject {
         if let data = try? Data(contentsOf: sessionsFileURL),
            let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
            !decoded.isEmpty {
-            sessions = decoded
-            activeSessionID = decoded.first?.id
-            messages = decoded.first?.messages ?? [Self.defaultWelcomeMessage]
+            sessions = decoded.map { session in
+                var restored = session
+                for index in restored.messages.indices where restored.messages[index].isStreaming {
+                    restored.messages[index].isStreaming = false
+                    restored.messages[index].text += "\n\n_(Phiên trước bị gián đoạn / Previous response interrupted)_"
+                }
+                return restored
+            }
+            activeSessionID = sessions.first?.id
+            messages = sessions.first?.messages ?? [Self.defaultWelcomeMessage]
             return
         }
         let initial = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
         sessions = [initial]
         activeSessionID = initial.id
         messages = initial.messages
+    }
+
+    private func scheduleSessionSync() {
+        guard !isLoadingSession else { return }
+        if messages.last?.isStreaming == true {
+            guard sessionCheckpointTask == nil else { return }
+            sessionCheckpointTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+                guard let self else { return }
+                self.sessionCheckpointTask = nil
+                self.syncMessagesToActiveSession()
+            }
+        } else {
+            sessionCheckpointTask?.cancel()
+            sessionCheckpointTask = nil
+            syncMessagesToActiveSession()
+        }
+    }
+
+    public func flushHistoryToDisk() {
+        sessionCheckpointTask?.cancel()
+        sessionCheckpointTask = nil
+        syncMessagesToActiveSession()
     }
 
     private func syncMessagesToActiveSession() {
@@ -374,31 +351,43 @@ public final class AIAgentService: ObservableObject {
                let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
                 sessions[idx].title = String(firstUser.text.prefix(34))
             }
-            if !(messages.last?.isStreaming ?? false) {
-                persistSessions()
-            }
+            persistSessions()
         }
     }
 
     private func persistSessions() {
         guard !isLoadingSession else { return }
-        let trimmed = Array(sessions.prefix(15)).map { session -> AIChatSession in
-            var copy = session
-            copy.messages = session.messages.map { msg in
-                var m = msg
-                m.isStreaming = false
-                return m
+        let snapshot = Array(sessions.prefix(15))
+        let fileURL = sessionsFileURL
+        // A serial queue preserves snapshot order; JSON encoding and atomic
+        // disk writes must not stall typing or streaming on the main actor.
+        sessionIOQueue.async { [weak self] in
+            let errorMessage: String? = autoreleasepool {
+                do {
+                    let data = try JSONEncoder().encode(snapshot)
+                    try data.write(to: fileURL, options: .atomic)
+                    return nil
+                } catch { return error.localizedDescription }
             }
-            return copy
+            Task { @MainActor [weak self] in self?.historySaveError = errorMessage }
         }
-        if let data = try? JSONEncoder().encode(trimmed) {
-            try? data.write(to: sessionsFileURL, options: .atomic)
-        }
+    }
+
+    public func activateProject(_ path: String) {
+        guard path != currentProjectPath else { return }
+        stopGenerating()
+        flushHistoryToDisk()
+        currentProjectPath = path
+        if let session = sessions.first(where: { $0.workspacePath == path }) {
+            activeSessionID = session.id
+            messages = session.messages
+        } else { createNewSession() }
     }
 
     public func createNewSession() {
         stopGenerating()
-        let fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        var fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        fresh.workspacePath = currentProjectPath
         sessions.insert(fresh, at: 0)
         if sessions.count > 15 {
             sessions = Array(sessions.prefix(15))
@@ -411,7 +400,11 @@ public final class AIAgentService: ObservableObject {
     public func switchSession(to id: UUID) {
         guard activeSessionID != id else { return }
         stopGenerating()
-        guard let target = sessions.first(where: { $0.id == id }) else { return }
+        flushHistoryToDisk()
+        guard let index = sessions.firstIndex(where: { $0.id == id }),
+              sessions[index].workspacePath == nil || sessions[index].workspacePath == currentProjectPath else { return }
+        sessions[index].workspacePath = currentProjectPath
+        let target = sessions[index]
         activeSessionID = id
         messages = target.messages
     }
@@ -422,8 +415,10 @@ public final class AIAgentService: ObservableObject {
         if sessions.isEmpty {
             createNewSession()
         } else if activeSessionID == id {
-            activeSessionID = sessions.first?.id
-            messages = sessions.first?.messages ?? [Self.defaultWelcomeMessage]
+            if let target = sessions.first(where: { $0.workspacePath == currentProjectPath }) {
+                activeSessionID = target.id
+                messages = target.messages
+            } else { createNewSession() }
         }
         persistSessions()
     }
@@ -647,13 +642,13 @@ public final class AIAgentService: ObservableObject {
         messages[mIdx].proposedEdits[eIdx].state = newState
     }
 
-    public func acceptAllEdits(in messageID: UUID, applyHandler: (String, String) -> Void) {
+    public func acceptAllEdits(in messageID: UUID, applyHandler: (AgentProposedEdit) -> Bool) {
         guard let mIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
         var editsCopy = messages[mIdx].proposedEdits
         var changed = false
         for eIdx in editsCopy.indices where editsCopy[eIdx].state == .pending {
             let edit = editsCopy[eIdx]
-            applyHandler(edit.relativePath, edit.newContent)
+            guard applyHandler(edit) else { continue }
             editsCopy[eIdx].state = .applied
             changed = true
         }
@@ -675,22 +670,13 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
-    public func revertAppliedEdit(
-        messageID: UUID,
-        editID: UUID,
-        restoreHandler: (String, String) -> Void,
-        deleteHandler: ((String) -> Void)? = nil
-    ) {
+    public func revertAppliedEdit(messageID: UUID, editID: UUID,
+                                  restoreHandler: (AgentProposedEdit) -> Bool) {
         guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
-              let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
-        let edit = messages[mIdx].proposedEdits[eIdx]
-        if edit.existedBeforeEdit, let prev = edit.previousContent {
-            restoreHandler(edit.relativePath, prev)
-            messages[mIdx].proposedEdits[eIdx].state = .pending
-        } else if !edit.existedBeforeEdit, let deleteHandler {
-            deleteHandler(edit.relativePath)
-            messages[mIdx].proposedEdits[eIdx].state = .pending
-        }
+              let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }),
+              messages[mIdx].proposedEdits[eIdx].state == .applied else { return }
+        guard restoreHandler(messages[mIdx].proposedEdits[eIdx]) else { return }
+        messages[mIdx].proposedEdits[eIdx].state = .pending
     }
 
     public func sendPrompt(
@@ -703,11 +689,14 @@ public final class AIAgentService: ObservableObject {
         attachedImages: [AIAttachmentImage] = [],
         diagnosticsSummary: String = "",
         gitDiffSummary: String = "",
+        workspaceRootPath: String? = nil,
+        projectMemoryContext: String = "",
         existingFileReader: @escaping (String) -> String?
     ) async {
         let cleanPrompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!cleanPrompt.isEmpty || !attachedImages.isEmpty), !isThinking else { return }
 
+        if let workspaceRootPath { activateProject(workspaceRootPath) }
         let userText = cleanPrompt.isEmpty ? "Hãy phân tích hình ảnh đính kèm và đề xuất chỉnh sửa." : cleanPrompt
         messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages))
 
@@ -728,8 +717,21 @@ public final class AIAgentService: ObservableObject {
         }
 
         // Resolve @mentions & /skills cleanly before invoking provider
+        var fileSnapshots: [String: String] = [:]
+        var missingFiles = Set<String>()
+        if let activeFilePath, let activeFileContent { fileSnapshots[activeFilePath] = activeFileContent }
+        let snapshotReader: (String) -> String? = { path in
+            if let captured = fileSnapshots[path] { return captured }
+            if missingFiles.contains(path) { return nil }
+            if let content = existingFileReader(path) {
+                fileSnapshots[path] = content
+                return content
+            }
+            missingFiles.insert(path)
+            return nil
+        }
         let activeSkillInstructions = resolveActiveSkills(in: userText)
-        let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
+        let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: snapshotReader)
 
         isThinking = true
         let generationID = UUID()
@@ -743,7 +745,8 @@ public final class AIAgentService: ObservableObject {
             diagnosticsSummary: diagnosticsSummary,
             gitDiffSummary: gitDiffSummary,
             mentionedFilesBlock: mentionedFilesBlock,
-            activeSkillInstructions: activeSkillInstructions
+            activeSkillInstructions: activeSkillInstructions,
+            projectMemoryContext: projectMemoryContext
         )
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -752,7 +755,8 @@ public final class AIAgentService: ObservableObject {
                 profileID: profile.id,
                 apiKey: key,
                 context: context,
-                existingFileReader: existingFileReader
+                workspaceRootPath: workspaceRootPath,
+                existingFileReader: snapshotReader
             )
         }
         generationTask = task
@@ -813,6 +817,7 @@ public final class AIAgentService: ObservableObject {
         lastConsoleOutput: String,
         onPrint: @escaping @MainActor (String) -> Void
     ) async {
+        let generationRoot = workspace.rootURL
         let trimmed = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
         let firstCmd = tokens.first.map { String($0).lowercased() } ?? ""
@@ -972,6 +977,10 @@ public final class AIAgentService: ObservableObject {
                 accumulated += chunk
                 onPrint(chunk)
             }
+            guard workspace.rootURL == generationRoot else {
+                onPrint("\n[3012] Workspace changed; skipped applying the response.\n")
+                return
+            }
             let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
             let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
             let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
@@ -994,8 +1003,16 @@ public final class AIAgentService: ObservableObject {
                         onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe path rejected: \(finalEdits[idx].relativePath)\n")
                         continue
                     }
-                    workspace.applyAgentFileEdit(relativePath: finalRel, newContent: finalEdits[idx].newContent)
-                    finalEdits[idx].state = .applied
+                    var resolvedEdit = AgentProposedEdit(relativePath: finalRel,
+                                                         oldContent: finalEdits[idx].previousContent,
+                                                         newContent: finalEdits[idx].newContent)
+                    resolvedEdit.workspacePath = rootCanon
+                    guard workspace.applyProposedAgentEdit(resolvedEdit) else {
+                        onPrint("[3012] Could not save \(finalRel); kept the proposal pending.\n")
+                        continue
+                    }
+                    resolvedEdit.state = .applied
+                    finalEdits[idx] = resolvedEdit
                     let lines = finalEdits[idx].newContent.components(separatedBy: "\n").count
                     onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m \(finalRel) (\(lines) lines) -> opened in Editor.\n")
                 }
@@ -1096,7 +1113,10 @@ public final class AIAgentService: ObservableObject {
                 }
             }()
             let finalRel = resolveWorkspaceRelativePath(fileName, cwd: cwd, workspace: workspace)
-            workspace.applyAgentFileEdit(relativePath: finalRel, newContent: codeBody)
+            guard workspace.applyAgentFileEdit(relativePath: finalRel, newContent: codeBody) else {
+                onPrint("[3012] Could not save \(finalRel).\n")
+                return
+            }
             onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m Created \(finalRel) and opened it in 3012 Editor.\n")
         } else {
             onPrint("Workspace files scanned:\n\(scannedTree)\n")
@@ -1124,6 +1144,7 @@ public final class AIAgentService: ObservableObject {
         let gitDiffSummary: String
         let mentionedFilesBlock: String
         let activeSkillInstructions: String
+        var projectMemoryContext: String = ""
     }
 
     private func runGeneration(
@@ -1131,6 +1152,7 @@ public final class AIAgentService: ObservableObject {
         profileID: UUID,
         apiKey: String,
         context: PromptContext,
+        workspaceRootPath: String?,
         existingFileReader: @escaping (String) -> String?
     ) async {
         guard let rawProfile = self.profile(id: profileID), self.activeGenerationID == generationID else { return }
@@ -1162,7 +1184,8 @@ public final class AIAgentService: ObservableObject {
         let history = buildHistory()
 
         let displayModel = model.isEmpty ? "custom-post" : model
-        let placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        var placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        placeholder.workspacePath = workspaceRootPath
         messages.append(placeholder)
         let messageID = placeholder.id
 
@@ -1195,9 +1218,16 @@ public final class AIAgentService: ObservableObject {
             if Task.isCancelled {
                 finishStopped(messageID, accumulated: accumulated)
             } else {
-                let (cleaned, edits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
+                let (cleaned, parsedEdits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
+                let edits = parsedEdits.map { parsed -> AgentProposedEdit in
+                    var edit = parsed
+                    edit.workspacePath = workspaceRootPath
+                    return edit
+                }
+                let testProposal = AgentTestProposal.extract(from: cleaned)
                 updateMessage(messageID) {
-                    $0.text = cleaned.isEmpty ? "(Model không trả về nội dung.)" : cleaned
+                    $0.text = testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text
+                    $0.proposedTestCommand = testProposal.command
                     $0.proposedEdits = edits
                     $0.isStreaming = false
                 }
@@ -1310,9 +1340,13 @@ public final class AIAgentService: ObservableObject {
             ...full file content...
             </file_edit>
             Do NOT wrap <file_edit> inside markdown code fences. You may output multiple <file_edit> blocks in one reply.
+            To propose a Linux SSH test, emit one <test_command>shell command</test_command> outside file edits.
+            This command is a proposal: the user must approve it. It runs on a temporary source copy on the connected VPS, not on the live project. Include dependency installation only when needed and explain it. Never claim tests passed without actual exit-code/log evidence.
+            Source upload excludes caches, .env files and key files; tests needing those fixtures must say so.
             """
         ]
 
+        if !ctx.projectMemoryContext.isEmpty { sections.append(ctx.projectMemoryContext) }
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
         }
@@ -1346,6 +1380,8 @@ public final class AIAgentService: ObservableObject {
         \(ctx.selectedSnippet.map { "Selection:\n\(String($0.prefix(1200)))\n" } ?? "")
         File content:
         \(file)
+        Project memory: \(String(ctx.projectMemoryContext.prefix(2000)))
+        To propose an SSH test for approval: <test_command>shell command</test_command>. Never claim it ran without evidence.
         Console: \(String(ctx.lastConsoleOutput.suffix(500)))
         """
     }

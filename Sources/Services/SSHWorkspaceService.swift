@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Network
 import Citadel
 import NIOCore
@@ -6,8 +7,8 @@ import NIO
 import NIOSSH
 import Crypto
 
-public struct VPSHostProfile: Codable, Identifiable, Equatable {
-    public enum AuthKind: String, Codable, CaseIterable, Identifiable {
+public struct VPSHostProfile: Codable, Identifiable, Equatable, Sendable {
+    public enum AuthKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case password = "Password"
         case generatedEd25519 = "SSH Key (Ed25519)"
 
@@ -58,6 +59,22 @@ public struct ActivePortTunnel: Identifiable, Equatable {
     public let localPort: UInt16
     public let remoteHost: String
     public let remotePort: UInt16
+}
+
+private final class ConfirmingHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+    let validate: @Sendable (String) async throws -> Void
+
+    init(validate: @escaping @Sendable (String) async throws -> Void) { self.validate = validate }
+
+    func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
+        let key = String(openSSHPublicKey: hostKey)
+        Task {
+            do {
+                try await validate(key)
+                validationCompletePromise.succeed(())
+            } catch { validationCompletePromise.fail(error) }
+        }
+    }
 }
 
 private final class TunnelInboundBridgeHandler: ChannelInboundHandler, @unchecked Sendable {
@@ -164,6 +181,10 @@ public final class SSHWorkspaceService: ObservableObject {
     private var directoryBindings: [RemoteDirectoryBindingRecord] = []
     private var verifiedRemoteDirs: Set<String> = []
     private var connectGeneration: UInt64 = 0
+    private var hostKeyPromptID: UUID?
+    private var hostKeyContinuation: CheckedContinuation<Bool, Never>?
+    private var dismissHostKeyPrompt: (() -> Void)?
+    private var hostKeyTimeoutTask: Task<Void, Never>?
     private var pendingSFTPMirrorWrites: [URL: (remotePath: String, content: String)] = [:]
     private var activeSFTPMirrorWriteURLs: Set<URL> = []
 
@@ -177,6 +198,55 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     // MARK: - Connection Lifecycle
+    private static func hostFingerprint(_ key: String) -> String {
+        let components = key.split(separator: " ")
+        guard components.count >= 2, let wire = Data(base64Encoded: String(components[1])) else { return "Invalid key" }
+        return "SHA256:" + Data(SHA256.hash(data: wire)).base64EncodedString().replacingOccurrences(of: "=", with: "")
+    }
+
+    private func finishHostKeyPrompt(accepted: Bool, id: UUID) {
+        guard hostKeyPromptID == id else { return }
+        hostKeyPromptID = nil
+        hostKeyTimeoutTask?.cancel()
+        hostKeyTimeoutTask = nil
+        let continuation = hostKeyContinuation
+        hostKeyContinuation = nil
+        let dismiss = dismissHostKeyPrompt
+        dismissHostKeyPrompt = nil
+        dismiss?()
+        continuation?.resume(returning: accepted)
+    }
+
+    private func validateServerKey(_ key: String, profile: VPSHostProfile, generation: UInt64) async throws {
+        guard connectGeneration == generation else { throw CancellationError() }
+        let host = profile.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let account = "ssh.hostkey." + Data("\(host):\(profile.port)".utf8).base64EncodedString()
+        let trusted = KeychainVault.loadString(forKey: account)
+        if trusted == key { return }
+        guard hostKeyContinuation == nil else { throw InvalidHostKey() }
+        let id = UUID()
+        let fingerprint = Self.hostFingerprint(key)
+        let previous = trusted.map { "\n\n" + L10n.tr("Khóa đã lưu", "Saved key") + ":\n" + Self.hostFingerprint($0) } ?? ""
+        let message = "\(host):\(profile.port)\n\n\(fingerprint)\(previous)\n\n" + L10n.tr(
+            "Đối chiếu fingerprint với quản trị VPS trước khi tin cậy. Thay khóa có thể do cài lại VPS hoặc kết nối sai máy chủ.",
+            "Verify this fingerprint with your VPS administrator. A changed key may mean a reinstalled VPS or a different server.")
+        let accepted = await withCheckedContinuation { continuation in
+            hostKeyPromptID = id
+            hostKeyContinuation = continuation
+            dismissHostKeyPrompt = NativeDocumentPickerPresenter.shared.presentSSHTrustPrompt(
+                title: trusted == nil ? L10n.tr("Xác thực VPS lần đầu", "Verify new VPS") : L10n.tr("Khóa VPS đã thay đổi", "VPS key changed"),
+                message: message, changed: trusted != nil,
+                onDecision: { [weak self] accepted in self?.finishHostKeyPrompt(accepted: accepted, id: id) })
+            hostKeyTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                self?.finishHostKeyPrompt(accepted: false, id: id)
+            }
+        }
+        guard accepted, connectGeneration == generation else { throw InvalidHostKey() }
+        KeychainVault.saveString(key, forKey: account)
+        guard KeychainVault.loadString(forKey: account) == key else { throw InvalidHostKey() }
+    }
+
     public func connect(to profile: VPSHostProfile, passwordOverride: String? = nil) async {
         guard !profile.host.trimmingCharacters(in: .whitespaces).isEmpty else {
             statusMessage = "Vui lòng nhập IP / Hostname của VPS."
@@ -204,7 +274,10 @@ public final class SSHWorkspaceService: ObservableObject {
                 host: profile.host.trimmingCharacters(in: .whitespacesAndNewlines),
                 port: profile.port,
                 authenticationMethod: authMethod,
-                hostKeyValidator: .acceptAnything(),
+                hostKeyValidator: .custom(ConfirmingHostKeyValidator { [weak self] key in
+                    guard let self else { throw CancellationError() }
+                    try await self.validateServerKey(key, profile: profile, generation: gen)
+                }),
                 reconnect: .once
             )
             guard self.connectGeneration == gen else {
@@ -244,6 +317,7 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func disconnect() async {
         connectGeneration &+= 1
+        if let id = hostKeyPromptID { finishHostKeyPrompt(accepted: false, id: id) }
         ptyTask?.cancel()
         ptyTask = nil
         ptyStdinWriter = nil
@@ -685,6 +759,19 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     // MARK: - Remote Command & Zero-Config VPS Code Runner
+    public var connectionEpoch: UInt64 { connectGeneration }
+
+    public func executeAgentCommand(_ command: String) async throws -> (exitCode: Int, output: String) {
+        guard let client = sshClient else { throw ProjectAgentFailure.recovery("SSH is disconnected") }
+        let generation = connectGeneration
+        let marker = "__3012_SSH_" + UUID().uuidString + ":"
+        let wrapped = "(\n\(command)\n)\n_3012_status=$?\nprintf '\\n\(marker)%s\\n' \"$_3012_status\""
+        let buffer = try await client.executeCommand(wrapped, maxResponseSize: 256 * 1024, mergeStreams: true, inShell: true)
+        guard generation == connectGeneration else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+        let (code, output) = try AgentTestScript.parse(String(buffer: buffer), marker: marker)
+        return (code, output)
+    }
+
     public func executeCommandOnVPS(_ command: String) async -> String {
         guard let client = sshClient else {
             return "Chưa kết nối SSH tới VPS."
