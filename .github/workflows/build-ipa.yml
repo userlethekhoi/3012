@@ -22,8 +22,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  runtime-linux:
+    name: Linux Runtime Import and Exit Tests
+    runs-on: ubuntu-latest
+    container: swift:5.10-jammy
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fixture runtimes
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 nodejs gcc g++ perl ruby php-cli lua5.4 sqlite3 fish golang-go rustc default-jdk-headless mono-mcs
+      - name: Test runtime plans and real multi-file programs
+        run: |
+          mkdir -p build
+          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/RuntimeRunPlan.swift Tests/RuntimePlanTests.swift -o build/runtime-tests
+          build/runtime-tests build/runtime-fixtures.json
+          python3 Tests/run_runtime_fixtures.py build/runtime-fixtures.json --require-all
+          python3 -m unittest discover -s Tests -p test_agent_worker.py -v
+
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
+    needs: runtime-linux
     runs-on: macos-15
 
     steps:

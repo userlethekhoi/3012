@@ -252,21 +252,26 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func runAllTests() async {
-        guard let tab = workspace.activeTab else { return }
+        guard let tab = workspace.activeTab, workspace.saveAllTabs() else { return }
         let snapshot = testCases
         let codeSnapshot = tab.content
         let langSnapshot = tab.language
         let titleSnapshot = tab.title
+        let rootSnapshot = workspace.rootURL
+        let entrySnapshot = workspace.relativePath(for: tab.fileURL)
         isJudging = true
         defer { isJudging = false }
 
         for item in snapshot {
+            guard workspace.rootURL == rootSnapshot else { break }
             let res = await runner.executeCodeSnapshot(
                 code: codeSnapshot,
                 language: langSnapshot,
                 fileName: titleSnapshot,
                 stdin: item.input,
                 sshService: sshService,
+                projectRoot: rootSnapshot,
+                entryPath: entrySnapshot,
                 bypassCache: false
             )
             guard let idx = testCases.firstIndex(where: { $0.id == item.id }) else { continue }

@@ -892,20 +892,32 @@ public final class SSHWorkspaceService: ObservableObject {
         }
     }
 
-    public func runJavaScriptProject(code: String, root: URL, entry: String, stdin: String) async -> String {
-        let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("3012-node-" + UUID().uuidString)
+    /// All executable languages receive the same bounded saved project snapshot.
+    /// A real exit code is returned; stderr text is not a substitute for process status.
+    public func executeProjectSnapshot(code: String, language: CodeLanguage, root: URL?, entry: String,
+                                       stdin: String) async -> (output: String, exitCode: Int) {
+        let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("3012-run-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: snapshot) }
         let epoch = connectionEpoch
         var remote: String?
         do {
-            let files = try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: snapshot) }.value
+            let plan = try RuntimeRunPlan.make(language: language.rawValue, entry: entry, code: code)
+            let files: [String]
+            if let root {
+                files = try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: snapshot) }.value
+            } else {
+                try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+                files = [entry]
+            }
             let target = try ProjectFileAccess.target(entry, root: snapshot)
-            guard files.contains(entry) else { throw ProjectAgentFailure.invalidPath(entry) }
+            if root != nil, !files.contains(entry) { throw ProjectAgentFailure.invalidPath(entry) }
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try code.write(to: target, atomically: true, encoding: .utf8)
-            let created = try await executeAgentCommand("umask 077; command -v node >/dev/null && command -v timeout >/dev/null && mktemp -d /tmp/3012-node.XXXXXXXXXX")
+            guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+            let created = try await executeAgentCommand("umask 077; command -v timeout >/dev/null && mktemp -d /tmp/3012-run.XXXXXXXXXX")
             let directory = created.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard created.exitCode == 0, directory.range(of: #"^/tmp/3012-node\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil else {
-                throw ProjectAgentFailure.recovery("Node.js and GNU timeout are required on VPS. Use VPS Toolchain Setup first.")
+            guard created.exitCode == 0, directory.range(of: #"^/tmp/3012-run\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil else {
+                throw ProjectAgentFailure.recovery("GNU timeout is required on VPS. Install the coreutils package first.")
             }
             remote = directory
             for relative in files {
@@ -916,104 +928,30 @@ public final class SSHWorkspaceService: ObservableObject {
                     guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
                 }
                 let file = try ProjectFileAccess.target(relative, root: snapshot)
-                try await uploadDataViaSFTP(data: Data(contentsOf: file), remotePath: directory + "/" + relative)
+                let data = try await Task.detached(priority: .utility) { try Data(contentsOf: file) }.value
+                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                try await uploadDataViaSFTP(data: data, remotePath: directory + "/" + relative)
+                if let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
+                    let chmod = try await executeAgentCommand("chmod u+x -- " + AgentTestScript.quote(directory + "/" + relative))
+                    guard chmod.exitCode == 0 else { throw ProjectAgentFailure.recovery(chmod.output) }
+                }
             }
-            try await uploadDataViaSFTP(data: Data(stdin.utf8), remotePath: directory + "/.3012-stdin")
-            let marker = "__3012_NODE_" + UUID().uuidString + ":"
-            let command = "node -- " + AgentTestScript.quote(entry) + " < .3012-stdin"
-            let execution = try await executeAgentCommand(AgentTestScript.command(directory: directory, command: command, marker: marker))
+            // The input file lives outside the project's copied paths, so source cannot overwrite it accidentally.
+            let input = directory + "/.3012-run-stdin-" + UUID().uuidString
+            guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+            try await uploadDataViaSFTP(data: Data(stdin.utf8), remotePath: input)
+            let marker = "__3012_RUN_" + UUID().uuidString + ":"
+            guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+            let execution = try await executeAgentCommand(AgentTestScript.command(directory: directory,
+                command: "(\n" + plan.command + "\n) < " + AgentTestScript.quote(input), marker: marker))
             guard connectionEpoch == epoch, execution.exitCode == 0 else { throw ProjectAgentFailure.recovery(execution.output) }
-            let (code, output) = try AgentTestScript.parse(execution.output, marker: marker)
+            let (exitCode, output) = try AgentTestScript.parse(execution.output, marker: marker)
             _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(directory))
-            return output + (code == 0 ? "" : "\n[Exit code: \(code)]\nNode dependencies are not installed automatically. For npm projects use VPS Agent with an approved install-and-test command, or the VPS project terminal.")
+            return (output + (exitCode == 0 ? "" : "\n[Exit code: \(exitCode)]\nProject dependencies must be installed on the VPS or through a reviewed Agent install/test command."), exitCode)
         } catch {
             if let remote, connectionEpoch == epoch { _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(remote)) }
-            return "[Runtime Error] \(error.localizedDescription)"
+            return ("[Runtime Error] \(error.localizedDescription)", 1)
         }
-    }
-
-    public func compileAndRunOnVPS(code: String, language: CodeLanguage, fileName: String, stdin: String) async -> String {
-        guard sshClient != nil else { return "Not connected" }
-        let rawBase = URL(fileURLWithPath: fileName).lastPathComponent
-        let sanitized = String(rawBase.map { ch -> Character in
-            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-") {
-                return ch
-            }
-            return "_"
-        })
-        let safeFile = (sanitized.isEmpty || sanitized == "." || sanitized == "..") ? "main.txt" : sanitized
-        let b64Code = Data(code.utf8).base64EncodedString()
-        let b64Stdin = Data(stdin.utf8).base64EncodedString()
-
-        let runCmd: String
-        switch language {
-        case .cpp:
-            runCmd = "g++ -std=c++20 -O2 '\(safeFile)' -o app_out && ./app_out < stdin.txt"
-        case .c:
-            runCmd = "gcc -std=c17 -O2 '\(safeFile)' -o app_out && ./app_out < stdin.txt"
-        case .objectiveC:
-            runCmd = "clang '\(safeFile)' -o app_out && ./app_out < stdin.txt"
-        case .rust:
-            runCmd = "rustc -O '\(safeFile)' -o app_out && ./app_out < stdin.txt"
-        case .go:
-            runCmd = "go run '\(safeFile)' < stdin.txt"
-        case .zig:
-            runCmd = "zig run '\(safeFile)' < stdin.txt"
-        case .java:
-            runCmd = "java '\(safeFile)' < stdin.txt"
-        case .kotlin:
-            runCmd = "kotlinc '\(safeFile)' -include-runtime -d app.jar && java -jar app.jar < stdin.txt"
-        case .csharp:
-            runCmd = "mcs '\(safeFile)' -out:app.exe && mono app.exe < stdin.txt"
-        case .dart:
-            runCmd = "dart run '\(safeFile)' < stdin.txt"
-        case .python:
-            runCmd = "python3 '\(safeFile)' < stdin.txt"
-        case .javascript:
-            runCmd = "node '\(safeFile)' < stdin.txt"
-        case .typescript, .tsx:
-            runCmd = "npx --yes tsx '\(safeFile)' < stdin.txt"
-        case .php:
-            runCmd = "php '\(safeFile)' < stdin.txt"
-        case .ruby:
-            runCmd = "ruby '\(safeFile)' < stdin.txt"
-        case .perl:
-            runCmd = "perl '\(safeFile)' < stdin.txt"
-        case .lua:
-            runCmd = "lua '\(safeFile)' < stdin.txt"
-        case .r:
-            runCmd = "Rscript '\(safeFile)' < stdin.txt"
-        case .julia:
-            runCmd = "julia '\(safeFile)' < stdin.txt"
-        case .elixir:
-            runCmd = "elixir '\(safeFile)' < stdin.txt"
-        case .haskell:
-            runCmd = "runghc '\(safeFile)' < stdin.txt"
-        case .ocaml:
-            runCmd = "ocaml '\(safeFile)' < stdin.txt"
-        case .scala:
-            runCmd = "scala '\(safeFile)' < stdin.txt"
-        case .pascal:
-            runCmd = "fpc '\(safeFile)' -oapp_out && ./app_out < stdin.txt"
-        case .sql:
-            runCmd = "sqlite3 :memory: < '\(safeFile)'"
-        case .swift:
-            runCmd = "swift '\(safeFile)' < stdin.txt"
-        case .shell, .fish:
-            runCmd = "bash '\(safeFile)' < stdin.txt"
-        default:
-            return "Ngôn ngữ \(language.rawValue) không cần biên dịch trực tiếp trên VPS."
-        }
-
-        let fullScript = """
-        WORK_DIR="$(mktemp -d /tmp/3012_runner.XXXXXX)" && \
-        trap 'rm -rf "$WORK_DIR"' EXIT && \
-        cd "$WORK_DIR" && \
-        echo '\(b64Code)' | base64 -d > '\(safeFile)' && \
-        echo '\(b64Stdin)' | base64 -d > stdin.txt && \
-        (\(runCmd)) 2>&1
-        """
-        return await executeCommandOnVPS(fullScript)
     }
 
     public func provisionVPSToolchain() async -> String {

@@ -335,14 +335,18 @@ public final class LocalDaemonService: ObservableObject {
         )
         jobs.insert(job, at: 0)
 
-        let rawContent = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-        let ext = fileURL.pathExtension.lowercased()
-        let runnableJS: String
-        if ext == "py" {
-            runnableJS = buildPythonBotAdapterScript(pythonSource: rawContent, workspaceRoot: workspaceRoot)
-        } else {
-            runnableJS = rawContent
+        guard let rawContent = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
+            appendLog(pid: pid, line: "[Runtime Error] Script could not be read; job was not started.")
+            return jobs.first(where: { $0.pid == pid }) ?? job
         }
+        let ext = fileURL.pathExtension.lowercased()
+        guard ["js", "cjs"].contains(ext) else {
+            if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
+            appendLog(pid: pid, line: "[Runtime Error] On-device daemon supports JavaScript/CommonJS only. Python and other runtimes require a VPS Agent task; source was not executed or translated.")
+            return jobs.first(where: { $0.pid == pid }) ?? job
+        }
+        let runnableJS = rawContent
 
         let handle = JobRuntimeHandle(pid: pid, fileURL: fileURL, inlineCode: nil, workspaceRoot: workspaceRoot)
         runtimes[pid] = handle
@@ -416,6 +420,11 @@ public final class LocalDaemonService: ObservableObject {
             runtimes.removeValue(forKey: pid)
         }
 
+        guard inlineCode != nil || ["js", "cjs"].contains(fileURL.pathExtension.lowercased()) else {
+            if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
+            appendLog(pid: pid, line: "[Runtime Error] A real VPS runtime is required for this language; restart was not performed.")
+            return
+        }
         let startedNow = Date()
         if let idx = jobs.firstIndex(where: { $0.pid == pid }) {
             jobs[idx].isRunning = true
@@ -439,10 +448,7 @@ public final class LocalDaemonService: ObservableObject {
             launchJSRuntime(handle: newHandle, source: inlineCode)
         } else {
             let raw = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-            let script = fileURL.pathExtension.lowercased() == "py"
-                ? buildPythonBotAdapterScript(pythonSource: raw, workspaceRoot: workspaceRoot)
-                : raw
-            launchJSRuntime(handle: newHandle, source: script)
+            launchJSRuntime(handle: newHandle, source: raw)
         }
     }
 
@@ -767,77 +773,22 @@ public final class LocalDaemonService: ObservableObject {
 
         // 6. Bootstrap Runtime (Promise fetch, setTimeout/setInterval, TelegramBot class)
         _ = ctx.evaluateScript(Self.jsBootstrapRuntime)
-        _ = ctx.evaluateScript(source)
-    }
-
-    private func buildPythonBotAdapterScript(pythonSource: String, workspaceRoot: URL) -> String {
-        // Parse explicit TELEGRAM_BOT_TOKEN literal in Python source if present, else fallback to .env
-        var extractedToken = ""
-        if let range = pythonSource.range(of: #"[0-9]{7,12}:[A-Za-z0-9_-]{30,}"#, options: .regularExpression) {
-            extractedToken = String(pythonSource[range])
+        let resolver = CommonJSModuleResolver(root: root)
+        let bridge: @convention(block) (String, String) -> String = { name, parent in
+            do { return String(decoding: try JSONEncoder().encode(resolver.resolve(name, from: parent)), as: UTF8.self) }
+            catch { return String(decoding: (try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription])) ?? Data("{}".utf8), as: UTF8.self) }
         }
-        let hasTelegramIndicators = pythonSource.localizedCaseInsensitiveContains("telegram")
-            || pythonSource.localizedCaseInsensitiveContains("telebot")
-            || pythonSource.localizedCaseInsensitiveContains("aiogram")
-            || !extractedToken.isEmpty
-
-        if hasTelegramIndicators {
-            // Extract simple @bot.message_handler(commands=['start', ...]) -> bot.reply_to(msg, "...")
-            var cmdReplies: [(String, String)] = []
-            let lines = pythonSource.components(separatedBy: .newlines)
-            for (idx, line) in lines.enumerated() {
-                if line.contains("commands=") || line.contains("Command("),
-                   let cmdRange = line.range(of: #"['"]([a-zA-Z0-9_]+)['"]"#, options: .regularExpression) {
-                    let cmd = String(line[cmdRange]).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-                    var replyText = "Bot Python dang chay ngam 24/7 tren thiet bi 3012!"
-                    let searchEnd = min(lines.count, idx + 8)
-                    for k in idx..<searchEnd {
-                        if (lines[k].contains("reply_to") || lines[k].contains("send_message") || lines[k].contains("answer")),
-                           let msgRange = lines[k].range(of: #"['"]([^'"]{2,180})['"]\s*\)"#, options: .regularExpression) {
-                            var captured = String(lines[k][msgRange])
-                            if captured.hasSuffix(")") { captured.removeLast() }
-                            replyText = captured.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-                            break
-                        }
-                    }
-                    cmdReplies.append((cmd, replyText))
-                }
-            }
-            if cmdReplies.isEmpty {
-                cmdReplies = [
-                    ("start", "Python Bot đang chạy ngầm trực tiếp trên thiết bị iOS qua 3012 Daemon!"),
-                    ("ping", "Pong! (On-Device Python Bot Runtime)")
-                ]
-            }
-
-            let commandBlocks = cmdReplies.map { cmd, reply in
-                "bot.onCommand(\(Self.jsStringLiteral(cmd)), async (msg) => { await bot.sendMessage(msg.chat.id, \(Self.jsStringLiteral(reply))); });"
-            }.joined(separator: "\n")
-
-            let tokenExpr = extractedToken.isEmpty
-                ? "(process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN || '')"
-                : Self.jsStringLiteral(extractedToken)
-
-            return """
-            console.log('[Python-Bot Adapter] Loaded on-device Telegram polling runtime (.env + command handlers)');
-            const bot = new TelegramBot(\(tokenExpr));
-            \(commandBlocks)
-            bot.onMessage(async (msg) => {
-              if (msg.text) console.log('[PY-BOT MSG] ' + msg.chat.id + ': ' + msg.text);
-            });
-            bot.startPolling(1200);
-            """
+        ctx.setObject(bridge, forKeyedSubscript: "__3012ResolveModule" as NSString)
+        guard let url = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
+              let loader = try? String(contentsOf: url, encoding: .utf8) else {
+            _ = ctx.evaluateScript("throw new Error('CommonJS loader missing')")
+            return
         }
-
-        // Generic Python print/heartbeat runner on device
-        let folderLiteral = Self.jsStringLiteral(workspaceRoot.lastPathComponent)
-        return """
-        console.log('[Python Daemon] On-device script active in ' + \(folderLiteral));
-        const __timer = setInterval(() => {
-          const st = process.deviceStatus();
-          console.log('[Heartbeat] Battery ' + st.battery + '% | Net ' + (st.networkOnline ? 'ON' : 'OFF') + ' | Uptime ' + st.uptimeSeconds + 's');
-        }, 30000);
-        """
+        _ = ctx.evaluateScript(loader)
+        let prefix = root.standardizedFileURL.path + "/"
+        let full = handle.fileURL?.standardizedFileURL.path ?? ""
+        let entry = full.hasPrefix(prefix) ? String(full.dropFirst(prefix.count)) : "inline.js"
+        _ = ctx.objectForKeyedSubscript("__3012RunCommonJS")?.call(withArguments: [source, entry])
     }
 
     public static func savedTelegramToken(in root: URL) -> String {

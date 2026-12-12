@@ -963,14 +963,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if runInBackground || cmd == "bg" {
                     parent.daemonService.keepTerminalAliveInBackground = true
                     let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
-                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m PID \(job.pid) running 24/7 on-device (\(job.name)). Safe to lock screen.\n")
+                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m PID \(job.pid) started on-device (\(job.name)); iOS may suspend background execution. Use VPS Agent for durable jobs.\n")
                 } else if let content = try? String(contentsOf: fileURL, encoding: .utf8),
                           (content.contains("TelegramBot") || content.contains("setInterval(") || content.contains("startPolling")) {
                     parent.daemonService.keepTerminalAliveInBackground = true
                     let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
-                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Long-running JS/Bot PID \(job.pid) started 24/7 on-device.\n")
+                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Long-running JS/Bot PID \(job.pid) started on-device; use VPS Agent for durable background jobs.\n")
                 } else if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
-                    await parent.runner.runCode(code: content, language: .javascript, fileName: fileURL.lastPathComponent, sshService: parent.sshService)
+                    await parent.runner.runCode(code: content, language: .javascript, fileName: fileURL.lastPathComponent, sshService: parent.sshService, projectRoot: parent.workspace.rootURL, entryPath: parent.workspace.relativePath(for: fileURL))
                     emit(parent.runner.consoleOutput.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n")
                 }
 
@@ -992,9 +992,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let looksLikeBot = (content.contains("telegram") || content.contains("telebot") || content.contains("aiogram"))
                     && (content.contains("startPolling") || content.contains("polling(") || content.contains("run_polling"))
                 if isPython && (runInBackground || looksLikeBot) {
-                    parent.daemonService.keepTerminalAliveInBackground = true
-                    let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
-                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Python Bot PID \(job.pid) running 24/7 on-device.\n")
+                    emit("[Runtime Error] Python background jobs require a real Python runtime on VPS. Use Project Agent with an approved command; on-device JavaScriptCore cannot execute Python.\n")
                     return
                 }
                 let lang: CodeLanguage = {
@@ -1014,7 +1012,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     }
                 }()
                 emit("\u{001B}[36m[EXEC]\u{001B}[0m Compiling & running \(fileURL.lastPathComponent) (\(lang.rawValue))...\n")
-                await parent.runner.runCode(code: content, language: lang, fileName: fileURL.lastPathComponent, sshService: parent.sshService)
+                await parent.runner.runCode(code: content, language: lang, fileName: fileURL.lastPathComponent, sshService: parent.sshService, projectRoot: parent.workspace.rootURL, entryPath: parent.workspace.relativePath(for: fileURL))
                 emit(parent.runner.consoleOutput.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n")
 
             case "npm":

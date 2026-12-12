@@ -204,6 +204,7 @@ public final class ProjectAgentService: ObservableObject {
                 }
                 let source = try ProjectFileAccess.target(path, root: snapshot)
                 let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
+                guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                 try await ssh.uploadDataViaSFTP(data: data, remotePath: directory + "/" + path)
                 let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
                 if let permissions = attributes[.posixPermissions] as? NSNumber, permissions.intValue & 0o100 != 0 {

@@ -62,3 +62,18 @@ Local Run hỗ trợ `require('./math')`, `.js`/`.cjs`, JSON, thư mục `index.
 JavaScriptCore không có các API Node như `fs`, `readline`, `process`, timer/event loop đầy đủ hoặc native addon. Với các API này dùng Node.js trên VPS. Run JS qua SSH giờ upload các file source của project để relative require hoạt động, kèm stdin và deadline/log cap. `node_modules` không upload/cài tự động: dự án cần npm dependencies có thể dùng workspace terminal hoặc VPS Agent với lệnh install/test được duyệt.
 
 HTML chạy trong trình duyệt không tự có `require`: dùng ES module phù hợp trình duyệt hoặc bundler của dự án. Không thêm giả lập `require` vào trang Live Server để che việc thiếu Node runtime.
+
+
+## Chạy các ngôn ngữ và giới hạn runtime (v5.7)
+
+Mọi Run qua SSH dùng chung snapshot nhiều file, giữ đường dẫn và quyền executable, truyền stdin, timeout 180 giây/log cap và exit code thật. Python thêm project root vào PYTHONPATH; Ruby/Perl thêm đường dẫn module; Lua tìm module trong root/thư mục script; Java biên dịch class tham chiếu với sourcepath/package; Go chạy package thay vì chỉ một file; Rust mod đọc được source đi kèm. Fish dùng Fish, Zsh dùng Zsh khi nhận diện shebang/đuôi file; TypeScript dùng tsx đã cài, không âm thầm npx tải package mỗi lần Run.
+
+Có 36 tuyến executable được kiểm tra tạo command. Bộ fixture thực thi 21 tình huống trên 16 ngôn ngữ: Python, JavaScript, C, C++, Perl, Ruby, PHP, Lua, Bash, Fish, SQL, Go, Rust, Java, C#, Swift; gồm module/header nhiều file, đường dẫn Unicode/dấu nháy, stdin và lỗi compile/import/exit. Các runtime khác đã rà tuyến và kiểm tra báo thiếu runtime, chưa được coi là đã chạy E2E chỉ vì editor có syntax highlighting.
+
+- Snapshot không mang node_modules/.venv/cache và một số tệp bí mật. Dependencies hệ thống phải có sẵn; thư viện project cần cài trong môi trường VPS hoặc dùng lệnh install/test được duyệt của Agent.
+- C/C++ nhiều translation unit, CMake/Make, .NET SDK project, Kotlin nhiều module và build đặc thù cần build command của project; Run file không tự đoán mọi target. C# file dùng mcs/mono; Objective-C Foundation/UIKit không mặc định có trên VPS Linux. Rust Cargo/Swift Package/Go module dùng toolchain tương ứng khi nhận diện.
+- Runner cloud Godbolt/Wandbox là tuyến **một file**; không chứa toàn bộ project hoặc dependencies riêng. Objective-C không còn bị gửi nhầm cho compiler C; Fish không gửi sang Bash. Định dạng cấu hình/markup hoặc ngôn ngữ chưa có runner báo rõ chưa chạy, không báo thành công giả.
+- Runner riêng phải trả `{ "output": "...", "exitCode": 0 }` (hoặc `exit_code`). HTTP lỗi, response thiếu exit code hoặc lỗi parse được báo thất bại/chưa xác minh; app không tự gửi source sang dịch vụ public sau lỗi runner riêng.
+- Daemon trên iPhone chỉ thực thi JS/CommonJS với API được cung cấp. Đã bỏ adapter lấy vài mẫu trong file Python để sinh bot JavaScript, vì cách đó không chạy chương trình Python thật. Bot Python cần VPS/Python thật. iOS vẫn có thể suspend/kill local daemon.
+
+Build CI kiểm chứng biên dịch/gói iOS và fixture runtime; vẫn cần thử UI, quyền Files/iCloud và SSH trên iPhone/VPS thật. Không có cam kết mọi project/framework hoặc mọi phiên bản hệ điều hành sẽ không bao giờ phát sinh lỗi.

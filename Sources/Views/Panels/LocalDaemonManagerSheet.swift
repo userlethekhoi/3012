@@ -35,7 +35,7 @@ public struct LocalDaemonManagerSheet: View {
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(daemonService.isKeepAliveActive
-                                     ? preferences.tr("Đang giữ chạy ngầm 24/7 trên máy", "24/7 On-Device Keep-Alive Active")
+                                     ? preferences.tr("Đang bật hỗ trợ chạy nền", "Background support active")
                                      : preferences.tr("Chế độ chạy ngầm đang tắt", "Background Keep-Alive Off"))
                                     .font(.system(size: 14, weight: .bold))
 
@@ -75,8 +75,8 @@ public struct LocalDaemonManagerSheet: View {
                 Section {
                     Toggle(
                         preferences.tr(
-                            "Chạy ngầm Terminal & Bot khi tắt màn hình (24/7 Keep-Alive)",
-                            "Keep Terminal & Bots Running When Screen Off (24/7)"
+                            "Hỗ trợ Terminal & Bot chạy nền",
+                            "Support background Terminal & Bots"
                         ),
                         isOn: $daemonService.keepTerminalAliveInBackground
                     )
@@ -100,8 +100,8 @@ public struct LocalDaemonManagerSheet: View {
                     Text(preferences.tr("Tùy Chọn Chạy Ngầm", "Background Execution Settings"))
                 } footer: {
                     Text(preferences.tr(
-                        "Bật 24/7 Keep-Alive giúp iOS không đóng băng tiến trình và socket mạng khi bạn khóa màn hình hoặc chuyển sang app khác. Hãy cắm sạc nếu treo bot liên tục nhiều giờ.",
-                        "24/7 Keep-Alive prevents iOS from suspending running scripts and network sockets when you lock the screen or switch apps. Plug in power for overnight bot hosting."
+                        "iOS có thể tạm dừng hoặc đóng app dù bật hỗ trợ chạy nền. Dùng tác vụ VPS Agent cho công việc cần tiếp tục khi khóa máy. Local daemon chỉ chạy JavaScript, không phải Python/Node đầy đủ.",
+                        "iOS may suspend or terminate the app despite background support. Use VPS Agent for durable work while the phone is locked. Local daemons execute JavaScript, not a full Python/Node runtime."
                     ))
                 }
 

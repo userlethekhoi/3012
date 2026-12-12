@@ -105,15 +105,10 @@ public final class CodeRunnerService: ObservableObject {
 
         // 0. SSH VPS if connected
         if let ssh = sshService, ssh.isConnected {
-            let vpsOut: String
-            if language == .javascript, let projectRoot, let entryPath {
-                vpsOut = await ssh.runJavaScriptProject(code: code, root: projectRoot, entry: entryPath, stdin: stdin)
-            } else {
-                vpsOut = await ssh.compileAndRunOnVPS(code: code, language: language, fileName: fileName, stdin: stdin)
-            }
+            let result = await ssh.executeProjectSnapshot(code: code, language: language, root: projectRoot,
+                                                          entry: entryPath ?? fileName, stdin: stdin)
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
-            let failed = Self.detectErrorInOutput(vpsOut)
-            return (vpsOut, failed, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
+            return (result.output, result.exitCode != 0, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
         }
 
         // 1. Local JavaScriptCore for plain JS (off MainActor)
@@ -125,7 +120,8 @@ public final class CodeRunnerService: ObservableObject {
 
         // 2. Private VPS Runner URL
         let trimmedVPS = vpsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedVPS.isEmpty, let vpsResult = await executeOnCustomVPS(endpoint: trimmedVPS, code: code, language: language, fileName: fileName, stdin: stdin) {
+        if !trimmedVPS.isEmpty {
+            let vpsResult = await executeOnCustomVPS(endpoint: trimmedVPS, code: code, language: language, fileName: fileName, stdin: stdin)
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             return (vpsResult.output, vpsResult.failed, elapsed, "Remote VPS")
         }
@@ -154,8 +150,8 @@ public final class CodeRunnerService: ObservableObject {
         }
 
         return (
-            "Direct execution is not required for \(language.rawValue). For HTML/CSS, Live Server (:5500) handles instant preview.",
-            false,
+            "[Runtime Error] No executable backend is configured for \(language.rawValue). Use Live Preview for web/markup, or connect a VPS with the appropriate runtime/build command.",
+            true,
             0,
             "Static Preview"
         )
@@ -240,11 +236,11 @@ public final class CodeRunnerService: ObservableObject {
             }
 
             let buildRes = json["buildResult"] as? [String: Any]
-            let buildCode = buildRes?["code"] as? Int ?? 0
+            let buildCode = RunnerResponse.code(buildRes?["code"]) ?? 0
             let compErr = flattenText(buildRes?["stderr"] as? [[String: Any]])
             let execStdout = flattenText(json["stdout"] as? [[String: Any]])
             let execStderr = flattenText(json["stderr"] as? [[String: Any]])
-            let exitCode = json["code"] as? Int ?? 0
+            guard let exitCode = RunnerResponse.code(json["code"]) else { return nil }
 
             // Check that execution actually ran if required
             if let didExecute = json["didExecute"] as? Bool, !didExecute, buildCode == 0 {
@@ -266,7 +262,7 @@ public final class CodeRunnerService: ObservableObject {
                 pieces.append("[Exit code: \(codeNum)]")
             }
             let outText = pieces.isEmpty ? "(Program exited with 0 — no output)" : pieces.joined(separator: "\n")
-            let failed = (buildCode != 0 || exitCode != 0 || !execStderr.isEmpty)
+            let failed = (buildCode != 0 || exitCode != 0)
             return (outText, failed, "Fast Engine (\(compilerID))")
         } catch {
             return nil
@@ -372,7 +368,7 @@ public final class CodeRunnerService: ObservableObject {
         switch language {
         case .cpp: return "gcc-13.2.0"
         case .c: return "gcc-13.2.0-c"
-        case .objectiveC: return "gcc-13.2.0-c"
+        case .objectiveC: return nil // C compilers cannot compile Objective-C/Foundation correctly.
         case .csharp: return "mono-6.12.0.199"
         case .go: return "go-1.23.2"
         case .rust: return "rust-1.82.0"
@@ -399,7 +395,8 @@ public final class CodeRunnerService: ObservableObject {
         case .lisp: return "clisp-2.49"
         case .pascal: return "fpc-3.2.2"
         case .sql: return "sqlite-3.46.1"
-        case .shell, .fish: return "bash"
+        case .shell: return "bash"
+        case .fish: return nil
         default: return nil
         }
     }
@@ -426,39 +423,19 @@ public final class CodeRunnerService: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                let raw = String(data: data, encoding: .utf8) ?? "Unexpected response."
-                return (raw, Self.detectErrorInOutput(raw))
+                return ("[Runtime Error] Compiler service returned an invalid response (HTTP \(status)).", true)
             }
-            var pieces: [String] = []
-            let compErr = (json["compiler_error"] as? String) ?? ""
-            if !compErr.isEmpty {
-                pieces.append("[Compiler Diagnostics]\n" + compErr)
-            }
-            if let progOut = json["program_output"] as? String, !progOut.isEmpty {
-                pieces.append(progOut)
-            } else if let progMsg = json["program_message"] as? String, !progMsg.isEmpty {
-                pieces.append(progMsg)
-            }
-            let progErr = (json["program_error"] as? String) ?? ""
-            if !progErr.isEmpty {
-                pieces.append("[Runtime Error]\n" + progErr)
-            }
-            let status = (json["status"] as? String) ?? "0"
-            if status != "0" {
-                pieces.append("[Exit code: \(status)]")
-            }
-            let output = pieces.isEmpty ? "(Program exited with 0 — no output)" : pieces.joined(separator: "\n")
-            let failed = (status != "0") || !progErr.isEmpty
-            return (output, failed)
+            return RunnerResponse.wandbox(json, httpStatus: status)
         } catch {
             return ("[Network Error] Could not reach Zero-Config Compiler (\(error.localizedDescription)). Configure your VPS or check internet connection.", true)
         }
     }
 
-    private func executeOnCustomVPS(endpoint: String, code: String, language: CodeLanguage, fileName: String, stdin: String) async -> (output: String, failed: Bool)? {
-        guard let url = URL(string: endpoint) else { return nil }
+    private func executeOnCustomVPS(endpoint: String, code: String, language: CodeLanguage, fileName: String, stdin: String) async -> (output: String, failed: Bool) {
+        guard let url = URL(string: endpoint), ["http", "https"].contains(url.scheme ?? "") else { return ("[Runtime Error] Invalid private runner URL.", true) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 30
@@ -475,19 +452,9 @@ public final class CodeRunnerService: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return nil
-            }
-            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let out = json["output"] as? String {
-                let exitCode = (json["exitCode"] as? Int) ?? (json["exit_code"] as? Int)
-                let failed = exitCode.map { $0 != 0 } ?? Self.detectErrorInOutput(out)
-                return (out, failed)
-            }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return (text, Self.detectErrorInOutput(text))
+            return RunnerResponse.custom(data, httpStatus: (response as? HTTPURLResponse)?.statusCode ?? 0)
         } catch {
-            return nil
+            return ("[Network Error] Private runner failed: \(error.localizedDescription). Source was not sent to another backend.", true)
         }
     }
 
@@ -576,7 +543,7 @@ public final class CodeRunnerService: ObservableObject {
             guard !arg.isEmpty else { shellHistory.append("usage: js <javascript code>"); return }
             Task { @MainActor [weak self] () -> Void in
                 guard let self else { return }
-                let res = await self.executeJavaScriptOffMainActor(arg)
+                let res = await self.executeJavaScriptOffMainActor(arg, root: workspaceRoot, entry: "inline.js")
                 self.shellHistory.append(res.output)
             }
         default:
