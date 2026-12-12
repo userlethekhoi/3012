@@ -77,6 +77,7 @@ public final class ProjectAgentService: ObservableObject {
         let requestedRoot = workspace.rootURL
         await activate(requestedRoot)
         guard workspace.rootURL == requestedRoot, root == requestedRoot,
+              !isApplying, !workspace.isApplyingAgentCheckpoint,
               let repository, let root, workspace.saveAllTabs() else { return }
         let canonical = WorkspaceManager.canonicalPath(root)
         guard edits.allSatisfy({ $0.workspacePath == nil || $0.workspacePath == canonical }) else {
@@ -111,6 +112,7 @@ public final class ProjectAgentService: ObservableObject {
         let requestedRoot = workspace.rootURL
         await activate(requestedRoot)
         guard workspace.rootURL == requestedRoot, root == requestedRoot,
+              !isApplying, !workspace.isApplyingAgentCheckpoint,
               let repository, let root, workspace.saveAllTabs() else { return }
         isApplying = true
         workspace.isApplyingAgentCheckpoint = true
@@ -146,7 +148,9 @@ public final class ProjectAgentService: ObservableObject {
         }
         let project = workspace.rootURL
         await activate(project)
-        guard root == project, workspace.rootURL == project, let repository, workspace.saveAllTabs() else {
+        guard root == project, workspace.rootURL == project,
+              !isApplying, !isRunningTest, !workspace.isApplyingAgentCheckpoint,
+              let repository, workspace.saveAllTabs() else {
             throw ProjectAgentFailure.conflict("Project changed or could not be saved")
         }
         guard !changes.isEmpty else { return }
@@ -170,7 +174,8 @@ public final class ProjectAgentService: ObservableObject {
         guard !isRunningTest, !isApplying, !command.isEmpty, command.utf8.count <= 8000 else { return nil }
         let requestedRoot = workspace.rootURL
         await activate(requestedRoot)
-        guard workspace.rootURL == requestedRoot, root == requestedRoot else { return nil }
+        guard workspace.rootURL == requestedRoot, root == requestedRoot,
+              !isRunningTest, !isApplying, !workspace.isApplyingAgentCheckpoint else { return nil }
         guard ssh.isConnected else { errorMessage = "Kết nối VPS SSH trước / Connect your SSH VPS first."; return nil }
         guard workspace.saveAllTabs() else { return nil }
         let project = workspace.rootURL
