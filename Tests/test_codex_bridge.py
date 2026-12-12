@@ -154,6 +154,9 @@ class CodexBridgeTests(unittest.TestCase):
         credential = self.root / 'account' / 'fake-auth-fixture.json'
         credential.write_text('fixture-do-not-touch')
         owned = subprocess.Popen([sys.executable, str(script), 'serve', str(self.root)])
+        alias = self.root / 'home-alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        aliased = subprocess.Popen([sys.executable, str(alias / 'codex_bridge.py'), 'serve', str(alias)])
         unrelated = subprocess.Popen([sys.executable, str(script), 'other', str(self.root)])
         try:
             time.sleep(0.05)
@@ -162,13 +165,15 @@ class CodexBridgeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.upgrade_daemon(self.root)
             self.assertIsNone(owned.poll())
+            self.assertIsNone(aliased.poll())
             pending.unlink()
             bridge.upgrade_daemon(self.root)
             owned.wait(timeout=5)
+            aliased.wait(timeout=5)
             self.assertIsNone(unrelated.poll())
             self.assertEqual(credential.read_text(), 'fixture-do-not-touch')
         finally:
-            for process in [owned, unrelated]:
+            for process in [owned, aliased, unrelated]:
                 if process.poll() is None:
                     process.terminate()
                 process.wait(timeout=5)

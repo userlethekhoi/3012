@@ -526,16 +526,19 @@ def upgrade_daemon(root):
     receipt = root / 'bridge-revision.json'
     if receipt.exists() and json.loads(receipt.read_text()).get('revision') == BRIDGE_REVISION:
         return
-    expected = [str(root / 'codex_bridge.py'), 'serve', str(root)]
+    def matches(entry):
+        if entry.stat().st_uid != os.getuid():
+            return False
+        args = (entry / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')
+        return (len(args) == 4 and args[2] == 'serve'
+                and Path(args[1]).resolve() == (root / 'codex_bridge.py').resolve()
+                and Path(args[3]).resolve() == root.resolve())
     daemons = []
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
         try:
-            if entry.stat().st_uid != os.getuid():
-                continue
-            args = (entry / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')
-            if args[1:] != expected:
+            if not matches(entry):
                 continue
             daemons.append(entry)
         except (OSError, UnicodeError):
@@ -547,7 +550,7 @@ def upgrade_daemon(root):
     for entry in daemons:
         try:
             # Recheck ownership/arguments immediately before terminating this installation.
-            if entry.stat().st_uid != os.getuid() or (entry / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')[1:] != expected:
+            if not matches(entry):
                 continue
             for child in Path('/proc').iterdir():
                 try:
