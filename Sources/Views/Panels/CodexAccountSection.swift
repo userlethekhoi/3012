@@ -8,6 +8,8 @@ struct CodexAccountSection: View {
     @State private var confirmInstall = false
     @State private var confirmLogout = false
     @State private var selecting = false
+    @State private var pendingWorkspace: CodexWorkspace?
+    @State private var confirmRelogin = false
 
     var body: some View {
         Section {
@@ -21,12 +23,32 @@ struct CodexAccountSection: View {
             }
             if let account = service.status?.account, account.isChatGPT {
                 Label(account.email ?? "ChatGPT account", systemImage: "checkmark.circle.fill").foregroundColor(.green)
-                Text("Gói: \(account.planType ?? "—") • hạn mức/quyền theo tài khoản và workspace.").font(.caption)
+                Text("Gói hiện tại: \(account.planLabel)").font(.caption)
+                Text("Workspace: \(account.workspaceName ?? "Chưa được Codex cung cấp tên")").font(.caption)
+                Text("Quyền/model/hạn mức theo workspace và seat đã cấp. Đổi workspace trên Safari không tự đổi phiên Codex này.")
+                    .font(.caption).foregroundColor(.secondary)
+                if let error = service.workspaceError { Text(error).font(.caption).foregroundColor(.orange) }
+                if let catalog = service.workspaceCatalog {
+                    ForEach(catalog.workspaces) { workspace in
+                        Button {
+                            pendingWorkspace = workspace
+                        } label: {
+                            HStack {
+                                Text(workspace.label)
+                                Spacer()
+                                if workspace.id == catalog.selectedWorkspaceId { Image(systemName: "checkmark.circle.fill") }
+                            }
+                        }.disabled(workspace.id == catalog.selectedWorkspaceId)
+                    }
+                    Text("Chuyển workspace qua API thử nghiệm của Codex. Nếu tổ chức yêu cầu SSO/đăng nhập mới, dùng nút Đăng nhập lại bên dưới.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
                 Button("Dùng trong AI Chat / Use in AI Chat") {
                     selecting = true
                     Task { await ai.useCodexAccount(profileID: profileID); selecting = false }
                 }
                 Button("Đăng xuất Codex trên VPS / Sign out", role: .destructive) { confirmLogout = true }
+                Button("Đăng nhập lại / Đổi tài khoản hoặc workspace") { confirmRelogin = true }
             } else if service.status?.ready == true, service.challenge == nil {
                 Button("Đăng nhập bằng ChatGPT / Sign in with ChatGPT") { Task { await service.login() } }
             }
@@ -59,6 +81,26 @@ struct CodexAccountSection: View {
             Button("Đăng xuất / Sign out", role: .destructive) { Task { await ai.signOutCodexAccount() } }
             Button("Hủy / Cancel", role: .cancel) {}
         } message: { Text("Dừng phản hồi đang chạy và đăng xuất Codex của kết nối 3012 này. Không đăng xuất ChatGPT trong Safari hoặc trên các thiết bị khác.") }
+        .alert("Chuyển workspace Codex?", isPresented: Binding(get: { pendingWorkspace != nil }, set: { if !$0 { pendingWorkspace = nil } })) {
+            Button("Chuyển workspace") {
+                guard let target = pendingWorkspace else { return }
+                pendingWorkspace = nil
+                selecting = true
+                Task { await ai.switchCodexWorkspace(to: target.id); selecting = false }
+            }
+            Button("Hủy", role: .cancel) { pendingWorkspace = nil }
+        } message: {
+            Text("Chuyển sang \(pendingWorkspace?.label ?? ""). Bắt đầu chat mới, giữ lịch sử cũ ở local và tải lại model. Sau đó chọn Dùng trong AI Chat. Ngữ cảnh project bạn chọn vẫn được gửi theo yêu cầu.")
+        }
+        .alert("Đăng nhập lại để chọn workspace?", isPresented: $confirmRelogin) {
+            Button("Đăng nhập lại") {
+                selecting = true
+                Task { await ai.reloginCodexAccount(); selecting = false }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Đăng xuất phiên Codex trên VPS và bắt đầu mã thiết bị mới. Chọn tài khoản/workspace mong muốn trên trang OpenAI. Bắt đầu chat mới; lịch sử cũ vẫn lưu local.")
+        }
         .task(id: service.challenge?.loginId) {
             while service.challenge != nil && !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }

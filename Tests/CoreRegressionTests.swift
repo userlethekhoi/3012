@@ -110,17 +110,24 @@ enum CoreRegressionTests {
         let data = Data(#"{"result":{"protocol":1,"version":"0.177.3","ready":true,"account":{"type":"chatgpt","email":"test@example.invalid","planType":"plus"}}}"#.utf8)
         let status = try CodexAccountProtocol.decode(CodexAccountStatus.self, from: data)
         precondition(status.account?.isChatGPT == true && status.challenge == nil)
+        precondition(status.bridgeRevision == nil && status.account?.workspaceName == nil)
+        let business = try JSONDecoder().decode(CodexAccountMetadata.self, from: Data(#"{"type":"chatgpt","email":"same@example.invalid","planType":"team","workspaceName":"Team A"}"#.utf8))
+        precondition(business.planLabel == "ChatGPT Business" && business.workspaceName == "Team A")
+        let catalog = try JSONDecoder().decode(CodexWorkspaces.self, from: Data(#"{"selectedWorkspaceId":"ws-business","workspaces":[{"id":"ws-business","name":"Team A","kind":"workspace"},{"id":"ws-personal","name":null,"kind":"personal"}]}"#.utf8))
+        precondition(catalog.selectedWorkspaceId == "ws-business" && catalog.workspaces[1].label.contains("Personal"))
         expectFailure { let _: CodexAccountStatus = try CodexAccountProtocol.decode(CodexAccountStatus.self, from: Data(#"{"error":"Sign in first"}"#.utf8)) }
         let preset = AIProviderPreset.all.first { $0.id == "codex" }!
         var profile = AIProviderProfile(preset: preset)
         profile.codexHostKey = host
+        profile.codexWorkspaceID = "ws-business"
         precondition(!profile.requiresAPIKey && profile.format == .codexAccount)
         let roundTrip = try JSONDecoder().decode(AIProviderProfile.self, from: JSONEncoder().encode(profile))
-        precondition(roundTrip.codexHostKey == host && roundTrip.id == profile.id)
+        precondition(roundTrip.codexHostKey == host && roundTrip.id == profile.id && roundTrip.codexWorkspaceID == "ws-business")
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AIProviderProfile(preset: AIProviderPreset.all.first { $0.id == "deepseek" }!))) as! [String: Any]
         legacy.removeValue(forKey: "codexHostKey")
+        legacy.removeValue(forKey: "codexWorkspaceID")
         let old = try JSONDecoder().decode(AIProviderProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
-        precondition(old.codexHostKey == nil && old.requiresAPIKey)
+        precondition(old.codexHostKey == nil && old.codexWorkspaceID == nil && old.requiresAPIKey)
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

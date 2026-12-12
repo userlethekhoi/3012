@@ -7,6 +7,8 @@ final class CodexAccountService: ObservableObject {
     @Published private(set) var challenge: CodexDeviceChallenge?
     @Published private(set) var busy = false
     @Published private(set) var preferredModelID: String?
+    @Published private(set) var workspaceCatalog: CodexWorkspaces?
+    @Published private(set) var workspaceError: String?
     @Published var errorMessage: String?
     private weak var ssh: SSHWorkspaceService?
     private var observation: AnyCancellable?
@@ -32,6 +34,8 @@ final class CodexAccountService: ObservableObject {
                 if self.observedHost != self.currentHostKey {
                     self.status = nil
                     self.challenge = nil
+                    self.workspaceCatalog = nil
+                    self.workspaceError = nil
                     self.errorMessage = nil
                     self.observedHost = self.currentHostKey
                 }
@@ -118,7 +122,8 @@ final class CodexAccountService: ObservableObject {
         busy = true; defer { busy = false }
         do {
             let reply = try await call(CodexAccountStatus.self, action: "status")
-            guard reply.protocolVersion == 1, reply.version == "0.177.3" else {
+            guard reply.protocolVersion == 1, reply.version == "0.177.3",
+                  !reply.ready || reply.bridgeRevision == 2 else {
                 throw ProjectAgentFailure.recovery("Codex bridge version mismatch; set up this app's bridge again.")
             }
             if let challenge = reply.challenge, challenge.trustedURL == nil {
@@ -128,6 +133,16 @@ final class CodexAccountService: ObservableObject {
             challenge = reply.challenge
             observedHost = currentHostKey
             errorMessage = reply.loginError ?? reply.install?.detail
+            if reply.account?.isChatGPT == true {
+                do {
+                    workspaceCatalog = try await call(CodexWorkspaces.self, action: "workspaces")
+                    workspaceError = workspaceCatalog?.selectedWorkspaceId == nil
+                        ? "Phiên đăng nhập chưa cung cấp danh sách workspace. Đăng nhập lại để chọn Personal/Business." : nil
+                } catch {
+                    workspaceCatalog = nil
+                    workspaceError = "Không tải được workspace: \(error.localizedDescription). Có thể đăng xuất/đăng nhập lại."
+                }
+            } else { workspaceCatalog = nil; workspaceError = nil }
         } catch { errorMessage = error.localizedDescription }
     }
     func login() async {
@@ -153,12 +168,27 @@ final class CodexAccountService: ObservableObject {
         busy = true; defer { busy = false }
         do {
             _ = try await call(CodexBridgeAck.self, action: "logout")
-            status = nil; challenge = nil; errorMessage = nil
+            status = nil; challenge = nil; workspaceCatalog = nil; workspaceError = nil; errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
     }
-    func models(boundHost: String?) async throws -> [AIModelInfo] {
+    func switchWorkspace(to id: String) async throws {
+        guard !busy else { throw ProjectAgentFailure.recovery("Codex account is busy") }
+        busy = true
+        defer { busy = false }
+        var values: [String: Any] = ["workspaceId": id]
+        if let selected = workspaceCatalog?.selectedWorkspaceId { values["expectedWorkspaceId"] = selected }
+        else { values["expectedWorkspaceId"] = NSNull() }
+        workspaceCatalog = try await call(CodexWorkspaces.self, action: "switchWorkspace", values: values)
+        status = nil
+        preferredModelID = nil
+        workspaceError = nil
+        errorMessage = nil
+    }
+    func models(boundHost: String?, workspaceID: String? = nil) async throws -> [AIModelInfo] {
         guard let boundHost else { throw ProjectAgentFailure.recovery("Chọn Dùng trong AI Chat để gắn tài khoản với VPS này.") }
-        let reply = try await call(CodexModelCatalog.self, action: "models", host: boundHost)
+        var values: [String: Any] = [:]
+        values["expectedWorkspaceId"] = workspaceID
+        let reply = try await call(CodexModelCatalog.self, action: "models", values: values, host: boundHost)
         preferredModelID = reply.models.first(where: { $0.isDefault })?.id
         return reply.models.filter { !$0.id.isEmpty }.map { AIModelInfo(id: $0.id, displayName: $0.name) }
     }
@@ -183,7 +213,9 @@ final class CodexAccountService: ObservableObject {
                         }.reversed()
                         sections.append("CONVERSATION:\n" + recent.joined(separator: "\n\n"))
                         let images = (history.last?.attachments ?? []).map { "data:image/jpeg;base64," + $0.jpegData.base64EncodedString() }
-                        _ = try await self.call(CodexChatJob.self, action: "chat", values: ["operationId": op, "model": profile.resolvedModelID, "text": sections.joined(separator: "\n\n"), "images": images], host: host)
+                        var values: [String: Any] = ["operationId": op, "model": profile.resolvedModelID, "text": sections.joined(separator: "\n\n"), "images": images]
+                        values["expectedWorkspaceId"] = profile.codexWorkspaceID
+                        _ = try await self.call(CodexChatJob.self, action: "chat", values: values, host: host)
                     }
                     var previous = ""
                     let start = Date()

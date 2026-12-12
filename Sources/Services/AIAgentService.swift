@@ -508,20 +508,25 @@ public final class AIAgentService: ObservableObject {
     // MARK: - Profile Management
     func useCodexAccount(profileID: UUID? = nil) async {
         do {
+            await codexAccount.refresh()
             guard let host = codexAccount.currentHostKey, codexAccount.status?.account?.isChatGPT == true else {
                 throw ProjectAgentFailure.recovery("Đăng nhập ChatGPT trên VPS này trước.")
             }
-            let models = try await codexAccount.models(boundHost: host)
+            let workspaceID = codexAccount.workspaceCatalog?.selectedWorkspaceId
+            let models = try await codexAccount.models(boundHost: host, workspaceID: workspaceID)
             guard !models.isEmpty else { throw ProjectAgentFailure.recovery("Tài khoản chưa trả model Codex khả dụng.") }
             let existing = profileID.flatMap { self.profile(id: $0) }
-                ?? profiles.first(where: { $0.format == .codexAccount && $0.codexHostKey == host })
+                ?? profiles.first(where: { $0.format == .codexAccount && $0.codexHostKey == host && $0.codexWorkspaceID == workspaceID })
             var value = existing ?? AIProviderProfile(preset: AIProviderPreset.all.first { $0.id == "codex" }!)
             value.format = .codexAccount
             value.presetID = "codex"
             value.baseURL = ""
             value.brandID = "codex"
             value.codexHostKey = host
-            if existing == nil { value.name = "Codex • " + codexAccount.hostLabel }
+            value.codexWorkspaceID = workspaceID
+            if existing == nil {
+                value.name = "Codex • " + (codexAccount.status?.account?.workspaceName ?? codexAccount.hostLabel)
+            }
             value.cachedModels = models
             value.lastModelRefresh = Date()
             value.selectionMode = .fixed
@@ -530,9 +535,39 @@ public final class AIAgentService: ObservableObject {
             }
             if existing == nil { profiles.append(value); persistProfiles() }
             else { updateProfile(value) }
+            if activeProfile?.codexWorkspaceID != workspaceID {
+                flushHistoryToDisk()
+                createNewSession()
+            }
             setActiveProfile(value.id)
             codexAccount.errorMessage = nil
         } catch { codexAccount.errorMessage = error.localizedDescription }
+    }
+
+    func switchCodexWorkspace(to id: String) async {
+        guard !isThinking else { return }
+        do {
+            try await codexAccount.switchWorkspace(to: id)
+            flushHistoryToDisk()
+            createNewSession()
+            let host = codexAccount.currentHostKey
+            for index in profiles.indices where profiles[index].format == .codexAccount && profiles[index].codexHostKey == host {
+                profiles[index].cachedModels = []
+                profiles[index].fixedModelID = ""
+            }
+            persistProfiles()
+            await codexAccount.refresh()
+        } catch { codexAccount.errorMessage = error.localizedDescription }
+    }
+
+    func reloginCodexAccount() async {
+        guard !isThinking else { return }
+        await signOutCodexAccount()
+        guard codexAccount.errorMessage == nil else { return }
+        flushHistoryToDisk()
+        createNewSession()
+        await codexAccount.refresh()
+        await codexAccount.login()
     }
 
     func signOutCodexAccount() async {
@@ -619,7 +654,7 @@ public final class AIAgentService: ObservableObject {
         do {
             let models: [AIModelInfo]
             if profile.format == .codexAccount {
-                models = try await codexAccount.models(boundHost: profile.codexHostKey)
+                models = try await codexAccount.models(boundHost: profile.codexHostKey, workspaceID: profile.codexWorkspaceID)
             } else {
                 models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
             }

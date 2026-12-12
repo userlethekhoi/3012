@@ -4,7 +4,31 @@ struct CodexAccountMetadata: Codable, Equatable {
     let type: String
     let email: String?
     let planType: String?
+    var workspaceName: String? = nil
     var isChatGPT: Bool { type == "chatgpt" }
+    var planLabel: String {
+        switch planType?.lowercased() {
+        case "team", "business": return "ChatGPT Business"
+        case "self_serve_business_prolite", "self_serve_business_usage_based": return "ChatGPT Business (\(planType!))"
+        case "plus": return "ChatGPT Plus"
+        case "pro", "prolite", "promax": return "ChatGPT Pro (\(planType!))"
+        case "enterprise", "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based": return "ChatGPT Enterprise"
+        case "edu", "edu_plus", "edu_pro": return "ChatGPT Edu"
+        case .some(let value): return value
+        case nil: return "Chưa xác định / Unknown"
+        }
+    }
+}
+
+struct CodexWorkspace: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String?
+    let kind: String?
+    var label: String { (name?.isEmpty == false ? name! : id) + (kind == "personal" ? " • Personal" : "") }
+}
+struct CodexWorkspaces: Decodable {
+    let selectedWorkspaceId: String?
+    let workspaces: [CodexWorkspace]
 }
 
 struct CodexDeviceChallenge: Codable, Equatable {
@@ -27,6 +51,7 @@ struct CodexInstallation: Decodable {
 }
 struct CodexAccountStatus: Decodable {
     let protocolVersion: Int
+    let bridgeRevision: Int?
     let version: String
     let ready: Bool
     let account: CodexAccountMetadata?
@@ -35,7 +60,7 @@ struct CodexAccountStatus: Decodable {
     let install: CodexInstallation?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case version, ready, account, challenge, loginError, install
+        case version, bridgeRevision, ready, account, challenge, loginError, install
     }
 }
 struct CodexModelEntry: Decodable {

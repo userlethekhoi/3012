@@ -781,6 +781,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var presetID: String
     public var brandID: String? = nil
     public var codexHostKey: String? = nil
+    public var codexWorkspaceID: String? = nil
     public var format: AIAPIFormat
     public var baseURL: String
     public var selectionMode: AIModelSelectionMode
@@ -822,6 +823,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         case customPostConfig
         case brandID
         case codexHostKey
+        case codexWorkspaceID
     }
 
     public init(from decoder: Decoder) throws {
@@ -831,6 +833,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? "custom"
         brandID = try c.decodeIfPresent(String.self, forKey: .brandID)
         codexHostKey = try c.decodeIfPresent(String.self, forKey: .codexHostKey)
+        codexWorkspaceID = try c.decodeIfPresent(String.self, forKey: .codexWorkspaceID)
         format = try c.decodeIfPresent(AIAPIFormat.self, forKey: .format) ?? .openAICompatible
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         selectionMode = try c.decodeIfPresent(AIModelSelectionMode.self, forKey: .selectionMode) ?? .latestFlagship

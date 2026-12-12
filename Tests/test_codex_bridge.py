@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -55,7 +56,7 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertIsNone(self.rpc.challenge)
         self.sign_in()
         status = self.rpc.dispatch(dict(action='status'))
-        self.assertEqual(status['account'], dict(type='chatgpt', email='test@example.invalid', planType='plus'))
+        self.assertEqual(status['account'], dict(type='chatgpt', email='test@example.invalid', planType='plus', workspaceName='Personal'))
         self.assertNotIn('fake-secret', json.dumps(status))
         self.assertEqual([x['id'] for x in self.rpc.models()], ['model-fixture'])
         observed = self.rpc.request('test/observed')
@@ -69,7 +70,7 @@ class CodexBridgeTests(unittest.TestCase):
     def test_stream_unicode_idempotency_readonly_and_deny_tool_approval(self):
         self.sign_in()
         op = str(uuid.uuid4())
-        request = dict(action='chat', operationId=op, model='model-fixture', text='hello')
+        request = dict(action='chat', operationId=op, model='model-fixture', text='hello', expectedWorkspaceId='ws-personal')
         self.rpc.dispatch(request)
         self.rpc.dispatch(request)
         job = self.wait_job(op)
@@ -87,12 +88,12 @@ class CodexBridgeTests(unittest.TestCase):
     def test_cancel_quota_and_validation(self):
         self.sign_in()
         op = str(uuid.uuid4())
-        self.rpc.dispatch(dict(action='chat', operationId=op, model='model-fixture', text='slow'))
+        self.rpc.dispatch(dict(action='chat', operationId=op, model='model-fixture', text='slow', expectedWorkspaceId='ws-personal'))
         time.sleep(0.1)
         self.rpc.dispatch(dict(action='interrupt', operationId=op))
         self.assertEqual(self.wait_job(op)['state'], 'cancelled')
         quota = str(uuid.uuid4())
-        self.rpc.dispatch(dict(action='chat', operationId=quota, model='model-fixture', text='quota'))
+        self.rpc.dispatch(dict(action='chat', operationId=quota, model='model-fixture', text='quota', expectedWorkspaceId='ws-personal'))
         self.assertIn('Quota exhausted', self.wait_job(quota)['detail'])
         with self.assertRaises(ValueError):
             self.rpc.dispatch(dict(action='poll', operationId='../auth.json'))
@@ -108,6 +109,69 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertEqual(result['state'], 'interrupted')
         self.assertEqual(self.rpc.dispatch(dict(action='chat', operationId=op)), result)
         self.assertFalse(any(x.get('method') == 'turn/start' for x in self.rpc.request('test/observed')['messages']))
+
+    def test_business_workspace_switch_binding_and_model_refresh(self):
+        self.sign_in()
+        catalog = self.rpc.dispatch(dict(action='workspaces'))
+        self.assertEqual(catalog['selectedWorkspaceId'], 'ws-personal')
+        self.assertNotIn('fake-session-private', json.dumps(catalog))
+        self.assertNotIn('fake-secret', json.dumps(catalog))
+        self.assertEqual(len(catalog['workspaces']), 3)
+        switched = self.rpc.dispatch(dict(action='switchWorkspace', workspaceId='ws-business', expectedWorkspaceId='ws-personal'))
+        self.assertEqual(switched['selectedWorkspaceId'], 'ws-business')
+        self.assertEqual(self.rpc.account()['workspaceName'], 'Team A')
+        self.assertEqual(self.rpc.account()['planType'], 'team')
+        models = self.rpc.dispatch(dict(action='models', expectedWorkspaceId='ws-business'))
+        self.assertEqual(models['models'][0]['id'], 'model-business')
+        for wrong in ['ws-personal', None]:
+            with self.assertRaises(ValueError):
+                self.rpc.dispatch(dict(action='chat', operationId=str(uuid.uuid4()), model='model-fixture',
+                                       text='private old history', expectedWorkspaceId=wrong))
+            with self.assertRaises(ValueError):
+                self.rpc.dispatch(dict(action='models', expectedWorkspaceId=wrong))
+        self.assertFalse(any(x.get('method') == 'turn/start' for x in self.rpc.request('test/observed')['messages']))
+        for target, expected in [('ws-sso', 'ws-business'), ('unknown', 'ws-business'), ('ws-personal', 'stale')]:
+            with self.assertRaises((ValueError, RuntimeError)):
+                self.rpc.dispatch(dict(action='switchWorkspace', workspaceId=target, expectedWorkspaceId=expected))
+            self.assertEqual(self.rpc.workspaces()['selectedWorkspaceId'], 'ws-business')
+
+    def test_switch_rejected_during_chat_and_unsupported_sessions_remain_explicit(self):
+        self.sign_in()
+        op = str(uuid.uuid4())
+        self.rpc.dispatch(dict(action='chat', operationId=op, model='model-fixture', text='slow', expectedWorkspaceId='ws-personal'))
+        with self.assertRaises(ValueError):
+            self.rpc.dispatch(dict(action='switchWorkspace', workspaceId='ws-business', expectedWorkspaceId='ws-personal'))
+        self.rpc.dispatch(dict(action='interrupt', operationId=op))
+        self.wait_job(op)
+        self.rpc.request('test/disableSessions')
+        with self.assertRaises(RuntimeError):
+            self.rpc.dispatch(dict(action='workspaces'))
+        self.assertEqual(self.rpc.account()['planType'], 'plus')
+
+    def test_bridge_upgrade_preserves_account_and_targets_only_own_idle_daemon(self):
+        script = self.root / 'codex_bridge.py'
+        script.write_text('import time; time.sleep(60)\n')
+        credential = self.root / 'account' / 'fake-auth-fixture.json'
+        credential.write_text('fixture-do-not-touch')
+        owned = subprocess.Popen([sys.executable, str(script), 'serve', str(self.root)])
+        unrelated = subprocess.Popen([sys.executable, str(script), 'other', str(self.root)])
+        try:
+            time.sleep(0.05)
+            pending = self.root / 'jobs' / (str(uuid.uuid4()) + '.json')
+            bridge.atomic(pending, dict(state='running'))
+            with self.assertRaises(ValueError):
+                bridge.upgrade_daemon(self.root)
+            self.assertIsNone(owned.poll())
+            pending.unlink()
+            bridge.upgrade_daemon(self.root)
+            owned.wait(timeout=5)
+            self.assertIsNone(unrelated.poll())
+            self.assertEqual(credential.read_text(), 'fixture-do-not-touch')
+        finally:
+            for process in [owned, unrelated]:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=5)
 
 
 if __name__ == '__main__':
