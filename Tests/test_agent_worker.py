@@ -52,6 +52,18 @@ class AgentWorkerTests(unittest.TestCase):
         task.tool(dict(tool='delete_file', path='new.json', expected='{}'))
         self.assertFalse((task.root / 'new.json').exists())
 
+    def test_changed_binary_or_symlink_is_not_reported_as_a_deletion(self):
+        task = worker.Worker(self.job)
+        (task.root / 'main.py').write_bytes(b'changed\x00binary')
+        with self.assertRaises(ValueError):
+            task.files()
+        (task.root / 'main.py').unlink()
+        (task.root / 'main.py').symlink_to(self.job / 'config.json')
+        with self.assertRaises(ValueError):
+            task.files()
+        (task.root / 'main.py').unlink()
+        self.assertNotIn('main.py', task.files())  # an actual deletion is still transferable
+
     def test_real_exit_code_log_cap_and_cancellation(self):
         self.config['testCommand'] = "python3 -c 'print(\"x\" * 200000); raise SystemExit(7)'"
         self.save_config()

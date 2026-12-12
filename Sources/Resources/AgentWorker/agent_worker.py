@@ -14,7 +14,8 @@ import urllib.request
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
-SKIP = {'.git', 'node_modules', '.build', 'build', 'dist', '__pycache__', '.venv', 'venv', '.swiftpm', 'Pods', '.3012'}
+SKIP = {'.git', 'node_modules', '.build', 'build', 'dist', '__pycache__', '.venv', 'venv', '.swiftpm', 'Pods', '.3012',
+        '.3012meta', '.ssh', '.aws', '.npmrc', '.pypirc', '.netrc', '.theos', 'DerivedData', 'packages'}
 
 
 def atomic(path, value):
@@ -96,6 +97,10 @@ class Worker:
                 if len(result) >= 500 or total > 20 * 1024 * 1024:
                     raise ValueError('Workspace exceeds snapshot budget')
                 result[relative] = content
+        for relative in getattr(self, 'baseline', {}):
+            original = self.root / relative
+            if relative not in result and (original.exists() or original.is_symlink()):
+                raise ValueError('A source file became unreadable or changed to a non-text entry')
         return result
 
     def status(self, state, detail, **extra):
