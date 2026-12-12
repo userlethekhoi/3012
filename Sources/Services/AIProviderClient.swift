@@ -251,6 +251,8 @@ public enum AIProviderClient {
         let base = normalizedBase(baseURL)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         switch format {
+        case .codexAccount:
+            throw AIProviderError.unavailable("Codex account requires the bound SSH connection. Open AI Chat / Codex account settings.")
         case .openAICompatible, .openAIResponses, .customPost:
             return try await listOpenAICompatibleModels(base: base, key: key)
         case .anthropic:
@@ -369,6 +371,8 @@ public enum AIProviderClient {
                 do {
                     let emit: (String) -> Void = { continuation.yield($0) }
                     switch format {
+                    case .codexAccount:
+                        throw AIProviderError.unavailable("Use the Codex account bridge through the native AI Chat.")
                     case .openAICompatible:
                         try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
                                                          history: history, temperature: temperature,

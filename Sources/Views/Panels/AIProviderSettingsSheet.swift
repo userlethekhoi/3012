@@ -15,6 +15,7 @@ public struct AIProviderSettingsSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             List {
+                CodexAccountSection(ai: aiService, service: aiService.codexAccount)
                 Section {
                     if aiService.profiles.isEmpty {
                         Text("Chưa có cấu hình AI nào. Thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất trực tiếp từ nhà cung cấp đó.")
@@ -37,7 +38,7 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section("Thêm nhà cung cấp — Online") {
-                    ForEach(AIProviderPreset.all.filter { !$0.isLocal }) { preset in
+                    ForEach(AIProviderPreset.all.filter { !$0.isLocal && $0.format != .codexAccount }) { preset in
                         presetButton(preset)
                     }
                 }
@@ -53,7 +54,7 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section("Quyền riêng tư") {
-                    Text("API Key chỉ lưu trong iOS Keychain trên máy này. 3012 không có máy chủ trung gian: code và câu hỏi được gửi trực tiếp từ iPhone tới nhà cung cấp bạn chọn (hoặc xử lý ngay trên máy với cấu hình Offline).")
+                    Text("API Key lưu trong iOS Keychain. Kết nối API gửi trực tiếp tới provider; Offline xử lý theo cấu hình. Với ChatGPT/Codex account, credential do Codex quản lý trên VPS bạn chọn; ngữ cảnh/ảnh/hội thoại đi qua VPS tới OpenAI. 3012 không dùng máy chủ trung gian do nhà phát triển vận hành.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -161,7 +162,18 @@ struct AIProviderProfileEditor: View {
     var body: some View {
         Form {
             if let binding = profileBinding {
-                editorContent(binding)
+                if binding.wrappedValue.format == .codexAccount {
+                    CodexAccountSection(ai: aiService, service: aiService.codexAccount, profileID: profileID)
+                    Section("Model Codex") {
+                        TextField("Tên hiển thị", text: binding.name)
+                        Picker("Model", selection: binding.fixedModelID) {
+                            ForEach(binding.wrappedValue.cachedModels, id: \.id) { model in
+                                Text(model.displayName).tag(model.id)
+                            }
+                        }
+                        Button("Cập nhật model theo tài khoản") { Task { await aiService.refreshModels(for: profileID) } }
+                    }
+                } else { editorContent(binding) }
             } else {
                 Text("Cấu hình này đã bị xoá.")
                     .foregroundColor(.secondary)

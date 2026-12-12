@@ -341,6 +341,7 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         .onAppear {
+            aiService.codexAccount.attach(sshService)
             aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
             Task { await projectAgent.activate(workspace.rootURL) }
             workspace.onFileSavedOrChanged = { [weak liveServer] in

@@ -207,6 +207,7 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
 /// (always tracks the provider's newest model), realtime streaming, online + offline backends.
 @MainActor
 public final class AIAgentService: ObservableObject {
+    let codexAccount = CodexAccountService()
     private static let profilesKey = "3012.ai.profiles.v2"
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
@@ -505,6 +506,46 @@ public final class AIAgentService: ObservableObject {
     }
 
     // MARK: - Profile Management
+    func useCodexAccount(profileID: UUID? = nil) async {
+        do {
+            guard let host = codexAccount.currentHostKey, codexAccount.status?.account?.isChatGPT == true else {
+                throw ProjectAgentFailure.recovery("Đăng nhập ChatGPT trên VPS này trước.")
+            }
+            let models = try await codexAccount.models(boundHost: host)
+            guard !models.isEmpty else { throw ProjectAgentFailure.recovery("Tài khoản chưa trả model Codex khả dụng.") }
+            let existing = profileID.flatMap { self.profile(id: $0) }
+                ?? profiles.first(where: { $0.format == .codexAccount && $0.codexHostKey == host })
+            var value = existing ?? AIProviderProfile(preset: AIProviderPreset.all.first { $0.id == "codex" }!)
+            value.format = .codexAccount
+            value.presetID = "codex"
+            value.baseURL = ""
+            value.brandID = "codex"
+            value.codexHostKey = host
+            if existing == nil { value.name = "Codex • " + codexAccount.hostLabel }
+            value.cachedModels = models
+            value.lastModelRefresh = Date()
+            value.selectionMode = .fixed
+            if !models.contains(where: { $0.id == value.fixedModelID }) {
+                value.fixedModelID = codexAccount.preferredModelID ?? models[0].id
+            }
+            if existing == nil { profiles.append(value); persistProfiles() }
+            else { updateProfile(value) }
+            setActiveProfile(value.id)
+            codexAccount.errorMessage = nil
+        } catch { codexAccount.errorMessage = error.localizedDescription }
+    }
+
+    func signOutCodexAccount() async {
+        let host = codexAccount.currentHostKey
+        await codexAccount.logout()
+        guard codexAccount.errorMessage == nil else { return }
+        for index in profiles.indices where profiles[index].format == .codexAccount && profiles[index].codexHostKey == host {
+            profiles[index].cachedModels = []
+            profiles[index].fixedModelID = ""
+        }
+        persistProfiles()
+    }
+
 
     @discardableResult
     public func addProfile(preset: AIProviderPreset) -> UUID {
@@ -576,10 +617,21 @@ public final class AIAgentService: ObservableObject {
         let previousModel = profile.resolvedModelID
 
         do {
-            let models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
+            let models: [AIModelInfo]
+            if profile.format == .codexAccount {
+                models = try await codexAccount.models(boundHost: profile.codexHostKey)
+            } else {
+                models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
+            }
             guard var latest = self.profile(id: profileID) else { return false }
             latest.cachedModels = models
             latest.lastModelRefresh = Date()
+            if latest.format == .codexAccount {
+                latest.selectionMode = .fixed
+                if !models.contains(where: { $0.id == latest.fixedModelID }) {
+                    latest.fixedModelID = codexAccount.preferredModelID ?? models.first?.id ?? ""
+                }
+            }
             updateProfile(latest)
 
             let resolved = latest.resolvedModelID
@@ -910,6 +962,10 @@ public final class AIAgentService: ObservableObject {
 
         let promptText = stripSurroundingQuotes(trimmed)
         guard !promptText.isEmpty else { return }
+        if activeProfile?.format == .codexAccount {
+            onPrint("ChatGPT/Codex account: mở AI Chat để gửi yêu cầu và duyệt diff. Terminal Agent dùng cấu hình API riêng.\n")
+            return
+        }
 
         let relCWD = workspace.relativePath(for: cwd)
         let displayDir = (cwd.standardizedFileURL == workspace.rootURL.standardizedFileURL) ? "." : relCWD
@@ -1193,7 +1249,11 @@ public final class AIAgentService: ObservableObject {
         messages.append(placeholder)
         let messageID = placeholder.id
 
-        let stream = AIProviderClient.streamChat(
+        let stream: AsyncThrowingStream<String, Error>
+        if profile.format == .codexAccount {
+            stream = codexAccount.stream(profile: profile, system: systemPrompt, history: history, operation: messageID)
+        } else {
+            stream = AIProviderClient.streamChat(
             format: profile.format,
             baseURL: profile.baseURL,
             apiKey: apiKey,
@@ -1204,6 +1264,7 @@ public final class AIAgentService: ObservableObject {
             maxOutputTokens: profile.maxOutputTokens,
             customConfig: profile.customPostConfig
         )
+        }
 
         var accumulated = ""
         var lastFlush = Date.distantPast

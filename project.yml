@@ -43,17 +43,20 @@ targets:
         excludes:
           - Resources/AgentWorker
           - Resources/JavaScript
+          - Resources/CodexBridge
       - path: Sources/Resources/AgentWorker/agent_worker.py
         buildPhase: resources
       - path: Sources/Resources/JavaScript/commonjs_loader.js
+        buildPhase: resources
+      - path: Sources/Resources/CodexBridge/codex_bridge.py
         buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "5.7.1"
-        CURRENT_PROJECT_VERSION: "31"
+        MARKETING_VERSION: "5.8.0"
+        CURRENT_PROJECT_VERSION: "32"
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"

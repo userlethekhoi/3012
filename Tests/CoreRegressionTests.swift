@@ -11,6 +11,7 @@ enum CoreRegressionTests {
         try testCommonJSResolution()
         testProviderBranding()
         testEditorIdentityAndSmartRun()
+        try testCodexAccountProtocol()
         #if os(Linux)
         try testLinuxRunner()
         #endif
@@ -83,6 +84,43 @@ enum CoreRegressionTests {
         precondition(SmartRunRouting.usesTheos(entry: "main.mm", projectIsTheos: true))
         precondition(SmartRunRouting.usesTheos(entry: "Makefile", projectIsTheos: true))
         precondition(!SmartRunRouting.usesTheos(entry: "main.cpp", projectIsTheos: false))
+    }
+
+    static func testCodexAccountProtocol() throws {
+        func challenge(_ url: String) -> CodexDeviceChallenge {
+            CodexDeviceChallenge(loginId: "fixture", verificationUrl: url, userCode: "TEST-ONLY")
+        }
+        precondition(challenge("https://auth.openai.com/codex/device").trustedURL != nil)
+        for bad in ["http://auth.openai.com/codex/device", "https://auth.openai.com.evil.test/codex/device",
+                    "https://auth.openai.com@evil.test/codex/device", "https://auth.openai.com:8080/codex/device",
+                    "https://auth.openai.com/oauth/token", "https://chatgpt.com/codex/device#fragment"] {
+            precondition(challenge(bad).trustedURL == nil)
+        }
+        let id = UUID()
+        let host = CodexAccountProtocol.hostKey(id: id, host: "example.invalid", port: 22, username: "dev")
+        precondition(host != CodexAccountProtocol.hostKey(id: id, host: "other.invalid", port: 22, username: "dev"))
+        precondition(host != CodexAccountProtocol.hostKey(id: id, host: "example.invalid", port: 2222, username: "dev"))
+        precondition(CodexAccountProtocol.validRoot("/home/dev/.local/share/3012-codex/0123456789abcdef", clientID: "0123456789abcdef"))
+        precondition(!CodexAccountProtocol.validRoot("/home/dev/../.local/share/3012-codex/0123456789abcdef", clientID: "0123456789abcdef"))
+        let unicodeSuffix = try CodexAccountProtocol.suffix(previous: "Hello ", current: "Hello Tiếng Việt 🙂")
+        let combiningSuffix = try CodexAccountProtocol.suffix(previous: "e", current: "e\u{301}")
+        precondition(unicodeSuffix == "Tiếng Việt 🙂")
+        precondition(combiningSuffix == "\u{301}")
+        expectFailure { _ = try CodexAccountProtocol.suffix(previous: "prefix", current: "replacement") }
+        let data = Data(#"{"result":{"protocol":1,"version":"0.177.3","ready":true,"account":{"type":"chatgpt","email":"test@example.invalid","planType":"plus"}}}"#.utf8)
+        let status = try CodexAccountProtocol.decode(CodexAccountStatus.self, from: data)
+        precondition(status.account?.isChatGPT == true && status.challenge == nil)
+        expectFailure { let _: CodexAccountStatus = try CodexAccountProtocol.decode(CodexAccountStatus.self, from: Data(#"{"error":"Sign in first"}"#.utf8)) }
+        let preset = AIProviderPreset.all.first { $0.id == "codex" }!
+        var profile = AIProviderProfile(preset: preset)
+        profile.codexHostKey = host
+        precondition(!profile.requiresAPIKey && profile.format == .codexAccount)
+        let roundTrip = try JSONDecoder().decode(AIProviderProfile.self, from: JSONEncoder().encode(profile))
+        precondition(roundTrip.codexHostKey == host && roundTrip.id == profile.id)
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(AIProviderProfile(preset: AIProviderPreset.all.first { $0.id == "deepseek" }!))) as! [String: Any]
+        legacy.removeValue(forKey: "codexHostKey")
+        let old = try JSONDecoder().decode(AIProviderProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
+        precondition(old.codexHostKey == nil && old.requiresAPIKey)
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

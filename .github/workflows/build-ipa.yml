@@ -40,6 +40,7 @@ jobs:
           build/runtime-tests build/runtime-fixtures.json
           python3 Tests/run_runtime_fixtures.py build/runtime-fixtures.json --require-all
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
+          python3 -m unittest discover -s Tests -p test_codex_bridge.py -v
 
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
@@ -73,7 +74,9 @@ jobs:
             Sources/Services/ProjectAgentCore.swift \
             Sources/Services/CommonJSModuleResolver.swift \
             Sources/Models/AIProviderBrand.swift \
+            Sources/Models/AIProviderModels.swift \
             Sources/Services/EditorDocumentGate.swift \
+            Sources/Services/CodexAccountCore.swift \
             Tests/CoreRegressionTests.swift \
             -o build/core-regression-tests
           build/core-regression-tests

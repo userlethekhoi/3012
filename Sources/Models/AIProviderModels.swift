@@ -11,6 +11,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     case gemini
     case customPost
     case appleOnDevice
+    case codexAccount
 
     public var id: String { rawValue }
 
@@ -22,6 +23,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .gemini: return "Google Gemini"
         case .customPost: return "Custom POST API"
         case .appleOnDevice: return "Apple On-Device"
+        case .codexAccount: return "ChatGPT/Codex account (SSH)"
         }
     }
 }
@@ -698,6 +700,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
+        AIProviderPreset(id: "codex", name: "ChatGPT / Codex", format: .codexAccount,
+                         baseURL: "", requiresAPIKey: false, isLocal: false,
+                         symbol: "person.crop.circle.badge.checkmark", defaultModelFilter: "",
+                         note: "Đăng nhập ChatGPT qua Codex chính thức trên VPS; không cần API key"),
         AIProviderPreset(id: "openai", name: "OpenAI", format: .openAICompatible,
                          baseURL: "https://api.openai.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "GPT / o-series"),
@@ -774,6 +780,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var name: String
     public var presetID: String
     public var brandID: String? = nil
+    public var codexHostKey: String? = nil
     public var format: AIAPIFormat
     public var baseURL: String
     public var selectionMode: AIModelSelectionMode
@@ -814,6 +821,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         case cachedModels, lastModelRefresh, useCustomTemperature, temperature, maxOutputTokens
         case customPostConfig
         case brandID
+        case codexHostKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -822,6 +830,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "AI"
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? "custom"
         brandID = try c.decodeIfPresent(String.self, forKey: .brandID)
+        codexHostKey = try c.decodeIfPresent(String.self, forKey: .codexHostKey)
         format = try c.decodeIfPresent(AIAPIFormat.self, forKey: .format) ?? .openAICompatible
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         selectionMode = try c.decodeIfPresent(AIModelSelectionMode.self, forKey: .selectionMode) ?? .latestFlagship
@@ -841,6 +850,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var customHeadersKeychainAccount: String { "ai.customheaders.\(id.uuidString)" }
     public var preset: AIProviderPreset? { AIProviderPreset.preset(id: presetID) }
     public var requiresAPIKey: Bool {
+        if format == .codexAccount { return false }
         if format == .customPost {
             let cfg = customPostConfig ?? AICustomPostConfig(endpointURL: baseURL)
             if cfg.bodyTemplate.contains("{{api_key}}") || cfg.endpointURL.contains("{{api_key}}") {
