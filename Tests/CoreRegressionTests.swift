@@ -10,6 +10,7 @@ enum CoreRegressionTests {
         try testTestSnapshotAndProtocol()
         try testCommonJSResolution()
         testProviderBranding()
+        testEditorIdentityAndSmartRun()
         #if os(Linux)
         try testLinuxRunner()
         #endif
@@ -56,6 +57,32 @@ enum CoreRegressionTests {
         precondition(AIProviderBrand.model("anthropic/claude-sonnet-4") == .claude)
         precondition(AIProviderBrand.model("private-company-model") == nil)
         precondition(AIProviderBrand.provider("antigravity") == .antigravity)
+    }
+
+    static func testEditorIdentityAndSmartRun() {
+        var gate = EditorDocumentGate()
+        let first = gate.begin("/project/first.cpp")
+        precondition(!gate.acceptsEdits(for: "/project/first.cpp"))
+        precondition(gate.commit(first, path: "/project/first.cpp"))
+        precondition(gate.acceptsEdits(for: "/project/first.cpp"))
+        let second = gate.begin("/project/main.py")
+        precondition(!gate.acceptsEdits(for: "/project/first.cpp"))
+        precondition(!gate.acceptsEdits(for: "/project/main.py"))
+        precondition(!gate.commit(first, path: "/project/first.cpp"))
+        precondition(gate.commit(second, path: "/project/main.py"))
+        precondition(gate.acceptsEdits(for: "/project/main.py"))
+        precondition(!gate.acceptsEdits(for: "/project/first.cpp"))
+        let stale = gate.begin("/project/main.py")
+        let latest = gate.begin("/project/main.py")
+        precondition(!gate.commit(stale, path: "/project/main.py"))
+        precondition(gate.commit(latest, path: "/project/main.py"))
+        for entry in ["main.py", "server.js", "index.html", "README.md", "notebook.ipynb"] {
+            precondition(!SmartRunRouting.usesTheos(entry: entry, projectIsTheos: true))
+        }
+        precondition(SmartRunRouting.usesTheos(entry: "Tweak.x", projectIsTheos: false))
+        precondition(SmartRunRouting.usesTheos(entry: "main.mm", projectIsTheos: true))
+        precondition(SmartRunRouting.usesTheos(entry: "Makefile", projectIsTheos: true))
+        precondition(!SmartRunRouting.usesTheos(entry: "main.cpp", projectIsTheos: false))
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

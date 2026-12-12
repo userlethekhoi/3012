@@ -166,7 +166,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
             coord?.parent.language ?? .plainText
         }
         codingBar.onAcceptPrimaryCompletion = { [weak coord] in
-            coord?.parent.onAcceptPrimaryCompletion() ?? false
+            guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return false }
+            return coord.parent.onAcceptPrimaryCompletion()
         }
         codingBar.onTriggerAI = { [weak coord] in
             coord?.parent.onToggleAI()
@@ -182,7 +183,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
             coord?.parent.onTriggerGoToLine()
         }
         codingBar.onAfterProgrammaticEdit = { [weak coord] tv in
-            guard let coord else { return }
+            guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
             coord.isInternalEdit = true
             coord.lastKnownText = tv.text
             coord.parent.onTextChange(tv.text, tv.selectedRange)
@@ -199,7 +200,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         let ghostView = GhostCompletionOverlayView()
         ghostView.isHidden = true
         ghostView.onTapAccept = { [weak coord] in
-            _ = coord?.parent.onAcceptPrimaryCompletion()
+            guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
+            _ = coord.parent.onAcceptPrimaryCompletion()
         }
         textView.addSubview(ghostView)
         coord.ghostView = ghostView
@@ -215,16 +217,22 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
     public func updateUIView(_ textView: TextView, context: Context) {
         context.coordinator.parent = self
-        textView.isEditable = isEditable
+        textView.isEditable = isEditable && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
         applyAppearance(to: textView)
 
         let signature = "\(preferences.themeSignature)|\(preferences.fontName)|\(Int(preferences.fontSize * 2))"
         let fileChanged = context.coordinator.loadedFileURL != fileURL
         let languageChanged = context.coordinator.loadedLanguage != language
         let themeChanged = context.coordinator.loadedAppearanceSignature != signature
+        let stateReady = context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
+        if fileChanged {
+            context.coordinator.lastCompletionToken = completionRequest?.token ?? 0
+            context.coordinator.lastQuickActionToken = quickActionRequest?.token ?? 0
+            context.coordinator.lastToggleCommentToken = toggleCommentToken
+        }
 
         // 1. Apply Autocomplete Replacement cleanly via Runestone's Undo-safe replace(_:withText:)
-        if let comp = completionRequest, comp.token != context.coordinator.lastCompletionToken {
+        if stateReady, let comp = completionRequest, comp.token != context.coordinator.lastCompletionToken {
             context.coordinator.lastCompletionToken = comp.token
             let totalLen = (textView.text as NSString).length
             let safeLoc = min(max(0, comp.range.location), totalLen)
@@ -245,7 +253,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 2. Toggle Line Comment (Cmd+/ or Command Palette)
-        if context.coordinator.lastToggleCommentToken != toggleCommentToken {
+        if stateReady, context.coordinator.lastToggleCommentToken != toggleCommentToken {
             context.coordinator.lastToggleCommentToken = toggleCommentToken
             if ProCodingAccessoryBar.performToggleComment(in: textView, language: language) {
                 context.coordinator.isInternalEdit = true
@@ -259,7 +267,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 2.5 Quick Action (Undo / Redo / Copy / Paste / Cut / Line / Comment / Move Line / Arrows)
-        if let action = quickActionRequest, action.token != context.coordinator.lastQuickActionToken {
+        if stateReady, let action = quickActionRequest, action.token != context.coordinator.lastQuickActionToken {
             context.coordinator.lastQuickActionToken = action.token
             let mutated = ProCodingAccessoryBar.performAction(action.kind, on: textView, language: language)
             if mutated {
@@ -358,7 +366,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var loadedLanguage: CodeLanguage?
         var loadedAppearanceSignature: String = ""
         var lastKnownText: String = ""
-        var stateLoadGeneration: Int = 0
+        var documentGate = EditorDocumentGate()
         var isInternalEdit: Bool = false
         var lastCompletionToken: Int = 0
         var lastJumpToken: Int = 0
@@ -453,8 +461,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
             self.loadedFileURL = fileURL
             self.loadedLanguage = language
             self.lastKnownText = code
-            self.stateLoadGeneration += 1
-            let generation = self.stateLoadGeneration
+            let generation = documentGate.begin(fileURL.standardizedFileURL.path)
+            textView.isEditable = false
             let tsLanguage = language.treeSitterLanguage
             DispatchQueue.global(qos: .userInitiated).async {
                 let state: TextViewState
@@ -466,7 +474,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 DispatchQueue.main.async { [weak self, weak textView] in
                     guard let self,
                           let textView,
-                          self.stateLoadGeneration == generation,
+                          self.documentGate.isCurrent(generation, path: fileURL.standardizedFileURL.path),
                           self.loadedFileURL == fileURL,
                           self.loadedLanguage == language,
                           self.lastKnownText == code else { return }
@@ -475,7 +483,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     if let sel = restoreSelection, sel.location + sel.length <= (code as NSString).length {
                         textView.selectedRange = sel
                     }
+                    _ = self.documentGate.commit(generation, path: fileURL.standardizedFileURL.path)
                     self.isInternalEdit = false
+                    textView.isEditable = self.parent.isEditable
                     let docLen = (textView.text as NSString).length
                     textView.highlightedRanges = self.parent.highlightedRanges.filter {
                         $0.range.location >= 0 && $0.range.location + $0.range.length <= docLen && $0.range.length > 0
@@ -488,6 +498,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         public func textView(_ textView: TextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard parent.isEditable, documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return false }
             // 1. Hardware Keyboard Tab accepts active VS Code IntelliSense suggestion immediately
             if text == "\t", parent.onAcceptPrimaryCompletion() {
                 return false
@@ -577,6 +588,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChange(_ textView: TextView) {
+            guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
             isInternalEdit = true
             lastKnownText = textView.text
             parent.onTextChange(textView.text, textView.selectedRange)
@@ -589,6 +601,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChangeSelection(_ textView: TextView) {
+            guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
             parent.onSelectionChange(textView.selectedRange)
             MainActor.assumeIsolated {
                 self.updateGhostOverlay(in: textView)

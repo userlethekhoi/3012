@@ -67,7 +67,7 @@ public final class CodeRunnerService: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         let startTime = Date()
-        consoleOutput = "[Run] \(fileName) (\(language.rawValue))...\n"
+        consoleOutput = "[Run] \(entryPath ?? fileName) (\(language.rawValue))...\n"
         lastExecutionFailed = false
         lastErrorSummary = ""
 

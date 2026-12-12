@@ -914,6 +914,7 @@ public struct MainIDEWorkspaceView: View {
                     return true
                 },
                 onTextChange: { updatedCode, range in
+                    guard workspace.activeTabID == activeTab.id else { return }
                     workspace.updateActiveContent(updatedCode, selectedRange: range, autoSave: preferences.enableAutoSave)
                     let allSnips = extStore.snippets
                     intelligence.updateCompletions(
@@ -936,6 +937,7 @@ public struct MainIDEWorkspaceView: View {
                     }
                 },
                 onSelectionChange: { range in
+                    guard workspace.activeTabID == activeTab.id else { return }
                     workspace.updateSelectionOnly(range)
                     let liveText = workspace.activeTab?.content ?? activeTab.content
                     intelligence.updateActiveBreadcrumb(cursorLocation: range.location, in: liveText)
@@ -2829,14 +2831,13 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func isTheosBuildContext(activeTab: OpenTab) -> Bool {
+        // Scripts and preview documents must not trigger a project build just because
+        // a Theos Makefile exists in a parent directory.
+        guard SmartRunRouting.usesTheos(entry: activeTab.fileURL.path, projectIsTheos: true) else { return false }
         let ext = activeTab.fileURL.pathExtension.lowercased()
-        if ["x", "xm", "xi", "xmi"].contains(ext) {
-            return true
-        }
-        return theosService.resolveTheosProjectRoot(
-            activeFileURL: activeTab.fileURL,
-            workspaceRoot: workspace.rootURL
-        ) != nil
+        if ["x", "xm", "xi", "xmi"].contains(ext) { return true }
+        return SmartRunRouting.usesTheos(entry: activeTab.fileURL.path, projectIsTheos:
+            theosService.resolveTheosProjectRoot(activeFileURL: activeTab.fileURL, workspaceRoot: workspace.rootURL) != nil)
     }
 
     private func isXtoolBuildContext(activeTab: OpenTab) -> Bool {
@@ -2921,9 +2922,13 @@ public struct MainIDEWorkspaceView: View {
         } else {
             bottomTab = .output
             withAnimation { showBottomPanel = true }
+            guard workspace.saveAllTabs() else { return }
+            let runRoot = workspace.rootURL
+            let runEntry = workspace.relativePath(for: active.fileURL)
             Task { @MainActor () -> Void in
+                guard workspace.rootURL == runRoot else { return }
                 await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService,
-                                     projectRoot: workspace.rootURL, entryPath: workspace.relativePath(for: active.fileURL))
+                                     projectRoot: runRoot, entryPath: runEntry)
             }
         }
     }

@@ -73,6 +73,7 @@ jobs:
             Sources/Services/ProjectAgentCore.swift \
             Sources/Services/CommonJSModuleResolver.swift \
             Sources/Models/AIProviderBrand.swift \
+            Sources/Services/EditorDocumentGate.swift \
             Tests/CoreRegressionTests.swift \
             -o build/core-regression-tests
           build/core-regression-tests
