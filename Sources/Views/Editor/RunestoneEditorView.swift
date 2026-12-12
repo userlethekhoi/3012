@@ -224,8 +224,11 @@ public struct RunestoneEditorView: UIViewRepresentable {
         let fileChanged = context.coordinator.loadedFileURL != fileURL
         let languageChanged = context.coordinator.loadedLanguage != language
         let themeChanged = context.coordinator.loadedAppearanceSignature != signature
-        let stateReady = isEditable && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
-        if fileChanged {
+        // Capture incoming source changes before executing any pending editor action.
+        // Checking afterwards can mistake the action's own edit for stale external text.
+        let incomingTextChanged = text != context.coordinator.lastKnownText && textView.text != text
+        let stateReady = isEditable && !incomingTextChanged && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
+        if fileChanged || incomingTextChanged {
             context.coordinator.lastCompletionToken = completionRequest?.token ?? 0
             context.coordinator.lastQuickActionToken = quickActionRequest?.token ?? 0
             context.coordinator.lastToggleCommentToken = toggleCommentToken
@@ -281,7 +284,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
             }
         }
 
-        let externalTextChanged = (!context.coordinator.isInternalEdit && text != context.coordinator.lastKnownText && textView.text != text)
+        let externalTextChanged = incomingTextChanged
 
         if fileChanged || languageChanged || externalTextChanged {
             let preservedRange = textView.selectedRange
