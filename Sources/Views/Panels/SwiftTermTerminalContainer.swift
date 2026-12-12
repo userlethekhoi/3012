@@ -975,6 +975,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
 
             case "python", "python3", "py", "gcc", "g++", "clang", "swift", "go", "rustc", "javac", "php", "ruby", "lua", "run":
+                if ["python", "python3", "py"].contains(cmd), args.first == "-m" || args.first == "-c" {
+                    emit("[Runtime Error] Local terminal routes Python files to a runner; it is not an installed CPython shell. Use the SSH terminal for python -m/-c/pip, or put the code in a .py file and Run it.\n")
+                    return
+                }
                 if args.contains("--version") || args.contains("-v") || args.contains("-V") {
                     emit("\(cmd) (3012 Zero-Config Toolchain + On-Device Sandbox Runtime)\n")
                     return
@@ -989,9 +993,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 let isPython = (cmd == "python" || cmd == "python3" || cmd == "py")
-                let looksLikeBot = (content.contains("telegram") || content.contains("telebot") || content.contains("aiogram"))
-                    && (content.contains("startPolling") || content.contains("polling(") || content.contains("run_polling"))
-                if isPython && (runInBackground || looksLikeBot) {
+                if isPython && runInBackground {
                     emit("[Runtime Error] Python background jobs require a real Python runtime on VPS. Use Project Agent with an approved command; on-device JavaScriptCore cannot execute Python.\n")
                     return
                 }

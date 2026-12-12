@@ -397,7 +397,8 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
         case "groovy", "gradle", "gvy": return .groovy
         case "cs", "csx": return .csharp
 
-        case "py", "pyw", "pyi", "ipynb": return .python
+        case "py", "pyw", "pyi": return .python
+        case "ipynb": return .json
         case "php", "phtml", "php8": return .php
         case "rb", "erb", "gemspec", "ru": return .ruby
         case "pl", "pm", "t": return .perl

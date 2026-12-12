@@ -957,9 +957,9 @@ public final class SSHWorkspaceService: ObservableObject {
     public func provisionVPSToolchain() async -> String {
         let script = """
         if command -v apt-get >/dev/null 2>&1; then
-          DEBIAN_FRONTEND=noninteractive sudo -n apt-get update && DEBIAN_FRONTEND=noninteractive sudo -n apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip nodejs npm git ripgrep || (apt-get update && apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip nodejs npm git ripgrep)
+          DEBIAN_FRONTEND=noninteractive sudo -n apt-get update && DEBIAN_FRONTEND=noninteractive sudo -n apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip python3-venv nodejs npm git ripgrep || (apt-get update && apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip python3-venv nodejs npm git ripgrep)
         elif command -v apk >/dev/null 2>&1; then
-          apk add --no-cache build-base clang python3 nodejs npm git ripgrep
+          apk add --no-cache build-base clang python3 py3-pip py3-virtualenv coreutils nodejs npm git ripgrep
         fi
         echo "[OK] Installed versions:"
         g++ --version | head -n 1 || true

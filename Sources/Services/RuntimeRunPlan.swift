@@ -13,6 +13,7 @@ struct RuntimeRunPlan {
               !pieces.isEmpty, !pieces.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
             throw ProjectAgentFailure.invalidPath(entry)
         }
+        if let reason = unsupportedPythonDocument(entry) { throw ProjectAgentFailure.recovery(reason) }
         let path = AgentTestScript.quote("./" + entry)
         let folder = (entry as NSString).deletingLastPathComponent
         let include = AgentTestScript.quote(folder.isEmpty ? "." : "./" + folder)
@@ -72,6 +73,14 @@ struct RuntimeRunPlan {
         case "Fish Shell": return checked(["fish"], "fish \(path)")
         case "PowerShell": return checked(["pwsh"], "pwsh -NoProfile -File \(path)")
         default: throw ProjectAgentFailure.recovery("\(language) is an editor/preview format or has no configured executable runner. Use Live Preview, the project build command, or a reviewed VPS Agent command.")
+        }
+    }
+
+    static func unsupportedPythonDocument(_ entry: String) -> String? {
+        switch (entry as NSString).pathExtension.lowercased() {
+        case "ipynb": return "Jupyter notebooks contain JSON cells, not a Python script. Export the code cells to .py or use Jupyter on VPS; direct notebook execution is not supported yet."
+        case "pyi": return "A .pyi file contains type stubs. Run the corresponding .py implementation instead."
+        default: return nil
         }
     }
 }

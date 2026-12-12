@@ -68,7 +68,7 @@ HTML chạy trong trình duyệt không tự có `require`: dùng ES module phù
 
 Mọi Run qua SSH dùng chung snapshot nhiều file, giữ đường dẫn và quyền executable, truyền stdin, timeout 180 giây/log cap và exit code thật. Python thêm project root vào PYTHONPATH; Ruby/Perl thêm đường dẫn module; Lua tìm module trong root/thư mục script; Java biên dịch class tham chiếu với sourcepath/package; Go chạy package thay vì chỉ một file; Rust mod đọc được source đi kèm. Fish dùng Fish, Zsh dùng Zsh khi nhận diện shebang/đuôi file; TypeScript dùng tsx đã cài, không âm thầm npx tải package mỗi lần Run.
 
-Có 36 tuyến executable được kiểm tra tạo command. Bộ fixture thực thi 21 tình huống trên 16 ngôn ngữ: Python, JavaScript, C, C++, Perl, Ruby, PHP, Lua, Bash, Fish, SQL, Go, Rust, Java, C#, Swift; gồm module/header nhiều file, đường dẫn Unicode/dấu nháy, stdin và lỗi compile/import/exit. Các runtime khác đã rà tuyến và kiểm tra báo thiếu runtime, chưa được coi là đã chạy E2E chỉ vì editor có syntax highlighting.
+Có 36 tuyến executable được kiểm tra tạo command. Bộ fixture thực thi 24 tình huống trên 16 ngôn ngữ: Python, JavaScript, C, C++, Perl, Ruby, PHP, Lua, Bash, Fish, SQL, Go, Rust, Java, C#, Swift; gồm module/header nhiều file, đường dẫn Unicode/dấu nháy, stdin và lỗi compile/import/exit. Các runtime khác đã rà tuyến và kiểm tra báo thiếu runtime, chưa được coi là đã chạy E2E chỉ vì editor có syntax highlighting.
 
 - Snapshot không mang node_modules/.venv/cache và một số tệp bí mật. Dependencies hệ thống phải có sẵn; thư viện project cần cài trong môi trường VPS hoặc dùng lệnh install/test được duyệt của Agent.
 - C/C++ nhiều translation unit, CMake/Make, .NET SDK project, Kotlin nhiều module và build đặc thù cần build command của project; Run file không tự đoán mọi target. C# file dùng mcs/mono; Objective-C Foundation/UIKit không mặc định có trên VPS Linux. Rust Cargo/Swift Package/Go module dùng toolchain tương ứng khi nhận diện.
@@ -84,3 +84,12 @@ Build CI kiểm chứng biên dịch/gói iOS và fixture runtime; vẫn cần t
 Logo vector được đóng gói sẵn cho 18 thương hiệu, hiện ở header chat, danh sách provider và câu trả lời. Mỗi câu trả lời mới lưu tên provider/logo lúc tạo; đổi model không đổi nhận diện lịch sử. Tin cũ suy ra logo từ model ID khi nhận diện được, nếu không dùng biểu tượng chung.
 
 Cấu hình AI → provider → **Logo hiển thị** cho phép chọn riêng Codex, Antigravity, Claude hoặc thương hiệu phù hợp với kết nối tự cấu hình. Chọn logo không thêm quyền API, không đăng nhập subscription và không cài runtime mới; endpoint/giao thức vẫn phải được cấu hình đúng. Dùng chế độ Automatic để nhận diện preset/model sẵn có. Tên/logo thuộc các chủ sở hữu tương ứng; nguồn/giấy phép icon được lưu kèm trong app.
+
+
+## Python — bổ sung v5.7.1
+
+- Ô stdin trong Output hỗ trợ nhiều dòng: nhập dữ liệu cho từng lần `input()` trước khi Run. Đây là batch input; để nhập tương tác khi chương trình đang chạy, dùng terminal SSH thực tế.
+- `.ipynb` là JSON notebook, được tô màu JSON và không bị gửi thẳng cho Python interpreter. Xuất cell code sang `.py` hoặc dùng Jupyter trên VPS. `.pyi` là type stub, không phải chương trình chạy trực tiếp.
+- Không còn tự đổi luồng chạy Python chỉ vì nội dung chứa tên thư viện bot/polling. Lệnh local `python file.py` chạy qua runner; `python -m/-c/pip` cần terminal SSH đầy đủ, được báo rõ thay vì nhận nhầm module/code thành tên file.
+- VPS Toolchain Setup bổ sung gói venv cho Python. Với dependencies riêng trên Ubuntu, nên tạo venv (ví dụ `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt && .venv/bin/python -m pytest`) bằng lệnh Agent bạn duyệt. Đây là ví dụ: cần chọn đúng test framework và bổ sung dependency test của project; không tự cài mọi package vào Python hệ thống.
+- Đã thử cloud Python thực tế với print/input nhiều dòng/Unicode và lỗi syntax/missing package. Kết quả đó không chứng minh sandbox cloud có mọi package ngoài; thư viện/project nhiều file ưu tiên VPS.

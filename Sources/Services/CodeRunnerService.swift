@@ -52,7 +52,7 @@ public final class CodeRunnerService: ObservableObject {
     }
 
     public static let vpsBootstrapCommand: String = """
-    sudo apt-get update && sudo apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip nodejs npm git ripgrep && echo "[OK] 3012 VPS Toolchain Installed"
+    sudo apt-get update && sudo apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip python3-venv nodejs npm git ripgrep && echo "[OK] 3012 VPS Toolchain Installed"
     """
 
     public func runCode(
@@ -104,6 +104,9 @@ public final class CodeRunnerService: ObservableObject {
         let startTime = Date()
 
         // 0. SSH VPS if connected
+        if let reason = RuntimeRunPlan.unsupportedPythonDocument(entryPath ?? fileName) {
+            return ("[Runtime Error] " + reason, true, 0, "Unsupported document")
+        }
         if let ssh = sshService, ssh.isConnected {
             let result = await ssh.executeProjectSnapshot(code: code, language: language, root: projectRoot,
                                                           entry: entryPath ?? fileName, stdin: stdin)
@@ -212,7 +215,7 @@ public final class CodeRunnerService: ObservableObject {
                 "userArguments": userArgs,
                 "compilerOptions": ["executorRequest": true],
                 "filters": ["execute": true],
-                "executeParameters": ["args": "", "stdin": stdin]
+                "executeParameters": ["args": [], "stdin": stdin]
             ]
         ]
 
@@ -262,7 +265,7 @@ public final class CodeRunnerService: ObservableObject {
                 pieces.append("[Exit code: \(codeNum)]")
             }
             let outText = pieces.isEmpty ? "(Program exited with 0 — no output)" : pieces.joined(separator: "\n")
-            let failed = (buildCode != 0 || exitCode != 0)
+            let failed = (buildCode != 0 || exitCode != 0 || json["timedOut"] as? Bool == true)
             return (outText, failed, "Fast Engine (\(compilerID))")
         } catch {
             return nil

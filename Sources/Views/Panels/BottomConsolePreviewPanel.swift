@@ -600,15 +600,15 @@ public struct BottomConsolePreviewPanel: View {
 
             Divider().overlay(Color.white.opacity(0.08))
 
-            HStack(spacing: 6) {
-                Text("stdin:")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                TextField("Dữ liệu nhập cho cin / scanf / input()...", text: $runner.stdinInput)
+            DisclosureGroup("stdin • Nhập trước khi Run / Input before Run") {
+                TextEditor(text: $runner.stdinInput)
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .foregroundColor(.primary)
+                    .frame(height: 80)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                Text("Mỗi lần input() có thể đọc một dòng. Nhập đủ dữ liệu rồi Run lại; dùng terminal SSH nếu cần nhập tương tác khi chương trình đang chạy.")
+                    .font(.caption2).foregroundColor(.secondary)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
