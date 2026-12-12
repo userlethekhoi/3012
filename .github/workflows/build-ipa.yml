@@ -51,9 +51,22 @@ jobs:
             Sources/Services/TextFileTransaction.swift \
             Sources/Services/BoundedLineDiff.swift \
             Sources/Services/ProjectAgentCore.swift \
+            Sources/Services/CommonJSModuleResolver.swift \
             Tests/CoreRegressionTests.swift \
             -o build/core-regression-tests
           build/core-regression-tests
+
+      - name: Test Detached VPS Agent and CommonJS Loader
+        run: |
+          python3 -m unittest discover -s Tests -p test_agent_worker.py -v
+          node Tests/commonjs_loader.test.cjs
+          swiftc -swift-version 5 -warnings-as-errors \
+            Sources/Services/TextFileTransaction.swift \
+            Sources/Services/ProjectAgentCore.swift \
+            Sources/Services/CommonJSModuleResolver.swift \
+            Tests/CommonJSRuntimeTests.swift \
+            -o build/commonjs-runtime-tests
+          build/commonjs-runtime-tests
 
       - name: Prepare Citadel Local Package for iOS 15.0+
         run: |

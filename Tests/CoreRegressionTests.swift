@@ -8,6 +8,7 @@ enum CoreRegressionTests {
         try await testProjectMemory()
         try await testCheckpoints()
         try testTestSnapshotAndProtocol()
+        try testCommonJSResolution()
         #if os(Linux)
         try testLinuxRunner()
         #endif
@@ -19,6 +20,30 @@ enum CoreRegressionTests {
             try operation()
             fatalError("Expected the operation to fail", file: file, line: line)
         } catch { /* Expected failure. */ }
+    }
+
+    static func testCommonJSResolution() throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: root.appendingPathComponent("lib"), withIntermediateDirectories: true)
+        try "module.exports = 42;".write(to: root.appendingPathComponent("lib/math.js"), atomically: true, encoding: .utf8)
+        try "{\"name\":\"Tiếng Việt 🙂\"}".write(to: root.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: root.appendingPathComponent("node_modules/example/src"), withIntermediateDirectories: true)
+        try "{\"main\":\"src/main.js\"}".write(to: root.appendingPathComponent("node_modules/example/package.json"), atomically: true, encoding: .utf8)
+        try "exports.ok = true;".write(to: root.appendingPathComponent("node_modules/example/src/main.js"), atomically: true, encoding: .utf8)
+        let resolver = CommonJSModuleResolver(root: root)
+        let module = try resolver.resolve("./lib/math", from: "main.js")
+        precondition(module.path == "lib/math.js" && module.source.contains("42"))
+        let json = try resolver.resolve("../config.json", from: "lib/math.js")
+        precondition(json.json && json.source.contains("🙂"))
+        let package = try resolver.resolve("example", from: "lib/math.js")
+        precondition(package.path == "node_modules/example/src/main.js")
+        expectFailure { _ = try resolver.resolve("../../outside", from: "main.js") }
+        expectFailure { _ = try resolver.resolve("node:fs", from: "main.js") }
+        expectFailure { _ = try resolver.resolve("readline-sync", from: "main.js") }
+        try fm.createSymbolicLink(at: root.appendingPathComponent("escape"), withDestinationURL: root.deletingLastPathComponent())
+        expectFailure { _ = try resolver.resolve("./escape/private.js", from: "main.js") }
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

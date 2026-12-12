@@ -1,0 +1,78 @@
+import Foundation
+
+/// CommonJS source resolution only. JavaScriptCore is not a Node.js runtime.
+final class CommonJSModuleResolver {
+    struct Source: Encodable { let path: String; let source: String; let json: Bool }
+    let root: URL
+    private var loaded: [String: Source] = [:]
+    private var bytes = 0
+    init(root: URL) { self.root = root.standardizedFileURL }
+
+    func resolve(_ request: String, from parent: String) throws -> Source {
+        guard !request.isEmpty, !request.contains("\\"), !request.contains("\0"), !request.hasPrefix("/") else {
+            throw ProjectAgentFailure.invalidPath(request)
+        }
+        guard !request.hasPrefix("node:") else { throw unsupported(request) }
+        let base = try ProjectFileAccess.target(parent, root: root).deletingLastPathComponent()
+        if request.hasPrefix("./") || request.hasPrefix("../") {
+            return try loadCandidate(base.appendingPathComponent(request).standardizedFileURL)
+        }
+        // Bare specifiers resolve installed pure-JS packages; no implicit network installs.
+        guard !request.split(separator: "/").contains("..") else { throw ProjectAgentFailure.invalidPath(request) }
+        var directory = base
+        while directory.path == root.path || directory.path.hasPrefix(root.path + "/") {
+            let candidate = directory.appendingPathComponent("node_modules").appendingPathComponent(request)
+            if let module = try? loadCandidate(candidate) { return module }
+            if directory == root { break }
+            directory.deleteLastPathComponent()
+        }
+        throw unsupported(request)
+    }
+    private func unsupported(_ name: String) -> ProjectAgentFailure {
+        .recovery("Cannot load '\(name)'. Local Run supports CommonJS .js/.cjs/.json and installed pure-JS packages. Node built-ins (fs, readline, path...), native modules and npm installs require Node.js on an SSH VPS. Browser HTML needs a bundler or ES modules.")
+    }
+    private func checked(_ url: URL) throws -> URL {
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(root.path + "/") else { throw ProjectAgentFailure.invalidPath(path) }
+        return try ProjectFileAccess.target(String(path.dropFirst(root.path.count + 1)), root: root)
+    }
+    private func loadCandidate(_ candidate: URL) throws -> Source {
+        let candidate = try checked(candidate)
+        for url in [candidate, URL(fileURLWithPath: candidate.path + ".js"), URL(fileURLWithPath: candidate.path + ".cjs"), URL(fileURLWithPath: candidate.path + ".json")] {
+            var directory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), !directory.boolValue { return try load(url) }
+        }
+        let packageURL = candidate.appendingPathComponent("package.json")
+        if FileManager.default.fileExists(atPath: packageURL.path) {
+            let text = try ProjectFileAccess.text(at: checked(packageURL)) ?? "{}"
+            if let data = text.data(using: .utf8), let package = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if package["type"] as? String == "module" { throw unsupported("ES module package") }
+                if let main = package["main"] as? String, !main.isEmpty {
+                    let entry = try checked(candidate.appendingPathComponent(main).standardizedFileURL)
+                    // No recursive package-main resolution: malformed packages cannot recurse forever.
+                    for file in [entry, URL(fileURLWithPath: entry.path + ".js"), entry.appendingPathComponent("index.js")] {
+                        if FileManager.default.fileExists(atPath: file.path), let source = try? load(file) { return source }
+                    }
+                }
+            }
+        }
+        for name in ["index.js", "index.cjs", "index.json"] {
+            let file = candidate.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: file.path) { return try load(file) }
+        }
+        throw ProjectAgentFailure.recovery("CommonJS module not found: \(candidate.lastPathComponent)")
+    }
+    private func load(_ url: URL) throws -> Source {
+        let url = try checked(url)
+        let relative = String(url.path.dropFirst(root.path.count + 1))
+        if let source = loaded[relative] { return source }
+        guard ["js", "cjs", "json"].contains(url.pathExtension.lowercased()) else { throw unsupported(url.lastPathComponent) }
+        guard loaded.count < 128, let text = try ProjectFileAccess.text(at: url), bytes + text.utf8.count <= 8 * 1024 * 1024 else {
+            throw ProjectAgentFailure.limit("CommonJS module budget exceeded (128 modules / 8 MiB)")
+        }
+        let result = Source(path: relative, source: text, json: url.pathExtension.lowercased() == "json")
+        bytes += text.utf8.count
+        loaded[relative] = result
+        return result
+    }
+}

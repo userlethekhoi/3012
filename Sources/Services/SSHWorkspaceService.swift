@@ -892,6 +892,46 @@ public final class SSHWorkspaceService: ObservableObject {
         }
     }
 
+    public func runJavaScriptProject(code: String, root: URL, entry: String, stdin: String) async -> String {
+        let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("3012-node-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: snapshot) }
+        let epoch = connectionEpoch
+        var remote: String?
+        do {
+            let files = try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: snapshot) }.value
+            let target = try ProjectFileAccess.target(entry, root: snapshot)
+            guard files.contains(entry) else { throw ProjectAgentFailure.invalidPath(entry) }
+            try code.write(to: target, atomically: true, encoding: .utf8)
+            let created = try await executeAgentCommand("umask 077; command -v node >/dev/null && command -v timeout >/dev/null && mktemp -d /tmp/3012-node.XXXXXXXXXX")
+            let directory = created.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard created.exitCode == 0, directory.range(of: #"^/tmp/3012-node\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil else {
+                throw ProjectAgentFailure.recovery("Node.js and GNU timeout are required on VPS. Use VPS Toolchain Setup first.")
+            }
+            remote = directory
+            for relative in files {
+                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                let parent = (relative as NSString).deletingLastPathComponent
+                if !parent.isEmpty {
+                    let made = try await executeAgentCommand("mkdir -p -- " + AgentTestScript.quote(directory + "/" + parent))
+                    guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
+                }
+                let file = try ProjectFileAccess.target(relative, root: snapshot)
+                try await uploadDataViaSFTP(data: Data(contentsOf: file), remotePath: directory + "/" + relative)
+            }
+            try await uploadDataViaSFTP(data: Data(stdin.utf8), remotePath: directory + "/.3012-stdin")
+            let marker = "__3012_NODE_" + UUID().uuidString + ":"
+            let command = "node -- " + AgentTestScript.quote(entry) + " < .3012-stdin"
+            let execution = try await executeAgentCommand(AgentTestScript.command(directory: directory, command: command, marker: marker))
+            guard connectionEpoch == epoch, execution.exitCode == 0 else { throw ProjectAgentFailure.recovery(execution.output) }
+            let (code, output) = try AgentTestScript.parse(execution.output, marker: marker)
+            _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(directory))
+            return output + (code == 0 ? "" : "\n[Exit code: \(code)]\nNode dependencies are not installed automatically. For npm projects use VPS Agent with an approved install-and-test command, or the VPS project terminal.")
+        } catch {
+            if let remote, connectionEpoch == epoch { _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(remote)) }
+            return "[Runtime Error] \(error.localizedDescription)"
+        }
+    }
+
     public func compileAndRunOnVPS(code: String, language: CodeLanguage, fileName: String, stdin: String) async -> String {
         guard sshClient != nil else { return "Not connected" }
         let rawBase = URL(fileURLWithPath: fileName).lastPathComponent

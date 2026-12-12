@@ -25,3 +25,15 @@ __pycache__/
 /task_plan.md
 /BLUEPRINT.md
 /AGENTS.md
+
+# Private plans and agent instructions (never commit)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+BLUEPRINT.md
+task_plan.md
+implementation_plan.md
+findings.md
+progress.md
+*.local.md
+.codex-local/

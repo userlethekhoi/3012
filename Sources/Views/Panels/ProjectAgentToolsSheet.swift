@@ -19,6 +19,7 @@ struct ProjectAgentToolsSheet: View {
     var body: some View {
         CompatibleNavigationContainer {
             Form {
+                VPSAgentTaskSection(workspace: workspace, ai: ai, ssh: ssh, projectAgent: projectAgent, agent: projectAgent.vpsAgent)
                 Section(header: Text("Project • \(workspace.workspaceDisplayName)")) {
                     if let error = projectAgent.errorMessage { Text(error).foregroundColor(.red).font(.caption) }
                     Text("Bộ nhớ riêng project được gửi lại khi đổi model. / Project memory follows model switches.")

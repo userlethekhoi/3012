@@ -1,4 +1,4 @@
-# Project Agent — 3012 v5.6
+# Project Agent — 3012 v5.7
 
 Mở biểu tượng Project Agent cạnh thanh chọn model, hoặc gõ `/memory`, `/checkpoints`, `/test` trong chat.
 
@@ -35,3 +35,30 @@ Lệnh chạy bằng quyền tài khoản SSH, trong bản sao thư mục, **kh�
 ## Kiểm thử phát triển
 
 Bộ core regression dùng Foundation, chạy trên macOS với lệnh trong `.github/workflows/build-ipa.yml`. Trên Linux, cùng bộ này chạy thêm shell thật để kiểm tra exit code lỗi, quoting, giới hạn log và timeout. Build Actions xác nhận biên dịch iOS và đóng gói IPA; vẫn cần kiểm thử Files/iCloud, SSH và giao diện trên thiết bị thật.
+
+
+## Agent tự động trên VPS (v5.7)
+
+Mở Project Agent cạnh bộ chọn model; mục **Agent tự động • VPS** nằm đầu bảng.
+
+1. Kết nối VPS Linux có Python **3.10+**, Bash và `nohup`; xác nhận SSH fingerprint. Dùng tài khoản SSH riêng có quyền phù hợp. Toolchain test phải có sẵn hoặc nằm trong lệnh cài/test bạn duyệt.
+2. Chọn provider **OpenAI-compatible dùng HTTPS**, model có quyền truy cập và API key của bạn. Các định dạng Anthropic/Gemini native, Responses, custom POST và đăng nhập subscription chưa được worker hỗ trợ trong bản này.
+3. Nhập mục tiêu, lệnh test (ví dụ `npm ci && npm test`), giới hạn 4–24 lượt; đọc và xác nhận gửi source/API key đến VPS đã chọn. Mỗi lượt model tối đa 8192 output token; dùng quota/chi phí của tài khoản bạn.
+4. App upload snapshot có giới hạn như SSH test vào `$HOME/.cache/3012-agent/job.*`. Worker có tool list/read/search/write/delete và chạy đúng lệnh test đã duyệt; Agent không tự chọn lệnh shell khác. Snapshot là working copy, **không phải OS sandbox**: code/test vẫn chạy bằng quyền SSH và có thể truy cập tài nguyên khác của tài khoản đó.
+5. Worker dùng khóa riêng cho job, chạy độc lập SSH/điện thoại, tối đa 20 phút (có thêm thời gian kết thúc request API đang chờ); mỗi test tối đa 180 giây. Chuyển app/khóa máy sau khi giao việc xong không làm worker dừng. Upload chưa xong thì chưa có bảo đảm tác vụ đã được giao.
+6. Mở lại cùng project, kết nối cùng SSH profile và chọn **Cập nhật / Reconnect & refresh**. Theo dõi hoạt động, exit code và log; không cần giữ sheet mở. Chưa có push notification hoặc polling liên tục trong bản này. **Retry submission** dùng lại chính job và khóa tiến trình, không tạo job mới hoặc chạy lại job đã kết thúc.
+7. Xem diff rồi **Apply with checkpoint**: chỉ áp dụng khi tất cả bản local còn khớp baseline; nếu bạn đã sửa file đó, app dừng để giữ phần mới. Apply ghi thay đổi local qua checkpoint; đồng bộ VPS/iCloud theo cơ chế workspace hiện có. Không gọi kết quả test cũ là kiểm chứng cho code mới sửa sau snapshot.
+8. Có thể yêu cầu hủy; refresh để xác nhận worker dừng. Một request model đang chờ có thể mất đến 60 giây. Khi VPS reboot/worker bị kill, refresh đánh dấu interrupted và giữ source để xem; chưa hỗ trợ tiếp tục nguyên tiến trình sau reboot.
+9. Sau khi giữ kết quả cần thiết, chọn **Remove task** để xóa source/log/result trên VPS và journal local. Chỉ cho xóa khi worker đã dừng. Mỗi project giữ một task đang theo dõi; hoàn tất/xóa task trước khi giao việc mới.
+
+API key lưu trong config của job riêng tư trên VPS (thư mục 0700, config 0600), không nằm trong source snapshot hoặc journal local. Worker xóa config khi kết thúc bình thường/lỗi/hủy và khi phát hiện tiến trình đã ngừng qua refresh. Nếu host tắt đột ngột hoặc upload bị ngắt, config có thể còn cho đến lần refresh/dọn task; không gửi key đến VPS không tin cậy. Thư mục source/result được giữ để reconnect; người dùng chủ động xóa sau khi dùng.
+
+Thay đổi tối đa 100 file, 2 MiB văn bản/file, tổng kết quả 16 MiB; đọc module/source/context/log đều có budget. Worker kiểm tra bản source cuối bằng lệnh test thật, trạng thái `completed` nghĩa là vòng chạy đã kết thúc và test cuối exit 0; vẫn xem summary để biết mục tiêu có phần chưa hoàn thành do giới hạn lượt. Test fail hiện `needsReview`, không coi lời model là bằng chứng test xanh. Lỗi lớn giữ source trên VPS để phục hồi thủ công.
+
+## JavaScript require / CommonJS
+
+Local Run hỗ trợ `require('./math')`, `.js`/`.cjs`, JSON, thư mục `index.js`, `package.json main` và package JS thuần đã có trong `node_modules`; có cache và xử lý dependency vòng. Module nằm trong project được cấp quyền; tối đa 128 module / 8 MiB source. Đây là CommonJS cơ bản, chưa phải toàn bộ quy tắc Node (`exports` conditions/ESM/native addons).
+
+JavaScriptCore không có các API Node như `fs`, `readline`, `process`, timer/event loop đầy đủ hoặc native addon. Với các API này dùng Node.js trên VPS. Run JS qua SSH giờ upload các file source của project để relative require hoạt động, kèm stdin và deadline/log cap. `node_modules` không upload/cài tự động: dự án cần npm dependencies có thể dùng workspace terminal hoặc VPS Agent với lệnh install/test được duyệt.
+
+HTML chạy trong trình duyệt không tự có `require`: dùng ES module phù hợp trình duyệt hoặc bundler của dự án. Không thêm giả lập `require` vào trang Live Server để che việc thiếu Node runtime.

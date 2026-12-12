@@ -3,6 +3,7 @@ import Combine
 
 @MainActor
 public final class ProjectAgentService: ObservableObject {
+    let vpsAgent = VPSAgentService()
     @Published private(set) var memory = ProjectMemory()
     @Published private(set) var checkpoints: [ProjectCheckpointSummary] = []
     @Published private(set) var lastTest: AgentSSHTestResult?
@@ -137,6 +138,30 @@ public final class ProjectAgentService: ObservableObject {
         workspace.isApplyingAgentCheckpoint = true
         defer { workspace.endAgentCheckpoint() }
         return try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: destination) }.value
+    }
+
+    func applyVPSChanges(_ changes: [ProjectFileChange], label: String, workspace: WorkspaceManager) async throws {
+        guard !isApplying, !isRunningTest, !workspace.isApplyingAgentCheckpoint else {
+            throw ProjectAgentFailure.conflict("Another project operation is running")
+        }
+        let project = workspace.rootURL
+        await activate(project)
+        guard root == project, workspace.rootURL == project, let repository, workspace.saveAllTabs() else {
+            throw ProjectAgentFailure.conflict("Project changed or could not be saved")
+        }
+        guard !changes.isEmpty else { return }
+        isApplying = true
+        workspace.isApplyingAgentCheckpoint = true
+        defer { isApplying = false; workspace.endAgentCheckpoint() }
+        do {
+            let checkpoint = try await repository.apply(changes: changes, label: label, messageID: nil, editIDs: [])
+            workspace.finishCheckpointMutation(checkpoint.changes, restoring: false)
+            if root == project { checkpoints = try await repository.checkpoints() }
+        } catch {
+            workspace.reloadOpenTabsFromDisk()
+            workspace.reloadTree()
+            throw error
+        }
     }
 
     /// Commands are explicitly approved in the chat/sheet before this method is called.

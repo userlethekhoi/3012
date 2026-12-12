@@ -60,6 +60,8 @@ public final class CodeRunnerService: ObservableObject {
         language: CodeLanguage,
         fileName: String,
         sshService: SSHWorkspaceService? = nil,
+        projectRoot: URL? = nil,
+        entryPath: String? = nil,
         bypassCache: Bool = false
     ) async {
         guard !isRunning else { return }
@@ -79,6 +81,8 @@ public final class CodeRunnerService: ObservableObject {
             fileName: fileName,
             stdin: stdinInput,
             sshService: sshService,
+            projectRoot: projectRoot,
+            entryPath: entryPath,
             bypassCache: bypassCache
         )
         let elapsed = max(res.durationMs, Int(Date().timeIntervalSince(startTime) * 1000))
@@ -93,13 +97,20 @@ public final class CodeRunnerService: ObservableObject {
         fileName: String = "main",
         stdin: String,
         sshService: SSHWorkspaceService? = nil,
+        projectRoot: URL? = nil,
+        entryPath: String? = nil,
         bypassCache: Bool = false
     ) async -> (output: String, failed: Bool, durationMs: Int, backend: String) {
         let startTime = Date()
 
         // 0. SSH VPS if connected
         if let ssh = sshService, ssh.isConnected {
-            let vpsOut = await ssh.compileAndRunOnVPS(code: code, language: language, fileName: fileName, stdin: stdin)
+            let vpsOut: String
+            if language == .javascript, let projectRoot, let entryPath {
+                vpsOut = await ssh.runJavaScriptProject(code: code, root: projectRoot, entry: entryPath, stdin: stdin)
+            } else {
+                vpsOut = await ssh.compileAndRunOnVPS(code: code, language: language, fileName: fileName, stdin: stdin)
+            }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             let failed = Self.detectErrorInOutput(vpsOut)
             return (vpsOut, failed, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
@@ -107,7 +118,7 @@ public final class CodeRunnerService: ObservableObject {
 
         // 1. Local JavaScriptCore for plain JS (off MainActor)
         if language == .javascript {
-            let jsResult = await executeJavaScriptOffMainActor(code)
+            let jsResult = await executeJavaScriptOffMainActor(code, root: projectRoot, entry: entryPath ?? fileName)
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             return (jsResult.output, jsResult.failed, elapsed, "Local JavaScriptCore")
         }
@@ -262,11 +273,11 @@ public final class CodeRunnerService: ObservableObject {
         }
     }
 
-    private func executeJavaScriptOffMainActor(_ script: String) async -> (output: String, failed: Bool) {
+    private func executeJavaScriptOffMainActor(_ script: String, root: URL?, entry: String) async -> (output: String, failed: Bool) {
         let rawTuple: (String, Bool) = await withCheckedContinuation { continuation in
             let resumeOnce = RunnerOnceFlag()
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = Self.executeJavaScriptSynchronously(script)
+                let res = Self.executeJavaScriptSynchronously(script, root: root, entry: entry)
                 if resumeOnce.claim() {
                     continuation.resume(returning: res)
                 }
@@ -280,7 +291,7 @@ public final class CodeRunnerService: ObservableObject {
         return (rawTuple.0, rawTuple.1)
     }
 
-    nonisolated private static func executeJavaScriptSynchronously(_ script: String) -> (String, Bool) {
+    nonisolated private static func executeJavaScriptSynchronously(_ script: String, root: URL?, entry: String) -> (String, Bool) {
         guard let context = JSContext() else {
             return ("Failed to initialize JavaScriptCore context.", true)
         }
@@ -334,7 +345,22 @@ public final class CodeRunnerService: ObservableObject {
             context.setObject(consoleObj, forKeyedSubscript: "console" as NSString)
         }
 
-        let result = context.evaluateScript(script)
+        let resolver = root.map { CommonJSModuleResolver(root: $0) }
+        let resolveBlock: @convention(block) (String, String) -> String = { name, parent in
+            do {
+                guard let resolver else { throw ProjectAgentFailure.recovery("Open this script in a project to use require(). Node built-ins require Node.js on an SSH VPS.") }
+                let source = try resolver.resolve(name, from: parent)
+                return String(decoding: try JSONEncoder().encode(source), as: UTF8.self)
+            } catch {
+                let value = ["error": error.localizedDescription]
+                return String(decoding: (try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8), as: UTF8.self)
+            }
+        }
+        context.setObject(resolveBlock, forKeyedSubscript: "__3012ResolveModule" as NSString)
+        guard let loaderURL = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
+              let loader = try? String(contentsOf: loaderURL, encoding: .utf8) else { return ("CommonJS loader resource is missing", true) }
+        context.evaluateScript(loader)
+        let result = context.objectForKeyedSubscript("__3012RunCommonJS")?.call(withArguments: [script, entry])
         if logs.isEmpty, let res = result, !res.isUndefined {
             appendCapturedLine("→ \(res)")
         }

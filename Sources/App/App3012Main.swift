@@ -2922,7 +2922,8 @@ public struct MainIDEWorkspaceView: View {
             bottomTab = .output
             withAnimation { showBottomPanel = true }
             Task { @MainActor () -> Void in
-                await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService)
+                await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService,
+                                     projectRoot: workspace.rootURL, entryPath: workspace.relativePath(for: active.fileURL))
             }
         }
     }
