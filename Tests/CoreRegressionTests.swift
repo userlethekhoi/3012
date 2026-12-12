@@ -14,15 +14,15 @@ enum CoreRegressionTests {
         print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots and SSH test protocol.")
     }
 
-    static func expectFailure(_ operation: () throws -> Void) {
+    static func expectFailure(file: StaticString = #filePath, line: UInt = #line, _ operation: () throws -> Void) {
         do {
             try operation()
-            fatalError("Expected the operation to fail")
+            fatalError("Expected the operation to fail", file: file, line: line)
         } catch { /* Expected failure. */ }
     }
 
-    static func expectAsyncFailure(_ operation: () async throws -> Void) async {
-        do { try await operation(); fatalError("Expected failure") } catch { }
+    static func expectAsyncFailure(file: StaticString = #filePath, line: UInt = #line, _ operation: () async throws -> Void) async {
+        do { try await operation(); fatalError("Expected failure", file: file, line: line) } catch { }
     }
 
     static func fixture() throws -> URL {

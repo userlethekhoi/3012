@@ -91,7 +91,21 @@ enum ProjectFileAccess {
         }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
         let url = root.appendingPathComponent(path)
-        guard url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(canonicalRoot + "/") else {
+        // Darwin Foundation may leave symlink components unresolved when the
+        // final file does not exist. Resolve the deepest existing ancestor first.
+        var ancestor = url
+        var suffix: [String] = []
+        while !FileManager.default.fileExists(atPath: ancestor.path) {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: ancestor.path)
+            if attributes?[.type] as? FileAttributeType == .typeSymbolicLink { throw ProjectAgentFailure.invalidPath(path) }
+            suffix.insert(ancestor.lastPathComponent, at: 0)
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { throw ProjectAgentFailure.invalidPath(path) }
+            ancestor = parent
+        }
+        var resolved = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        for component in suffix { resolved.appendPathComponent(component) }
+        guard resolved.path.hasPrefix(canonicalRoot + "/") else {
             throw ProjectAgentFailure.invalidPath(path)
         }
         return url
@@ -137,6 +151,16 @@ actor ProjectAgentRepository {
 
     func saveMemory(_ value: ProjectMemory) throws {
         try encode(value.bounded, at: directory.appendingPathComponent("memory.json"))
+    }
+
+    func updateNotes(_ draft: ProjectMemory) throws -> ProjectMemory {
+        var current = try memory()
+        current.goal = draft.goal
+        current.plan = draft.plan
+        current.decisions = draft.decisions
+        current.notes = draft.notes
+        try saveMemory(current)
+        return current.bounded
     }
 
     func recordEvent(_ kind: String, _ detail: String) throws -> ProjectMemory {

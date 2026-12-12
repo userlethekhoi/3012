@@ -37,8 +37,8 @@ public final class ProjectAgentService: ObservableObject {
         guard root == project, let repository else { return }
         let request = activation
         do {
-            try await repository.saveMemory(draft)
-            if activation == request { memory = draft.bounded; errorMessage = nil }
+            let saved = try await repository.updateNotes(draft)
+            if activation == request { memory = saved; errorMessage = nil }
         } catch { if activation == request { errorMessage = error.localizedDescription } }
     }
 
