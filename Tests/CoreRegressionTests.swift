@@ -141,14 +141,14 @@ enum CoreRegressionTests {
         try TextFileTransaction.write("keep target", to: target)
         expectFailure { try TextFileTransaction.moveWithoutReplacing(from: source, to: target) }
         expectFailure { try TextFileTransaction.restoreDeleted("old snapshot", to: target) }
-        let sourceText = try String(contentsOf: source)
-        let targetText = try String(contentsOf: target)
+        let sourceText = try String(contentsOf: source, encoding: .utf8)
+        let targetText = try String(contentsOf: target, encoding: .utf8)
         precondition(sourceText == "source" && targetText == "keep target")
         try FileManager.default.removeItem(at: target)
         try TextFileTransaction.moveWithoutReplacing(from: source, to: target)
         precondition(!FileManager.default.fileExists(atPath: source.path))
         try TextFileTransaction.restoreDeleted("restored", to: source)
-        let restored = try String(contentsOf: source)
+        let restored = try String(contentsOf: source, encoding: .utf8)
         precondition(restored == "restored")
         precondition(TextFileTransaction.readSnapshot(at: source, maxBytes: 8) == "restored")
         precondition(TextFileTransaction.readSnapshot(at: source, maxBytes: 7) == nil)
