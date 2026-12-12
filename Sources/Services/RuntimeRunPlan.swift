@@ -48,8 +48,8 @@ struct RuntimeRunPlan {
             let packagePath = String(package.dropLast()).replacingOccurrences(of: ".", with: "/")
             let sourceRoot = !packagePath.isEmpty && folder.hasSuffix(packagePath) ? String(folder.dropLast(packagePath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : folder
             return checked(["javac", "java"], "mkdir -p .3012-classes && javac -encoding UTF-8 -d .3012-classes -sourcepath \(AgentTestScript.quote(".:" + (sourceRoot.isEmpty ? "." : sourceRoot) + ":" + (folder.isEmpty ? "." : folder))) \(path) && java -cp .3012-classes \(AgentTestScript.quote(package + name))")
-        case "Kotlin": return checked(["kotlinc", "java"], "kotlinc \(path) -include-runtime -d .3012-program.jar && java -jar .3012-program.jar")
-        case "C#": return checked(["mcs", "mono"], "mcs \(path) -out:.3012-program.exe && mono .3012-program.exe")
+        case "Kotlin": return checked(["kotlinc", "java"], "kotlinc \(include)/*.kt -include-runtime -d .3012-program.jar && java -jar .3012-program.jar")
+        case "C#": return checked(["mcs", "mono"], "mcs \(include)/*.cs -out:.3012-program.exe && mono .3012-program.exe")
         case "Dart": return checked(["dart"], "dart run \(path)")
         case "Zig": return checked(["zig"], "zig run \(path)")
         case "D": return checked(["dmd"], "dmd -run \(path)")

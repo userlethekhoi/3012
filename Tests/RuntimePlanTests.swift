@@ -48,7 +48,7 @@ enum RuntimePlanTests {
         try add("Go sibling source", "Go", "cmd/main.go", "package main\nimport \"fmt\"\nfunc main(){fmt.Println(answer())}\n", ["cmd/helper.go":"package main\nfunc answer() int{return 42}\n", "go.mod":"module example.com/test\ngo 1.18\n"], ["go"])
         try add("Rust mod sibling", "Rust", "src/main.rs", "mod helper; fn main(){println!(\"{}\", helper::answer());}\n", ["src/helper.rs":"pub fn answer() -> i32 {42}\n"], ["rustc"])
         try add("Java packaged helper", "Java", "src/demo/Main.java", "package demo; public class Main {public static void main(String[] args){System.out.println(Helper.answer());}}", ["src/demo/Helper.java":"package demo; class Helper {static int answer(){return 42;}}"], ["javac", "java"])
-        try add("C# entry", "C#", "Program.cs", "class Program {static void Main(){System.Console.WriteLine(42);}}", [:], ["mcs", "mono"])
+        try add("C# sibling class", "C#", "Program.cs", "class Program {static void Main(){System.Console.WriteLine(Helper.Answer());}}", ["Helper.cs":"class Helper {public static int Answer(){return 42;}}"], ["mcs", "mono"])
         try add("Swift script", "Swift", "main.swift", "print(40 + 2)", [:], ["swift"])
         try add("Python nonzero exit", "Python", "main.py", "print('expected failure')\nraise SystemExit(7)\n", [:], ["python3"], expected: "expected failure", exit: 7)
         try add("Missing import is a failure", "Python", "main.py", "import nonexistent_3012_module\n", [:], ["python3"], expected: "ModuleNotFoundError", exit: 1)
