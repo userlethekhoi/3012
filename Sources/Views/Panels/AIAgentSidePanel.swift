@@ -481,6 +481,10 @@ public struct AIAgentSidePanel: View {
         .task {
             await aiService.refreshStaleModelsIfNeeded()
         }
+        .onChange(of: workspace.rootURL) { _ in
+            showProjectTools = false
+            proposedCommand = nil
+        }
         .sheet(isPresented: $showProjectTools) {
             ProjectAgentToolsSheet(projectAgent: projectAgent, workspace: workspace, ai: aiService,
                                    ssh: sshService, initialCommand: proposedCommand) { result in

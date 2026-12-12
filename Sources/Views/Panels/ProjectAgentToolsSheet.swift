@@ -41,7 +41,7 @@ struct ProjectAgentToolsSheet: View {
                     ForEach(projectAgent.checkpoints) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.label).font(.subheadline)
-                            Text("\(item.count) files • \(item.state.rawValue)").font(.caption).foregroundColor(.secondary)
+                            Text("\(item.count) files • \(checkpointStatus(item.state))").font(.caption).foregroundColor(.secondary)
                             Text(item.date, style: .date).font(.caption2)
                             if item.state != .restored {
                                 Button("Khôi phục cả lượt / Restore batch") { restoreID = item.id }
@@ -59,6 +59,7 @@ struct ProjectAgentToolsSheet: View {
                     Toggle("Gửi kết quả cho Agent / Send result to Agent", isOn: $sendResultToAgent)
                     Button(projectAgent.isRunningTest ? "Đang chạy / Running…" : "Duyệt và chạy SSH test / Review and run") { confirmTest = true }
                         .disabled(!ssh.isConnected || projectAgent.isRunningTest || projectAgent.isApplying || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if projectAgent.isRunningTest { Text(projectAgent.testStatus).font(.caption).foregroundColor(.secondary) }
                     if let result = projectAgent.lastTest {
                         Text("Exit code: \(result.exitCode)").foregroundColor(result.exitCode == 0 ? .green : .red)
                         ScrollView { Text(result.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
@@ -103,6 +104,14 @@ struct ProjectAgentToolsSheet: View {
                 }
                 Button("Hủy / Cancel", role: .cancel) { restoreID = nil }
             } message: { Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.") }
+        }
+    }
+
+    private func checkpointStatus(_ state: ProjectCheckpoint.State) -> String {
+        switch state {
+        case .prepared, .recoveryRequired: return L10n.tr("Cần khôi phục", "Recovery available")
+        case .applied: return L10n.tr("Đã áp dụng", "Applied")
+        case .restored: return L10n.tr("Đã khôi phục", "Restored")
         }
     }
 

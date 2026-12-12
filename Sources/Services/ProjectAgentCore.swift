@@ -280,7 +280,7 @@ struct AgentSSHTestResult: Codable, Equatable, Sendable {
     var exitCode: Int
     var output: String
     var remoteDirectory: String
-    var evidence: String { "Command: \(command)\nExit code: \(exitCode)\n\(String(output.suffix(6000)))" }
+    var evidence: String { "Uploaded source snapshot: \(remoteDirectory)\nCommand: \(command)\nExit code: \(exitCode)\nResults apply to this snapshot, not later edits.\n\(String(output.suffix(6000)))" }
 }
 
 enum AgentTestScript {
@@ -344,16 +344,17 @@ enum AgentTestSnapshot {
         let prefix = root.standardizedFileURL.path + "/"
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
-            if excluded.contains(name) || name.hasPrefix(".env.") || name.hasPrefix(".3012-agent-") {
-                enumerator.skipDescendants(); continue
-            }
             let attributes = try fm.attributesOfItem(atPath: url.path)
             let type = attributes[.type] as? FileAttributeType
-            if type == .typeSymbolicLink { enumerator.skipDescendants(); continue }
+            if excluded.contains(name) || name.hasPrefix(".env.") || name.hasPrefix(".3012-agent-") {
+                if type == .typeDirectory { enumerator.skipDescendants() }
+                continue
+            }
+            if type == .typeSymbolicLink { continue }
             if type == .typeDirectory { continue }
             guard type == .typeRegular else { throw ProjectAgentFailure.invalidPath(name) }
             let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-            if info.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+            if info.isSymbolicLink == true { continue }
             if info.isDirectory == true { continue }
             if ["p12", "pfx", "key", "pem", "mobileprovision", "ipa", "deb", "dylib", "o", "a", "zip"].contains(url.pathExtension.lowercased()) { continue }
             guard let size = info.fileSize, size <= 2 * 1024 * 1024, files.count < 500,

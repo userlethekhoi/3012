@@ -8,6 +8,7 @@ public final class ProjectAgentService: ObservableObject {
     @Published private(set) var lastTest: AgentSSHTestResult?
     @Published private(set) var isApplying = false
     @Published private(set) var isRunningTest = false
+    @Published private(set) var testStatus = ""
     @Published var errorMessage: String?
     private var root: URL?
     private var repository: ProjectAgentRepository?
@@ -52,7 +53,7 @@ public final class ProjectAgentService: ObservableObject {
     }
 
     func apply(_ edits: [AgentProposedEdit], messageID: UUID, workspace: WorkspaceManager, ai: AIAgentService) async {
-        guard !isApplying, !edits.isEmpty else { return }
+        guard !isApplying, !workspace.isApplyingAgentCheckpoint, !edits.isEmpty else { return }
         await activate(workspace.rootURL)
         guard let repository, let root, workspace.saveAllTabs() else { return }
         let canonical = WorkspaceManager.canonicalPath(root)
@@ -84,7 +85,7 @@ public final class ProjectAgentService: ObservableObject {
     }
 
     func restore(_ id: UUID, workspace: WorkspaceManager, ai: AIAgentService) async {
-        guard !isApplying else { return }
+        guard !isApplying, !workspace.isApplyingAgentCheckpoint else { return }
         await activate(workspace.rootURL)
         guard let repository, let root, workspace.saveAllTabs() else { return }
         isApplying = true
@@ -101,7 +102,18 @@ public final class ProjectAgentService: ObservableObject {
                 await record("restore", "Restored checkpoint \(id.uuidString)", project: root)
                 errorMessage = nil
             }
-        } catch { if self.root == root { errorMessage = error.localizedDescription } }
+        } catch {
+            workspace.reloadOpenTabsFromDisk()
+            workspace.reloadTree()
+            if self.root == root { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func captureTestSnapshot(workspace: WorkspaceManager, root: URL, destination: URL) async throws -> [String] {
+        guard !workspace.isApplyingAgentCheckpoint else { throw ProjectAgentFailure.conflict("Project is being updated") }
+        workspace.isApplyingAgentCheckpoint = true
+        defer { workspace.endAgentCheckpoint() }
+        return try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: destination) }.value
     }
 
     /// Commands are explicitly approved in the chat/sheet before this method is called.
@@ -115,16 +127,15 @@ public final class ProjectAgentService: ObservableObject {
         let request = activation
         let connection = ssh.connectionEpoch
         isRunningTest = true
+        testStatus = "Preparing saved source snapshot…"
         lastTest = nil
         errorMessage = nil
-        defer { isRunningTest = false }
+        defer { isRunningTest = false; testStatus = "" }
         let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("3012-agent-" + UUID().uuidString)
         var remote: String?
         defer { try? FileManager.default.removeItem(at: snapshot) }
         do {
-            let files = try await Task.detached(priority: .utility) {
-                try AgentTestSnapshot.create(root: project, destination: snapshot)
-            }.value
+            let files = try await captureTestSnapshot(workspace: workspace, root: project, destination: snapshot)
             guard !files.isEmpty else { throw ProjectAgentFailure.limit("No test source files") }
             guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
             let created = try await ssh.executeAgentCommand("umask 077; mktemp -d /tmp/3012-agent.XXXXXXXXXX")
@@ -133,7 +144,8 @@ public final class ProjectAgentService: ObservableObject {
                 throw ProjectAgentFailure.recovery("Could not create a private test directory on VPS")
             }
             remote = directory
-            for path in files {
+            for (index, path) in files.enumerated() {
+                testStatus = "Uploading \(index + 1)/\(files.count): \(path)"
                 guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                 let parent = (path as NSString).deletingLastPathComponent
                 if !parent.isEmpty {
@@ -143,9 +155,15 @@ public final class ProjectAgentService: ObservableObject {
                 let source = try ProjectFileAccess.target(path, root: snapshot)
                 let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
                 try await ssh.uploadDataViaSFTP(data: data, remotePath: directory + "/" + path)
+                let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
+                if let permissions = attributes[.posixPermissions] as? NSNumber, permissions.intValue & 0o100 != 0 {
+                    let changed = try await ssh.executeAgentCommand("chmod u+x -- " + AgentTestScript.quote(directory + "/" + path))
+                    guard changed.exitCode == 0 else { throw ProjectAgentFailure.recovery(changed.output) }
+                }
             }
             guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
             let marker = "__3012_TEST_" + UUID().uuidString + ":"
+            testStatus = "Running approved command (180s deadline)…"
             let execution = try await ssh.executeAgentCommand(AgentTestScript.command(directory: directory, command: command, marker: marker))
             guard execution.exitCode == 0 else { throw ProjectAgentFailure.recovery(execution.output) }
             let (code, output) = try AgentTestScript.parse(execution.output, marker: marker)

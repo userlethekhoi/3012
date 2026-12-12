@@ -1620,11 +1620,11 @@ public final class WorkspaceManager: ObservableObject {
         let rootPrefix = canonicalPath(root)
         for case let fileURL as URL in enumerator {
             let name = fileURL.lastPathComponent
+            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
             if ignoredNames.contains(name) {
-                enumerator.skipDescendants()
+                if vals?.isDirectory == true { enumerator.skipDescendants() }
                 continue
             }
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
             if vals?.isSymbolicLink == true { continue }
             let isDir = vals?.isDirectory ?? false
             guard !isDir else { continue }

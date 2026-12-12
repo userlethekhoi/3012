@@ -54,6 +54,10 @@ enum CoreRegressionTests {
         _ = try await first.recordEvent("SSH test", "Exit code: 7; actual failure")
         let withEvidence = try await reloaded.memory()
         assert(withEvidence.context().contains("Exit code: 7"))
+        var staleDraft = loaded
+        staleDraft.goal = "Updated goal"
+        let updated = try await first.updateNotes(staleDraft)
+        assert(updated.goal == "Updated goal" && updated.context().contains("Exit code: 7"))
         // A corrupt disk record must be surfaced, not silently replaced with empty memory.
         try Data("broken".utf8).write(to: base.appendingPathComponent("store-a/memory.json"))
         await expectAsyncFailure { _ = try await first.memory() }
