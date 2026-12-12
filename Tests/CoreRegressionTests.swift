@@ -121,7 +121,7 @@ enum CoreRegressionTests {
         try TextFileTransaction.write("cache", to: root.appendingPathComponent("node_modules/module.js"))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: base)
         let files = try AgentTestSnapshot.create(root: root, destination: copy)
-        assert(files == ["src/main.py"])
+        assert(files == ["src/main.py"], "Unexpected snapshot files: \(files)")
         let copied = try ProjectFileAccess.text(at: copy.appendingPathComponent("src/main.py"))
         assert(copied == "source")
         let parsed = try AgentTestScript.parse("log\n__marker:7\n", marker: "__marker:")

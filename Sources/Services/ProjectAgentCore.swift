@@ -347,6 +347,11 @@ enum AgentTestSnapshot {
             if excluded.contains(name) || name.hasPrefix(".env.") || name.hasPrefix(".3012-agent-") {
                 enumerator.skipDescendants(); continue
             }
+            let attributes = try fm.attributesOfItem(atPath: url.path)
+            let type = attributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink { enumerator.skipDescendants(); continue }
+            if type == .typeDirectory { continue }
+            guard type == .typeRegular else { throw ProjectAgentFailure.invalidPath(name) }
             let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
             if info.isSymbolicLink == true { enumerator.skipDescendants(); continue }
             if info.isDirectory == true { continue }
