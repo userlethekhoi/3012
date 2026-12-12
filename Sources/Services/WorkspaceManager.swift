@@ -959,6 +959,7 @@ public final class WorkspaceManager: ObservableObject {
         let dest = url.deletingLastPathComponent().appendingPathComponent(trimmed)
         let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
         if !isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+            reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
             return
         }
         let oldStd = url.standardizedFileURL.path
@@ -2007,7 +2008,7 @@ public final class WorkspaceManager: ObservableObject {
                 }
                 reloadTree()
                 onFileSavedOrChanged?()
-            } catch {}
+            } catch { reportSaveError(error, at: srcURL) }
         }
     }
 
