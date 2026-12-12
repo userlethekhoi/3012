@@ -97,13 +97,12 @@ struct ProjectAgentToolsSheet: View {
                 }
                 Button("Hủy / Cancel", role: .cancel) {}
             } message: { Text(command) }
-            .alert("Khôi phục checkpoint? / Restore checkpoint?", isPresented: Binding(get: { restoreID != nil }, set: { if !$0 { restoreID = nil } })) {
+            .alert("Khôi phục checkpoint? / Restore checkpoint?", isPresented: Binding(get: { restoreID != nil }, set: { if !$0 { restoreID = nil } }), presenting: restoreID) { id in
                 Button("Khôi phục / Restore", role: .destructive) {
-                    if let id = restoreID { Task { await projectAgent.restore(id, workspace: workspace, ai: ai) } }
-                    restoreID = nil
+                    Task { await projectAgent.restore(id, workspace: workspace, ai: ai) }
                 }
-                Button("Hủy / Cancel", role: .cancel) { restoreID = nil }
-            } message: { Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.") }
+                Button("Hủy / Cancel", role: .cancel) {}
+            } message: { _ in Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.") }
         }
     }
 

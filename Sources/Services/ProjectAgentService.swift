@@ -13,9 +13,13 @@ public final class ProjectAgentService: ObservableObject {
     private var root: URL?
     private var repository: ProjectAgentRepository?
     private var activation = UUID()
+    private var loading: Task<(ProjectMemory, [ProjectCheckpointSummary]), Error>?
 
     func activate(_ url: URL) async {
-        if root == url, repository != nil { return }
+        if root == url, repository != nil {
+            if let loading { await finishLoading(loading, request: activation) }
+            return
+        }
         let request = UUID()
         activation = request
         root = url
@@ -25,13 +29,28 @@ public final class ProjectAgentService: ObservableObject {
         errorMessage = nil
         let store = ProjectAgentRepository(root: url, directory: WorkspaceManager.metaDirectory(for: url).appendingPathComponent("agent"))
         repository = store
-        do {
-            let loaded = try await store.memory()
+        let task = Task {
+            let value = try await store.memory()
             let list = try await store.checkpoints()
+            return (value, list)
+        }
+        loading = task
+        await finishLoading(task, request: request)
+    }
+
+    private func finishLoading(_ task: Task<(ProjectMemory, [ProjectCheckpointSummary]), Error>, request: UUID) async {
+        do {
+            let (value, list) = try await task.value
             guard activation == request else { return }
-            memory = loaded
+            memory = value
             checkpoints = list
-        } catch { if activation == request { errorMessage = error.localizedDescription } }
+            loading = nil
+            if list.contains(where: { $0.state == .prepared || $0.state == .recoveryRequired }) {
+                errorMessage = "Checkpoint chưa hoàn tất. Mở /checkpoints để khôi phục. / An interrupted checkpoint needs recovery."
+            }
+        } catch {
+            if activation == request { loading = nil; errorMessage = error.localizedDescription }
+        }
     }
 
     func saveMemory(_ draft: ProjectMemory, project: URL) async {
@@ -54,8 +73,10 @@ public final class ProjectAgentService: ObservableObject {
 
     func apply(_ edits: [AgentProposedEdit], messageID: UUID, workspace: WorkspaceManager, ai: AIAgentService) async {
         guard !isApplying, !workspace.isApplyingAgentCheckpoint, !edits.isEmpty else { return }
-        await activate(workspace.rootURL)
-        guard let repository, let root, workspace.saveAllTabs() else { return }
+        let requestedRoot = workspace.rootURL
+        await activate(requestedRoot)
+        guard workspace.rootURL == requestedRoot, root == requestedRoot,
+              let repository, let root, workspace.saveAllTabs() else { return }
         let canonical = WorkspaceManager.canonicalPath(root)
         guard edits.allSatisfy({ $0.workspacePath == nil || $0.workspacePath == canonical }) else {
             errorMessage = "Đề xuất thuộc project khác / Proposal belongs to another project."
@@ -86,8 +107,10 @@ public final class ProjectAgentService: ObservableObject {
 
     func restore(_ id: UUID, workspace: WorkspaceManager, ai: AIAgentService) async {
         guard !isApplying, !workspace.isApplyingAgentCheckpoint else { return }
-        await activate(workspace.rootURL)
-        guard let repository, let root, workspace.saveAllTabs() else { return }
+        let requestedRoot = workspace.rootURL
+        await activate(requestedRoot)
+        guard workspace.rootURL == requestedRoot, root == requestedRoot,
+              let repository, let root, workspace.saveAllTabs() else { return }
         isApplying = true
         workspace.isApplyingAgentCheckpoint = true
         defer { isApplying = false; workspace.endAgentCheckpoint() }
@@ -120,7 +143,9 @@ public final class ProjectAgentService: ObservableObject {
     func runTest(command: String, workspace: WorkspaceManager, ssh: SSHWorkspaceService) async -> AgentSSHTestResult? {
         let command = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isRunningTest, !isApplying, !command.isEmpty, command.utf8.count <= 8000 else { return nil }
-        await activate(workspace.rootURL)
+        let requestedRoot = workspace.rootURL
+        await activate(requestedRoot)
+        guard workspace.rootURL == requestedRoot, root == requestedRoot else { return nil }
         guard ssh.isConnected else { errorMessage = "Kết nối VPS SSH trước / Connect your SSH VPS first."; return nil }
         guard workspace.saveAllTabs() else { return nil }
         let project = workspace.rootURL
@@ -170,7 +195,8 @@ public final class ProjectAgentService: ObservableObject {
             let result = AgentSSHTestResult(command: command, exitCode: code, output: output, remoteDirectory: directory)
             if activation == request {
                 lastTest = result
-                await record("SSH test", result.evidence, project: project)
+                let evidence = "Exit code: \(code)\nCommand: \(command.prefix(400))\nSnapshot: \(directory)\n" + String(output.suffix(1600))
+                await record("SSH test", evidence, project: project)
             }
             // Only the exact mktemp-owned directory is removed, never a mounted project.
             if ssh.connectionEpoch == connection { _ = try? await ssh.executeAgentCommand("rm -rf -- " + AgentTestScript.quote(directory)) }

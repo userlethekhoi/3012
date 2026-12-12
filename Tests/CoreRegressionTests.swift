@@ -58,6 +58,10 @@ enum CoreRegressionTests {
         staleDraft.goal = "Updated goal"
         let updated = try await first.updateNotes(staleDraft)
         assert(updated.goal == "Updated goal" && updated.context().contains("Exit code: 7"))
+        staleDraft.notes = String(repeating: "x", count: 4001)
+        await expectAsyncFailure { _ = try await first.updateNotes(staleDraft) }
+        let preserved = try await first.memory()
+        assert(preserved.goal == "Updated goal" && preserved.notes.isEmpty)
         // A corrupt disk record must be surfaced, not silently replaced with empty memory.
         try Data("broken".utf8).write(to: base.appendingPathComponent("store-a/memory.json"))
         await expectAsyncFailure { _ = try await first.memory() }

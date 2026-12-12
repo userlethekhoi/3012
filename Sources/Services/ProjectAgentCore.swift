@@ -154,6 +154,9 @@ actor ProjectAgentRepository {
     }
 
     func updateNotes(_ draft: ProjectMemory) throws -> ProjectMemory {
+        guard draft.goal.count <= 2000, draft.plan.count <= 4000, draft.decisions.count <= 4000, draft.notes.count <= 4000 else {
+            throw ProjectAgentFailure.limit("Goal: 2000 characters; plan, decisions and notes: 4000 each. Notes were not overwritten.")
+        }
         var current = try memory()
         current.goal = draft.goal
         current.plan = draft.plan
@@ -280,7 +283,7 @@ struct AgentSSHTestResult: Codable, Equatable, Sendable {
     var exitCode: Int
     var output: String
     var remoteDirectory: String
-    var evidence: String { "Uploaded source snapshot: \(remoteDirectory)\nCommand: \(command)\nExit code: \(exitCode)\nResults apply to this snapshot, not later edits.\n\(String(output.suffix(6000)))" }
+    var evidence: String { "Exit code: \(exitCode)\nCommand: \(command.prefix(1000))\nUploaded source snapshot: \(remoteDirectory)\nResults apply to this snapshot, not later edits.\n\(String(output.suffix(6000)))" }
 }
 
 enum AgentTestScript {

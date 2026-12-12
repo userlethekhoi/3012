@@ -865,7 +865,6 @@ public final class WorkspaceManager: ObservableObject {
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let path = url.standardizedFileURL.path
         let prefix = path + "/"
-        let rel = relativePath(for: url)
         let insideRel = relativePathIfInsideRoot(url)
         var ghosts: [String: String] = [:]
         func capture(_ file: URL) {

@@ -61,6 +61,11 @@ public struct ActivePortTunnel: Identifiable, Equatable {
     public let remotePort: UInt16
 }
 
+private enum SSHHostKeyVerificationFailure: LocalizedError {
+    case notTrusted
+    var errorDescription: String? { "Khóa VPS chưa được tin cậy hoặc phiên xác thực đã thay đổi. / VPS host key was not trusted or verification expired." }
+}
+
 private final class ConfirmingHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     let validate: @Sendable (String) async throws -> Void
 
@@ -223,7 +228,7 @@ public final class SSHWorkspaceService: ObservableObject {
         let account = "ssh.hostkey." + Data("\(host):\(profile.port)".utf8).base64EncodedString()
         let trusted = KeychainVault.loadString(forKey: account)
         if trusted == key { return }
-        guard hostKeyContinuation == nil else { throw InvalidHostKey() }
+        guard hostKeyContinuation == nil else { throw SSHHostKeyVerificationFailure.notTrusted }
         let id = UUID()
         let fingerprint = Self.hostFingerprint(key)
         let previous = trusted.map { "\n\n" + L10n.tr("Khóa đã lưu", "Saved key") + ":\n" + Self.hostFingerprint($0) } ?? ""
@@ -242,9 +247,9 @@ public final class SSHWorkspaceService: ObservableObject {
                 self?.finishHostKeyPrompt(accepted: false, id: id)
             }
         }
-        guard accepted, connectGeneration == generation else { throw InvalidHostKey() }
+        guard accepted, connectGeneration == generation else { throw SSHHostKeyVerificationFailure.notTrusted }
         KeychainVault.saveString(key, forKey: account)
-        guard KeychainVault.loadString(forKey: account) == key else { throw InvalidHostKey() }
+        guard KeychainVault.loadString(forKey: account) == key else { throw SSHHostKeyVerificationFailure.notTrusted }
     }
 
     public func connect(to profile: VPSHostProfile, passwordOverride: String? = nil) async {
