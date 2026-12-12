@@ -9,6 +9,7 @@ enum CoreRegressionTests {
         try await testCheckpoints()
         try testTestSnapshotAndProtocol()
         try testCommonJSResolution()
+        testProviderBranding()
         #if os(Linux)
         try testLinuxRunner()
         #endif
@@ -44,6 +45,17 @@ enum CoreRegressionTests {
         expectFailure { _ = try resolver.resolve("readline-sync", from: "main.js") }
         try fm.createSymbolicLink(at: root.appendingPathComponent("escape"), withDestinationURL: root.deletingLastPathComponent())
         expectFailure { _ = try resolver.resolve("./escape/private.js", from: "main.js") }
+    }
+
+    static func testProviderBranding() {
+        precondition(AIProviderBrand.provider("anthropic") == .claude)
+        precondition(AIProviderBrand.provider("openai_responses") == .openai)
+        precondition(AIProviderBrand.provider("custom") == nil)
+        precondition(AIProviderBrand.model("openai/gpt-5.1-codex") == .codex)
+        precondition(AIProviderBrand.model("deepseek/deepseek-chat") == .deepseek)
+        precondition(AIProviderBrand.model("anthropic/claude-sonnet-4") == .claude)
+        precondition(AIProviderBrand.model("private-company-model") == nil)
+        precondition(AIProviderBrand.provider("antigravity") == .antigravity)
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

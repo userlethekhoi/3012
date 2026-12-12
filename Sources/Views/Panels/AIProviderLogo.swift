@@ -1,0 +1,21 @@
+import SwiftUI
+
+/// Bundled vector assets: no logo network requests, API keys or extra chat latency.
+struct AIProviderLogo: View {
+    let brand: AIProviderBrand?
+    var size: CGFloat = 18
+    var fallback = "cpu"
+    var body: some View {
+        Group {
+            if let brand {
+                Image(brand.assetName).resizable().scaledToFit()
+                    .foregroundColor(.primary)
+                    .accessibilityLabel(Text(brand.displayName))
+            } else {
+                Image(systemName: fallback).resizable().scaledToFit()
+                    .accessibilityLabel(Text("AI"))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}

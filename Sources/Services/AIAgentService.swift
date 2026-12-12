@@ -161,6 +161,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var workspacePath: String? = nil
     public var isStreaming: Bool
     public var modelLabel: String?
+    public var providerBrandID: String? = nil
+    public var providerLabel: String? = nil
     public let timestamp: Date
 
     public init(
@@ -1185,6 +1187,8 @@ public final class AIAgentService: ObservableObject {
 
         let displayModel = model.isEmpty ? "custom-post" : model
         var placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        placeholder.providerBrandID = profile.chatBrand?.rawValue
+        placeholder.providerLabel = profile.name
         placeholder.workspacePath = workspaceRootPath
         messages.append(placeholder)
         let messageID = placeholder.id

@@ -75,10 +75,7 @@ public struct AIAgentSidePanel: View {
         VStack(spacing: 0) {
             // Top Header Bar
             HStack(spacing: 6) {
-                Image(systemName: "cpu")
-                    .symbolRenderingMode(.hierarchical)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.accent))
+                AIProviderLogo(brand: aiService.activeProfile?.chatBrand, size: 18)
                 Text("Agent")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(Color(hex: palette.foreground))
@@ -91,10 +88,10 @@ public struct AIAgentSidePanel: View {
                                 Button {
                                     aiService.setActiveProfile(profile.id)
                                 } label: {
-                                    if aiService.activeProfile?.id == profile.id {
-                                        Label(profile.name, systemImage: "checkmark")
-                                    } else {
+                                    HStack {
+                                        AIProviderLogo(brand: profile.displayBrand)
                                         Text(profile.name)
+                                        if aiService.activeProfile?.id == profile.id { Image(systemName: "checkmark") }
                                     }
                                 }
                             }
@@ -674,8 +671,11 @@ public struct AIAgentSidePanel: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
-                Image(systemName: msg.role == .user ? "person" : "cpu")
-                    .font(.system(size: 9.5, weight: .semibold))
+                if msg.role == .user {
+                    Image(systemName: "person").font(.system(size: 9.5, weight: .semibold))
+                } else {
+                    AIProviderLogo(brand: msg.providerBrandID.flatMap(AIProviderBrand.init(rawValue:)) ?? AIProviderBrand.model(msg.modelLabel ?? ""), size: 15)
+                }
                 Text(msg.role == .user ? "Bạn" : "3012 Agent")
                     .font(.system(size: 10, weight: .bold))
                 if let model = msg.modelLabel, msg.role == .assistant {
@@ -683,6 +683,10 @@ public struct AIAgentSidePanel: View {
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                         .lineLimit(1)
+                }
+                if let provider = msg.providerLabel, msg.role == .assistant {
+                    Text(provider).font(.system(size: 9)).lineLimit(1)
+                        .foregroundColor(Color(hex: palette.gutterForeground))
                 }
                 Spacer()
             }

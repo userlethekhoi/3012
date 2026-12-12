@@ -77,3 +77,10 @@ Có 36 tuyến executable được kiểm tra tạo command. Bộ fixture thực
 - Daemon trên iPhone chỉ thực thi JS/CommonJS với API được cung cấp. Đã bỏ adapter lấy vài mẫu trong file Python để sinh bot JavaScript, vì cách đó không chạy chương trình Python thật. Bot Python cần VPS/Python thật. iOS vẫn có thể suspend/kill local daemon.
 
 Build CI kiểm chứng biên dịch/gói iOS và fixture runtime; vẫn cần thử UI, quyền Files/iCloud và SSH trên iPhone/VPS thật. Không có cam kết mọi project/framework hoặc mọi phiên bản hệ điều hành sẽ không bao giờ phát sinh lỗi.
+
+
+## Logo provider/model trong AI Chat
+
+Logo vector được đóng gói sẵn cho 18 thương hiệu, hiện ở header chat, danh sách provider và câu trả lời. Mỗi câu trả lời mới lưu tên provider/logo lúc tạo; đổi model không đổi nhận diện lịch sử. Tin cũ suy ra logo từ model ID khi nhận diện được, nếu không dùng biểu tượng chung.
+
+Cấu hình AI → provider → **Logo hiển thị** cho phép chọn riêng Codex, Antigravity, Claude hoặc thương hiệu phù hợp với kết nối tự cấu hình. Chọn logo không thêm quyền API, không đăng nhập subscription và không cài runtime mới; endpoint/giao thức vẫn phải được cấu hình đúng. Dùng chế độ Automatic để nhận diện preset/model sẵn có. Tên/logo thuộc các chủ sở hữu tương ứng; nguồn/giấy phép icon được lưu kèm trong app.

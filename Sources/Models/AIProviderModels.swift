@@ -773,6 +773,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var id: UUID
     public var name: String
     public var presetID: String
+    public var brandID: String? = nil
     public var format: AIAPIFormat
     public var baseURL: String
     public var selectionMode: AIModelSelectionMode
@@ -812,6 +813,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         case id, name, presetID, format, baseURL, selectionMode, fixedModelID, modelFilter
         case cachedModels, lastModelRefresh, useCustomTemperature, temperature, maxOutputTokens
         case customPostConfig
+        case brandID
     }
 
     public init(from decoder: Decoder) throws {
@@ -819,6 +821,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "AI"
         presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? "custom"
+        brandID = try c.decodeIfPresent(String.self, forKey: .brandID)
         format = try c.decodeIfPresent(AIAPIFormat.self, forKey: .format) ?? .openAICompatible
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         selectionMode = try c.decodeIfPresent(AIModelSelectionMode.self, forKey: .selectionMode) ?? .latestFlagship
@@ -833,6 +836,8 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     }
 
     public var keychainAccount: String { "ai.apikey.\(id.uuidString)" }
+    var displayBrand: AIProviderBrand? { brandID.flatMap(AIProviderBrand.init(rawValue:)) ?? AIProviderBrand.provider(presetID) }
+    var chatBrand: AIProviderBrand? { brandID.flatMap(AIProviderBrand.init(rawValue:)) ?? AIProviderBrand.model(resolvedModelID) ?? displayBrand }
     public var customHeadersKeychainAccount: String { "ai.customheaders.\(id.uuidString)" }
     public var preset: AIProviderPreset? { AIProviderPreset.preset(id: presetID) }
     public var requiresAPIKey: Bool {

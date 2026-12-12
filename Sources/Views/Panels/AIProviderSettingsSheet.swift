@@ -82,6 +82,7 @@ public struct AIProviderSettingsSheet: View {
         let isActive = aiService.activeProfile?.id == profile.id
         let model = profile.resolvedModelID
         return HStack(spacing: 10) {
+            AIProviderLogo(brand: profile.displayBrand, size: 22)
             Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
                 .foregroundColor(isActive ? .green : .secondary)
                 .font(.system(size: 17))
@@ -113,8 +114,7 @@ public struct AIProviderSettingsSheet: View {
             editingProfileID = aiService.addProfile(preset: preset)
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: preset.symbol)
-                    .frame(width: 22)
+                AIProviderLogo(brand: AIProviderBrand.provider(preset.id), size: 22, fallback: preset.symbol)
                     .foregroundColor(.secondary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(preset.name)
@@ -289,6 +289,13 @@ struct AIProviderProfileEditor: View {
 
         Section("Kết nối") {
             TextField("Tên hiển thị", text: p.name)
+            Picker("Logo hiển thị / Provider logo", selection: p.brandID) {
+                Text("Tự động / Automatic").tag(nil as String?)
+                ForEach(AIProviderBrand.allCases, id: \.rawValue) { brand in
+                    HStack { AIProviderLogo(brand: brand); Text(brand.displayName) }.tag(Optional(brand.rawValue))
+                }
+            }
+            Text("Logo chỉ nhận diện kết nối bạn cấu hình. Giao thức, quyền tài khoản và nơi xử lý vẫn theo cấu hình bên dưới.").font(.caption).foregroundColor(.secondary)
 
             if isApple {
                 let status = AIProviderClient.appleOnDeviceStatus()
