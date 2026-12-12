@@ -130,6 +130,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var outbox: [SyncOutboxItem] = [] { didSet { outgoingReviewItems = outbox } }
+    private var outboxNeedsPreservation = false
     @Published private(set) var outgoingReviewItems: [SyncOutboxItem] = []
     @Published private(set) var outboxPreview: [PCReviewPath] = []
     @Published private(set) var reviewProtocolAvailable = false
@@ -1393,19 +1394,30 @@ public final class PCSyncService: NSObject, ObservableObject {
     private func saveOutboxToDisk() {
         pendingOutboxCount = outbox.count
         guard boundWorkspaceStorageKey != nil else { return }
-        do { try JSONEncoder().encode(outbox).write(to: outboxFileURL, options: .atomic) }
+        do {
+            if outboxNeedsPreservation, FileManager.default.fileExists(atPath: outboxFileURL.path) {
+                let retained = outboxFileURL.deletingLastPathComponent().appendingPathComponent("damaged-outbox-" + UUID().uuidString + ".json")
+                try FileManager.default.copyItem(at: outboxFileURL, to: retained)
+                outboxNeedsPreservation = false
+            }
+            try JSONEncoder().encode(outbox).write(to: outboxFileURL, options: .atomic)
+        }
         catch { statusMessage = "Không lưu được Outbox: " + error.localizedDescription }
     }
 
     private func loadOutboxFromDisk() {
         guard boundWorkspaceStorageKey != nil else { return }
+        outboxNeedsPreservation = false
         if let handle = try? FileHandle(forReadingFrom: outboxFileURL) {
             defer { try? handle.close() }
             if let data = try? handle.read(upToCount: 16 * 1024 * 1024 + 1), data.count <= 16 * 1024 * 1024,
                let items = try? JSONDecoder().decode([SyncOutboxItem].self, from: data), items.count <= 512,
                items.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 {
                 outbox = items
-            } else { statusMessage = "Outbox cũ không đọc được; giữ nguyên file để phục hồi." }
+            } else {
+                outboxNeedsPreservation = true
+                statusMessage = "Outbox cũ không đọc được; giữ bản sao file hỏng trước lần ghi tiếp theo."
+            }
         }
         pendingOutboxCount = outbox.count
     }
