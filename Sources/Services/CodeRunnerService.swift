@@ -35,6 +35,7 @@ public final class CodeRunnerService: ObservableObject {
         let timestamp: Date
     }
     private var executionCache: [String: CachedExecutionResult] = [:]
+    private static var localJavaScriptExecuting = false
 
     public init() {
         self.vpsEndpointURL = UserDefaults.standard.string(forKey: "3012.vpsEndpointURL") ?? ""
@@ -273,17 +274,24 @@ public final class CodeRunnerService: ObservableObject {
     }
 
     private func executeJavaScriptOffMainActor(_ script: String, root: URL?, entry: String) async -> (output: String, failed: Bool) {
+        guard !Self.localJavaScriptExecuting else {
+            return ("[Local JavaScript Busy] The previous engine is still executing. Use SSH/VPS for cancellable or long-running code; another local engine was not started.", true)
+        }
+        Self.localJavaScriptExecuting = true
         let rawTuple: (String, Bool) = await withCheckedContinuation { continuation in
             let resumeOnce = RunnerOnceFlag()
             DispatchQueue.global(qos: .userInitiated).async {
                 let res = Self.executeJavaScriptSynchronously(script, root: root, entry: entry)
-                if resumeOnce.claim() {
-                    continuation.resume(returning: res)
+                Task { @MainActor in
+                    Self.localJavaScriptExecuting = false
+                    if resumeOnce.claim() {
+                        continuation.resume(returning: res)
+                    }
                 }
             }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10.0) {
                 if resumeOnce.claim() {
-                    continuation.resume(returning: ("[JavaScript Timeout] Execution exceeded 10s limit.", true))
+                    continuation.resume(returning: ("[JavaScript Timeout] Stopped waiting after 10s. The in-process engine may still be executing; further local runs are blocked until it finishes. Use SSH/VPS for cancellable code. Restart the app if the local script never finishes.", true))
                 }
             }
         }

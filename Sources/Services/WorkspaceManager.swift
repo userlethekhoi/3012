@@ -915,11 +915,18 @@ public final class WorkspaceManager: ObservableObject {
 
     public func restoreDeletedFile(at url: URL) {
         let rel = relativePath(for: url)
-        let restoredBody = deletedGhostContents[rel] ?? baselineSnapshots[rel] ?? ""
-        let parent = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        try? restoredBody.write(to: url, atomically: true, encoding: .utf8)
-        try? syncFileChangeBackToExternalMirror(localFileURL: url, content: restoredBody)
+        guard let restoredBody = deletedGhostContents[rel] ?? baselineSnapshots[rel] else {
+            saveErrorMessage = "Không có bản sao nội dung để khôi phục file này. / No content snapshot is available to restore this file."
+            return
+        }
+        do {
+            guard !FileManager.default.fileExists(atPath: url.path) else { throw TextFileTransaction.Failure.conflict }
+            try syncFileChangeBackToExternalMirror(localFileURL: url, content: restoredBody)
+            try TextFileTransaction.restoreDeleted(restoredBody, to: url)
+        } catch {
+            reportSaveError(error, at: url)
+            return
+        }
         deletedGhostContents.removeValue(forKey: rel)
         saveDeletedGhostsMeta()
         reloadTree()
@@ -966,7 +973,11 @@ public final class WorkspaceManager: ObservableObject {
                 let tempURL = url.deletingLastPathComponent()
                     .appendingPathComponent(".3012_rename_\(UUID().uuidString)_\(trimmed)")
                 try FileManager.default.moveItem(at: url, to: tempURL)
-                try FileManager.default.moveItem(at: tempURL, to: dest)
+                do { try FileManager.default.moveItem(at: tempURL, to: dest) }
+                catch {
+                    try? FileManager.default.moveItem(at: tempURL, to: url)
+                    throw error
+                }
             } else {
                 try FileManager.default.moveItem(at: url, to: dest)
             }
@@ -1087,7 +1098,7 @@ public final class WorkspaceManager: ObservableObject {
                let insideNew = relativePathIfInsideRoot(dest) ?? (newRel.isEmpty ? nil : newRel) {
                 onWorkspaceMutation?(.renameItem(oldRelativePath: insideOld, newRelativePath: insideNew, isDirectory: isDir))
             }
-        } catch {}
+        } catch { reportSaveError(error, at: url) }
     }
 
     private func stableShortHash(_ input: String) -> String {
@@ -1629,7 +1640,7 @@ public final class WorkspaceManager: ObservableObject {
             guard !isDir else { continue }
             guard !isArchiveOrBinaryExtension(fileURL.pathExtension.lowercased()),
                   let size = vals?.fileSize, size < 512_000,
-                  let text = try? String(contentsOf: fileURL, encoding: .utf8), text.utf8.count < 512_000 else { continue }
+                  let text = TextFileTransaction.readSnapshot(at: fileURL) else { continue }
             var rel = canonicalPath(fileURL)
             if rel.hasPrefix(rootPrefix) {
                 rel = String(rel.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1799,7 +1810,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func isSafeRelativeSyncPath(_ rel: String) -> Bool {
-        Self.isSafeRelativeSyncPath(rel)
+        Self.isSafeRelativeSyncPath(rel) && (try? ProjectFileAccess.target(rel, root: rootURL)) != nil
     }
 
     public func collectAllSyncableTextFiles(maxFileBytes: Int = 512_000) -> [String: String] {
@@ -1895,10 +1906,8 @@ public final class WorkspaceManager: ObservableObject {
             let oldPrefix = oldStd + "/"
             do {
                 let dstCanon = Self.canonicalPath(dstURL)
-                if Self.canonicalPath(srcURL) != dstCanon && FileManager.default.fileExists(atPath: dstURL.path) {
-                    try FileManager.default.removeItem(at: dstURL)
-                }
-                try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                if Self.canonicalPath(srcURL) == dstCanon { return }
+                try TextFileTransaction.moveWithoutReplacing(from: srcURL, to: dstURL)
                 if isDir {
                     let oldBasePrefix = oldRelativePath + "/"
                     let baseKeys = baselineSnapshots.keys.filter { $0 == oldRelativePath || $0.hasPrefix(oldBasePrefix) }

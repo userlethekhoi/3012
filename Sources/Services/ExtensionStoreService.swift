@@ -90,6 +90,7 @@ public final class ExtensionStoreService: ObservableObject {
 
         do {
             let (tempFile, resp) = try await URLSession.shared.download(from: dlURL)
+            defer { try? FileManager.default.removeItem(at: tempFile) }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 storeMessage = "Không tải được \(item.displayName).vsix (HTTP \(http.statusCode))."
                 return

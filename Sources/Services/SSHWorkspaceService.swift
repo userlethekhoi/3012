@@ -545,12 +545,19 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     public func mountRemoteProjectDirectory(remotePath: String, into workspace: WorkspaceManager) async -> URL? {
+        guard !isMountingRemoteProject, workspace.saveAllTabs() else { return nil }
         guard let sftp = sftpClient, let profile = connectedProfile else {
             statusMessage = "Chưa kết nối SSH/SFTP tới VPS."
             return nil
         }
+        let generation = connectGeneration
+        let originalRoot = workspace.rootURL.standardizedFileURL
+        @MainActor func stillCurrent() -> Bool {
+            connectGeneration == generation && connectedProfile?.id == profile.id
+                && workspace.rootURL.standardizedFileURL == originalRoot
+        }
         isMountingRemoteProject = true
-        defer { isMountingRemoteProject = false }
+        defer { if connectGeneration == generation { isMountingRemoteProject = false } }
 
         let rawTarget = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTarget = rawTarget.isEmpty ? currentRemoteDirectory : rawTarget
@@ -568,6 +575,7 @@ public final class SSHWorkspaceService: ObservableObject {
         }
 
         let resolved = (try? await sftp.getRealPath(atPath: expandedTarget)) ?? expandedTarget
+        guard stillCurrent() else { return nil }
         let canonicalRemote = Self.normalizedCanonDir(resolved)
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -580,13 +588,26 @@ public final class SSHWorkspaceService: ObservableObject {
             .appendingPathComponent(safeFolder, isDirectory: true)
 
         let fm = FileManager.default
+        if fm.fileExists(atPath: localMountRoot.path) {
+            let canonicalLocal = Self.normalizedCanonDir(WorkspaceManager.canonicalPath(localMountRoot))
+            guard directoryBindings.contains(where: { $0.localCanonicalPath == canonicalLocal && $0.profileID == profile.id && $0.remotePath == canonicalRemote }) else {
+                statusMessage = "Cache local đã tồn tại nhưng không khớp project/VPS. Giữ nguyên file; đổi tên thư mục cache trước khi tải mới."
+                return nil
+            }
+            // Reopening a project must not delete offline edits or pending SFTP writes.
+            workspace.switchWorkspaceFolder(to: localMountRoot)
+            currentRemoteDirectory = canonicalRemote
+            refreshActiveMountedStatus(for: localMountRoot)
+            if ptyStdinWriter != nil { sendPTYCommand("cd \(Self.shellQuote(canonicalRemote))") }
+            statusMessage = "Đã mở cache local của \(canonicalRemote); giữ nguyên thay đổi offline, không tải đè. Git/SFTP dùng để đồng bộ nội dung mới."
+            return localMountRoot
+        }
         let mountPrefix = WorkspaceManager.canonicalPath(localMountRoot) + "/"
         for key in Array(remoteFileBindings.keys) {
             if WorkspaceManager.canonicalPath(key).hasPrefix(mountPrefix) {
                 remoteFileBindings.removeValue(forKey: key)
             }
         }
-        try? fm.removeItem(at: localMountRoot)
         do {
             try fm.createDirectory(at: localMountRoot, withIntermediateDirectories: true)
         } catch {
@@ -612,9 +633,11 @@ public final class SSHWorkspaceService: ObservableObject {
         var qIndex = 0
 
         while qIndex < queue.count && downloadedCount < maxFiles {
+            guard stillCurrent() else { return nil }
             let item = queue[qIndex]
             qIndex += 1
             guard let packets = try? await sftp.listDirectory(atPath: item.remoteDir) else { continue }
+            guard stillCurrent() else { return nil }
 
             for packet in packets {
                 for comp in packet.components {
@@ -648,6 +671,7 @@ public final class SSHWorkspaceService: ObservableObject {
                         let fileBuf = try? await sftp.withFile(filePath: childRemote, flags: .read) { file in
                             try await file.readAll()
                         }
+                        guard stillCurrent() else { return nil }
                         if let buffer = fileBuf {
                             let data = Data(buffer.readableBytesView)
                             guard UInt64(data.count) <= maxBytesPerFile else { continue }
@@ -666,6 +690,7 @@ public final class SSHWorkspaceService: ObservableObject {
             }
         }
 
+        guard stillCurrent(), workspace.saveAllTabs() else { return nil }
         let localCanon = Self.normalizedCanonDir(WorkspaceManager.canonicalPath(localMountRoot))
         directoryBindings.removeAll { $0.localCanonicalPath == localCanon }
         directoryBindings.append(RemoteDirectoryBindingRecord(
@@ -677,6 +702,7 @@ public final class SSHWorkspaceService: ObservableObject {
 
         currentRemoteDirectory = canonicalRemote
         await refreshRemoteDirectory(at: canonicalRemote)
+        guard stillCurrent() else { return nil }
         workspace.switchWorkspaceFolder(to: localMountRoot)
         refreshActiveMountedStatus(for: localMountRoot)
         if ptyStdinWriter != nil {

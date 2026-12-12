@@ -148,7 +148,7 @@ public struct LocalDaemonManagerSheet: View {
 
                     if let active = workspace.activeTab {
                         Button {
-                            workspace.saveActiveTab()
+                            guard workspace.saveActiveTab() else { return }
                             daemonService.keepTerminalAliveInBackground = true
                             let job = daemonService.startJob(fileURL: active.fileURL, workspaceRoot: workspace.rootURL)
                             selectedLogPID = job.pid

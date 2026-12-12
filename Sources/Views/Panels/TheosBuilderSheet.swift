@@ -122,7 +122,7 @@ public struct TheosBuilderSheet: View {
                             .textInputAutocapitalization(.never)
 
                         Button {
-                            workspace.saveAllTabs()
+                            guard workspace.saveAllTabs() else { return }
                             let opened = theosService.scaffoldTemplate(
                                 kind: selectedTemplate,
                                 tweakName: tweakNameInput,

@@ -12,6 +12,7 @@ enum CoreRegressionTests {
         testProviderBranding()
         testEditorIdentityAndSmartRun()
         try testCodexAccountProtocol()
+        try testNonDestructiveFileOperations()
         #if os(Linux)
         try testLinuxRunner()
         #endif
@@ -128,6 +129,46 @@ enum CoreRegressionTests {
         legacy.removeValue(forKey: "codexWorkspaceID")
         let old = try JSONDecoder().decode(AIProviderProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
         precondition(old.codexHostKey == nil && old.codexWorkspaceID == nil && old.requiresAPIKey)
+    }
+
+    static func testNonDestructiveFileOperations() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.txt")
+        let target = root.appendingPathComponent("target.txt")
+        try TextFileTransaction.write("source", to: source)
+        try TextFileTransaction.write("keep target", to: target)
+        expectFailure { try TextFileTransaction.moveWithoutReplacing(from: source, to: target) }
+        expectFailure { try TextFileTransaction.restoreDeleted("old snapshot", to: target) }
+        let sourceText = try String(contentsOf: source)
+        let targetText = try String(contentsOf: target)
+        precondition(sourceText == "source" && targetText == "keep target")
+        try FileManager.default.removeItem(at: target)
+        try TextFileTransaction.moveWithoutReplacing(from: source, to: target)
+        precondition(!FileManager.default.fileExists(atPath: source.path))
+        try TextFileTransaction.restoreDeleted("restored", to: source)
+        let restored = try String(contentsOf: source)
+        precondition(restored == "restored")
+        precondition(TextFileTransaction.readSnapshot(at: source, maxBytes: 8) == "restored")
+        precondition(TextFileTransaction.readSnapshot(at: source, maxBytes: 7) == nil)
+        let binary = root.appendingPathComponent("binary.dat")
+        try Data([0, 65, 66]).write(to: binary)
+        precondition(TextFileTransaction.readSnapshot(at: binary) == nil)
+        let empty = root.appendingPathComponent("empty.txt")
+        try Data().write(to: empty)
+        precondition(TextFileTransaction.readSnapshot(at: empty) == "")
+        let brokenLink = root.appendingPathComponent("broken")
+        try FileManager.default.createSymbolicLink(at: brokenLink, withDestinationURL: root.appendingPathComponent("missing"))
+        expectFailure { try TextFileTransaction.restoreDeleted("must not follow", to: brokenLink) }
+        expectFailure { try TextFileTransaction.moveWithoutReplacing(from: source, to: brokenLink) }
+        let old = Data("old".utf8), edited = Data("edited".utf8), incoming = Data("remote".utf8)
+        try TextFileTransaction.validatePull(existing: old, baseline: "old", incoming: incoming, path: "clean.txt")
+        try TextFileTransaction.validatePull(existing: incoming, baseline: "old", incoming: incoming, path: "already.txt")
+        try TextFileTransaction.validatePull(existing: nil, baseline: nil, incoming: incoming, path: "new.txt")
+        expectFailure { try TextFileTransaction.validatePull(existing: edited, baseline: "old", incoming: incoming, path: "dirty.txt") }
+        expectFailure { try TextFileTransaction.validatePull(existing: edited, baseline: nil, incoming: incoming, path: "untracked.bin") }
+        expectFailure { try TextFileTransaction.validatePull(existing: nil, baseline: "old", incoming: incoming, path: "locally-deleted.txt") }
     }
 
     static func expectAsyncFailure(file: StaticString = #file, line: UInt = #line, _ operation: () async throws -> Void) async {

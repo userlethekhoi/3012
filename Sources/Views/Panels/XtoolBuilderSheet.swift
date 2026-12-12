@@ -121,7 +121,7 @@ public struct XtoolBuilderSheet: View {
                             .textInputAutocapitalization(.never)
 
                         Button {
-                            workspace.saveAllTabs()
+                            guard workspace.saveAllTabs() else { return }
                             let opened = xtoolService.scaffoldTemplate(
                                 kind: selectedTemplate,
                                 appName: appNameInput,
@@ -175,7 +175,7 @@ public struct XtoolBuilderSheet: View {
                     }
 
                     Button {
-                        workspace.saveAllTabs()
+                        guard workspace.saveAllTabs() else { return }
                         syncNotice = xtoolService.syncXtoolManifests(
                             in: workspace,
                             isEnglish: preferences.appLanguage != .vietnamese

@@ -564,8 +564,6 @@ public final class AIAgentService: ObservableObject {
         guard !isThinking else { return }
         await signOutCodexAccount()
         guard codexAccount.errorMessage == nil else { return }
-        flushHistoryToDisk()
-        createNewSession()
         await codexAccount.refresh()
         await codexAccount.login()
     }
@@ -574,6 +572,8 @@ public final class AIAgentService: ObservableObject {
         let host = codexAccount.currentHostKey
         await codexAccount.logout()
         guard codexAccount.errorMessage == nil else { return }
+        flushHistoryToDisk()
+        createNewSession()
         for index in profiles.indices where profiles[index].format == .codexAccount && profiles[index].codexHostKey == host {
             profiles[index].cachedModels = []
             profiles[index].fixedModelID = ""

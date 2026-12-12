@@ -1,6 +1,19 @@
 import Foundation
 
 enum TextFileTransaction {
+    /// Bound actual reads as well as metadata so a growing file cannot exhaust snapshot RAM.
+    static func readSnapshot(at url: URL, maxBytes: Int = 511_999) -> String? {
+        guard maxBytes > 0, maxBytes < Int.max,
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size <= maxBytes,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()),
+              data.count <= maxBytes, !data.contains(0) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     enum Failure: LocalizedError {
         case conflict
         var errorDescription: String? {
@@ -27,5 +40,33 @@ enum TextFileTransaction {
     static func write(_ content: String, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func restoreDeleted(_ content: String, to url: URL) throws {
+        guard !FileManager.default.fileExists(atPath: url.path),
+              (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) == nil else {
+            throw Failure.conflict
+        }
+        try write(content, to: url)
+    }
+
+    static func moveWithoutReplacing(from source: URL, to destination: URL) throws {
+        guard !FileManager.default.fileExists(atPath: destination.path),
+              (try? FileManager.default.attributesOfItem(atPath: destination.path)[.type]) == nil else {
+            throw Failure.conflict
+        }
+        try FileManager.default.moveItem(at: source, to: destination)
+    }
+
+    /// An archive pull must not overwrite local edits or an untracked/binary collision.
+    static func validatePull(existing: Data?, baseline: String?, incoming: Data, path: String) throws {
+        if let existing {
+            guard existing == incoming || baseline.map({ Data($0.utf8) == existing }) == true else {
+                throw ProjectAgentFailure.conflict(path)
+            }
+        } else if baseline != nil {
+            // A tracked file deleted locally is also a local change.
+            throw ProjectAgentFailure.conflict(path)
+        }
     }
 }

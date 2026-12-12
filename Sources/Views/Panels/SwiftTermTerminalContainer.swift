@@ -1322,7 +1322,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
 
             case "sync":
-                parent.workspace.saveAllTabs()
+                guard parent.workspace.saveAllTabs() else { return }
                 let msg = service.syncXtoolManifests(
                     in: parent.workspace,
                     isEnglish: parent.preferences.appLanguage != .vietnamese
@@ -1357,7 +1357,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 emit("BundleID : \(info.bundleID.isEmpty ? "(unset)" : info.bundleID)\n")
 
             case "build", "dev", "ds", "install":
-                parent.workspace.saveAllTabs()
+                guard parent.workspace.saveAllTabs() else { return }
                 let ws = parent.workspace
                 if !parent.sshService.isConnected && service.buildMode == .privateSSHVPS {
                     service.buildMode = .offlineGitHubActions
@@ -1437,7 +1437,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if let mIdx = args.firstIndex(where: { $0 == "-m" || $0 == "-am" }), mIdx + 1 < args.count {
                     message = args[mIdx + 1]
                 }
-                parent.workspace.saveAllTabs()
+                guard parent.workspace.saveAllTabs() else { return }
                 await parent.gitService.commitAll(message: message, workspaceRoot: root, sshService: nil)
                 parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
                 emit(parent.gitService.statusBanner + "\n")
@@ -1510,8 +1510,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "pull":
                 let rest = Array(args.dropFirst())
                 let branchArg = rest.last(where: { !$0.hasPrefix("-") && $0 != "origin" })
-                let ok = await parent.gitService.pullFromGitHub(into: root, branchOverride: branchArg)
-                if ok {
+                let ok = await parent.gitService.pullFromGitHub(into: root, branchOverride: branchArg, workspace: parent.workspace)
+                if ok && parent.workspace.rootURL == root {
                     parent.workspace.reloadTree()
                     parent.workspace.reloadOpenTabsFromDisk()
                     parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
@@ -1520,7 +1520,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
                 }
             case "push":
-                parent.workspace.saveAllTabs()
+                guard parent.workspace.saveAllTabs() else { return }
                 let rest = Array(args.dropFirst())
                 let force = rest.contains("-f") || rest.contains("--force")
                 let ok = await parent.gitService.pushToGitHubREST(
@@ -1735,7 +1735,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         desc = rest[dIdx + 1]
                     }
                     if rest.contains("--push") {
-                        parent.workspace.saveAllTabs()
+                        guard parent.workspace.saveAllTabs() else { return }
                         let ok = await parent.gitService.publishWorkspaceToNewRepo(
                             name: name,
                             description: desc,

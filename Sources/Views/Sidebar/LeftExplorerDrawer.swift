@@ -1166,7 +1166,7 @@ public struct LeftExplorerDrawer: View {
                         Button {
                             let msg = commitMessageInput
                             commitMessageInput = ""
-                            workspace.saveAllTabs()
+                            guard workspace.saveAllTabs() else { return }
                             Task {
                                 await gitService.commitAll(message: msg, workspaceRoot: workspace.rootURL, sshService: sshService)
                                 workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
@@ -1192,8 +1192,9 @@ public struct LeftExplorerDrawer: View {
                                     )
                                     gitService.statusBanner = res.output
                                 } else {
-                                    let ok = await gitService.pullFromGitHub(into: workspace.rootURL)
-                                    if ok {
+                                    let root = workspace.rootURL
+                                    let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
+                                    if ok && workspace.rootURL == root {
                                         workspace.reloadTree()
                                         workspace.reloadOpenTabsFromDisk()
                                         workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
@@ -1213,7 +1214,7 @@ public struct LeftExplorerDrawer: View {
 
                         Button {
                             let msg = commitMessageInput
-                            workspace.saveAllTabs()
+                            guard workspace.saveAllTabs() else { return }
                             Task {
                                 if sshService.isConnected {
                                     let escapedDir = sshService.currentRemoteDirectory.replacingOccurrences(of: "'", with: "'\"'\"'")
@@ -1255,8 +1256,9 @@ public struct LeftExplorerDrawer: View {
                         HStack(spacing: 6) {
                             Button {
                                 Task {
-                                    let ok = await gitService.pullFromGitHub(into: workspace.rootURL)
-                                    if ok {
+                                    let root = workspace.rootURL
+                                    let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
+                                    if ok && workspace.rootURL == root {
                                         workspace.reloadTree()
                                         workspace.reloadOpenTabsFromDisk()
                                         workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
@@ -1275,7 +1277,7 @@ public struct LeftExplorerDrawer: View {
 
                             Button {
                                 let msg = commitMessageInput
-                                workspace.saveAllTabs()
+                                guard workspace.saveAllTabs() else { return }
                                 Task {
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: workspace.rootURL, commitMessage: msg, force: true)
                                     if ok {

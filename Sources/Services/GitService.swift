@@ -1057,8 +1057,20 @@ public final class GitService: ObservableObject {
     }
 
     @discardableResult
-    public func pullFromGitHub(into workspaceRoot: URL, branchOverride: String? = nil) async -> Bool {
+    public func pullFromGitHub(into workspaceRoot: URL, branchOverride: String? = nil, workspace: WorkspaceManager? = nil) async -> Bool {
+        guard !isBusy else { return false }
+        if let workspace {
+            guard workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL,
+                  workspace.saveAllTabs() else { return false }
+        }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+        guard aheadCount == 0 else {
+            statusBanner = L10n.tr("Có commit chưa push. Push hoặc xử lý trên Git SSH trước khi Pull.", "Unpushed commits exist. Push or resolve using SSH Git before pulling.")
+            return false
+        }
+        let previousBaseline = commits.first?.snapshotFiles ?? [:]
+        let originalCommit = commits.first?.id
+        let originalRemote = remoteOriginURL
         guard let (owner, repo) = parseGitHubOwnerRepo(remoteOriginURL) else {
             statusBanner = L10n.tr("Chưa có Remote GitHub URL (owner/repo).", "No GitHub remote URL configured.")
             return false
@@ -1072,8 +1084,12 @@ public final class GitService: ObservableObject {
 
         do {
             let pat = resolvedGitHubToken
-            let branchSegments = targetBranch.split(separator: "/").map(String.init)
-            guard let zipEndpoint = githubAPIURL(pathSegments: ["repos", owner, repo, "zipball"] + branchSegments) else {
+            guard let remoteHeadSHA = await fetchRemoteBranchHeadSHA(owner: owner, repo: repo, branch: targetBranch, pat: pat),
+                  !remoteHeadSHA.isEmpty else {
+                statusBanner = L10n.tr("Không xác nhận được commit remote; chưa thay đổi file.", "Cannot verify the remote commit; no files changed.")
+                return false
+            }
+            guard let zipEndpoint = githubAPIURL(pathSegments: ["repos", owner, repo, "zipball", remoteHeadSHA]) else {
                 statusBanner = L10n.tr("URL nhánh không hợp lệ.", "Invalid branch URL.")
                 return false
             }
@@ -1093,8 +1109,6 @@ public final class GitService: ObservableObject {
                 return false
             }
 
-            let remoteHeadSHA = await fetchRemoteBranchHeadSHA(owner: owner, repo: repo, branch: targetBranch, pat: pat) ?? ""
-
             let fm = FileManager.default
             let extractTemp = fm.temporaryDirectory.appendingPathComponent("gh_pull_\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: extractTemp, withIntermediateDirectories: true)
@@ -1106,8 +1120,18 @@ public final class GitService: ObservableObject {
                 return isDir && item.lastPathComponent != "__MACOSX"
             }) ?? innerItems.first ?? extractTemp
 
-            let previousBaseline = commits.first?.snapshotFiles ?? [:]
-            let (updatedCount, archiveRelPaths) = try copyAllPulledFiles(from: extractedRoot, into: workspaceRoot)
+            guard originalRemote == remoteOriginURL, originalCommit == commits.first?.id else {
+                statusBanner = L10n.tr("Repository đã đổi trong lúc tải; hủy Pull.", "Repository changed during download; pull cancelled.")
+                return false
+            }
+            if let workspace {
+                guard workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL,
+                      workspace.saveAllTabs() else {
+                    statusBanner = L10n.tr("Project đã đổi hoặc chưa lưu được file; hủy Pull.", "Project changed or files could not be saved; pull cancelled.")
+                    return false
+                }
+            }
+            let (updatedCount, archiveRelPaths) = try copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline)
 
             // Remove tracked files that were deleted upstream ONLY when they have no local uncommitted edits
             var removedCount = 0
@@ -1117,7 +1141,7 @@ public final class GitService: ObservableObject {
                 guard fm.fileExists(atPath: localURL.path) else { continue }
                 if let currentLocalText = try? String(contentsOf: localURL, encoding: .utf8), currentLocalText == oldText {
                     FileTimelineAndArchiveService.shared.recordSnapshot(for: localURL, content: currentLocalText, label: "Before Git Pull Remove")
-                    try? fm.removeItem(at: localURL)
+                    try fm.removeItem(at: localURL)
                     removedCount += 1
                 }
             }
@@ -1136,7 +1160,7 @@ public final class GitService: ObservableObject {
                 message: "Pulled \(owner)/\(repo) (\(targetBranch))",
                 author: owner,
                 timestamp: Date(),
-                snapshotFiles: collectWorkspaceTextFiles(at: workspaceRoot)
+                snapshotFiles: collectWorkspaceTextFiles(at: extractedRoot)
             )
             commits.insert(latestCommit, at: 0)
             if commits.count > 30 { commits = Array(commits.prefix(30)) }
@@ -1298,26 +1322,25 @@ public final class GitService: ObservableObject {
         }
     }
 
-    private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
+    private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL, baseline: [String: String]) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
         let fm = FileManager.default
         let rootPath = WorkspaceManager.canonicalPath(extractedRoot)
         let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
-        let destCanon = WorkspaceManager.canonicalPath(workspaceRoot)
-        let destPrefix = destCanon == "/" ? "/" : destCanon + "/"
         guard let enumerator = fm.enumerator(
             at: extractedRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
-            return (0, [])
+            throw ProjectAgentFailure.recovery("Could not enumerate the downloaded archive; no files changed.")
         }
         var updatedCount = 0
         var archivePaths = Set<String>()
+        var updates: [(source: URL, destination: URL)] = []
         for case let srcURL as URL in enumerator {
             let values = try? srcURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if values?.isSymbolicLink == true { continue }
+            if values?.isSymbolicLink == true { throw ProjectAgentFailure.invalidPath(srcURL.lastPathComponent) }
             let name = srcURL.lastPathComponent
-            if name == ".git" || name == ".3012" || name == "__MACOSX" || name == ".DS_Store" {
+            if [".git", ".3012", ".3012meta", ".ExternalMirror", ".3012git.json", ".3012baseline.json", ".3012deleted.json", "__MACOSX", ".DS_Store"].contains(name) {
                 if values?.isDirectory == true { enumerator.skipDescendants() }
                 continue
             }
@@ -1329,11 +1352,22 @@ public final class GitService: ObservableObject {
             guard WorkspaceManager.isSafeRelativeSyncPath(rel) else { continue }
             archivePaths.insert(rel)
 
-            let candidateDst = workspaceRoot.appendingPathComponent(rel)
-            let dstCanon = WorkspaceManager.canonicalPath(candidateDst)
-            guard dstCanon.hasPrefix(destPrefix) else { continue }
-            let dstURL = URL(fileURLWithPath: dstCanon)
+            let dstURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
 
+            let newData = try Data(contentsOf: srcURL)
+            let existingData = fm.fileExists(atPath: dstURL.path) ? try Data(contentsOf: dstURL) : nil
+            try TextFileTransaction.validatePull(existing: existingData, baseline: baseline[rel], incoming: newData, path: rel)
+            updates.append((srcURL, dstURL))
+        }
+        // Preflight the entire archive and upstream deletions before changing any file.
+        for (rel, oldText) in baseline where !archivePaths.contains(rel) {
+            let localURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
+            if fm.fileExists(atPath: localURL.path),
+               try Data(contentsOf: localURL) != Data(oldText.utf8) {
+                throw ProjectAgentFailure.conflict(rel)
+            }
+        }
+        for (srcURL, dstURL) in updates {
             let newData = try Data(contentsOf: srcURL)
             if let existingData = try? Data(contentsOf: dstURL) {
                 if existingData == newData { continue }
@@ -1389,7 +1423,7 @@ public final class GitService: ObservableObject {
             }
             if vals?.isSymbolicLink == true || isDir { continue }
 
-            guard let text = try? String(contentsOf: fileURL, encoding: .utf8), text.utf8.count < 512_000 else { continue }
+            guard let text = TextFileTransaction.readSnapshot(at: fileURL) else { continue }
             let fileCanon = WorkspaceManager.canonicalPath(fileURL)
             guard fileCanon.hasPrefix(rootPrefix) else { continue }
             let rel = String(fileCanon.dropFirst(rootPrefix.count))

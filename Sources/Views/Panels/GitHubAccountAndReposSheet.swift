@@ -838,7 +838,7 @@ public struct GitHubAccountAndReposSheet: View {
                     }
 
                     IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
-                        workspace.saveAllTabs()
+                        guard workspace.saveAllTabs() else { return }
                         let name = publishRepoName
                         let desc = publishDescription
                         let isPriv = publishIsPrivate
