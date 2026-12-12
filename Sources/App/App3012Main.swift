@@ -2852,6 +2852,12 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func triggerSmartRun() {
+        guard !workspace.isApplyingAgentCheckpoint else { return }
+        guard !runner.isRunning else {
+            bottomTab = .output
+            withAnimation { showBottomPanel = true }
+            return
+        }
         flushPendingSaveSideEffects()
         applyFormatOnSaveIfEnabled()
         guard workspace.saveActiveTab() else { return }

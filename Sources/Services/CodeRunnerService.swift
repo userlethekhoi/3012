@@ -62,7 +62,7 @@ public final class CodeRunnerService: ObservableObject {
         sshService: SSHWorkspaceService? = nil,
         projectRoot: URL? = nil,
         entryPath: String? = nil,
-        bypassCache: Bool = false
+        bypassCache: Bool = true
     ) async {
         guard !isRunning else { return }
         isRunning = true

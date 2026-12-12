@@ -95,3 +95,5 @@ Cấu hình AI → provider → **Logo hiển thị** cho phép chọn riêng Co
 - Đã thử cloud Python thực tế với print/input nhiều dòng/Unicode và lỗi syntax/missing package. Kết quả đó không chứng minh sandbox cloud có mọi package ngoài; thư viện/project nhiều file ưu tiên VPS.
 
 - Kiểm tra phản hồi “mở Python nhưng chạy nội dung khác”: Run không còn build Theos khi đang chọn Python/JS/README chỉ vì cùng project. Callback editor bị chặn trong lúc nạp state mới; state cũ hoàn tất trễ không được áp dụng sang tab mới. Run chụp cố định project/entry, và dòng `[Run]` hiển thị đường dẫn tương đối để phân biệt file trùng tên. Đây là các đường lỗi xác định từ source; chưa có bản ghi thiết bị để khẳng định chính xác trường hợp người dùng đã gặp.
+
+- Nút Run thường bỏ qua cache kết quả phía app, tránh hiện lại output của lượt trước khi người dùng muốn chạy lại. Khi một Run vẫn đang chạy, thao tác Run tiếp chuyển về Output của lượt đó; không trộn hai lượt. Backend cloud vẫn có chính sách cache/hạn mức riêng của dịch vụ.

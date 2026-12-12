@@ -224,7 +224,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         let fileChanged = context.coordinator.loadedFileURL != fileURL
         let languageChanged = context.coordinator.loadedLanguage != language
         let themeChanged = context.coordinator.loadedAppearanceSignature != signature
-        let stateReady = context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
+        let stateReady = isEditable && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
         if fileChanged {
             context.coordinator.lastCompletionToken = completionRequest?.token ?? 0
             context.coordinator.lastQuickActionToken = quickActionRequest?.token ?? 0
