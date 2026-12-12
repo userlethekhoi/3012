@@ -31,6 +31,12 @@ struct EditorResource: Codable, Equatable, Sendable {
     var documentsPath: String?
     var externalURL: String?
     var bookmark: Data?
+    var storageCost: Int {
+        var total = bookmark?.count ?? 0
+        total += documentsPath?.utf8.count ?? 0
+        total += externalURL?.utf8.count ?? 0
+        return total
+    }
 
     static func documentsURL(_ path: String, base: URL, allowRoot: Bool = false) throws -> URL {
         if path.isEmpty, allowRoot { return base }
@@ -130,9 +136,18 @@ struct EditorSyncReview: Codable, Identifiable, Equatable, Sendable {
     var buffers: [EditorReviewBuffer]
     var localText: String? { buffers.first(where: { $0.path == path })?.text ?? disk.text }
     var bytes: Int {
-        disk.storageCost + (destination?.storageCost ?? 0) + (incoming?.utf8.count ?? 0)
-            + buffers.reduce(0) { $0 + $1.text.utf8.count + $1.path.utf8.count + 64 }
-            + path.utf8.count + (newPath?.utf8.count ?? 0) + source.utf8.count + (origin?.utf8.count ?? 0) + 256
+        var total = disk.storageCost
+        total += destination?.storageCost ?? 0
+        total += incoming?.utf8.count ?? 0
+        for buffer in buffers {
+            total += buffer.text.utf8.count
+            total += buffer.path.utf8.count + 64
+        }
+        total += path.utf8.count + source.utf8.count + 256
+        total += newPath?.utf8.count ?? 0
+        total += origin?.utf8.count ?? 0
+        total += resource?.storageCost ?? 0
+        return total
     }
     func validate(disk current: EditorDiskSnapshot, destination: EditorDiskSnapshot?, buffers: [EditorReviewBuffer]) throws {
         guard disk == current, self.destination == destination, self.buffers == buffers else { throw EditorContinuityFailure.stale }
@@ -154,10 +169,14 @@ struct EditorSessionSnapshot: Codable, Sendable {
         guard version == 1, key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
             throw EditorContinuityFailure.invalid("Phiên editor không hợp lệ / Invalid editor session")
         }
-        let bytes = tabs.reduce(0) { $0 + $1.text.utf8.count + ($1.baseline?.utf8.count ?? 0)
-            + ($1.resource.bookmark?.count ?? 0) + ($1.resource.documentsPath?.utf8.count ?? 0)
-            + ($1.resource.externalURL?.utf8.count ?? 0) + 256 }
-            + reviews.reduce(0) { $0 + $1.bytes }
+        var bytes = root.storageCost
+        bytes += mirror?.storageCost ?? 0
+        for tab in tabs {
+            bytes += tab.text.utf8.count
+            bytes += tab.baseline?.utf8.count ?? 0
+            bytes += tab.resource.storageCost + 256
+        }
+        for review in reviews { bytes += review.bytes }
         guard tabs.count <= 64, reviews.count <= 512, bytes <= 8 * 1024 * 1024,
               tabs.allSatisfy({ $0.text.utf8.count <= 1_048_576 && ($0.baseline?.utf8.count ?? 0) <= 1_048_576 }) else {
             throw EditorContinuityFailure.limit

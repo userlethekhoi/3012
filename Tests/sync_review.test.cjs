@@ -7,8 +7,8 @@ const net = require("node:net");
 const { spawn } = require("node:child_process");
 const { makeSyncReview, syncHasDirtyDocuments } = require("../Tools/vscode-3012-sync/sync_review");
 
-const folder = fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-review-"));
-const other = fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-outside-"));
+const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-review-")));
+const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-outside-")));
 let child, socket;
 function request(review, change) {
   const paths = change.kind === "rename" ? [change.oldPath, change.path] : [change.path];
