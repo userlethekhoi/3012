@@ -12,6 +12,8 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     case customPost
     case appleOnDevice
     case codexAccount
+    case chatgptLocalOAuth
+    case githubCopilot
 
     public var id: String { rawValue }
 
@@ -24,6 +26,8 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .customPost: return "Custom POST API"
         case .appleOnDevice: return "Apple On-Device"
         case .codexAccount: return "ChatGPT/Codex account (SSH)"
+        case .chatgptLocalOAuth: return "ChatGPT Account (Local iPhone)"
+        case .githubCopilot: return "GitHub Copilot (Local iPhone)"
         }
     }
 }
@@ -706,6 +710,14 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
+        AIProviderPreset(id: "chatgpt_local", name: "ChatGPT Account (Local)", format: .chatgptLocalOAuth,
+                         baseURL: "https://chatgpt.com/backend-api/codex/responses", requiresAPIKey: false, isLocal: false,
+                         symbol: "person.crop.circle.badge.checkmark", defaultModelFilter: "",
+                         note: "Đăng nhập ChatGPT Plus/Pro/Business trực tiếp trên iPhone — không cần VPS"),
+        AIProviderPreset(id: "github_copilot", name: "GitHub Copilot", format: .githubCopilot,
+                         baseURL: "https://api.githubcopilot.com", requiresAPIKey: false, isLocal: false,
+                         symbol: "sparkles", defaultModelFilter: "",
+                         note: "Đăng nhập GitHub Copilot trực tiếp trên iPhone (GPT / Claude / Gemini)"),
         AIProviderPreset(id: "codex", name: "ChatGPT / Codex", format: .codexAccount,
                          baseURL: "", requiresAPIKey: false, isLocal: false,
                          symbol: "person.crop.circle.badge.checkmark", defaultModelFilter: "",
@@ -803,6 +815,11 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var brandID: String? = nil
     public var codexHostKey: String? = nil
     public var codexWorkspaceID: String? = nil
+    public var localAccountID: UUID? = nil
+    public var localWorkspaceID: String? = nil
+    public var localWorkspaceName: String? = nil
+    public var localWorkspaceKind: String? = nil
+    public var enablePromptCaching: Bool = true
     public var format: AIAPIFormat
     public var baseURL: String
     public var selectionMode: AIModelSelectionMode
@@ -836,6 +853,11 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         self.useCustomTemperature = false
         self.temperature = 0.2
         self.maxOutputTokens = 8192
+        self.localAccountID = nil
+        self.localWorkspaceID = nil
+        self.localWorkspaceName = nil
+        self.localWorkspaceKind = nil
+        self.enablePromptCaching = true
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -845,6 +867,11 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         case brandID
         case codexHostKey
         case codexWorkspaceID
+        case localAccountID
+        case localWorkspaceID
+        case localWorkspaceName
+        case localWorkspaceKind
+        case enablePromptCaching
     }
 
     public init(from decoder: Decoder) throws {
@@ -855,6 +882,11 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         brandID = try c.decodeIfPresent(String.self, forKey: .brandID)
         codexHostKey = try c.decodeIfPresent(String.self, forKey: .codexHostKey)
         codexWorkspaceID = try c.decodeIfPresent(String.self, forKey: .codexWorkspaceID)
+        localAccountID = try c.decodeIfPresent(UUID.self, forKey: .localAccountID)
+        localWorkspaceID = try c.decodeIfPresent(String.self, forKey: .localWorkspaceID)
+        localWorkspaceName = try c.decodeIfPresent(String.self, forKey: .localWorkspaceName)
+        localWorkspaceKind = try c.decodeIfPresent(String.self, forKey: .localWorkspaceKind)
+        enablePromptCaching = try c.decodeIfPresent(Bool.self, forKey: .enablePromptCaching) ?? true
         format = try c.decodeIfPresent(AIAPIFormat.self, forKey: .format) ?? .openAICompatible
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         selectionMode = try c.decodeIfPresent(AIModelSelectionMode.self, forKey: .selectionMode) ?? .latestFlagship
@@ -874,7 +906,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var customHeadersKeychainAccount: String { "ai.customheaders.\(id.uuidString)" }
     public var preset: AIProviderPreset? { AIProviderPreset.preset(id: presetID) }
     public var requiresAPIKey: Bool {
-        if format == .codexAccount { return false }
+        if format == .codexAccount || format == .chatgptLocalOAuth || format == .githubCopilot { return false }
         if format == .customPost {
             let cfg = customPostConfig ?? AICustomPostConfig(endpointURL: baseURL)
             if cfg.bodyTemplate.contains("{{api_key}}") || cfg.endpointURL.contains("{{api_key}}") {
@@ -885,6 +917,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         return preset?.requiresAPIKey ?? (format != .appleOnDevice)
     }
     public var needsAuthToken: Bool {
+        if format == .codexAccount || format == .chatgptLocalOAuth || format == .githubCopilot { return false }
         if presetID == "github_models" { return true }
         return requiresAPIKey
     }
@@ -950,7 +983,7 @@ public enum AIModelRanker {
             return false
         }
         // Only filter Responses-API `-pro` models when using Chat Completions endpoints.
-        if format != .openAIResponses && format != .customPost {
+        if format != .openAIResponses && format != .customPost && format != .chatgptLocalOAuth {
             if lower == "o1-pro" || lower.hasSuffix("/o1-pro") {
                 return false
             }

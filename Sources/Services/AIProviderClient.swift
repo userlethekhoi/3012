@@ -283,20 +283,38 @@ public enum AIProviderClient {
         AIURLBuilder.normalize(raw).url
     }
 
+    private static func applyExtraHeaders(_ extraHeaders: [String: String], to req: inout URLRequest) {
+        let internalKeys: Set<String> = ["x-anthropic-auth-mode", "x-google-auth-mode"]
+        for (k, v) in extraHeaders {
+            let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty, !internalKeys.contains(trimmedKey.lowercased()) else { continue }
+            req.setValue(v, forHTTPHeaderField: trimmedKey)
+        }
+    }
+
     // MARK: Model Discovery
 
-    public static func listModels(format: AIAPIFormat, baseURL: String, apiKey: String) async throws -> [AIModelInfo] {
+    public static func listModels(
+        format: AIAPIFormat,
+        baseURL: String,
+        apiKey: String,
+        extraHeaders: [String: String] = [:]
+    ) async throws -> [AIModelInfo] {
         let base = normalizedBase(baseURL)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         switch format {
         case .codexAccount:
             throw AIProviderError.unavailable("Codex account requires the bound SSH connection. Open AI Chat / Codex account settings.")
+        case .chatgptLocalOAuth:
+            return await listChatGPTLocalModels(token: key, accountID: extraHeaders["ChatGPT-Account-Id"])
+        case .githubCopilot:
+            return try await listGitHubCopilotModels(base: base, copilotToken: key)
         case .openAICompatible, .openAIResponses, .customPost:
-            return try await listOpenAICompatibleModels(base: base, key: key)
+            return try await listOpenAICompatibleModels(base: base, key: key, extraHeaders: extraHeaders)
         case .anthropic:
-            return try await listAnthropicModels(base: base, key: key)
+            return try await listAnthropicModels(base: base, key: key, extraHeaders: extraHeaders)
         case .gemini:
-            return try await listGeminiModels(base: base, key: key)
+            return try await listGeminiModels(base: base, key: key, extraHeaders: extraHeaders)
         case .appleOnDevice:
             let status = appleOnDeviceStatus()
             guard status.available else { throw AIProviderError.unavailable(status.detail) }
@@ -304,12 +322,114 @@ public enum AIProviderClient {
         }
     }
 
-    private static func listOpenAICompatibleModels(base: String, key: String) async throws -> [AIModelInfo] {
+    private static let curatedChatGPTLocalModels: [AIModelInfo] = [
+        AIModelInfo(id: "gpt-5.4", displayName: "GPT-5.4 (ChatGPT Subscription)"),
+        AIModelInfo(id: "gpt-5.3-codex", displayName: "GPT-5.3 Codex"),
+        AIModelInfo(id: "gpt-5.2-codex", displayName: "GPT-5.2 Codex"),
+        AIModelInfo(id: "gpt-5.1-codex", displayName: "GPT-5.1 Codex"),
+        AIModelInfo(id: "gpt-5", displayName: "GPT-5"),
+        AIModelInfo(id: "gpt-5-mini", displayName: "GPT-5 Mini"),
+        AIModelInfo(id: "o3", displayName: "OpenAI o3"),
+        AIModelInfo(id: "o4-mini", displayName: "OpenAI o4-mini"),
+        AIModelInfo(id: "gpt-4.1", displayName: "GPT-4.1")
+    ]
+
+    private static func listChatGPTLocalModels(token: String, accountID: String?) async -> [AIModelInfo] {
+        guard !token.isEmpty else { return curatedChatGPTLocalModels }
+        let endpoints = [
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3",
+            "https://chatgpt.com/backend-api/models"
+        ]
+        var discovered: [AIModelInfo] = []
+        var seen = Set<String>()
+
+        for raw in endpoints {
+            guard let url = URL(string: raw) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            applyStandardHeaders(to: &req)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+            if let accountID, !accountID.isEmpty {
+                req.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+            }
+            if let json = try? await fetchJSON(req),
+               let dict = json as? [String: Any] {
+                let rawList = (dict["models"] as? [[String: Any]]) ?? (dict["data"] as? [[String: Any]]) ?? []
+                for item in rawList {
+                    let id = (item["slug"] as? String) ?? (item["id"] as? String) ?? (item["model"] as? String) ?? ""
+                    let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanID.isEmpty, seen.insert(cleanID).inserted else { continue }
+                    let name = (item["title"] as? String) ?? (item["display_name"] as? String) ?? (item["name"] as? String) ?? cleanID
+                    let ctx = intValue(item["max_tokens"]) ?? intValue(item["context_window"])
+                    discovered.append(AIModelInfo(id: cleanID, displayName: name, contextWindow: ctx))
+                }
+                if !discovered.isEmpty { break }
+            }
+        }
+
+        if discovered.isEmpty {
+            return curatedChatGPTLocalModels
+        }
+        return discovered
+    }
+
+    private static func listGitHubCopilotModels(base: String, copilotToken: String) async throws -> [AIModelInfo] {
+        let effectiveBase = base.isEmpty ? "https://api.githubcopilot.com" : base
+        guard let url = AIURLBuilder.modelsURL(base: effectiveBase) else {
+            throw AIProviderError.invalidURL(effectiveBase)
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        applyStandardHeaders(to: &req)
+        if !copilotToken.isEmpty {
+            req.setValue("Bearer \(copilotToken)", forHTTPHeaderField: "Authorization")
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("vscode-chat", forHTTPHeaderField: "Copilot-Integration-Id")
+        req.setValue("3012/8.0", forHTTPHeaderField: "Editor-Version")
+        req.setValue("3012-copilot/1.0", forHTTPHeaderField: "Editor-Plugin-Version")
+
+        let json = try await fetchJSON(req)
+        let items: [[String: Any]]
+        if let dict = json as? [String: Any], let data = dict["data"] as? [[String: Any]] {
+            items = data
+        } else if let dict = json as? [String: Any], let models = dict["models"] as? [[String: Any]] {
+            items = models
+        } else if let arr = json as? [[String: Any]] {
+            items = arr
+        } else {
+            items = []
+        }
+
+        var pickerModels: [AIModelInfo] = []
+        var allChatModels: [AIModelInfo] = []
+        for item in items {
+            guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty else { continue }
+            let caps = item["capabilities"] as? [String: Any]
+            let capType = (caps?["type"] as? String)?.lowercased() ?? "chat"
+            if capType == "embeddings" { continue }
+            let limits = caps?["limits"] as? [String: Any]
+            let ctx = intValue(limits?["max_prompt_tokens"]) ?? intValue(limits?["max_context_window_tokens"])
+            let displayName = (item["name"] as? String) ?? id
+            let info = AIModelInfo(id: id, displayName: displayName, contextWindow: ctx)
+            allChatModels.append(info)
+            if (item["model_picker_enabled"] as? Bool) ?? true {
+                pickerModels.append(info)
+            }
+        }
+        return pickerModels.isEmpty ? allChatModels : pickerModels
+    }
+
+    private static func listOpenAICompatibleModels(base: String, key: String, extraHeaders: [String: String] = [:]) async throws -> [AIModelInfo] {
         guard let url = AIURLBuilder.modelsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         applyStandardHeaders(to: &req)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        applyExtraHeaders(extraHeaders, to: &req)
         let json = try await fetchJSON(req)
 
         let items: [[String: Any]]
@@ -332,7 +452,7 @@ public enum AIProviderClient {
         }
     }
 
-    private static func listAnthropicModels(base: String, key: String) async throws -> [AIModelInfo] {
+    private static func listAnthropicModels(base: String, key: String, extraHeaders: [String: String] = [:]) async throws -> [AIModelInfo] {
         guard let modelsURL = AIURLBuilder.modelsURL(base: base),
               var comps = URLComponents(url: modelsURL, resolvingAgainstBaseURL: false) else {
             throw AIProviderError.invalidURL(base)
@@ -342,8 +462,14 @@ public enum AIProviderClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         applyStandardHeaders(to: &req)
-        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        if extraHeaders["X-Anthropic-Auth-Mode"] == "oauth" {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        } else {
+            req.setValue(key, forHTTPHeaderField: "x-api-key")
+        }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        applyExtraHeaders(extraHeaders, to: &req)
         let json = try await fetchJSON(req)
         guard let dict = json as? [String: Any], let data = dict["data"] as? [[String: Any]] else { return [] }
         return data.compactMap { item in
@@ -356,7 +482,7 @@ public enum AIProviderClient {
         }
     }
 
-    private static func listGeminiModels(base: String, key: String) async throws -> [AIModelInfo] {
+    private static func listGeminiModels(base: String, key: String, extraHeaders: [String: String] = [:]) async throws -> [AIModelInfo] {
         var result: [AIModelInfo] = []
         var pageToken: String? = nil
         for _ in 0..<6 {
@@ -371,7 +497,12 @@ public enum AIProviderClient {
             var req = URLRequest(url: url)
             req.timeoutInterval = 30
             applyStandardHeaders(to: &req)
-            req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            if extraHeaders["X-Google-Auth-Mode"] == "oauth" {
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            } else {
+                req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            }
+            applyExtraHeaders(extraHeaders, to: &req)
             let json = try await fetchJSON(req)
             guard let dict = json as? [String: Any] else { break }
             for item in (dict["models"] as? [[String: Any]]) ?? [] {
@@ -402,7 +533,9 @@ public enum AIProviderClient {
         history: [AIChatTurn],
         temperature: Double?,
         maxOutputTokens: Int,
-        customConfig: AICustomPostConfig? = nil
+        customConfig: AICustomPostConfig? = nil,
+        extraHeaders: [String: String] = [:],
+        enablePromptCaching: Bool = true
     ) -> AsyncThrowingStream<String, Error> {
         let rawBase = baseURL
         let base = normalizedBase(baseURL)
@@ -414,22 +547,30 @@ public enum AIProviderClient {
                     switch format {
                     case .codexAccount:
                         throw AIProviderError.unavailable("Use the Codex account bridge through the native AI Chat.")
+                    case .chatgptLocalOAuth:
+                        try await streamChatGPTLocalOAuth(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                          history: history, extraHeaders: extraHeaders, emit: emit)
+                    case .githubCopilot:
+                        try await streamGitHubCopilot(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                      history: history, temperature: temperature,
+                                                      maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
                     case .openAICompatible:
                         try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
                                                          history: history, temperature: temperature,
-                                                         maxTokens: maxOutputTokens, emit: emit)
+                                                         maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
                     case .openAIResponses:
                         try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
                                                         history: history, temperature: temperature,
-                                                        maxTokens: maxOutputTokens, emit: emit)
+                                                        maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
                     case .anthropic:
                         try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
                                                   history: history, temperature: temperature,
-                                                  maxTokens: maxOutputTokens, emit: emit)
+                                                  maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                  enablePromptCaching: enablePromptCaching, emit: emit)
                     case .gemini:
                         try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
                                                history: history, temperature: temperature,
-                                               maxTokens: maxOutputTokens, emit: emit)
+                                               maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
                     case .customPost:
                         let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
                         try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
@@ -522,9 +663,146 @@ public enum AIProviderClient {
         return false
     }
 
+    private static func streamChatGPTLocalOAuth(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        extraHeaders: [String: String],
+        emit: (String) -> Void
+    ) async throws {
+        let endpointString = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "https://chatgpt.com/backend-api/codex/responses"
+            : base.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: endpointString) else {
+            throw AIProviderError.invalidURL(endpointString)
+        }
+        let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload: [String: Any] = [
+            "model": model,
+            "instructions": trimmedSystem.isEmpty ? "You are a helpful coding assistant." : trimmedSystem,
+            "input": buildResponsesInput(history: history),
+            "store": false,
+            "stream": true
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+        applyStandardHeaders(to: &req)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        applyExtraHeaders(extraHeaders, to: &req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        var produced = false
+        var completedFallbackText = ""
+
+        func extractResponsesOutputText(from dict: [String: Any]) -> String? {
+            if let t = dict["output_text"] as? String, !t.isEmpty { return t }
+            let target = (dict["response"] as? [String: Any]) ?? dict
+            if let t = target["output_text"] as? String, !t.isEmpty { return t }
+            if let output = target["output"] as? [[String: Any]] {
+                var joined = ""
+                for item in output {
+                    if let contents = item["content"] as? [[String: Any]] {
+                        for part in contents {
+                            if let txt = part["text"] as? String { joined += txt }
+                        }
+                    }
+                }
+                if !joined.isEmpty { return joined }
+            }
+            return nil
+        }
+
+        do {
+            let leftover = try await consumeSSE(req) { event in
+                let eventType = (event["type"] as? String) ?? ""
+                if eventType == "response.failed" || eventType == "error" {
+                    let errObj = nonNullError(from: event)
+                        ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
+                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "ChatGPT Codex endpoint error")
+                }
+                if eventType == "response.output_text.delta",
+                   let delta = event["delta"] as? String, !delta.isEmpty {
+                    produced = true
+                    emit(delta)
+                    return
+                }
+                if let choices = event["choices"] as? [[String: Any]],
+                   let delta = choices.first?["delta"] as? [String: Any],
+                   let content = delta["content"] as? String, !content.isEmpty {
+                    produced = true
+                    emit(content)
+                    return
+                }
+                if (eventType == "response.completed" || eventType == "response.done") && completedFallbackText.isEmpty {
+                    completedFallbackText = extractResponsesOutputText(from: event) ?? ""
+                }
+            }
+
+            if !produced {
+                if !completedFallbackText.isEmpty {
+                    produced = true
+                    emit(completedFallbackText)
+                } else if let obj = jsonObject(leftover), let extracted = extractResponsesOutputText(from: obj) {
+                    produced = true
+                    emit(extracted)
+                }
+            }
+            if !produced {
+                throw AIProviderError.emptyResponse
+            }
+        } catch let err as AIProviderError {
+            if case .http(let code, let detail) = err, code == 401 || code == 403 {
+                throw AIProviderError.http(
+                    code,
+                    "\(detail) — Nếu tài khoản Business/Org yêu cầu SSO hoặc hạn chế endpoint trực tiếp, hãy bấm 'SSO / Đăng nhập lại' trong Cấu hình AI hoặc thử model khác."
+                )
+            }
+            throw err
+        }
+    }
+
+    private static func streamGitHubCopilot(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        extraHeaders: [String: String],
+        emit: (String) -> Void
+    ) async throws {
+        let effectiveBase = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "https://api.githubcopilot.com"
+            : base
+        var mergedHeaders = extraHeaders
+        mergedHeaders["Copilot-Integration-Id"] = "vscode-chat"
+        mergedHeaders["Editor-Version"] = "3012/8.0"
+        mergedHeaders["Editor-Plugin-Version"] = "3012-copilot/1.0"
+        mergedHeaders["Openai-Intent"] = "conversation-panel"
+        try await streamOpenAICompatible(
+            base: effectiveBase,
+            key: key,
+            model: model,
+            system: system,
+            history: history,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            extraHeaders: mergedHeaders,
+            emit: emit
+        )
+    }
+
     private static func streamOpenAICompatible(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        extraHeaders: [String: String] = [:], emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.chatCompletionsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
@@ -545,6 +823,7 @@ public enum AIProviderClient {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
+        applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false
@@ -571,7 +850,8 @@ public enum AIProviderClient {
 
     private static func streamOpenAIResponses(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        extraHeaders: [String: String] = [:], emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.responsesURL(base: base) else { throw AIProviderError.invalidURL(base) }
         var payload: [String: Any] = [
@@ -599,6 +879,7 @@ public enum AIProviderClient {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
+        applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false
@@ -672,7 +953,10 @@ public enum AIProviderClient {
 
     private static func streamAnthropic(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        extraHeaders: [String: String] = [:],
+        enablePromptCaching: Bool = true,
+        emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let formattedMessages: [[String: Any]] = history.map { turn in
@@ -701,13 +985,26 @@ public enum AIProviderClient {
             && !lowerModel.contains("3-7")
             && !lowerModel.contains("3.7")
         let effectiveMax = isLegacyClaude3 ? min(maxTokens, 4096) : maxTokens
+        let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         var payload: [String: Any] = [
             "model": model,
             "max_tokens": max(1024, effectiveMax),
-            "system": system,
             "messages": formattedMessages,
             "stream": true
         ]
+        var betaFlags: [String] = []
+        if enablePromptCaching && !trimmedSystem.isEmpty {
+            payload["system"] = [
+                [
+                    "type": "text",
+                    "text": system,
+                    "cache_control": ["type": "ephemeral"]
+                ]
+            ]
+            betaFlags.append("prompt-caching-2024-07-31")
+        } else {
+            payload["system"] = system
+        }
         if let temperature { payload["temperature"] = min(1.0, temperature) }
 
         var req = URLRequest(url: url)
@@ -715,8 +1012,17 @@ public enum AIProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         applyStandardHeaders(to: &req)
-        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        if extraHeaders["X-Anthropic-Auth-Mode"] == "oauth" {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            betaFlags.append("oauth-2025-04-20")
+        } else {
+            req.setValue(key, forHTTPHeaderField: "x-api-key")
+        }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        if !betaFlags.isEmpty {
+            req.setValue(betaFlags.joined(separator: ","), forHTTPHeaderField: "anthropic-beta")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false
@@ -743,7 +1049,8 @@ public enum AIProviderClient {
 
     private static func streamGemini(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        extraHeaders: [String: String] = [:], emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.geminiStreamURL(base: base, model: model) else {
             throw AIProviderError.invalidURL(base)
@@ -761,7 +1068,12 @@ public enum AIProviderClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyStandardHeaders(to: &req)
-        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        if extraHeaders["X-Google-Auth-Mode"] == "oauth" {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var blockedFinishReason: String? = nil

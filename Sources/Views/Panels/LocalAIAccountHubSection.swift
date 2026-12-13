@@ -1,0 +1,721 @@
+import SwiftUI
+import UIKit
+
+private enum LocalAccountHubAlert: Identifiable {
+    case confirmWorkspaceSwitch(
+        accountID: UUID,
+        target: LocalChatGPTWorkspace,
+        sourceLabel: String,
+        crossesBoundary: Bool
+    )
+    case confirmSignOut(account: LocalAIAccountRecord)
+
+    var id: String {
+        switch self {
+        case .confirmWorkspaceSwitch(let accountID, let target, _, _):
+            return "switch-\(accountID.uuidString)-\(target.id)"
+        case .confirmSignOut(let account):
+            return "signout-\(account.id.uuidString)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .confirmWorkspaceSwitch:
+            return L10n.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
+        case .confirmSignOut(let account):
+            return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out \(account.displayName)?")
+        }
+    }
+}
+
+private enum LocalAccountHubModal: Identifiable {
+    case googleGemini
+    case anthropicClaude
+
+    var id: String {
+        switch self {
+        case .googleGemini: return "google_gemini"
+        case .anthropicClaude: return "anthropic_claude"
+        }
+    }
+}
+
+public struct LocalAIAccountHubSection: View {
+    @ObservedObject var ai: AIAgentService
+    @ObservedObject var localAuth: LocalAIAuthService
+
+    @State private var activeAlert: LocalAccountHubAlert? = nil
+    @State private var activeModal: LocalAccountHubModal? = nil
+    @State private var busyAccountID: UUID? = nil
+    @State private var copiedFeedback: Bool = false
+
+    public init(ai: AIAgentService, localAuth: LocalAIAuthService) {
+        self.ai = ai
+        self.localAuth = localAuth
+    }
+
+    public var body: some View {
+        Section {
+            if let status = localAuth.statusMessage, !status.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    if localAuth.isAuthenticating || localAuth.activeDeviceChallenge != nil {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(.green)
+                    }
+                    Text(status)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if let error = localAuth.errorMessage, !error.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            // Active Device Code Flow Card (NEVER disabled while polling!)
+            if let challenge = localAuth.activeDeviceChallenge {
+                deviceCodeCard(challenge)
+            }
+
+            // Connected Local Accounts
+            if !localAuth.accounts.isEmpty {
+                ForEach(localAuth.accounts) { account in
+                    connectedAccountRow(account)
+                }
+            }
+
+            // 1-Tap On-Device Sign-In Buttons
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L10n.tr("Đăng nhập 1 chạm ngay trên iPhone", "1-Tap On-Device Sign-In"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary)
+
+                IDEActionButton(prominence: .prominent, tint: .green, fullWidth: true) {
+                    Task {
+                        _ = await localAuth.signInChatGPTLocal()
+                    }
+                } label: {
+                    AIProviderLogo(brand: .openai, size: 16)
+                    Text(L10n.tr("ChatGPT (Plus / Pro / Business)", "ChatGPT (Plus / Pro / Business)"))
+                }
+                .disabled(localAuth.isAuthenticating)
+
+                HStack(spacing: 8) {
+                    IDEActionButton(prominence: .secondary, tint: .green, fullWidth: true, compact: true) {
+                        localAuth.startChatGPTLocalDeviceFlow()
+                    } label: {
+                        Image(systemName: "qrcode")
+                        Text(L10n.tr("ChatGPT Mã thiết bị", "ChatGPT Device Code"))
+                    }
+                    .disabled(localAuth.isAuthenticating)
+
+                    IDEActionButton(prominence: .secondary, tint: .indigo, fullWidth: true, compact: true) {
+                        localAuth.startGitHubCopilotDeviceFlow()
+                    } label: {
+                        Image(systemName: "sparkles")
+                        Text(L10n.tr("GitHub Copilot", "GitHub Copilot"))
+                    }
+                    .disabled(localAuth.isAuthenticating)
+                }
+
+                HStack(spacing: 8) {
+                    IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
+                        Task {
+                            _ = await localAuth.signInOpenRouterOAuth()
+                        }
+                    } label: {
+                        AIProviderLogo(brand: .openrouter, size: 14)
+                        Text(L10n.tr("OpenRouter 1-Tap", "OpenRouter 1-Tap"))
+                    }
+                    .disabled(localAuth.isAuthenticating)
+
+                    IDEActionButton(prominence: .secondary, tint: .orange, fullWidth: true, compact: true) {
+                        activeModal = .googleGemini
+                    } label: {
+                        AIProviderLogo(brand: .gemini, size: 14)
+                        Text("Google Gemini")
+                    }
+                }
+
+                IDEActionButton(prominence: .secondary, tint: .purple, fullWidth: true, compact: true) {
+                    activeModal = .anthropicClaude
+                } label: {
+                    AIProviderLogo(brand: .claude, size: 14)
+                    Text(L10n.tr("Anthropic Claude (Prompt Caching)", "Anthropic Claude (Prompt Caching)"))
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            HStack(spacing: 6) {
+                Image(systemName: "iphone.radiowaves.left.and.right")
+                    .foregroundColor(.accentColor)
+                Text(L10n.tr("Tài khoản AI trên iPhone (Không cần VPS)", "On-Device AI Accounts (No VPS)"))
+            }
+        } footer: {
+            Text(L10n.tr(
+                "100% đăng nhập trực tiếp trên iPhone, mọi OAuth/API token lưu mã hoá trong iOS Keychain. Workspace Personal và Business của ChatGPT được cách ly tuyệt đối theo từng hồ sơ và phiên chat. Lưu ý: Google Antigravity IDE không có OAuth quota API công khai và Anthropic có thể giới hạn OAuth tiêu dùng với IDE bên thứ 3 — khi bị hạn chế hãy dùng GitHub Copilot, OpenRouter 1-Tap OAuth, Gemini API hoặc Anthropic API Key.",
+                "100% on-device iPhone sign-in with all OAuth/API tokens stored encrypted in iOS Keychain. ChatGPT Personal and Business workspaces are strictly isolated per profile and chat thread. Note: Google Antigravity IDE has no public third-party OAuth quota API and Anthropic may restrict consumer OAuth for third-party IDEs — use GitHub Copilot, OpenRouter 1-Tap OAuth, Gemini API, or Anthropic API Key for uninterrupted access."
+            ))
+        }
+        .alert(
+            activeAlert?.title ?? "",
+            isPresented: Binding(
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
+            ),
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .confirmWorkspaceSwitch(let accountID, let target, _, _):
+                Button(L10n.tr("Chuyển & tạo phiên chat mới", "Switch & Start Fresh Chat")) {
+                    busyAccountID = accountID
+                    Task {
+                        await ai.switchLocalChatGPTWorkspace(accountID: accountID, toWorkspaceID: target.id)
+                        busyAccountID = nil
+                    }
+                }
+                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+            case .confirmSignOut(let account):
+                Button(L10n.tr("Đăng xuất & xoá Keychain", "Sign Out & Purge Keychain"), role: .destructive) {
+                    ai.signOutLocalAccount(accountID: account.id)
+                }
+                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+            }
+        } message: { alert in
+            switch alert {
+            case .confirmWorkspaceSwitch(_, let target, let sourceLabel, let crossesBoundary):
+                let boundaryNote = crossesBoundary
+                    ? L10n.tr(
+                        "Chuyển ranh giới Personal ↔ Business sẽ tự động tách hồ sơ riêng và mở phiên chat mới để đảm bảo ngữ cảnh không bao giờ rò rỉ chéo.",
+                        "Crossing the Personal ↔ Business boundary automatically uses an isolated profile and starts a fresh chat thread so context can never cross-leak."
+                    )
+                    : L10n.tr(
+                        "Sẽ tạo phiên chat mới và tải lại model cho workspace mới.",
+                        "A fresh chat thread will start and models will refresh for the target workspace."
+                    )
+                Text("\(sourceLabel) → \(target.displayTitle)\n\n\(boundaryNote)")
+
+            case .confirmSignOut(let account):
+                Text(L10n.tr(
+                    "Dừng phản hồi đang chạy, xoá toàn bộ access/refresh token của \(account.displayName) khỏi iOS Keychain và gỡ các hồ sơ liên kết.",
+                    "Stops any active generation, deletes all access/refresh tokens for \(account.displayName) from iOS Keychain, and removes bound profiles."
+                ))
+            }
+        }
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .googleGemini:
+                GoogleGeminiLocalAuthSheet(localAuth: localAuth)
+            case .anthropicClaude:
+                AnthropicLocalAuthSheet(localAuth: localAuth)
+            }
+        }
+    }
+
+    // MARK: - Device Code Flow Card (Interactive during polling)
+
+    @ViewBuilder
+    private func deviceCodeCard(_ challenge: LocalDeviceAuthChallenge) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: challenge.kind == .githubCopilot ? "sparkles" : "lock.shield.fill")
+                    .foregroundColor(challenge.kind == .githubCopilot ? .indigo : .green)
+                Text(challenge.kind == .githubCopilot
+                     ? L10n.tr("Mã thiết bị GitHub Copilot", "GitHub Copilot Device Code")
+                     : L10n.tr("Mã thiết bị ChatGPT (Local iPhone)", "ChatGPT Device Code (Local iPhone)"))
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                ProgressView()
+                    .scaleEffect(0.8)
+            }
+
+            HStack {
+                Text(challenge.userCode)
+                    .font(.system(size: 22, weight: .bold, design: .monospaced))
+                    .textSelection(.enabled)
+                Spacer()
+                IDEPillButton(prominence: .secondary, tint: .blue) {
+                    UIPasteboard.general.string = challenge.userCode
+                    copiedFeedback = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copiedFeedback = false
+                    }
+                } label: {
+                    Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
+                    Text(copiedFeedback ? L10n.tr("Đã chép", "Copied") : L10n.tr("Sao chép", "Copy"))
+                }
+            }
+            .padding(10)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .cornerRadius(10)
+
+            HStack(spacing: 8) {
+                Link(destination: challenge.verificationURL) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "safari")
+                        Text(L10n.tr("Mở trang xác nhận", "Open Verification Page"))
+                    }
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.blue))
+                }
+                .buttonStyle(.plain)
+
+                IDEActionButton(prominence: .destructive, tint: .red, fullWidth: false, compact: true) {
+                    localAuth.cancelActiveDeviceFlow()
+                } label: {
+                    Text(L10n.tr("Huỷ", "Cancel"))
+                }
+            }
+
+            Text(L10n.tr(
+                "3012 đang tự lắng nghe kết quả đăng nhập ngay trên iPhone (không cần VPS). Sau khi bấm Cho phép trên trình duyệt, quay lại app.",
+                "3012 is polling directly on iPhone (no VPS required). After approving in Safari, return to 3012."
+            ))
+            .font(.caption2)
+            .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Connected Account Row
+
+    @ViewBuilder
+    private func connectedAccountRow(_ account: LocalAIAccountRecord) -> some View {
+        let isBusy = busyAccountID == account.id
+        let isActiveInChat = ai.activeProfile?.localAccountID == account.id
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                accountBrandIcon(account.kind)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(account.displayName.isEmpty ? account.kind.displayName : account.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        if isActiveInChat {
+                            Text(L10n.tr("Đang dùng", "Active"))
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.16)))
+                                .foregroundColor(.green)
+                        }
+                    }
+                    if !account.email.isEmpty && account.email != account.displayName {
+                        Text(account.email)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if isBusy {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                }
+            }
+
+            // Plan / Workspace Badge + Token Health
+            HStack(spacing: 6) {
+                if account.kind == .chatgptLocal, let ws = account.activeWorkspace {
+                    workspaceBadge(ws)
+                } else {
+                    Text(account.planLabel.isEmpty ? account.kind.displayName : account.planLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.blue.opacity(0.14)))
+                        .foregroundColor(.blue)
+                }
+
+                Spacer()
+
+                Text(tokenStatusLabel(for: account))
+                    .font(.caption2)
+                    .foregroundColor(account.isTokenExpiringSoon(leewaySeconds: 300) ? .orange : .secondary)
+            }
+
+            // Personal <-> Business Workspace Switcher (ChatGPT Local)
+            if account.kind == .chatgptLocal && account.workspaces.count > 1 {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(L10n.tr("Chuyển Workspace (Cách ly Personal ↔ Business):", "Switch Workspace (Isolated Personal ↔ Business):"))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    ForEach(account.workspaces) { ws in
+                        let isSelected = ws.id == account.selectedWorkspaceID
+                        Button {
+                            guard !isSelected, !ws.isDeactivated else { return }
+                            let transition = WorkspaceIsolationGuard.describeWorkspaceTransition(
+                                from: account.selectedWorkspaceID,
+                                to: ws.id,
+                                workspaces: account.workspaces
+                            )
+                            activeAlert = .confirmWorkspaceSwitch(
+                                accountID: account.id,
+                                target: ws,
+                                sourceLabel: transition.source,
+                                crossesBoundary: transition.crossesBoundary
+                            )
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(workspaceColor(ws.classification))
+                                    .frame(width: 8, height: 8)
+                                Text(ws.displayTitle)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundColor(ws.isDeactivated ? .secondary : .primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if ws.isDeactivated {
+                                    Text(L10n.tr("Tắt", "Inactive"))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                } else if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(workspaceColor(ws.classification))
+                                } else {
+                                    Text(L10n.tr("Chuyển", "Switch"))
+                                        .font(.caption2)
+                                        .foregroundColor(.blue)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected
+                                          ? workspaceColor(ws.classification).opacity(0.12)
+                                          : Color(uiColor: .secondarySystemGroupedBackground))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSelected || ws.isDeactivated || isBusy)
+                    }
+                }
+            }
+
+            // Account Action Buttons
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    IDEPillButton(prominence: .prominent, tint: .blue) {
+                        busyAccountID = account.id
+                        Task {
+                            await ai.useLocalAccount(accountID: account.id, workspaceID: account.selectedWorkspaceID)
+                            busyAccountID = nil
+                        }
+                    } label: {
+                        Image(systemName: "message.fill")
+                        Text(L10n.tr("Dùng trong AI Chat", "Use in AI Chat"))
+                    }
+                    .disabled(isBusy)
+
+                    if account.kind == .chatgptLocal {
+                        IDEPillButton(prominence: .secondary, tint: .green) {
+                            busyAccountID = account.id
+                            Task {
+                                do {
+                                    try await localAuth.refreshChatGPTWorkspaces(accountID: account.id)
+                                    localAuth.statusMessage = L10n.tr("Đã cập nhật danh sách Workspace.", "Workspaces refreshed.")
+                                } catch {
+                                    localAuth.errorMessage = error.localizedDescription
+                                }
+                                busyAccountID = nil
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                            Text(L10n.tr("Workspace", "Workspaces"))
+                        }
+                        .disabled(isBusy)
+
+                        IDEPillButton(prominence: .secondary, tint: .indigo) {
+                            Task {
+                                let targetID = account.selectedWorkspaceID ?? ""
+                                _ = await localAuth.reauthChatGPTWorkspaceSSO(accountID: account.id, workspaceID: targetID)
+                            }
+                        } label: {
+                            Image(systemName: "key.fill")
+                            Text(L10n.tr("SSO / Đăng nhập lại", "SSO Re-Auth"))
+                        }
+                        .disabled(localAuth.isAuthenticating || isBusy)
+                    }
+
+                    IDEPillButton(prominence: .destructive, tint: .red) {
+                        activeAlert = .confirmSignOut(account: account)
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                        Text(L10n.tr("Đăng xuất", "Sign Out"))
+                    }
+                    .disabled(isBusy)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func accountBrandIcon(_ kind: LocalAIAccountKind) -> some View {
+        switch kind {
+        case .chatgptLocal:
+            AIProviderLogo(brand: .openai, size: 22)
+        case .githubCopilot:
+            Image(systemName: "sparkles")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(.indigo)
+                .frame(width: 22, height: 22)
+        case .openRouterOAuth:
+            AIProviderLogo(brand: .openrouter, size: 22)
+        case .googleGemini:
+            AIProviderLogo(brand: .gemini, size: 22)
+        case .anthropicClaude:
+            AIProviderLogo(brand: .claude, size: 22)
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceBadge(_ workspace: LocalChatGPTWorkspace) -> some View {
+        let color = workspaceColor(workspace.classification)
+        HStack(spacing: 4) {
+            Image(systemName: workspace.classification == .personal ? "person.fill" : (workspace.classification == .business ? "building.2.fill" : "graduationcap.fill"))
+                .font(.system(size: 10))
+            Text(workspace.displayTitle)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(color.opacity(0.16)))
+        .foregroundColor(color)
+    }
+
+    private func workspaceColor(_ classification: WorkspaceClassification) -> Color {
+        switch classification {
+        case .personal: return .green
+        case .business: return .blue
+        case .edu: return .purple
+        }
+    }
+
+    private func tokenStatusLabel(for account: LocalAIAccountRecord) -> String {
+        if let exp = account.tokenExpiresAt {
+            if exp <= Date() {
+                return L10n.tr("Tự làm mới khi gọi", "Auto-refresh on next call")
+            }
+            return L10n.tr("Hạn: ", "Exp: ") + exp.formatted(date: .omitted, time: .shortened)
+        }
+        return L10n.tr("Keychain OK", "Keychain OK")
+    }
+}
+
+// MARK: - Google Gemini Local Sign-In Sheet (AI Studio 1-Tap + Optional Google OAuth PKCE)
+
+private struct GoogleGeminiLocalAuthSheet: View {
+    @ObservedObject var localAuth: LocalAIAuthService
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var apiKeyInput: String = ""
+    @State private var oauthClientIDInput: String = ""
+    @State private var clipboardHint: String? = nil
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            Form {
+                Section {
+                    if let studioURL = URL(string: "https://aistudio.google.com/apikey") {
+                        Link(destination: studioURL) {
+                            HStack {
+                                Image(systemName: "safari")
+                                Text(L10n.tr("Mở Google AI Studio để lấy Key miễn phí", "Open Google AI Studio for Free API Key"))
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    SecureField("AIza...", text: $apiKeyInput)
+                        .font(.system(size: 13, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    if let hint = clipboardHint {
+                        Button {
+                            apiKeyInput = hint
+                            clipboardHint = nil
+                        } label: {
+                            Label(L10n.tr("Dán tự động key Google từ Clipboard", "Auto-Paste Google Key from Clipboard"), systemImage: "doc.on.clipboard")
+                                .font(.caption)
+                        }
+                    }
+
+                    IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
+                        Task {
+                            let res = await localAuth.signInGoogleGeminiWithAPIKey(apiKeyInput)
+                            if res != nil {
+                                apiKeyInput = ""
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Text(L10n.tr("Lưu & Dùng Google Gemini", "Save & Use Google Gemini"))
+                    }
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text(L10n.tr("Google AI Studio (Nhanh nhất • Miễn phí)", "Google AI Studio (Fastest • Free Tier)"))
+                }
+
+                Section {
+                    TextField(L10n.tr("Google Cloud OAuth Client ID (Desktop/iOS)", "Google Cloud OAuth Client ID"), text: $oauthClientIDInput)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    IDEActionButton(prominence: .secondary, tint: .orange, fullWidth: true) {
+                        Task {
+                            let rec = await localAuth.signInGoogleGeminiOAuth(clientID: oauthClientIDInput)
+                            if rec != nil {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "key.fill")
+                        Text(L10n.tr("Đăng nhập Google OAuth 2.0 PKCE", "Sign in with Google OAuth 2.0 PKCE"))
+                    }
+                    .disabled(oauthClientIDInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || localAuth.isAuthenticating)
+                } header: {
+                    Text(L10n.tr("Tuỳ chọn: Google OAuth 2.0 (Vertex / Cloud)", "Optional: Google OAuth 2.0 (Vertex / Cloud)"))
+                } footer: {
+                    Text(L10n.tr(
+                        "Google Antigravity IDE hiện không có API OAuth quota công khai cho ứng dụng bên thứ 3. Dùng Google AI Studio API Key hoặc Google Cloud OAuth Client ID là đường chính thức ổn định nhất.",
+                        "Google Antigravity IDE does not publish a third-party OAuth quota API. Google AI Studio API Key or your Google Cloud OAuth Client ID is the official, reliable path."
+                    ))
+                }
+            }
+            .navigationTitle("Google Gemini")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
+                }
+            }
+            .onAppear {
+                oauthClientIDInput = localAuth.googleCustomClientID
+                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   clip.hasPrefix("AIza"), clip.count >= 25 {
+                    clipboardHint = clip
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Anthropic Claude Local Sign-In Sheet (Console API Key + Prompt Caching + OAuth PKCE)
+
+private struct AnthropicLocalAuthSheet: View {
+    @ObservedObject var localAuth: LocalAIAuthService
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var apiKeyInput: String = ""
+    @State private var clipboardHint: String? = nil
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            Form {
+                Section {
+                    if let consoleURL = URL(string: "https://console.anthropic.com/settings/keys") {
+                        Link(destination: consoleURL) {
+                            HStack {
+                                Image(systemName: "safari")
+                                Text(L10n.tr("Mở Anthropic Console lấy API Key", "Open Anthropic Console for API Key"))
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    SecureField("sk-ant-...", text: $apiKeyInput)
+                        .font(.system(size: 13, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+
+                    if let hint = clipboardHint {
+                        Button {
+                            apiKeyInput = hint
+                            clipboardHint = nil
+                        } label: {
+                            Label(L10n.tr("Dán tự động Anthropic Key từ Clipboard", "Auto-Paste Anthropic Key from Clipboard"), systemImage: "doc.on.clipboard")
+                                .font(.caption)
+                        }
+                    }
+
+                    IDEActionButton(prominence: .prominent, tint: .purple, fullWidth: true) {
+                        Task {
+                            let res = await localAuth.signInAnthropicWithAPIKey(apiKeyInput)
+                            if res != nil {
+                                apiKeyInput = ""
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Text(L10n.tr("Lưu & Bật Prompt Caching", "Save & Enable Prompt Caching"))
+                    }
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text(L10n.tr("Anthropic API Key (Khuyên dùng • Prompt Caching -90% phí)", "Anthropic API Key (Recommended • Prompt Caching)"))
+                }
+
+                Section {
+                    IDEActionButton(prominence: .secondary, tint: .purple, fullWidth: true) {
+                        Task {
+                            let rec = await localAuth.signInAnthropicOAuth()
+                            if rec != nil {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "key")
+                        Text(L10n.tr("Thử Anthropic OAuth PKCE", "Try Anthropic OAuth PKCE"))
+                    }
+                    .disabled(localAuth.isAuthenticating)
+                } header: {
+                    Text(L10n.tr("Thử nghiệm: Anthropic OAuth", "Experimental: Anthropic OAuth"))
+                } footer: {
+                    Text(L10n.tr(
+                        "Anthropic có thể từ chối OAuth tiêu dùng đối với IDE bên thứ 3. Nếu gặp lỗi, hãy dùng Anthropic API Key (đã bật Prompt Caching mặc định), GitHub Copilot (có Claude Sonnet), hoặc OpenRouter 1-Tap OAuth.",
+                        "Anthropic may decline consumer OAuth for third-party IDEs. If declined, use an Anthropic API Key (Prompt Caching enabled by default), GitHub Copilot (includes Claude Sonnet), or OpenRouter 1-Tap OAuth."
+                    ))
+                }
+            }
+            .navigationTitle("Anthropic Claude")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
+                }
+            }
+            .onAppear {
+                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   clip.hasPrefix("sk-ant-"), clip.count >= 25 {
+                    clipboardHint = clip
+                }
+            }
+        }
+    }
+}

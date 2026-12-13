@@ -135,6 +135,98 @@ public struct CodeSnapExcerpt: Equatable, Sendable {
     }
 }
 
+public struct CodeSnapLineHighlightRule: Equatable, Hashable, Sendable {
+    public let startLine: Int
+    public let endLine: Int
+
+    public init(startLine: Int, endLine: Int) {
+        let lo = min(startLine, endLine)
+        let hi = max(startLine, endLine)
+        self.startLine = lo
+        self.endLine = hi
+    }
+
+    public var range: ClosedRange<Int> {
+        startLine...endLine
+    }
+}
+
+public enum CodeSnapDiffLineKind: Equatable, Hashable, Sendable {
+    case none
+    case added
+    case removed
+}
+
+public struct CodeSnapLayoutSpec: Equatable, Sendable {
+    public let cardWidth: Double
+    public let cardHeight: Double
+    public let padding: Double
+    public let watermarkHeight: Double
+    public let watermarkGap: Double
+    public let aspectRatio: CodeSnapAspectRatio
+    public let maxCanvasWidth: Double
+    public let maxCanvasHeight: Double
+
+    public init(
+        cardWidth: Double,
+        cardHeight: Double,
+        padding: Double,
+        watermarkHeight: Double,
+        watermarkGap: Double = 8.0,
+        aspectRatio: CodeSnapAspectRatio,
+        maxCanvasWidth: Double = 1600.0,
+        maxCanvasHeight: Double = 2600.0
+    ) {
+        self.cardWidth = cardWidth
+        self.cardHeight = cardHeight
+        self.padding = padding
+        self.watermarkHeight = watermarkHeight
+        self.watermarkGap = watermarkGap
+        self.aspectRatio = aspectRatio
+        self.maxCanvasWidth = maxCanvasWidth
+        self.maxCanvasHeight = maxCanvasHeight
+    }
+}
+
+public struct CodeSnapLayoutMetrics: Equatable, Sendable {
+    /// Final scaled canvas width in points (<= maxCanvasWidth).
+    public let canvasWidth: Double
+    /// Final scaled canvas height in points (<= maxCanvasHeight).
+    public let canvasHeight: Double
+    /// Unscaled logical canvas width before applying `scaleFactor`.
+    public let logicalCanvasWidth: Double
+    /// Unscaled logical canvas height before applying `scaleFactor`.
+    public let logicalCanvasHeight: Double
+    /// Proportional scale factor applied to logical space (0 < scaleFactor <= 1.0).
+    public let scaleFactor: Double
+    /// Card origin X in logical (unscaled) canvas coordinates.
+    public let cardOriginX: Double
+    /// Card origin Y in logical (unscaled) canvas coordinates.
+    public let cardOriginY: Double
+    /// Watermark origin Y in logical (unscaled) canvas coordinates.
+    public let watermarkY: Double
+
+    public init(
+        canvasWidth: Double,
+        canvasHeight: Double,
+        logicalCanvasWidth: Double,
+        logicalCanvasHeight: Double,
+        scaleFactor: Double,
+        cardOriginX: Double,
+        cardOriginY: Double,
+        watermarkY: Double
+    ) {
+        self.canvasWidth = canvasWidth
+        self.canvasHeight = canvasHeight
+        self.logicalCanvasWidth = logicalCanvasWidth
+        self.logicalCanvasHeight = logicalCanvasHeight
+        self.scaleFactor = scaleFactor
+        self.cardOriginX = cardOriginX
+        self.cardOriginY = cardOriginY
+        self.watermarkY = watermarkY
+    }
+}
+
 /// Pure-Swift line slicing, auto-dedent, and linear-time multi-language syntax highlighter
 /// powering both live SnapCode previews and high-DPI Retina PNG exports.
 public enum CodeSnapCore {
@@ -153,17 +245,13 @@ public enum CodeSnapCore {
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
-            var count = 0
-            for ch in line {
-                if ch == " " { count += 1 }
-                else if ch == "\t" { count += 4 }
-                else { break }
-            }
+            let count = indentWidth(of: line)
             if count < minIndent { minIndent = count }
         }
         guard minIndent > 0 && minIndent < Int.max else { return lines }
         return lines.map { line in
             var remaining = minIndent
+            var residualSpaces = 0
             var idx = line.startIndex
             while idx < line.endIndex && remaining > 0 {
                 let ch = line[idx]
@@ -171,11 +259,19 @@ public enum CodeSnapCore {
                     remaining -= 1
                     idx = line.index(after: idx)
                 } else if ch == "\t" {
-                    remaining = max(0, remaining - 4)
+                    if remaining >= 4 {
+                        remaining -= 4
+                    } else {
+                        residualSpaces = 4 - remaining
+                        remaining = 0
+                    }
                     idx = line.index(after: idx)
                 } else {
                     break
                 }
+            }
+            if residualSpaces > 0 {
+                return String(repeating: " ", count: residualSpaces) + String(line[idx...])
             }
             return String(line[idx...])
         }
@@ -202,7 +298,35 @@ public enum CodeSnapCore {
                 if selectedLines.count > 1 && selectedLines.last?.isEmpty == true {
                     selectedLines.removeLast()
                 }
-                let finalLines = autoDedent ? dedent(selectedLines) : selectedLines
+
+                // Recover line-0 leading indentation when selection starts mid-line
+                let currentLinePrefix: String
+                if let lastNL = prefix.lastIndex(of: "\n") {
+                    currentLinePrefix = String(prefix[prefix.index(after: lastNL)...])
+                } else {
+                    currentLinePrefix = prefix
+                }
+                let leadingWSOfStartLine = String(currentLinePrefix.prefix { $0 == " " || $0 == "\t" })
+                let startedAfterWhitespaceOnly = !currentLinePrefix.isEmpty
+                    && currentLinePrefix.count == leadingWSOfStartLine.count
+
+                let finalLines: [String]
+                if !selectedLines.isEmpty && !selectedLines[0].isEmpty && !leadingWSOfStartLine.isEmpty {
+                    if autoDedent {
+                        var aligned = selectedLines
+                        aligned[0] = leadingWSOfStartLine + aligned[0]
+                        finalLines = dedent(aligned)
+                    } else if startedAfterWhitespaceOnly && selectedLines.count > 1 {
+                        var aligned = selectedLines
+                        aligned[0] = leadingWSOfStartLine + aligned[0]
+                        finalLines = aligned
+                    } else {
+                        finalLines = selectedLines
+                    }
+                } else {
+                    finalLines = autoDedent ? dedent(selectedLines) : selectedLines
+                }
+
                 let endLine = min(total, startLine + max(1, finalLines.count) - 1)
                 return CodeSnapExcerpt(
                     code: finalLines.joined(separator: "\n"),
@@ -248,6 +372,471 @@ public enum CodeSnapCore {
             totalFileLines: total,
             fromSelection: false
         )
+    }
+
+    public static func parseHighlightRules(_ expr: String) -> [CodeSnapLineHighlightRule] {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let rawParts = trimmed.split(whereSeparator: { $0 == "," || $0 == ";" })
+        var rules: [CodeSnapLineHighlightRule] = []
+        for rawPart in rawParts {
+            let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !part.isEmpty else { continue }
+            let normalized = part
+                .replacingOccurrences(of: "–", with: "-")
+                .replacingOccurrences(of: "—", with: "-")
+                .replacingOccurrences(of: "...", with: "-")
+                .replacingOccurrences(of: "..", with: "-")
+            if normalized.contains("-") {
+                let bounds = normalized.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                guard bounds.count == 2 else { continue }
+                guard let lhs = parsePositiveLineToken(String(bounds[0])),
+                      let rhs = parsePositiveLineToken(String(bounds[1])) else {
+                    continue
+                }
+                rules.append(CodeSnapLineHighlightRule(startLine: lhs, endLine: rhs))
+            } else if let single = parsePositiveLineToken(normalized) {
+                rules.append(CodeSnapLineHighlightRule(startLine: single, endLine: single))
+            }
+        }
+        return rules
+    }
+
+    public static func parseHighlightLines(_ expr: String, validRange: ClosedRange<Int>) -> Set<Int> {
+        let rules = parseHighlightRules(expr)
+        guard !rules.isEmpty else { return [] }
+        var result = Set<Int>()
+        for rule in rules {
+            let lo = max(validRange.lowerBound, rule.startLine)
+            let hi = min(validRange.upperBound, rule.endLine)
+            guard lo <= hi else { continue }
+            for lineNumber in lo...hi {
+                result.insert(lineNumber)
+            }
+        }
+        return result
+    }
+
+    public static func detectDiffLineKind(_ line: String) -> CodeSnapDiffLineKind {
+        guard !line.isEmpty else { return .none }
+        if line.hasPrefix("+++") || line.hasPrefix("---") {
+            return .none
+        }
+        if line.hasPrefix("++") || line.hasPrefix("--") || line.hasPrefix("->") {
+            return .none
+        }
+        if line.hasPrefix("+") {
+            return .added
+        }
+        if line.hasPrefix("-") {
+            return .removed
+        }
+        return .none
+    }
+
+    public static func extractFunctionBlock(
+        from fullText: String,
+        aroundLine: Int,
+        maxLines: Int = 80
+    ) -> ClosedRange<Int> {
+        let lines = allLines(of: fullText)
+        let total = max(1, lines.count)
+        let clampedMax = max(1, maxLines)
+        let targetIdx = max(0, min(aroundLine - 1, total - 1))
+
+        // Strategy A: Brace-delimited enclosing declaration (Swift, C/C++, JS/TS, Rust, Go, Java, C#, Dart, Kotlin, CSS)
+        var idx = targetIdx
+        while idx >= 0 {
+            if isBraceDeclarationStart(lines[idx]) {
+                if let blockEnd = findClosingBraceEnd(in: lines, startingAt: idx, maxSearchLines: max(clampedMax * 4, 400)) {
+                    if idx <= targetIdx && targetIdx <= blockEnd {
+                        let startWithAttrs = includeLeadingAttributes(in: lines, before: idx)
+                        return clampLineRange(startIdx: startWithAttrs, endIdx: blockEnd, aroundIdx: targetIdx, maxLines: clampedMax)
+                    }
+                }
+            }
+            idx -= 1
+        }
+
+        // Strategy B: Indentation / keyword-delimited block (Python `def`/`class`, Ruby/Elixir `def`/`class`/`module ... end`)
+        idx = targetIdx
+        while idx >= 0 {
+            if isIndentDeclarationStart(lines[idx]) {
+                let blockEnd = findIndentBlockEnd(in: lines, startingAt: idx)
+                if idx <= targetIdx && targetIdx <= blockEnd {
+                    let startWithAttrs = includeLeadingAttributes(in: lines, before: idx)
+                    return clampLineRange(startIdx: startWithAttrs, endIdx: blockEnd, aroundIdx: targetIdx, maxLines: clampedMax)
+                }
+            }
+            idx -= 1
+        }
+
+        // Strategy C: Fallback clean window around `aroundLine`
+        if total <= clampedMax {
+            return 1...total
+        }
+        let fallbackStart = max(0, min(targetIdx - min(5, clampedMax / 4), total - clampedMax))
+        let fallbackEnd = min(total - 1, fallbackStart + clampedMax - 1)
+        return (fallbackStart + 1)...(fallbackEnd + 1)
+    }
+
+    public static func computeCanvasMetrics(_ spec: CodeSnapLayoutSpec) -> CodeSnapLayoutMetrics {
+        let cardW = max(1.0, spec.cardWidth)
+        let cardH = max(1.0, spec.cardHeight)
+        let pad = max(0.0, spec.padding)
+        let wmH = max(0.0, spec.watermarkHeight)
+        let wmGap = wmH > 0.0 ? max(0.0, spec.watermarkGap) : 0.0
+        let wmExtra = wmH > 0.0 ? (wmGap + wmH) : 0.0
+        let maxW = max(1.0, spec.maxCanvasWidth)
+        let maxH = max(1.0, spec.maxCanvasHeight)
+
+        let contentBlockHeight = cardH + wmExtra
+        var logicalW = (cardW + pad * 2.0).rounded(.up)
+        var logicalH = (contentBlockHeight + pad * 2.0).rounded(.up)
+
+        if let targetRatio = spec.aspectRatio.ratioValue, targetRatio > 0.0 {
+            let currentRatio = logicalW / max(1.0, logicalH)
+            if currentRatio < targetRatio {
+                logicalW = (logicalH * targetRatio).rounded(.up)
+            } else if currentRatio > targetRatio {
+                logicalH = (logicalW / targetRatio).rounded(.up)
+            }
+        }
+
+        let rawScale = min(1.0, min(maxW / logicalW, maxH / logicalH))
+        let canvasWidth: Double
+        let canvasHeight: Double
+        let scaleFactor: Double
+
+        if rawScale < 1.0 {
+            if let targetRatio = spec.aspectRatio.ratioValue, targetRatio > 0.0 {
+                // Preserve exact aspect ratio inside maxW x maxH
+                if (maxW / maxH) >= targetRatio {
+                    canvasHeight = maxH
+                    canvasWidth = max(1.0, min(maxW, (maxH * targetRatio).rounded()))
+                } else {
+                    canvasWidth = maxW
+                    canvasHeight = max(1.0, min(maxH, (maxW / targetRatio).rounded()))
+                }
+                scaleFactor = min(1.0, min(canvasWidth / logicalW, canvasHeight / logicalH))
+            } else {
+                canvasWidth = max(1.0, min(maxW, (logicalW * rawScale).rounded(.up)))
+                canvasHeight = max(1.0, min(maxH, (logicalH * rawScale).rounded(.up)))
+                scaleFactor = min(1.0, min(canvasWidth / logicalW, canvasHeight / logicalH))
+            }
+        } else {
+            canvasWidth = logicalW
+            canvasHeight = logicalH
+            scaleFactor = 1.0
+        }
+
+        let cardOriginX = max(0.0, ((logicalW - cardW) / 2.0).rounded(.down))
+        let cardOriginY = max(0.0, ((logicalH - contentBlockHeight) / 2.0).rounded(.down))
+        let watermarkY = cardOriginY + cardH + wmGap
+
+        return CodeSnapLayoutMetrics(
+            canvasWidth: canvasWidth,
+            canvasHeight: canvasHeight,
+            logicalCanvasWidth: logicalW,
+            logicalCanvasHeight: logicalH,
+            scaleFactor: scaleFactor,
+            cardOriginX: cardOriginX,
+            cardOriginY: cardOriginY,
+            watermarkY: watermarkY
+        )
+    }
+
+    public static func computeCanvasMetrics(
+        cardWidth: Double,
+        cardHeight: Double,
+        padding: Double,
+        watermarkHeight: Double,
+        watermarkGap: Double = 8.0,
+        aspectRatio: CodeSnapAspectRatio,
+        maxCanvasWidth: Double = 1600.0,
+        maxCanvasHeight: Double = 2600.0
+    ) -> CodeSnapLayoutMetrics {
+        computeCanvasMetrics(
+            CodeSnapLayoutSpec(
+                cardWidth: cardWidth,
+                cardHeight: cardHeight,
+                padding: padding,
+                watermarkHeight: watermarkHeight,
+                watermarkGap: watermarkGap,
+                aspectRatio: aspectRatio,
+                maxCanvasWidth: maxCanvasWidth,
+                maxCanvasHeight: maxCanvasHeight
+            )
+        )
+    }
+
+    // MARK: - Private Block & Parsing Helpers
+
+    private static func indentWidth(of line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " { count += 1 }
+            else if ch == "\t" { count += 4 }
+            else { break }
+        }
+        return count
+    }
+
+    private static func parsePositiveLineToken(_ raw: String) -> Int? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("L") || s.hasPrefix("l") {
+            s.removeFirst()
+        }
+        guard !s.isEmpty, let value = Int(s), value > 0 else { return nil }
+        return value
+    }
+
+    private static func isBraceDeclarationStart(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") || trimmed.hasPrefix("#") {
+            return false
+        }
+        // Strip leading visibility / storage modifiers so `public let x = 1` isn't misclassified
+        var rest = trimmed
+        let modifiers = [
+            "public ", "private ", "internal ", "protected ", "fileprivate ", "open ",
+            "static ", "final ", "override ", "virtual ", "inline ", "extern ", "mutating ",
+            "nonmutating ", "convenience ", "required ", "async ", "export ", "default ",
+            "declare ", "abstract ", "sealed ", "pub ", "pub(crate) ", "unsafe ", "const "
+        ]
+        var strippedAny = true
+        while strippedAny {
+            strippedAny = false
+            for mod in modifiers where rest.hasPrefix(mod) {
+                rest = String(rest.dropFirst(mod.count)).trimmingCharacters(in: .whitespaces)
+                strippedAny = true
+                break
+            }
+        }
+        let blockKeywords = [
+            "func ", "init(", "init?(", "init!(", "deinit", "struct ", "class ", "enum ", "actor ",
+            "protocol ", "extension ", "function ", "fn ", "impl ", "trait ", "mod ",
+            "interface ", "namespace ", "record ", "object ", "template"
+        ]
+        if blockKeywords.contains(where: { rest.hasPrefix($0) }) {
+            return true
+        }
+        if rest.hasPrefix("type ") && rest.contains("{") {
+            return true
+        }
+        // Arrow functions / closure assignments (`const foo = (...) => {`, `let fn = {`)
+        if (trimmed.hasPrefix("const ") || trimmed.hasPrefix("let ") || trimmed.hasPrefix("var ")
+            || trimmed.hasPrefix("export const ") || trimmed.hasPrefix("export let "))
+            && (trimmed.contains("=>") || trimmed.contains("function") || trimmed.contains("{")) {
+            return true
+        }
+        // C / C++ / Java / C# / Dart / Kotlin method signatures like `void render(int x) {`
+        let cStyleReturnPrefixes = ["void ", "int ", "bool ", "boolean ", "double ", "float ", "char ", "auto ", "long ", "short ", "unsigned ", "signed ", "String ", "Task<", "Future<"]
+        if cStyleReturnPrefixes.contains(where: { rest.hasPrefix($0) }) && rest.contains("(") {
+            return true
+        }
+        // Standalone arrow function method or JS/TS class method `render(x: number) {`
+        if trimmed.contains("=> {") {
+            return true
+        }
+        return false
+    }
+
+    private static func findClosingBraceEnd(in lines: [String], startingAt startIdx: Int, maxSearchLines: Int) -> Int? {
+        var depth = 0
+        var parenDepth = 0
+        var seenOpenBrace = false
+        var inBlockComment = false
+        let limit = min(lines.count - 1, startIdx + maxSearchLines)
+        let headerScanLimit = min(limit, startIdx + 10)
+
+        for row in startIdx...limit {
+            let trimmedRow = lines[row].trimmingCharacters(in: .whitespaces)
+            if !seenOpenBrace && row > startIdx {
+                if trimmedRow.isEmpty {
+                    return nil
+                }
+                if parenDepth == 0 && !trimmedRow.hasPrefix("{") && !trimmedRow.hasPrefix("where ")
+                    && !trimmedRow.hasPrefix("->") && !trimmedRow.hasPrefix("throws")
+                    && !trimmedRow.hasPrefix("async") && !trimmedRow.hasPrefix(":") {
+                    let prevTrimmed = lines[row - 1].trimmingCharacters(in: .whitespaces)
+                    let continuesHeader = prevTrimmed.hasSuffix(",")
+                        || prevTrimmed.hasSuffix("(")
+                        || prevTrimmed.hasSuffix(")")
+                        || prevTrimmed.hasSuffix("->")
+                        || prevTrimmed.hasSuffix(":")
+                        || prevTrimmed.hasSuffix("=>")
+                        || prevTrimmed.hasSuffix("throws")
+                        || prevTrimmed.hasSuffix("rethrows")
+                        || prevTrimmed.hasSuffix("async")
+                        || prevTrimmed.hasSuffix("where")
+                    if !continuesHeader {
+                        return nil
+                    }
+                }
+            }
+
+            let chars = Array(lines[row])
+            let n = chars.count
+            var i = 0
+            while i < n {
+                if inBlockComment {
+                    if i + 1 < n && chars[i] == "*" && chars[i + 1] == "/" {
+                        inBlockComment = false
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                let ch = chars[i]
+                if ch == "/" && i + 1 < n && chars[i + 1] == "/" {
+                    break
+                }
+                if ch == "/" && i + 1 < n && chars[i + 1] == "*" {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+                if ch == "\"" || ch == "'" || ch == "`" {
+                    let quote = ch
+                    i += 1
+                    while i < n {
+                        if chars[i] == "\\" && i + 1 < n {
+                            i += 2
+                            continue
+                        }
+                        if chars[i] == quote {
+                            i += 1
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    parenDepth = max(0, parenDepth - 1)
+                } else if ch == "{" {
+                    depth += 1
+                    seenOpenBrace = true
+                } else if ch == "}" {
+                    if seenOpenBrace {
+                        depth -= 1
+                        if depth == 0 {
+                            return row
+                        }
+                    }
+                } else if ch == ";" && !seenOpenBrace {
+                    // Forward declaration or non-block statement before any `{`
+                    return nil
+                }
+                i += 1
+            }
+
+            if !seenOpenBrace && row >= headerScanLimit {
+                return nil
+            }
+        }
+        return seenOpenBrace ? limit : nil
+    }
+
+    private static func isIndentDeclarationStart(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.hasPrefix("def ")
+            || trimmed.hasPrefix("async def ")
+            || trimmed.hasPrefix("class ")
+            || trimmed.hasPrefix("module ")
+    }
+
+    private static func stripTrailingHashComment(_ line: String) -> String {
+        let chars = Array(line)
+        var inQuote: Character? = nil
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = inQuote {
+                if ch == "\\" && i + 1 < chars.count {
+                    i += 2
+                    continue
+                }
+                if ch == q { inQuote = nil }
+            } else {
+                if ch == "\"" || ch == "'" {
+                    inQuote = ch
+                } else if ch == "#" {
+                    return String(chars[0..<i]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            i += 1
+        }
+        return line.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func findIndentBlockEnd(in lines: [String], startingAt startIdx: Int) -> Int {
+        let headerIndent = indentWidth(of: lines[startIdx])
+        var lastNonBlank = startIdx
+        let startClean = stripTrailingHashComment(lines[startIdx])
+        var headerClosed = startClean.hasSuffix(":") || !startClean.contains("(")
+
+        var row = startIdx + 1
+        while row < lines.count {
+            let trimmed = lines[row].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                row += 1
+                continue
+            }
+            if !headerClosed {
+                lastNonBlank = row
+                if stripTrailingHashComment(trimmed).hasSuffix(":") {
+                    headerClosed = true
+                }
+                row += 1
+                continue
+            }
+            let currentIndent = indentWidth(of: lines[row])
+            if currentIndent <= headerIndent {
+                if currentIndent == headerIndent && (trimmed == "end" || trimmed.hasPrefix("end ")) {
+                    return row
+                }
+                break
+            }
+            lastNonBlank = row
+            row += 1
+        }
+        return lastNonBlank
+    }
+
+    private static func includeLeadingAttributes(in lines: [String], before startIdx: Int) -> Int {
+        let baseIndent = indentWidth(of: lines[startIdx])
+        var result = startIdx
+        var steps = 0
+        while result > 0 && steps < 4 {
+            let prev = lines[result - 1]
+            let trimmed = prev.trimmingCharacters(in: .whitespaces)
+            if (trimmed.hasPrefix("@") || trimmed.hasPrefix("#[")) && indentWidth(of: prev) == baseIndent {
+                result -= 1
+                steps += 1
+            } else {
+                break
+            }
+        }
+        return result
+    }
+
+    private static func clampLineRange(startIdx: Int, endIdx: Int, aroundIdx: Int, maxLines: Int) -> ClosedRange<Int> {
+        if (endIdx - startIdx + 1) <= maxLines {
+            return (startIdx + 1)...(endIdx + 1)
+        }
+        if (aroundIdx - startIdx) < maxLines {
+            return (startIdx + 1)...(startIdx + maxLines)
+        }
+        let newStart = max(startIdx, min(aroundIdx - (maxLines / 3), endIdx - maxLines + 1))
+        let newEnd = min(endIdx, newStart + maxLines - 1)
+        return (newStart + 1)...(newEnd + 1)
     }
 
     public static func tokenize(_ code: String, languageHint: String) -> [[CodeSnapToken]] {

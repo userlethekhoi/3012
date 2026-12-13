@@ -1,0 +1,1900 @@
+import AuthenticationServices
+import Foundation
+import Network
+import UIKit
+
+// MARK: - Active Device Flow Challenge (ChatGPT Local & GitHub Copilot)
+
+public struct LocalDeviceAuthChallenge: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let kind: LocalAIAccountKind
+    public let userCode: String
+    public let verificationURL: URL
+    public let expiresAt: Date
+    public let pollIntervalSeconds: Int
+
+    public init(
+        id: UUID = UUID(),
+        kind: LocalAIAccountKind,
+        userCode: String,
+        verificationURL: URL,
+        expiresAt: Date,
+        pollIntervalSeconds: Int
+    ) {
+        self.id = id
+        self.kind = kind
+        self.userCode = userCode
+        self.verificationURL = verificationURL
+        self.expiresAt = expiresAt
+        self.pollIntervalSeconds = pollIntervalSeconds
+    }
+}
+
+// MARK: - iOS 15.0+ Presentation Anchor for ASWebAuthenticationSession
+
+@MainActor
+private final class WebAuthPresentationAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        if let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
+            return keyWindow
+        }
+        if let normalWindow = activeScene?.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden }) {
+            return normalWindow
+        }
+        if let firstWindow = activeScene?.windows.first {
+            return firstWindow
+        }
+        return UIWindow()
+    }
+}
+
+// MARK: - Ephemeral Loopback OAuth Callback Listener (127.0.0.1)
+
+private final class LoopbackOAuthServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.dev.app3012.oauth.loopback", qos: .userInitiated)
+    private var listener: NWListener?
+    private var boundPort: UInt16 = 0
+    private var startContinuation: CheckedContinuation<UInt16, Error>?
+    private var callbackContinuation: CheckedContinuation<URL, Error>?
+    private var bufferedResult: Result<URL, Error>?
+    private var isStopped = false
+
+    func start(preferredPort: UInt16?) async throws -> UInt16 {
+        if let preferredPort, preferredPort > 0 {
+            do {
+                return try await startOnPort(preferredPort)
+            } catch {
+                resetForRetry()
+            }
+        }
+        return try await startOnPort(0)
+    }
+
+    private func resetForRetry() {
+        lock.lock()
+        let oldListener = listener
+        listener = nil
+        boundPort = 0
+        startContinuation = nil
+        isStopped = false
+        lock.unlock()
+        oldListener?.cancel()
+    }
+
+    private func startOnPort(_ portValue: UInt16) async throws -> UInt16 {
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let endpointPort: NWEndpoint.Port = (portValue > 0 ? NWEndpoint.Port(rawValue: portValue) : nil) ?? .any
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: endpointPort)
+
+        let newListener = try NWListener(using: params)
+
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+            lock.lock()
+            self.listener = newListener
+            self.startContinuation = continuation
+            lock.unlock()
+
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    let resolvedPort = newListener?.port?.rawValue ?? 0
+                    self.lock.lock()
+                    self.boundPort = resolvedPort
+                    let startCont = self.startContinuation
+                    self.startContinuation = nil
+                    self.lock.unlock()
+                    if resolvedPort > 0 {
+                        startCont?.resume(returning: resolvedPort)
+                    } else {
+                        startCont?.resume(throwing: LocalOAuthError.invalidCallbackURL)
+                    }
+                case .waiting(let nwError):
+                    self.lock.lock()
+                    let startCont = self.startContinuation
+                    self.startContinuation = nil
+                    self.lock.unlock()
+                    if let startCont {
+                        newListener?.cancel()
+                        startCont.resume(throwing: LocalOAuthError.tokenExchangeFailed("Loopback port busy: \(nwError.localizedDescription)"))
+                    }
+                case .failed(let nwError):
+                    self.lock.lock()
+                    let startCont = self.startContinuation
+                    self.startContinuation = nil
+                    self.lock.unlock()
+                    startCont?.resume(throwing: LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)"))
+                    self.finishCallback(with: .failure(LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)")))
+                case .cancelled:
+                    self.lock.lock()
+                    let startCont = self.startContinuation
+                    self.startContinuation = nil
+                    self.lock.unlock()
+                    startCont?.resume(throwing: LocalOAuthError.cancelled)
+                default:
+                    break
+                }
+            }
+
+            newListener.newConnectionHandler = { [weak self] connection in
+                self?.handleConnection(connection)
+            }
+
+            newListener.start(queue: queue)
+        }
+    }
+
+    func waitForCallback(timeoutSeconds: UInt64 = 180) async throws -> URL {
+        let timeoutTask = Task { [weak self] () -> Void in
+            do {
+                try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+            } catch {
+                return
+            }
+            self?.cancel(with: LocalOAuthError.tokenExchangeFailed("Quá thời gian chờ đăng nhập OAuth (\(timeoutSeconds)s)."))
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            lock.lock()
+            if let buffered = bufferedResult {
+                bufferedResult = nil
+                lock.unlock()
+                continuation.resume(with: buffered)
+                return
+            }
+            if isStopped {
+                lock.unlock()
+                continuation.resume(throwing: LocalOAuthError.cancelled)
+                return
+            }
+            callbackContinuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func cancel(with error: Error = LocalOAuthError.cancelled) {
+        finishCallback(with: .failure(error))
+        stop()
+    }
+
+    func stop() {
+        lock.lock()
+        isStopped = true
+        let activeListener = listener
+        listener = nil
+        let startCont = startContinuation
+        startContinuation = nil
+        let cbCont = callbackContinuation
+        callbackContinuation = nil
+        lock.unlock()
+
+        activeListener?.stateUpdateHandler = nil
+        activeListener?.newConnectionHandler = nil
+        activeListener?.cancel()
+        startCont?.resume(throwing: LocalOAuthError.cancelled)
+        cbCont?.resume(throwing: LocalOAuthError.cancelled)
+    }
+
+    private func finishCallback(with result: Result<URL, Error>) {
+        lock.lock()
+        let cbCont = callbackContinuation
+        callbackContinuation = nil
+        if cbCont == nil && bufferedResult == nil && !isStopped {
+            bufferedResult = result
+        }
+        lock.unlock()
+        cbCont?.resume(with: result)
+    }
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        receiveHTTPRequest(on: connection, buffer: Data())
+    }
+
+    private func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            var accumulated = buffer
+            if let data, !data.isEmpty {
+                accumulated.append(data)
+            }
+
+            let headerDelimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            let hasCompleteHeaders = accumulated.range(of: headerDelimiter) != nil
+            if hasCompleteHeaders || isComplete || error != nil || accumulated.count >= 16_384 {
+                self.processHTTPRequest(accumulated, on: connection)
+            } else {
+                self.receiveHTTPRequest(on: connection, buffer: accumulated)
+            }
+        }
+    }
+
+    private func processHTTPRequest(_ data: Data, on connection: NWConnection) {
+        let rawText = String(decoding: data, as: UTF8.self)
+        let firstLine = rawText.components(separatedBy: "\r\n").first
+            ?? rawText.components(separatedBy: "\n").first
+            ?? ""
+        let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else {
+            sendResponseAndClose(
+                statusLine: "HTTP/1.1 400 Bad Request",
+                contentType: "text/plain; charset=utf-8",
+                body: "Invalid OAuth callback request.",
+                on: connection
+            )
+            return
+        }
+
+        let target = String(parts[1])
+        if target == "/favicon.ico" || target.hasPrefix("/favicon.") {
+            sendResponseAndClose(
+                statusLine: "HTTP/1.1 204 No Content",
+                contentType: "text/plain",
+                body: "",
+                on: connection
+            )
+            return
+        }
+
+        lock.lock()
+        let port = boundPort
+        lock.unlock()
+
+        let normalizedTarget = target.hasPrefix("/") ? target : "/\(target)"
+        guard let callbackURL = URL(string: "http://127.0.0.1:\(port)\(normalizedTarget)") else {
+            sendResponseAndClose(
+                statusLine: "HTTP/1.1 400 Bad Request",
+                contentType: "text/plain; charset=utf-8",
+                body: "Malformed callback URL.",
+                on: connection
+            )
+            return
+        }
+
+        let html = Self.successHTMLPage()
+        sendResponseAndClose(
+            statusLine: "HTTP/1.1 200 OK",
+            contentType: "text/html; charset=utf-8",
+            body: html,
+            on: connection
+        ) { [weak self] in
+            self?.finishCallback(with: .success(callbackURL))
+            self?.stop()
+        }
+    }
+
+    private func sendResponseAndClose(
+        statusLine: String,
+        contentType: String,
+        body: String,
+        on connection: NWConnection,
+        completion: (() -> Void)? = nil
+    ) {
+        let bodyData = Data(body.utf8)
+        let headers = [
+            statusLine,
+            "Content-Type: \(contentType)",
+            "Content-Length: \(bodyData.count)",
+            "Cache-Control: no-store",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var payload = Data(headers.utf8)
+        payload.append(bodyData)
+
+        connection.send(content: payload, completion: .contentProcessed { _ in
+            connection.cancel()
+            completion?()
+        })
+    }
+
+    private static func successHTMLPage() -> String {
+        let doneURL = LocalOAuthEndpoints.loopbackDoneRedirectURL
+        return """
+        <!DOCTYPE html>
+        <html lang="vi">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1" />
+          <meta http-equiv="refresh" content="0;url=\(doneURL)" />
+          <title>3012 — Đăng nhập thành công</title>
+          <style>
+            :root { color-scheme: light dark; }
+            body {
+              font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+              display: flex; align-items: center; justify-content: center;
+              min-height: 100vh; margin: 0; padding: 24px;
+              background: #0f172a; color: #f8fafc; text-align: center;
+            }
+            .card {
+              max-width: 420px; padding: 28px 24px; border-radius: 18px;
+              background: rgba(30, 41, 59, 0.92); border: 1px solid rgba(148, 163, 184, 0.25);
+            }
+            h1 { font-size: 20px; margin: 0 0 10px; color: #4ade80; }
+            p { font-size: 14px; line-height: 1.5; color: #cbd5e1; margin: 0 0 18px; }
+            a.btn {
+              display: inline-block; padding: 10px 18px; border-radius: 10px;
+              background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 600;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <h1>Đăng nhập thành công!</h1>
+            <p>Đã xác thực an toàn — đang tự quay lại <strong>3012</strong>.<br/>Sign-in complete — returning to <strong>3012</strong>.</p>
+            <a class="btn" href="\(doneURL)">Quay lại 3012 / Return to 3012</a>
+          </div>
+          <script>window.location.replace("\(doneURL)");</script>
+        </body>
+        </html>
+        """
+    }
+}
+
+// MARK: - Unified On-Device Local AI Account Service
+
+@MainActor
+public final class LocalAIAuthService: ObservableObject {
+    private static let accountsStorageKey = "3012.localAIAuth.accounts.v1"
+    private static let googleClientIDStorageKey = "3012.localAIAuth.googleClientID.v1"
+
+    @Published public private(set) var accounts: [LocalAIAccountRecord] = []
+    @Published public private(set) var activeDeviceChallenge: LocalDeviceAuthChallenge? = nil
+    @Published public private(set) var isAuthenticating: Bool = false
+    @Published public var statusMessage: String? = nil
+    @Published public var errorMessage: String? = nil
+    @Published public var googleCustomClientID: String {
+        didSet {
+            UserDefaults.standard.set(googleCustomClientID, forKey: Self.googleClientIDStorageKey)
+        }
+    }
+
+    /// Invoked whenever an async device flow or interactive login finishes so `AIAgentService`
+    /// can automatically bind/activate the newly signed-in account.
+    public var onAccountAuthenticated: ((LocalAIAccountRecord) -> Void)?
+
+    private let anchor = WebAuthPresentationAnchor()
+    private var activeWebSession: ASWebAuthenticationSession?
+    private var activeLoopbackServer: LoopbackOAuthServer?
+    private var devicePollingTask: Task<Void, Never>?
+    private var deviceFlowGeneration: UInt64 = 0
+
+    private let httpSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
+
+    public init() {
+        self.googleCustomClientID = UserDefaults.standard.string(forKey: Self.googleClientIDStorageKey) ?? ""
+        loadAccounts()
+    }
+
+    // MARK: - Account Lookup & Persistence (Metadata Only — ZERO Secrets in UserDefaults)
+
+    public func account(id: UUID) -> LocalAIAccountRecord? {
+        accounts.first(where: { $0.id == id })
+    }
+
+    public func hasCredentials(for profile: AIProviderProfile) -> Bool {
+        guard let accountID = profile.localAccountID,
+              let record = account(id: accountID) else {
+            return false
+        }
+        switch record.kind {
+        case .chatgptLocal:
+            let wsKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: profile.localWorkspaceID)
+            let acctKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+            let wsRefresh = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: profile.localWorkspaceID)
+            let acctRefresh = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+            return hasNonEmptyKeychainValue(wsKey)
+                || hasNonEmptyKeychainValue(acctKey)
+                || hasNonEmptyKeychainValue(wsRefresh)
+                || hasNonEmptyKeychainValue(acctRefresh)
+        case .githubCopilot:
+            let ghKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+            let sessionKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+            return hasNonEmptyKeychainValue(ghKey) || hasNonEmptyKeychainValue(sessionKey)
+        case .openRouterOAuth:
+            return hasNonEmptyKeychainValue(WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+        case .googleGemini, .anthropicClaude:
+            return hasNonEmptyKeychainValue(WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+                || hasNonEmptyKeychainValue(WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+                || hasNonEmptyKeychainValue(WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+        }
+    }
+
+    public func storedAPIKey(forAccountID accountID: UUID) -> String? {
+        let raw = KeychainVault.loadString(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private func hasNonEmptyKeychainValue(_ key: String) -> Bool {
+        guard let raw = KeychainVault.loadString(forKey: key) else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func loadAccounts() {
+        if let data = UserDefaults.standard.data(forKey: Self.accountsStorageKey),
+           let decoded = try? JSONDecoder().decode([LocalAIAccountRecord].self, from: data) {
+            accounts = decoded
+        }
+    }
+
+    private func persistAccounts() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            UserDefaults.standard.set(data, forKey: Self.accountsStorageKey)
+        }
+    }
+
+    private func upsertAccount(_ record: LocalAIAccountRecord) {
+        if let idx = accounts.firstIndex(where: { $0.id == record.id }) {
+            accounts[idx] = record
+        } else {
+            accounts.insert(record, at: 0)
+        }
+        persistAccounts()
+    }
+
+    // MARK: - Flow 1A: ChatGPT Plus/Pro/Business (On-Device OAuth 2.0 PKCE — ZERO VPS)
+
+    @discardableResult
+    public func signInChatGPTLocal(
+        workspaceHint: String? = nil,
+        forceLogin: Bool = false,
+        existingAccountID: UUID? = nil
+    ) async -> LocalAIAccountRecord? {
+        guard !isAuthenticating else { return nil }
+        isAuthenticating = true
+        errorMessage = nil
+        statusMessage = L10n.tr(
+            "Đang mở trang đăng nhập OpenAI / ChatGPT trên iPhone...",
+            "Opening OpenAI / ChatGPT sign-in on iPhone..."
+        )
+        defer {
+            isAuthenticating = false
+            activeWebSession = nil
+            activeLoopbackServer?.stop()
+            activeLoopbackServer = nil
+        }
+
+        let pkce = PKCEPair.generate()
+        let server = LoopbackOAuthServer()
+        activeLoopbackServer = server
+
+        do {
+            let port = try await server.start(preferredPort: LocalOAuthEndpoints.openAICodexDefaultPort)
+            let redirectURI = "http://localhost:\(port)\(LocalOAuthEndpoints.openAICodexCallbackPath)"
+            guard let authorizeURL = LocalOAuthEndpoints.chatGPTAuthorizeURL(
+                redirectURI: redirectURI,
+                codeChallenge: pkce.challenge,
+                state: pkce.state,
+                workspaceHint: workspaceHint,
+                forceLogin: forceLogin
+            ) else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+
+            let callbackURL = try await runLoopbackWebAuth(
+                authorizeURL: authorizeURL,
+                server: server,
+                ephemeral: forceLogin || workspaceHint != nil
+            )
+            let parsed = try LocalOAuthEndpoints.parseOAuthCallback(
+                url: callbackURL,
+                expectedScheme: "http",
+                expectedState: pkce.state,
+                expectedHost: "127.0.0.1",
+                expectedPath: LocalOAuthEndpoints.openAICodexCallbackPath
+            )
+
+            statusMessage = L10n.tr("Đang đổi OAuth token và tải danh sách Workspace...", "Exchanging OAuth token and fetching workspaces...")
+            let tokens = try await exchangeOpenAIAuthorizationCode(
+                code: parsed.code,
+                codeVerifier: pkce.verifier,
+                redirectURI: redirectURI
+            )
+            let record = await finalizeChatGPTTokens(
+                accessToken: tokens.accessToken,
+                refreshToken: tokens.refreshToken,
+                idToken: tokens.idToken,
+                expiresIn: tokens.expiresIn,
+                existingAccountID: existingAccountID,
+                preferredWorkspaceID: workspaceHint
+            )
+            statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as \(record.displayName).")
+            onAccountAuthenticated?(record)
+            return record
+        } catch LocalOAuthError.cancelled {
+            statusMessage = nil
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            statusMessage = nil
+            return nil
+        }
+    }
+
+    // MARK: - Flow 1B: ChatGPT Local Device Code Flow (Direct on iPhone — ZERO VPS!)
+
+    public func startChatGPTLocalDeviceFlow(existingAccountID: UUID? = nil) {
+        cancelActiveDeviceFlow()
+        deviceFlowGeneration &+= 1
+        let gen = deviceFlowGeneration
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang tạo mã thiết bị ChatGPT trên iPhone...", "Requesting ChatGPT device code on iPhone...")
+
+        devicePollingTask = Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            do {
+                guard let userCodeURL = URL(string: "https://auth.openai.com/api/accounts/deviceauth/usercode") else {
+                    throw LocalOAuthError.invalidCallbackURL
+                }
+                var req = URLRequest(url: userCodeURL)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+                req.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "client_id": LocalOAuthEndpoints.openAICodexClientID
+                ])
+
+                let (data, response) = try await self.httpSession.data(for: req)
+                guard !Task.isCancelled, self.deviceFlowGeneration == gen else { return }
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(statusCode),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let deviceAuthID = json["device_auth_id"] as? String,
+                      let userCode = json["user_code"] as? String,
+                      !deviceAuthID.isEmpty, !userCode.isEmpty else {
+                    let msg = AIProviderClient.extractErrorMessage(data)
+                    throw LocalOAuthError.tokenExchangeFailed("OpenAI Device Code (HTTP \(statusCode)): \(msg)")
+                }
+
+                let rawInterval: Int = {
+                    if let n = json["interval"] as? Int { return n }
+                    if let s = json["interval"] as? String, let n = Int(s) { return n }
+                    return 5
+                }()
+                let interval = max(3, min(rawInterval, 15))
+                let rawVerify = (json["verification_uri"] as? String) ?? "https://auth.openai.com/codex/device"
+                guard let verificationURL = LocalOAuthEndpoints.trustedVerificationURL(
+                    rawVerify,
+                    allowedHosts: ["auth.openai.com", "chatgpt.com"],
+                    requiredPathPrefix: "/codex/device"
+                ) else {
+                    throw LocalOAuthError.tokenExchangeFailed("OpenAI trả về verification URL không hợp lệ.")
+                }
+
+                let expiresAt = Date().addingTimeInterval(15 * 60)
+                self.activeDeviceChallenge = LocalDeviceAuthChallenge(
+                    kind: .chatgptLocal,
+                    userCode: userCode,
+                    verificationURL: verificationURL,
+                    expiresAt: expiresAt,
+                    pollIntervalSeconds: interval
+                )
+                self.statusMessage = L10n.tr(
+                    "Nhập mã trên trang OpenAI để hoàn tất đăng nhập (không cần VPS).",
+                    "Enter the code on OpenAI to finish signing in (no VPS required)."
+                )
+
+                try await self.pollChatGPTDeviceAuth(
+                    deviceAuthID: deviceAuthID,
+                    userCode: userCode,
+                    intervalSeconds: interval,
+                    expiresAt: expiresAt,
+                    generation: gen,
+                    existingAccountID: existingAccountID
+                )
+            } catch is CancellationError {
+                if self.deviceFlowGeneration == gen {
+                    self.activeDeviceChallenge = nil
+                    self.statusMessage = nil
+                }
+            } catch {
+                if self.deviceFlowGeneration == gen {
+                    self.activeDeviceChallenge = nil
+                    self.errorMessage = error.localizedDescription
+                    self.statusMessage = nil
+                }
+            }
+        }
+    }
+
+    private func pollChatGPTDeviceAuth(
+        deviceAuthID: String,
+        userCode: String,
+        intervalSeconds: Int,
+        expiresAt: Date,
+        generation: UInt64,
+        existingAccountID: UUID?
+    ) async throws {
+        guard let pollURL = URL(string: "https://auth.openai.com/api/accounts/deviceauth/token") else {
+            throw LocalOAuthError.invalidCallbackURL
+        }
+        var currentInterval = intervalSeconds
+
+        while Date() < expiresAt {
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+            try await Task.sleep(nanoseconds: UInt64(currentInterval) * 1_000_000_000)
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+
+            var req = URLRequest(url: pollURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "device_auth_id": deviceAuthID,
+                "user_code": userCode
+            ])
+
+            let (data, response) = try await httpSession.data(for: req)
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+            if (200..<300).contains(code),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let authCode = json["authorization_code"] as? String,
+               let verifier = json["code_verifier"] as? String,
+               !authCode.isEmpty, !verifier.isEmpty {
+                statusMessage = L10n.tr("Đã xác nhận! Đang hoàn tất OAuth token...", "Approved! Finalizing OAuth tokens...")
+                let tokens = try await exchangeOpenAIAuthorizationCode(
+                    code: authCode,
+                    codeVerifier: verifier,
+                    redirectURI: LocalOAuthEndpoints.openAIDeviceRedirectURI
+                )
+                let record = await finalizeChatGPTTokens(
+                    accessToken: tokens.accessToken,
+                    refreshToken: tokens.refreshToken,
+                    idToken: tokens.idToken,
+                    expiresIn: tokens.expiresIn,
+                    existingAccountID: existingAccountID,
+                    preferredWorkspaceID: nil
+                )
+                activeDeviceChallenge = nil
+                statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as \(record.displayName).")
+                onAccountAuthenticated?(record)
+                return
+            }
+
+            if code == 403 || code == 404 {
+                // Pending user approval on auth.openai.com/codex/device.
+                continue
+            }
+            if code == 429 {
+                currentInterval = min(currentInterval + 3, 20)
+                continue
+            }
+            let detail = AIProviderClient.extractErrorMessage(data)
+            throw LocalOAuthError.tokenExchangeFailed("Device auth error (HTTP \(code)): \(detail)")
+        }
+
+        throw LocalOAuthError.tokenExchangeFailed(L10n.tr(
+            "Mã thiết bị đã hết hạn. Vui lòng bấm tạo mã mới.",
+            "Device code expired. Please request a new code."
+        ))
+    }
+
+    // MARK: - ChatGPT Token Helpers & Workspace Isolation Switching
+
+    private struct OpenAITokenBundle {
+        let accessToken: String
+        let refreshToken: String?
+        let idToken: String?
+        let expiresIn: TimeInterval?
+    }
+
+    private func exchangeOpenAIAuthorizationCode(
+        code: String,
+        codeVerifier: String,
+        redirectURI: String
+    ) async throws -> OpenAITokenBundle {
+        guard let tokenURL = URL(string: "https://auth.openai.com/oauth/token") else {
+            throw LocalOAuthError.invalidCallbackURL
+        }
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        req.httpBody = formEncodedBody([
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirectURI),
+            ("client_id", LocalOAuthEndpoints.openAICodexClientID),
+            ("code_verifier", codeVerifier)
+        ])
+
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accessToken = json["access_token"] as? String,
+              !accessToken.isEmpty else {
+            let msg = AIProviderClient.extractErrorMessage(data)
+            throw LocalOAuthError.tokenExchangeFailed("HTTP \(status): \(msg)")
+        }
+        let refreshToken = json["refresh_token"] as? String
+        let idToken = json["id_token"] as? String
+        let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init)
+        return OpenAITokenBundle(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            idToken: idToken,
+            expiresIn: expiresIn
+        )
+    }
+
+    private func fetchChatGPTWorkspaces(accessToken: String) async -> [LocalChatGPTWorkspace] {
+        guard let url = URL(string: "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await httpSession.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return []
+            }
+            return LocalChatGPTAccountsCheckParser.parse(data)
+        } catch {
+            return []
+        }
+    }
+
+    private func finalizeChatGPTTokens(
+        accessToken: String,
+        refreshToken: String?,
+        idToken: String?,
+        expiresIn: TimeInterval?,
+        existingAccountID: UUID?,
+        preferredWorkspaceID: String?
+    ) async -> LocalAIAccountRecord {
+        let idClaims = idToken.flatMap { LocalJWTClaims.decodeJWT($0) }
+        let accessClaims = LocalJWTClaims.decodeJWT(accessToken)
+
+        let email = idClaims?.email ?? accessClaims?.email ?? ""
+        let name = idClaims?.name ?? accessClaims?.name ?? (email.isEmpty ? "ChatGPT Account" : email)
+        let planRaw = idClaims?.chatGPTPlanType ?? accessClaims?.chatGPTPlanType ?? ""
+        let jwtAccountID = idClaims?.chatGPTAccountID ?? accessClaims?.chatGPTAccountID
+        let expiresAt = expiresIn.map { Date().addingTimeInterval($0) }
+            ?? accessClaims?.expiresAt
+            ?? idClaims?.expiresAt
+            ?? Date().addingTimeInterval(3600)
+
+        let fetchedWorkspaces = await fetchChatGPTWorkspaces(accessToken: accessToken)
+        let jwtWorkspaces = LocalChatGPTAccountsCheckParser.merge(
+            primary: idClaims?.organizations ?? [],
+            fallback: accessClaims?.organizations ?? []
+        )
+        let mergedWorkspaces = LocalChatGPTAccountsCheckParser.merge(
+            primary: fetchedWorkspaces,
+            fallback: jwtWorkspaces
+        )
+
+        let matchedExisting = existingAccountID.flatMap { account(id: $0) }
+            ?? accounts.first(where: { $0.kind == .chatgptLocal && !email.isEmpty && $0.email.caseInsensitiveCompare(email) == .orderedSame })
+
+        let accountID = matchedExisting?.id ?? UUID()
+
+        let resolvedWorkspaceID: String? = {
+            if let pref = preferredWorkspaceID, mergedWorkspaces.contains(where: { $0.id == pref && !$0.isDeactivated }) {
+                return pref
+            }
+            if let jwtID = jwtAccountID, mergedWorkspaces.contains(where: { $0.id == jwtID && !$0.isDeactivated }) {
+                return jwtID
+            }
+            if let existingSel = matchedExisting?.selectedWorkspaceID,
+               mergedWorkspaces.contains(where: { $0.id == existingSel && !$0.isDeactivated }) {
+                return existingSel
+            }
+            return mergedWorkspaces.first(where: { !$0.isDeactivated })?.id ?? jwtAccountID
+        }()
+
+        let activeWS = mergedWorkspaces.first(where: { $0.id == resolvedWorkspaceID })
+        let planLabel = activeWS?.displayTitle ?? (planRaw.isEmpty ? "ChatGPT" : "ChatGPT \(planRaw.capitalized)")
+
+        // Save tokens strictly inside KeychainVault (both account-level and selected-workspace-scoped).
+        KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+        if let resolvedWorkspaceID {
+            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
+        }
+        if let refreshToken, !refreshToken.isEmpty {
+            KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+            if let resolvedWorkspaceID {
+                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
+            }
+        }
+
+        let record = LocalAIAccountRecord(
+            id: accountID,
+            kind: .chatgptLocal,
+            email: email,
+            displayName: name,
+            planLabel: planLabel,
+            workspaces: mergedWorkspaces,
+            selectedWorkspaceID: resolvedWorkspaceID,
+            tokenExpiresAt: expiresAt,
+            lastRefreshedAt: Date(),
+            customOAuthClientID: nil
+        )
+        upsertAccount(record)
+        return record
+    }
+
+    public func refreshChatGPTWorkspaces(accountID: UUID) async throws {
+        guard var record = account(id: accountID), record.kind == .chatgptLocal else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        let token = try await refreshChatGPTTokenIfNeeded(accountID: accountID, workspaceID: record.selectedWorkspaceID, force: false)
+        let fetched = await fetchChatGPTWorkspaces(accessToken: token)
+        if !fetched.isEmpty {
+            record.workspaces = LocalChatGPTAccountsCheckParser.merge(primary: fetched, fallback: record.workspaces)
+            if record.selectedWorkspaceID == nil || !record.workspaces.contains(where: { $0.id == record.selectedWorkspaceID }) {
+                record.selectedWorkspaceID = record.workspaces.first(where: { !$0.isDeactivated })?.id
+            }
+            if let active = record.activeWorkspace {
+                record.planLabel = active.displayTitle
+            }
+            record.lastRefreshedAt = Date()
+            upsertAccount(record)
+        }
+    }
+
+    @discardableResult
+    public func switchChatGPTWorkspace(
+        accountID: UUID,
+        toWorkspaceID targetID: String
+    ) throws -> (record: LocalAIAccountRecord, previousWorkspaceID: String?) {
+        guard var record = account(id: accountID), record.kind == .chatgptLocal else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        guard let target = record.workspaces.first(where: { $0.id == targetID }) else {
+            throw WorkspaceIsolationError.mismatch(expected: targetID, actual: record.selectedWorkspaceID ?? "(none)")
+        }
+        if target.isDeactivated {
+            throw WorkspaceIsolationError.deactivatedWorkspace(target.displayTitle)
+        }
+        let previous = record.selectedWorkspaceID
+        record.selectedWorkspaceID = target.id
+        record.planLabel = target.displayTitle
+        upsertAccount(record)
+        return (record, previous)
+    }
+
+    @discardableResult
+    public func reauthChatGPTWorkspaceSSO(accountID: UUID, workspaceID: String) async -> LocalAIAccountRecord? {
+        await signInChatGPTLocal(workspaceHint: workspaceID, forceLogin: true, existingAccountID: accountID)
+    }
+
+    private func refreshChatGPTTokenIfNeeded(
+        accountID: UUID,
+        workspaceID: String?,
+        force: Bool
+    ) async throws -> String {
+        guard var record = account(id: accountID), record.kind == .chatgptLocal else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        let wsAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: workspaceID)
+        let acctAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+        let existingAccess = KeychainVault.loadString(forKey: wsAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? KeychainVault.loadString(forKey: acctAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !force, let token = existingAccess, !token.isEmpty, !record.isTokenExpiringSoon(leewaySeconds: 120) {
+            return token
+        }
+
+        let wsRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: workspaceID)
+        let acctRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+        guard let refreshToken = (KeychainVault.loadString(forKey: wsRefreshKey) ?? KeychainVault.loadString(forKey: acctRefreshKey))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !refreshToken.isEmpty else {
+            if let token = existingAccess, !token.isEmpty {
+                return token
+            }
+            throw LocalOAuthError.refreshFailed(L10n.tr(
+                "Phiên ChatGPT đã hết hạn. Vui lòng đăng nhập lại trong Cấu hình AI.",
+                "ChatGPT session expired. Please sign in again in AI Settings."
+            ))
+        }
+
+        guard let tokenURL = URL(string: "https://auth.openai.com/oauth/token") else {
+            throw LocalOAuthError.invalidCallbackURL
+        }
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        req.httpBody = formEncodedBody([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refreshToken),
+            ("client_id", LocalOAuthEndpoints.openAICodexClientID)
+        ])
+
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newAccess = json["access_token"] as? String,
+              !newAccess.isEmpty else {
+            let detail = AIProviderClient.extractErrorMessage(data)
+            throw LocalOAuthError.refreshFailed("HTTP \(status): \(detail)")
+        }
+
+        let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+
+        KeychainVault.saveString(newAccess, forKey: acctAccessKey)
+        if workspaceID != nil {
+            KeychainVault.saveString(newAccess, forKey: wsAccessKey)
+        }
+        if let newRefresh, !newRefresh.isEmpty {
+            KeychainVault.saveString(newRefresh, forKey: acctRefreshKey)
+            if workspaceID != nil {
+                KeychainVault.saveString(newRefresh, forKey: wsRefreshKey)
+            }
+        }
+
+        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        record.lastRefreshedAt = Date()
+        upsertAccount(record)
+        return newAccess
+    }
+
+    // MARK: - Flow 2: OpenRouter 1-Tap OAuth PKCE
+
+    @discardableResult
+    public func signInOpenRouterOAuth() async -> (record: LocalAIAccountRecord, apiKey: String)? {
+        guard !isAuthenticating else { return nil }
+        isAuthenticating = true
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang mở OpenRouter 1-Tap OAuth...", "Opening OpenRouter 1-Tap OAuth...")
+        defer {
+            isAuthenticating = false
+            activeWebSession = nil
+        }
+
+        let pkce = PKCEPair.generate()
+        guard let authorizeURL = LocalOAuthEndpoints.openRouterAuthorizeURL(
+            callbackURL: LocalOAuthEndpoints.openRouterDefaultCallbackURL,
+            codeChallenge: pkce.challenge
+        ) else {
+            errorMessage = LocalOAuthError.invalidCallbackURL.localizedDescription
+            statusMessage = nil
+            return nil
+        }
+
+        do {
+            let callbackURL = try await runCustomSchemeWebAuth(
+                authorizeURL: authorizeURL,
+                callbackScheme: LocalOAuthEndpoints.customURLScheme,
+                ephemeral: false
+            )
+            let parsed = try LocalOAuthEndpoints.parseOAuthCallback(
+                url: callbackURL,
+                expectedScheme: LocalOAuthEndpoints.customURLScheme,
+                expectedState: nil,
+                expectedHost: LocalOAuthEndpoints.openRouterCallbackHost
+            )
+
+            statusMessage = L10n.tr("Đang nhận OpenRouter API Key tự động...", "Retrieving OpenRouter API key automatically...")
+            guard let exchangeURL = URL(string: "https://openrouter.ai/api/v1/auth/keys") else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+            var req = URLRequest(url: exchangeURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "code": parsed.code,
+                "code_verifier": pkce.verifier,
+                "code_challenge_method": "S256"
+            ])
+
+            let (data, response) = try await httpSession.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let apiKey = (json["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !apiKey.isEmpty else {
+                let detail = AIProviderClient.extractErrorMessage(data)
+                throw LocalOAuthError.tokenExchangeFailed("OpenRouter (HTTP \(status)): \(detail)")
+            }
+
+            let labelInfo = await fetchOpenRouterKeyInfo(apiKey: apiKey)
+            let existing = accounts.first(where: { $0.kind == .openRouterOAuth })
+            let accountID = existing?.id ?? UUID()
+            KeychainVault.saveString(apiKey, forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+
+            let record = LocalAIAccountRecord(
+                id: accountID,
+                kind: .openRouterOAuth,
+                email: labelInfo.label,
+                displayName: labelInfo.label.isEmpty ? "OpenRouter OAuth" : labelInfo.label,
+                planLabel: labelInfo.planLabel,
+                workspaces: [],
+                selectedWorkspaceID: nil,
+                tokenExpiresAt: nil,
+                lastRefreshedAt: Date(),
+                customOAuthClientID: nil
+            )
+            upsertAccount(record)
+            statusMessage = L10n.tr("Đã kết nối OpenRouter tự động (đã lưu Keychain).", "Connected OpenRouter automatically (saved in Keychain).")
+            onAccountAuthenticated?(record)
+            return (record, apiKey)
+        } catch LocalOAuthError.cancelled {
+            statusMessage = nil
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            statusMessage = nil
+            return nil
+        }
+    }
+
+    private func fetchOpenRouterKeyInfo(apiKey: String) async -> (label: String, planLabel: String) {
+        guard let url = URL(string: "https://openrouter.ai/api/v1/auth/key") else {
+            return ("OpenRouter", "OAuth Key")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await httpSession.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let inner = json["data"] as? [String: Any] else {
+                return ("OpenRouter", "OAuth Key")
+            }
+            let label = (inner["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "OpenRouter"
+            let isFreeTier = (inner["is_free_tier"] as? Bool) ?? false
+            let plan = isFreeTier ? "OpenRouter Free Tier" : "OpenRouter Paid / Credits"
+            return (label.isEmpty ? "OpenRouter" : label, plan)
+        } catch {
+            return ("OpenRouter", "OAuth Key")
+        }
+    }
+
+    // MARK: - Flow 3: GitHub Copilot (On-Device OAuth Device Flow)
+
+    public func startGitHubCopilotDeviceFlow() {
+        cancelActiveDeviceFlow()
+        deviceFlowGeneration &+= 1
+        let gen = deviceFlowGeneration
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang xin mã đăng nhập GitHub Copilot...", "Requesting GitHub Copilot device code...")
+
+        devicePollingTask = Task { @MainActor [weak self] () -> Void in
+            guard let self else { return }
+            do {
+                guard let codeURL = URL(string: "https://github.com/login/device/code") else {
+                    throw LocalOAuthError.invalidCallbackURL
+                }
+                var req = URLRequest(url: codeURL)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+                req.httpBody = self.formEncodedBody([
+                    ("client_id", LocalOAuthEndpoints.githubCopilotClientID),
+                    ("scope", "read:user")
+                ])
+
+                let (data, response) = try await self.httpSession.data(for: req)
+                guard !Task.isCancelled, self.deviceFlowGeneration == gen else { return }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let deviceCode = json["device_code"] as? String,
+                      let userCode = json["user_code"] as? String,
+                      !deviceCode.isEmpty, !userCode.isEmpty else {
+                    let msg = AIProviderClient.extractErrorMessage(data)
+                    throw LocalOAuthError.tokenExchangeFailed("GitHub Device Flow (HTTP \(status)): \(msg)")
+                }
+
+                let rawURI = (json["verification_uri"] as? String) ?? "https://github.com/login/device"
+                guard let verificationURL = LocalOAuthEndpoints.trustedVerificationURL(
+                    rawURI,
+                    allowedHosts: ["github.com"],
+                    requiredPathPrefix: "/"
+                ) else {
+                    throw LocalOAuthError.tokenExchangeFailed("GitHub verification URL không hợp lệ.")
+                }
+
+                let expiresIn = (json["expires_in"] as? Int) ?? 900
+                let interval = max(5, min((json["interval"] as? Int) ?? 5, 20))
+                let expiresAt = Date().addingTimeInterval(TimeInterval(expiresIn))
+
+                self.activeDeviceChallenge = LocalDeviceAuthChallenge(
+                    kind: .githubCopilot,
+                    userCode: userCode,
+                    verificationURL: verificationURL,
+                    expiresAt: expiresAt,
+                    pollIntervalSeconds: interval
+                )
+                self.statusMessage = L10n.tr(
+                    "Nhập mã trên GitHub rồi quay lại 3012 để kích hoạt Copilot.",
+                    "Enter the code on GitHub and return to 3012 to activate Copilot."
+                )
+
+                try await self.pollGitHubCopilotDeviceFlow(
+                    deviceCode: deviceCode,
+                    intervalSeconds: interval,
+                    expiresAt: expiresAt,
+                    generation: gen
+                )
+            } catch is CancellationError {
+                if self.deviceFlowGeneration == gen {
+                    self.activeDeviceChallenge = nil
+                    self.statusMessage = nil
+                }
+            } catch {
+                if self.deviceFlowGeneration == gen {
+                    self.activeDeviceChallenge = nil
+                    self.errorMessage = error.localizedDescription
+                    self.statusMessage = nil
+                }
+            }
+        }
+    }
+
+    private func pollGitHubCopilotDeviceFlow(
+        deviceCode: String,
+        intervalSeconds: Int,
+        expiresAt: Date,
+        generation: UInt64
+    ) async throws {
+        guard let tokenURL = URL(string: "https://github.com/login/oauth/access_token") else {
+            throw LocalOAuthError.invalidCallbackURL
+        }
+        var currentInterval = intervalSeconds
+
+        while Date() < expiresAt {
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+            try await Task.sleep(nanoseconds: UInt64(currentInterval) * 1_000_000_000)
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+
+            var req = URLRequest(url: tokenURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+            req.httpBody = formEncodedBody([
+                ("client_id", LocalOAuthEndpoints.githubCopilotClientID),
+                ("device_code", deviceCode),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+            ])
+
+            let (data, _) = try await httpSession.data(for: req)
+            try Task.checkCancellation()
+            guard deviceFlowGeneration == generation else { return }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+            if let ghToken = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ghToken.isEmpty {
+                statusMessage = L10n.tr("Đang xác minh gói GitHub Copilot...", "Verifying GitHub Copilot subscription...")
+                let userInfo = await fetchGitHubUserProfile(ghToken: ghToken)
+                let copilotSession = try await exchangeGitHubTokenForCopilotSession(ghToken: ghToken)
+
+                let existing = accounts.first(where: {
+                    $0.kind == .githubCopilot
+                        && !userInfo.login.isEmpty
+                        && $0.displayName.caseInsensitiveCompare(userInfo.login) == .orderedSame
+                })
+                let accountID = existing?.id ?? UUID()
+
+                KeychainVault.saveString(ghToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+                KeychainVault.saveString(copilotSession.token, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+
+                let record = LocalAIAccountRecord(
+                    id: accountID,
+                    kind: .githubCopilot,
+                    email: userInfo.email,
+                    displayName: userInfo.login.isEmpty ? "GitHub Copilot" : userInfo.login,
+                    planLabel: copilotSession.planLabel,
+                    workspaces: [],
+                    selectedWorkspaceID: nil,
+                    tokenExpiresAt: copilotSession.expiresAt,
+                    lastRefreshedAt: Date(),
+                    customOAuthClientID: nil
+                )
+                upsertAccount(record)
+                activeDeviceChallenge = nil
+                statusMessage = L10n.tr("Đã kết nối GitHub Copilot (\(record.planLabel)).", "Connected GitHub Copilot (\(record.planLabel)).")
+                onAccountAuthenticated?(record)
+                return
+            }
+
+            if let err = json["error"] as? String {
+                switch err {
+                case "authorization_pending":
+                    continue
+                case "slow_down":
+                    currentInterval = min(currentInterval + 5, 30)
+                    continue
+                case "expired_token":
+                    throw LocalOAuthError.tokenExchangeFailed(L10n.tr("Mã GitHub đã hết hạn.", "GitHub device code expired."))
+                case "access_denied":
+                    throw LocalOAuthError.cancelled
+                default:
+                    let desc = (json["error_description"] as? String) ?? err
+                    throw LocalOAuthError.tokenExchangeFailed(desc)
+                }
+            }
+        }
+
+        throw LocalOAuthError.tokenExchangeFailed(L10n.tr("Mã GitHub đã hết hạn.", "GitHub device code expired."))
+    }
+
+    private func fetchGitHubUserProfile(ghToken: String) async -> (login: String, email: String) {
+        guard let url = URL(string: "https://api.github.com/user") else { return ("", "") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(ghToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await httpSession.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return ("", "")
+            }
+            let login = (json["login"] as? String) ?? ""
+            let email = (json["email"] as? String) ?? ""
+            return (login, email)
+        } catch {
+            return ("", "")
+        }
+    }
+
+    private struct CopilotSessionBundle {
+        let token: String
+        let expiresAt: Date
+        let planLabel: String
+    }
+
+    private func exchangeGitHubTokenForCopilotSession(ghToken: String) async throws -> CopilotSessionBundle {
+        guard let url = URL(string: "https://api.github.com/copilot_internal/v2/token") else {
+            throw LocalOAuthError.invalidCallbackURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("token \(ghToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("3012/8.0", forHTTPHeaderField: "Editor-Version")
+        req.setValue("3012-copilot/1.0", forHTTPHeaderField: "Editor-Plugin-Version")
+        req.setValue("3012-Mobile-IDE/8.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sessionToken = (json["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sessionToken.isEmpty else {
+            let msg = AIProviderClient.extractErrorMessage(data)
+            if status == 401 || status == 403 || status == 404 {
+                throw LocalOAuthError.tokenExchangeFailed(L10n.tr(
+                    "Tài khoản GitHub này chưa kích hoạt GitHub Copilot Free/Pro/Business (HTTP \(status)): \(msg)",
+                    "This GitHub account does not have GitHub Copilot Free/Pro/Business enabled (HTTP \(status)): \(msg)"
+                ))
+            }
+            throw LocalOAuthError.tokenExchangeFailed("Copilot token (HTTP \(status)): \(msg)")
+        }
+
+        let expiresAt: Date = {
+            if let ts = json["expires_at"] as? Double, ts > 0 {
+                return Date(timeIntervalSince1970: ts)
+            }
+            if let ts = json["expires_at"] as? Int, ts > 0 {
+                return Date(timeIntervalSince1970: Double(ts))
+            }
+            return Date().addingTimeInterval(25 * 60)
+        }()
+        let skuRaw = (json["sku"] as? String)?.lowercased() ?? ""
+        let planLabel: String = {
+            if skuRaw.contains("enterprise") { return "Copilot Enterprise" }
+            if skuRaw.contains("business") { return "Copilot Business" }
+            if skuRaw.contains("pro") || skuRaw.contains("yearly") || skuRaw.contains("monthly") { return "Copilot Pro" }
+            if skuRaw.contains("free") { return "Copilot Free" }
+            return skuRaw.isEmpty ? "GitHub Copilot" : "Copilot (\(skuRaw))"
+        }()
+        return CopilotSessionBundle(token: sessionToken, expiresAt: expiresAt, planLabel: planLabel)
+    }
+
+    private func validCopilotSessionToken(accountID: UUID) async throws -> String {
+        guard var record = account(id: accountID), record.kind == .githubCopilot else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        let sessionKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+        if let existing = KeychainVault.loadString(forKey: sessionKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty,
+           !record.isTokenExpiringSoon(leewaySeconds: 120) {
+            return existing
+        }
+
+        let ghKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+        guard let ghToken = KeychainVault.loadString(forKey: ghKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ghToken.isEmpty else {
+            throw LocalOAuthError.refreshFailed(L10n.tr(
+                "Phiên GitHub Copilot đã hết hạn. Vui lòng đăng nhập lại.",
+                "GitHub Copilot session expired. Please sign in again."
+            ))
+        }
+
+        let refreshed = try await exchangeGitHubTokenForCopilotSession(ghToken: ghToken)
+        KeychainVault.saveString(refreshed.token, forKey: sessionKey)
+        record.tokenExpiresAt = refreshed.expiresAt
+        record.planLabel = refreshed.planLabel
+        record.lastRefreshedAt = Date()
+        upsertAccount(record)
+        return refreshed.token
+    }
+
+    // MARK: - Flow 4: Google Gemini / Google AI (Local API Key + Optional Google OAuth PKCE)
+
+    @discardableResult
+    public func signInGoogleGeminiWithAPIKey(_ rawKey: String) async -> (record: LocalAIAccountRecord, apiKey: String)? {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = L10n.tr("Vui lòng nhập Google AI Studio API Key.", "Please enter a Google AI Studio API Key.")
+            return nil
+        }
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang lưu Google Gemini API Key vào Keychain...", "Saving Google Gemini API Key to Keychain...")
+
+        let existing = accounts.first(where: { $0.kind == .googleGemini })
+        let accountID = existing?.id ?? UUID()
+        KeychainVault.saveString(trimmed, forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+
+        let record = LocalAIAccountRecord(
+            id: accountID,
+            kind: .googleGemini,
+            email: "",
+            displayName: "Google AI Studio",
+            planLabel: "Gemini API Key",
+            workspaces: [],
+            selectedWorkspaceID: nil,
+            tokenExpiresAt: nil,
+            lastRefreshedAt: Date(),
+            customOAuthClientID: nil
+        )
+        upsertAccount(record)
+        statusMessage = L10n.tr("Đã kết nối Google Gemini (lưu trong Keychain).", "Connected Google Gemini (saved in Keychain).")
+        onAccountAuthenticated?(record)
+        return (record, trimmed)
+    }
+
+    @discardableResult
+    public func signInGoogleGeminiOAuth(clientID rawClientID: String) async -> LocalAIAccountRecord? {
+        let clientID = rawClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientID.isEmpty else {
+            errorMessage = L10n.tr(
+                "Cần Google Cloud OAuth Client ID (Desktop/iOS) để đăng nhập Google OAuth PKCE.",
+                "A Google Cloud OAuth Client ID is required for Google OAuth PKCE."
+            )
+            return nil
+        }
+        guard !isAuthenticating else { return nil }
+        isAuthenticating = true
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang mở Google OAuth 2.0 PKCE...", "Opening Google OAuth 2.0 PKCE...")
+        googleCustomClientID = clientID
+        defer {
+            isAuthenticating = false
+            activeWebSession = nil
+            activeLoopbackServer?.stop()
+            activeLoopbackServer = nil
+        }
+
+        let pkce = PKCEPair.generate()
+        let server = LoopbackOAuthServer()
+        activeLoopbackServer = server
+
+        do {
+            let port = try await server.start(preferredPort: nil)
+            let redirectURI = "http://127.0.0.1:\(port)/auth/callback"
+            guard let authorizeURL = LocalOAuthEndpoints.googleAuthorizeURL(
+                clientID: clientID,
+                redirectURI: redirectURI,
+                codeChallenge: pkce.challenge,
+                state: pkce.state
+            ) else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+
+            let callbackURL = try await runLoopbackWebAuth(
+                authorizeURL: authorizeURL,
+                server: server,
+                ephemeral: false
+            )
+            let parsed = try LocalOAuthEndpoints.parseOAuthCallback(
+                url: callbackURL,
+                expectedScheme: "http",
+                expectedState: pkce.state,
+                expectedHost: "127.0.0.1",
+                expectedPath: "/auth/callback"
+            )
+
+            guard let tokenURL = URL(string: "https://oauth2.googleapis.com/token") else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+            var req = URLRequest(url: tokenURL)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = formEncodedBody([
+                ("grant_type", "authorization_code"),
+                ("code", parsed.code),
+                ("client_id", clientID),
+                ("redirect_uri", redirectURI),
+                ("code_verifier", pkce.verifier)
+            ])
+
+            let (data, response) = try await httpSession.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accessToken = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !accessToken.isEmpty else {
+                let msg = AIProviderClient.extractErrorMessage(data)
+                throw LocalOAuthError.tokenExchangeFailed("Google OAuth (HTTP \(status)): \(msg)")
+            }
+
+            let refreshToken = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let idClaims = (json["id_token"] as? String).flatMap { LocalJWTClaims.decodeJWT($0) }
+            let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+
+            let existing = accounts.first(where: { $0.kind == .googleGemini })
+            let accountID = existing?.id ?? UUID()
+            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+            if let refreshToken, !refreshToken.isEmpty {
+                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+            }
+
+            let email = idClaims?.email ?? ""
+            let record = LocalAIAccountRecord(
+                id: accountID,
+                kind: .googleGemini,
+                email: email,
+                displayName: idClaims?.name ?? (email.isEmpty ? "Google Gemini OAuth" : email),
+                planLabel: "Google OAuth 2.0",
+                workspaces: [],
+                selectedWorkspaceID: nil,
+                tokenExpiresAt: Date().addingTimeInterval(expiresIn),
+                lastRefreshedAt: Date(),
+                customOAuthClientID: clientID
+            )
+            upsertAccount(record)
+            statusMessage = L10n.tr("Đã đăng nhập Google Gemini OAuth.", "Signed in with Google Gemini OAuth.")
+            onAccountAuthenticated?(record)
+            return record
+        } catch LocalOAuthError.cancelled {
+            statusMessage = nil
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            statusMessage = nil
+            return nil
+        }
+    }
+
+    // MARK: - Flow 5: Anthropic Claude (OAuth PKCE + 1-Tap Console API Key with Prompt Caching)
+
+    @discardableResult
+    public func signInAnthropicWithAPIKey(_ rawKey: String) async -> (record: LocalAIAccountRecord, apiKey: String)? {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = L10n.tr("Vui lòng nhập Anthropic API Key.", "Please enter an Anthropic API Key.")
+            return nil
+        }
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang lưu Anthropic Claude Key (bật Prompt Caching)...", "Saving Anthropic Claude Key (Prompt Caching ON)...")
+
+        let existing = accounts.first(where: { $0.kind == .anthropicClaude })
+        let accountID = existing?.id ?? UUID()
+        KeychainVault.saveString(trimmed, forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+
+        let record = LocalAIAccountRecord(
+            id: accountID,
+            kind: .anthropicClaude,
+            email: "",
+            displayName: "Anthropic Claude",
+            planLabel: "API Key • Prompt Caching ON",
+            workspaces: [],
+            selectedWorkspaceID: nil,
+            tokenExpiresAt: nil,
+            lastRefreshedAt: Date(),
+            customOAuthClientID: nil
+        )
+        upsertAccount(record)
+        statusMessage = L10n.tr("Đã kết nối Anthropic Claude.", "Connected Anthropic Claude.")
+        onAccountAuthenticated?(record)
+        return (record, trimmed)
+    }
+
+    @discardableResult
+    public func signInAnthropicOAuth() async -> LocalAIAccountRecord? {
+        guard !isAuthenticating else { return nil }
+        isAuthenticating = true
+        errorMessage = nil
+        statusMessage = L10n.tr("Đang mở Anthropic Claude OAuth...", "Opening Anthropic Claude OAuth...")
+        defer {
+            isAuthenticating = false
+            activeWebSession = nil
+            activeLoopbackServer?.stop()
+            activeLoopbackServer = nil
+        }
+
+        let pkce = PKCEPair.generate()
+        let server = LoopbackOAuthServer()
+        activeLoopbackServer = server
+
+        do {
+            let port = try await server.start(preferredPort: nil)
+            let redirectURI = "http://localhost:\(port)/callback"
+            guard let authorizeURL = LocalOAuthEndpoints.anthropicAuthorizeURL(
+                redirectURI: redirectURI,
+                codeChallenge: pkce.challenge,
+                state: pkce.state
+            ) else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+
+            let callbackURL = try await runLoopbackWebAuth(
+                authorizeURL: authorizeURL,
+                server: server,
+                ephemeral: false
+            )
+            let parsed = try LocalOAuthEndpoints.parseOAuthCallback(
+                url: callbackURL,
+                expectedScheme: "http",
+                expectedState: pkce.state,
+                expectedHost: "127.0.0.1",
+                expectedPath: "/callback"
+            )
+
+            guard let tokenURL = URL(string: "https://console.anthropic.com/v1/oauth/token") else {
+                throw LocalOAuthError.invalidCallbackURL
+            }
+            var req = URLRequest(url: tokenURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "grant_type": "authorization_code",
+                "code": parsed.code,
+                "state": pkce.state,
+                "client_id": LocalOAuthEndpoints.anthropicOAuthClientID,
+                "redirect_uri": redirectURI,
+                "code_verifier": pkce.verifier
+            ])
+
+            let (data, response) = try await httpSession.data(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let accessToken = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !accessToken.isEmpty else {
+                let msg = AIProviderClient.extractErrorMessage(data)
+                throw LocalOAuthError.tokenExchangeFailed(L10n.tr(
+                    "Anthropic từ chối OAuth cho ứng dụng bên thứ 3 (HTTP \(status)): \(msg). Khuyên dùng Anthropic API Key (có Prompt Caching), GitHub Copilot, hoặc OpenRouter 1-Tap OAuth.",
+                    "Anthropic declined third-party OAuth (HTTP \(status)): \(msg). Use Anthropic API Key (with Prompt Caching), GitHub Copilot, or OpenRouter 1-Tap OAuth instead."
+                ))
+            }
+
+            let refreshToken = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+
+            let existing = accounts.first(where: { $0.kind == .anthropicClaude })
+            let accountID = existing?.id ?? UUID()
+            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+            if let refreshToken, !refreshToken.isEmpty {
+                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+            }
+
+            let record = LocalAIAccountRecord(
+                id: accountID,
+                kind: .anthropicClaude,
+                email: "",
+                displayName: "Anthropic Claude OAuth",
+                planLabel: "Claude OAuth • Prompt Caching ON",
+                workspaces: [],
+                selectedWorkspaceID: nil,
+                tokenExpiresAt: Date().addingTimeInterval(expiresIn),
+                lastRefreshedAt: Date(),
+                customOAuthClientID: nil
+            )
+            upsertAccount(record)
+            statusMessage = L10n.tr("Đã kết nối Anthropic Claude OAuth.", "Connected Anthropic Claude OAuth.")
+            onAccountAuthenticated?(record)
+            return record
+        } catch LocalOAuthError.cancelled {
+            statusMessage = nil
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            statusMessage = nil
+            return nil
+        }
+    }
+
+    // MARK: - Unified Outbound Access Token Resolution (with Hard Workspace Isolation Guard)
+
+    public func validAccessToken(for profile: AIProviderProfile) async throws -> (token: String, accountIDHeader: String?) {
+        guard let accountID = profile.localAccountID,
+              let record = account(id: accountID) else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+
+        switch profile.format {
+        case .chatgptLocalOAuth:
+            let verifiedWorkspaceID = try WorkspaceIsolationGuard.validateChatGPTOutbound(
+                boundWorkspaceID: profile.localWorkspaceID,
+                activeWorkspaceID: record.selectedWorkspaceID,
+                knownWorkspaces: record.workspaces
+            )
+            let token = try await refreshChatGPTTokenIfNeeded(
+                accountID: accountID,
+                workspaceID: verifiedWorkspaceID,
+                force: false
+            )
+            return (token, verifiedWorkspaceID)
+
+        case .githubCopilot:
+            let copilotToken = try await validCopilotSessionToken(accountID: accountID)
+            return (copilotToken, nil)
+
+        default:
+            if let apiKey = storedAPIKey(forAccountID: accountID) {
+                return (apiKey, nil)
+            }
+            if record.kind == .googleGemini {
+                let refreshed = try await refreshGoogleOAuthTokenIfNeeded(accountID: accountID)
+                return (refreshed, nil)
+            }
+            let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+            if let token = KeychainVault.loadString(forKey: accessKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !token.isEmpty {
+                return (token, nil)
+            }
+            throw LocalOAuthError.refreshFailed(L10n.tr(
+                "Không tìm thấy token trong Keychain cho \(record.displayName). Vui lòng đăng nhập lại.",
+                "No Keychain credentials found for \(record.displayName). Please sign in again."
+            ))
+        }
+    }
+
+    public func usesOAuthBearerToken(for profile: AIProviderProfile) -> Bool {
+        guard let accountID = profile.localAccountID,
+              let record = account(id: accountID) else { return false }
+        switch record.kind {
+        case .chatgptLocal, .githubCopilot:
+            return true
+        case .googleGemini, .anthropicClaude:
+            return storedAPIKey(forAccountID: accountID) == nil
+                && hasNonEmptyKeychainValue(WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+        case .openRouterOAuth:
+            return false
+        }
+    }
+
+    private func refreshGoogleOAuthTokenIfNeeded(accountID: UUID) async throws -> String {
+        guard var record = account(id: accountID), record.kind == .googleGemini else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+        let existing = KeychainVault.loadString(forKey: accessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing, !existing.isEmpty, !record.isTokenExpiringSoon(leewaySeconds: 120) {
+            return existing
+        }
+        let refreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+        guard let refreshToken = KeychainVault.loadString(forKey: refreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !refreshToken.isEmpty,
+              let clientID = record.customOAuthClientID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !clientID.isEmpty,
+              let tokenURL = URL(string: "https://oauth2.googleapis.com/token") else {
+            if let existing, !existing.isEmpty { return existing }
+            throw LocalOAuthError.refreshFailed(L10n.tr(
+                "Phiên Google OAuth đã hết hạn. Vui lòng đăng nhập lại.",
+                "Google OAuth session expired. Please sign in again."
+            ))
+        }
+
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = formEncodedBody([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refreshToken),
+            ("client_id", clientID)
+        ])
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newAccess = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !newAccess.isEmpty else {
+            let detail = AIProviderClient.extractErrorMessage(data)
+            throw LocalOAuthError.refreshFailed("Google OAuth refresh (HTTP \(status)): \(detail)")
+        }
+        let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+        KeychainVault.saveString(newAccess, forKey: accessKey)
+        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        record.lastRefreshedAt = Date()
+        upsertAccount(record)
+        return newAccess
+    }
+
+    // MARK: - Device Flow Control & Sign Out
+
+    public func cancelActiveDeviceFlow() {
+        deviceFlowGeneration &+= 1
+        devicePollingTask?.cancel()
+        devicePollingTask = nil
+        activeDeviceChallenge = nil
+        statusMessage = nil
+    }
+
+    public func signOut(accountID: UUID) {
+        if let record = account(id: accountID) {
+            KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+            KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+            KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
+            for ws in record.workspaces {
+                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: ws.id))
+                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: ws.id))
+            }
+        }
+        accounts.removeAll { $0.id == accountID }
+        persistAccounts()
+        statusMessage = L10n.tr("Đã đăng xuất và xoá toàn bộ token khỏi Keychain.", "Signed out and purged all tokens from Keychain.")
+    }
+
+    // MARK: - ASWebAuthenticationSession Runners
+
+    private final class OnceContinuationBox<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+
+        init(_ continuation: CheckedContinuation<T, Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(returning value: T) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: value)
+        }
+
+        func resume(throwing error: Error) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(throwing: error)
+        }
+    }
+
+    private func runCustomSchemeWebAuth(
+        authorizeURL: URL,
+        callbackScheme: String,
+        ephemeral: Bool
+    ) async throws -> URL {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            let box = OnceContinuationBox(continuation)
+            let session = ASWebAuthenticationSession(
+                url: authorizeURL,
+                callbackURLScheme: callbackScheme
+            ) { callbackURL, error in
+                if let callbackURL {
+                    box.resume(returning: callbackURL)
+                    return
+                }
+                if let authError = error as? ASWebAuthenticationSessionError,
+                   authError.code == .canceledLogin {
+                    box.resume(throwing: LocalOAuthError.cancelled)
+                    return
+                }
+                box.resume(throwing: error ?? LocalOAuthError.invalidCallbackURL)
+            }
+            session.presentationContextProvider = anchor
+            session.prefersEphemeralWebBrowserSession = ephemeral
+            activeWebSession = session
+            if !session.start() {
+                activeWebSession = nil
+                box.resume(throwing: LocalOAuthError.tokenExchangeFailed("Không thể mở cửa sổ đăng nhập hệ thống (ASWebAuthenticationSession)."))
+            }
+        }
+    }
+
+    private func runLoopbackWebAuth(
+        authorizeURL: URL,
+        server: LoopbackOAuthServer,
+        ephemeral: Bool
+    ) async throws -> URL {
+        let session = ASWebAuthenticationSession(
+            url: authorizeURL,
+            callbackURLScheme: LocalOAuthEndpoints.customURLScheme
+        ) { [weak server] _, error in
+            if let authError = error as? ASWebAuthenticationSessionError,
+               authError.code == .canceledLogin {
+                server?.cancel(with: LocalOAuthError.cancelled)
+            } else if let error {
+                server?.cancel(with: error)
+            }
+        }
+        session.presentationContextProvider = anchor
+        session.prefersEphemeralWebBrowserSession = ephemeral
+        activeWebSession = session
+        guard session.start() else {
+            activeWebSession = nil
+            server.stop()
+            throw LocalOAuthError.tokenExchangeFailed("Không thể mở cửa sổ đăng nhập hệ thống (ASWebAuthenticationSession).")
+        }
+        defer {
+            session.cancel()
+            activeWebSession = nil
+        }
+        return try await server.waitForCallback(timeoutSeconds: 180)
+    }
+
+    private func formEncodedBody(_ pairs: [(String, String)]) -> Data? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let joined = pairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        return joined.data(using: .utf8)
+    }
+}

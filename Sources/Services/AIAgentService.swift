@@ -209,6 +209,7 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
 /// (always tracks the provider's newest model), realtime streaming, online + offline backends.
 @MainActor
 public final class AIAgentService: ObservableObject {
+    public let localAuth = LocalAIAuthService()
     let codexAccount = CodexAccountService()
     private static let profilesKey = "3012.ai.profiles.v2"
     private static let activeProfileKey = "3012.ai.activeProfileID"
@@ -266,6 +267,12 @@ public final class AIAgentService: ObservableObject {
         loadProfiles()
         loadCustomSkills()
         loadSessions()
+        localAuth.onAccountAuthenticated = { [weak self] record in
+            guard let self else { return }
+            Task { @MainActor [weak self] () -> Void in
+                await self?.useLocalAccount(accountID: record.id, workspaceID: record.selectedWorkspaceID)
+            }
+        }
     }
 
     // MARK: - Slash Skills
@@ -491,7 +498,15 @@ public final class AIAgentService: ObservableObject {
 
     public func isProfileReadyForRequest(_ profile: AIProviderProfile) -> Bool {
         if profile.format == .codexAccount { return false }
-        if profile.format == .appleOnDevice { return true }
+        if profile.format == .appleOnDevice {
+            return AIProviderClient.appleOnDeviceStatus().available
+        }
+        if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
+            return localAuth.hasCredentials(for: profile)
+        }
+        if profile.localAccountID != nil && localAuth.hasCredentials(for: profile) {
+            return true
+        }
         let key = apiKey(for: profile)
         if profile.presetID == "github_models" {
             return !key.isEmpty
@@ -500,6 +515,34 @@ public final class AIAgentService: ObservableObject {
             return !key.isEmpty
         }
         return !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func resolveOutboundAuth(for profile: AIProviderProfile) async throws -> (apiKey: String, extraHeaders: [String: String]) {
+        if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
+            let resolved = try await localAuth.validAccessToken(for: profile)
+            var headers: [String: String] = [:]
+            if let acctHeader = resolved.accountIDHeader, !acctHeader.isEmpty {
+                headers["ChatGPT-Account-Id"] = acctHeader
+            }
+            return (resolved.token, headers)
+        }
+        let directKey = apiKey(for: profile)
+        if !directKey.isEmpty {
+            return (directKey, [:])
+        }
+        if profile.localAccountID != nil {
+            let resolved = try await localAuth.validAccessToken(for: profile)
+            var headers: [String: String] = [:]
+            if localAuth.usesOAuthBearerToken(for: profile) {
+                if profile.format == .anthropic {
+                    headers["X-Anthropic-Auth-Mode"] = "oauth"
+                } else if profile.format == .gemini {
+                    headers["X-Google-Auth-Mode"] = "oauth"
+                }
+            }
+            return (resolved.token, headers)
+        }
+        return ("", [:])
     }
 
     /// Runs a single streaming request for a specific profile (used by AI Model Arena and Inline AI Edit).
@@ -512,12 +555,22 @@ public final class AIAgentService: ObservableObject {
             return .failure(.unavailable(L10n.tr("Không tìm thấy cấu hình AI.", "AI profile not found.")))
         }
         var hydrated = hydratedProfile(raw)
-        let key = apiKey(for: hydrated)
-        if hydrated.requiresAPIKey && key.isEmpty {
-            return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
-        }
-        if hydrated.presetID == "github_models" && key.isEmpty {
-            return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
+        let resolvedAuth: (apiKey: String, extraHeaders: [String: String])
+        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
+            do {
+                resolvedAuth = try await resolveOutboundAuth(for: hydrated)
+            } catch {
+                return .failure(.unavailable(error.localizedDescription))
+            }
+        } else {
+            let key = apiKey(for: hydrated)
+            if hydrated.requiresAPIKey && key.isEmpty {
+                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
+            }
+            if hydrated.presetID == "github_models" && key.isEmpty {
+                return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
+            }
+            resolvedAuth = (key, [:])
         }
         var model = hydrated.resolvedModelID
         if model.isEmpty && hydrated.format != .customPost {
@@ -538,13 +591,15 @@ public final class AIAgentService: ObservableObject {
             stream = AIProviderClient.streamChat(
                 format: hydrated.format,
                 baseURL: hydrated.baseURL,
-                apiKey: key,
+                apiKey: resolvedAuth.apiKey,
                 model: model,
                 systemPrompt: systemPrompt,
                 history: history,
                 temperature: hydrated.useCustomTemperature ? hydrated.temperature : nil,
                 maxOutputTokens: hydrated.maxOutputTokens,
-                customConfig: hydrated.customPostConfig
+                customConfig: hydrated.customPostConfig,
+                extraHeaders: resolvedAuth.extraHeaders,
+                enablePromptCaching: hydrated.enablePromptCaching
             )
         }
         return .success((stream, model.isEmpty ? "custom-post" : model, hydrated.name))
@@ -653,6 +708,197 @@ public final class AIAgentService: ObservableObject {
         return updated
     }
 
+    // MARK: - Unified Local AI Account Binding & Workspace Isolation
+
+    public func useLocalAccount(accountID: UUID, workspaceID: String? = nil) async {
+        guard let initialAccount = localAuth.account(id: accountID) else {
+            localAuth.errorMessage = WorkspaceIsolationError.missingBoundAccount.localizedDescription
+            return
+        }
+
+        switch initialAccount.kind {
+        case .chatgptLocal:
+            var record = initialAccount
+            let targetWSID = workspaceID ?? record.selectedWorkspaceID
+            if let targetWSID, targetWSID != record.selectedWorkspaceID {
+                do {
+                    let switched = try localAuth.switchChatGPTWorkspace(accountID: accountID, toWorkspaceID: targetWSID)
+                    record = switched.record
+                } catch {
+                    localAuth.errorMessage = error.localizedDescription
+                    return
+                }
+            }
+            let effectiveWSID = record.selectedWorkspaceID
+            let targetWS = record.workspaces.first(where: { $0.id == effectiveWSID })
+            let previousWorkspaceID = activeProfile?.localWorkspaceID ?? activeProfile?.codexWorkspaceID
+            let previousFormat = activeProfile?.format
+
+            // Always create or reuse a dedicated isolated profile per (accountID, workspaceID).
+            // NEVER mutate another workspace's profile in-place.
+            let existing = profiles.first(where: {
+                $0.format == .chatgptLocalOAuth
+                    && $0.localAccountID == accountID
+                    && $0.localWorkspaceID == effectiveWSID
+            })
+            let preset = AIProviderPreset.preset(id: "chatgpt_local")
+                ?? AIProviderPreset(
+                    id: "chatgpt_local",
+                    name: "ChatGPT Account (Local)",
+                    format: .chatgptLocalOAuth,
+                    baseURL: "https://chatgpt.com/backend-api/codex/responses",
+                    requiresAPIKey: false,
+                    isLocal: false,
+                    symbol: "person.crop.circle.badge.checkmark",
+                    defaultModelFilter: "",
+                    note: ""
+                )
+            var value = existing ?? AIProviderProfile(preset: preset)
+            value.format = .chatgptLocalOAuth
+            value.presetID = "chatgpt_local"
+            value.baseURL = "https://chatgpt.com/backend-api/codex/responses"
+            value.brandID = "openai"
+            value.localAccountID = accountID
+            value.localWorkspaceID = effectiveWSID
+            value.localWorkspaceName = targetWS?.displayTitle ?? record.planLabel
+            value.localWorkspaceKind = targetWS?.classification.rawValue
+            let labelSuffix = targetWS?.displayTitle ?? (record.planLabel.isEmpty ? record.displayName : record.planLabel)
+            value.name = "ChatGPT • \(labelSuffix)"
+
+            if existing == nil {
+                profiles.append(value)
+                persistProfiles()
+            } else {
+                updateProfile(value)
+            }
+
+            let needsFreshThread = WorkspaceIsolationGuard.requiresFreshChatThread(
+                previousWorkspaceID: previousWorkspaceID,
+                nextWorkspaceID: effectiveWSID,
+                workspaces: record.workspaces
+            ) || (previousFormat != .chatgptLocalOAuth && targetWS?.classification == .business)
+            if needsFreshThread {
+                flushHistoryToDisk()
+                createNewSession()
+            }
+
+            setActiveProfile(value.id)
+            _ = await refreshModels(for: value.id, announceChanges: false)
+
+        case .githubCopilot:
+            let existing = profiles.first(where: { $0.format == .githubCopilot && $0.localAccountID == accountID })
+            let preset = AIProviderPreset.preset(id: "github_copilot")
+                ?? AIProviderPreset(
+                    id: "github_copilot",
+                    name: "GitHub Copilot",
+                    format: .githubCopilot,
+                    baseURL: "https://api.githubcopilot.com",
+                    requiresAPIKey: false,
+                    isLocal: false,
+                    symbol: "sparkles",
+                    defaultModelFilter: "",
+                    note: ""
+                )
+            var value = existing ?? AIProviderProfile(preset: preset)
+            value.format = .githubCopilot
+            value.presetID = "github_copilot"
+            value.baseURL = "https://api.githubcopilot.com"
+            value.localAccountID = accountID
+            value.name = "Copilot • \(initialAccount.displayName)"
+            if existing == nil {
+                profiles.append(value)
+                persistProfiles()
+            } else {
+                updateProfile(value)
+            }
+            setActiveProfile(value.id)
+            _ = await refreshModels(for: value.id, announceChanges: false)
+
+        case .openRouterOAuth:
+            let existing = profiles.first(where: { $0.presetID == "openrouter" && $0.localAccountID == accountID })
+            guard let preset = AIProviderPreset.preset(id: "openrouter") else { return }
+            var value = existing ?? AIProviderProfile(preset: preset)
+            value.localAccountID = accountID
+            value.brandID = "openrouter"
+            value.name = "OpenRouter • \(initialAccount.displayName)"
+            if existing == nil {
+                profiles.append(value)
+                persistProfiles()
+            } else {
+                updateProfile(value)
+            }
+            if let key = localAuth.storedAPIKey(forAccountID: accountID) {
+                setAPIKey(key, for: value.id)
+            }
+            setActiveProfile(value.id)
+            _ = await refreshModels(for: value.id, announceChanges: false)
+
+        case .googleGemini:
+            let existing = profiles.first(where: { $0.format == .gemini && $0.localAccountID == accountID })
+            guard let preset = AIProviderPreset.preset(id: "gemini") else { return }
+            var value = existing ?? AIProviderProfile(preset: preset)
+            value.localAccountID = accountID
+            value.brandID = "gemini"
+            value.name = "Gemini • \(initialAccount.displayName)"
+            if existing == nil {
+                profiles.append(value)
+                persistProfiles()
+            } else {
+                updateProfile(value)
+            }
+            if let key = localAuth.storedAPIKey(forAccountID: accountID) {
+                setAPIKey(key, for: value.id)
+            }
+            setActiveProfile(value.id)
+            _ = await refreshModels(for: value.id, announceChanges: false)
+
+        case .anthropicClaude:
+            let existing = profiles.first(where: { $0.format == .anthropic && $0.localAccountID == accountID })
+            guard let preset = AIProviderPreset.preset(id: "anthropic") else { return }
+            var value = existing ?? AIProviderProfile(preset: preset)
+            value.localAccountID = accountID
+            value.brandID = "claude"
+            value.enablePromptCaching = true
+            value.name = "Claude • \(initialAccount.displayName)"
+            if existing == nil {
+                profiles.append(value)
+                persistProfiles()
+            } else {
+                updateProfile(value)
+            }
+            if let key = localAuth.storedAPIKey(forAccountID: accountID) {
+                setAPIKey(key, for: value.id)
+            }
+            setActiveProfile(value.id)
+            _ = await refreshModels(for: value.id, announceChanges: false)
+        }
+    }
+
+    public func switchLocalChatGPTWorkspace(accountID: UUID, toWorkspaceID targetID: String) async {
+        stopGenerating()
+        do {
+            _ = try localAuth.switchChatGPTWorkspace(accountID: accountID, toWorkspaceID: targetID)
+            await useLocalAccount(accountID: accountID, workspaceID: targetID)
+            localAuth.errorMessage = nil
+        } catch {
+            localAuth.errorMessage = error.localizedDescription
+        }
+    }
+
+    public func signOutLocalAccount(accountID: UUID) {
+        let wasActive = activeProfile?.localAccountID == accountID
+        stopGenerating()
+        localAuth.signOut(accountID: accountID)
+        let boundIDs = profiles.filter { $0.localAccountID == accountID }.map(\.id)
+        for pid in boundIDs {
+            deleteProfile(id: pid)
+        }
+        if wasActive {
+            flushHistoryToDisk()
+            createNewSession()
+        }
+    }
+
     // MARK: - Profile Management
     func useCodexAccount(profileID: UUID? = nil) async {
         do {
@@ -661,6 +907,7 @@ public final class AIAgentService: ObservableObject {
                 throw ProjectAgentFailure.recovery("Đăng nhập ChatGPT trên VPS này trước.")
             }
             let workspaceID = codexAccount.workspaceCatalog?.selectedWorkspaceId
+            let previousWorkspaceID = activeProfile?.codexWorkspaceID
             let models = try await codexAccount.models(boundHost: host, workspaceID: workspaceID)
             guard !models.isEmpty else { throw ProjectAgentFailure.recovery("Tài khoản chưa trả model Codex khả dụng.") }
             let existing = profileID.flatMap { self.profile(id: $0) }
@@ -683,7 +930,7 @@ public final class AIAgentService: ObservableObject {
             }
             if existing == nil { profiles.append(value); persistProfiles() }
             else { updateProfile(value) }
-            if activeProfile?.codexWorkspaceID != workspaceID {
+            if previousWorkspaceID != workspaceID {
                 flushHistoryToDisk()
                 createNewSession()
             }
@@ -705,6 +952,9 @@ public final class AIAgentService: ObservableObject {
             }
             persistProfiles()
             await codexAccount.refresh()
+            if activeProfile?.format == .codexAccount && activeProfile?.codexHostKey == host {
+                await useCodexAccount()
+            }
         } catch { codexAccount.errorMessage = error.localizedDescription }
     }
 
@@ -717,6 +967,7 @@ public final class AIAgentService: ObservableObject {
     }
 
     func signOutCodexAccount() async {
+        stopGenerating()
         let host = codexAccount.currentHostKey
         await codexAccount.logout()
         guard codexAccount.errorMessage == nil else { return }
@@ -780,8 +1031,10 @@ public final class AIAgentService: ObservableObject {
     @discardableResult
     public func refreshModels(for profileID: UUID, announceChanges: Bool = true) async -> Bool {
         guard let profile = self.profile(id: profileID), !refreshingProfileIDs.contains(profileID) else { return false }
+        let isLocalManaged = (profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot)
+            || (profile.localAccountID != nil && apiKey(for: profile).isEmpty)
         let key = apiKey(for: profile)
-        if profile.requiresAPIKey && key.isEmpty {
+        if !isLocalManaged && profile.requiresAPIKey && key.isEmpty {
             lastRefreshMessage[profileID] = "Chưa nhập API Key."
             return false
         }
@@ -803,6 +1056,14 @@ public final class AIAgentService: ObservableObject {
             let models: [AIModelInfo]
             if profile.format == .codexAccount {
                 models = try await codexAccount.models(boundHost: profile.codexHostKey, workspaceID: profile.codexWorkspaceID)
+            } else if isLocalManaged {
+                let auth = try await resolveOutboundAuth(for: profile)
+                models = try await AIProviderClient.listModels(
+                    format: profile.format,
+                    baseURL: discoveryBaseURL,
+                    apiKey: auth.apiKey,
+                    extraHeaders: auth.extraHeaders
+                )
             } else {
                 models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
             }
@@ -813,6 +1074,10 @@ public final class AIAgentService: ObservableObject {
                 latest.selectionMode = .fixed
                 if !models.contains(where: { $0.id == latest.fixedModelID }) {
                     latest.fixedModelID = codexAccount.preferredModelID ?? models.first?.id ?? ""
+                }
+            } else if latest.format == .chatgptLocalOAuth || latest.format == .githubCopilot {
+                if latest.selectionMode == .fixed && !models.contains(where: { $0.id == latest.fixedModelID }) {
+                    latest.fixedModelID = models.first?.id ?? ""
                 }
             }
             updateProfile(latest)
@@ -869,6 +1134,8 @@ public final class AIAgentService: ObservableObject {
             let existing = messages[idx].text
             messages[idx].text = (existing.isEmpty ? "" : existing + "\n\n") + "_(Đã dừng)_"
             messages[idx].isStreaming = false
+            messages[idx].pendingCodexOperationID = nil
+            messages[idx].pendingCodexProfileID = nil
         }
         streamRevision &+= 1
     }
@@ -945,7 +1212,15 @@ public final class AIAgentService: ObservableObject {
             return
         }
         let key = apiKey(for: profile)
-        if (profile.requiresAPIKey || profile.presetID == "github_models") && key.isEmpty {
+        if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
+            if !localAuth.hasCredentials(for: profile) {
+                messages.append(AIChatMessage(
+                    role: .assistant,
+                    text: "Tài khoản **\(profile.name)** chưa được đăng nhập trên iPhone. Mở **Cấu hình AI** để đăng nhập trực tiếp (không cần VPS)."
+                ))
+                return
+            }
+        } else if (profile.requiresAPIKey || profile.presetID == "github_models") && key.isEmpty && !(profile.localAccountID != nil && localAuth.hasCredentials(for: profile)) {
             let msg = profile.presetID == "github_models"
                 ? "Cấu hình **GitHub Models (Free)** cần bạn đăng nhập GitHub trong 3012 (menu GitHub) hoặc nhập GitHub PAT vào **Cấu hình AI**."
                 : "Cấu hình **\(profile.name)** chưa có API Key. Mở **Cấu hình AI** để nhập key (được lưu an toàn trong iOS Keychain)."
@@ -1172,18 +1447,25 @@ public final class AIAgentService: ObservableObject {
 
         let (scannedTree, scannedSnapshot) = collectDirectoryContext(cwd: cwd, workspace: workspace)
 
-        guard var active = activeProfile, (!active.requiresAPIKey || !apiKey(for: active).isEmpty) else {
+        guard var active = activeProfile, isProfileReadyForRequest(active) else {
             await offlineSynthesizeCLIResponse(cliName: cliName, prompt: promptText, cwd: cwd, workspace: workspace, scannedTree: scannedTree, onPrint: onPrint)
             return
         }
 
-        let hydratedActive = hydratedProfile(active)
-        let key = apiKey(for: hydratedActive)
+        var hydratedActive = hydratedProfile(active)
+        let cliAuth: (apiKey: String, extraHeaders: [String: String])
+        do {
+            cliAuth = try await resolveOutboundAuth(for: hydratedActive)
+        } catch {
+            onPrint("\u{001B}[31m[\(cliName.uppercased()) AUTH]\u{001B}[0m \(error.localizedDescription)\n")
+            return
+        }
         var model = hydratedActive.resolvedModelID
         if model.isEmpty && hydratedActive.format != .customPost {
             _ = await refreshModels(for: hydratedActive.id, announceChanges: false)
             if let refreshed = profile(id: hydratedActive.id) {
                 active = hydratedProfile(refreshed)
+                hydratedActive = active
                 model = active.resolvedModelID
             }
         }
@@ -1217,6 +1499,8 @@ public final class AIAgentService: ObservableObject {
             ? buildCompactSystemPrompt(cliContext)
             : buildSystemPrompt(cliContext)
 
+        let finalProfile = hydratedActive
+        let finalModel = model
         let generationID = UUID()
         activeGenerationID = generationID
         isThinking = true
@@ -1224,15 +1508,17 @@ public final class AIAgentService: ObservableObject {
         let cliTask = Task { [weak self] () -> Void in
             guard let self else { return }
             let stream = AIProviderClient.streamChat(
-                format: hydratedActive.format,
-                baseURL: hydratedActive.baseURL,
-                apiKey: key,
-                model: model,
+                format: finalProfile.format,
+                baseURL: finalProfile.baseURL,
+                apiKey: cliAuth.apiKey,
+                model: finalModel,
                 systemPrompt: systemPrompt,
                 history: [AIChatTurn(role: .user, text: promptText)],
-                temperature: hydratedActive.useCustomTemperature ? hydratedActive.temperature : nil,
-                maxOutputTokens: hydratedActive.maxOutputTokens,
-                customConfig: hydratedActive.customPostConfig
+                temperature: finalProfile.useCustomTemperature ? finalProfile.temperature : nil,
+                maxOutputTokens: finalProfile.maxOutputTokens,
+                customConfig: finalProfile.customPostConfig,
+                extraHeaders: cliAuth.extraHeaders,
+                enablePromptCaching: finalProfile.enablePromptCaching
             )
 
             var accumulated = ""
@@ -1286,10 +1572,10 @@ public final class AIAgentService: ObservableObject {
                 } else {
                     onPrint("\n")
                 }
-                self.messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: model))
+                self.messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: finalModel))
                 self.recordTokenTelemetry(
                     projectPath: workspace.rootURL.path,
-                    providerName: hydratedActive.name,
+                    providerName: finalProfile.name,
                     modelID: displayModel,
                     promptText: systemPrompt + "\n" + promptText,
                     outputText: accumulated
@@ -1486,17 +1772,34 @@ public final class AIAgentService: ObservableObject {
         if profile.format == .codexAccount {
             stream = codexAccount.stream(profile: profile, system: systemPrompt, history: history, operation: messageID)
         } else {
+            let outboundAuth: (apiKey: String, extraHeaders: [String: String])
+            if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || (profile.localAccountID != nil && apiKey.isEmpty) {
+                do {
+                    outboundAuth = try await resolveOutboundAuth(for: profile)
+                } catch {
+                    updateMessage(messageID) {
+                        $0.text = error.localizedDescription
+                        $0.isStreaming = false
+                    }
+                    streamRevision &+= 1
+                    return
+                }
+            } else {
+                outboundAuth = (apiKey, [:])
+            }
             stream = AIProviderClient.streamChat(
-            format: profile.format,
-            baseURL: profile.baseURL,
-            apiKey: apiKey,
-            model: model,
-            systemPrompt: systemPrompt,
-            history: history,
-            temperature: profile.useCustomTemperature ? profile.temperature : nil,
-            maxOutputTokens: profile.maxOutputTokens,
-            customConfig: profile.customPostConfig
-        )
+                format: profile.format,
+                baseURL: profile.baseURL,
+                apiKey: outboundAuth.apiKey,
+                model: model,
+                systemPrompt: systemPrompt,
+                history: history,
+                temperature: profile.useCustomTemperature ? profile.temperature : nil,
+                maxOutputTokens: profile.maxOutputTokens,
+                customConfig: profile.customPostConfig,
+                extraHeaders: outboundAuth.extraHeaders,
+                enablePromptCaching: profile.enablePromptCaching
+            )
         }
 
         var accumulated = ""
@@ -1544,7 +1847,8 @@ public final class AIAgentService: ObservableObject {
             guard self.activeGenerationID == generationID else { return }
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 finishStopped(messageID, accumulated: accumulated)
-            } else if enableAutoFallback && accumulated.isEmpty && profile.format != .codexAccount &&
+            } else if enableAutoFallback && accumulated.isEmpty && profile.format != .codexAccount
+                        && !(profile.format == .chatgptLocalOAuth && profile.localWorkspaceKind == WorkspaceClassification.business.rawValue) &&
                         AIFallbackPolicy.shouldFallback(
                             statusCode: (error as? AIProviderError)?.statusCode,
                             errorMessage: error.localizedDescription

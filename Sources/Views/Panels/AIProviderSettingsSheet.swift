@@ -7,6 +7,7 @@ public struct AIProviderSettingsSheet: View {
     @ObservedObject var aiService: AIAgentService
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
+    @State private var showAdvancedVPSCodex: Bool = false
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -15,10 +16,11 @@ public struct AIProviderSettingsSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             List {
-                CodexAccountSection(ai: aiService, service: aiService.codexAccount)
+                LocalAIAccountHubSection(ai: aiService, localAuth: aiService.localAuth)
+
                 Section {
                     if aiService.profiles.isEmpty {
-                        Text("Chưa có cấu hình AI nào. Thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất trực tiếp từ nhà cung cấp đó.")
+                        Text("Chưa có cấu hình AI nào. Đăng nhập 1 chạm ở trên hoặc thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -42,7 +44,7 @@ public struct AIProviderSettingsSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Tự chuyển AI dự phòng khi quá hạn mức (429)")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("Khi model miễn phí báo Rate Limit / Quota, 3012 tự thử tiếp cấu hình sẵn sàng khác của bạn.")
+                            Text("Khi model miễn phí báo Rate Limit / Quota, 3012 tự thử tiếp cấu hình sẵn sàng khác của bạn (không tự nhảy khỏi ChatGPT Business).")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -62,7 +64,10 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section("Thêm nhà cung cấp — Online (Khác)") {
-                    ForEach(AIProviderPreset.all.filter { !$0.isLocal && !$0.isFreeTierReady && $0.format != .codexAccount }) { preset in
+                    ForEach(AIProviderPreset.all.filter {
+                        !$0.isLocal && !$0.isFreeTierReady
+                            && ![.codexAccount, .chatgptLocalOAuth, .githubCopilot].contains($0.format)
+                    }) { preset in
                         presetButton(preset)
                     }
                 }
@@ -77,8 +82,22 @@ public struct AIProviderSettingsSheet: View {
                     Text("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.")
                 }
 
+                Section {
+                    DisclosureGroup(
+                        L10n.tr("Nâng cao: Codex qua VPS SSH (Tùy chọn)", "Advanced: Codex via VPS SSH (Optional)"),
+                        isExpanded: $showAdvancedVPSCodex
+                    ) {
+                        CodexAccountSection(ai: aiService, service: aiService.codexAccount, embedded: true)
+                    }
+                } footer: {
+                    Text(L10n.tr(
+                        "Không bắt buộc: bạn đã có thể đăng nhập ChatGPT & GitHub Copilot trực tiếp trên iPhone ở mục đầu tiên mà không cần VPS.",
+                        "Optional: you can sign in to ChatGPT & GitHub Copilot directly on iPhone at the top without any VPS."
+                    ))
+                }
+
                 Section("Quyền riêng tư") {
-                    Text("API Key lưu trong iOS Keychain. Kết nối API gửi trực tiếp tới provider; Offline xử lý theo cấu hình. Với ChatGPT/Codex account, credential do Codex quản lý trên VPS bạn chọn; ngữ cảnh/ảnh/hội thoại đi qua VPS tới OpenAI. 3012 không dùng máy chủ trung gian do nhà phát triển vận hành.")
+                    Text("Mọi OAuth token và API Key lưu mã hoá trong iOS Keychain trên thiết bị. Workspace Personal và Business được cách ly riêng theo từng cấu hình và luồng chat. Kết nối API gửi trực tiếp tới nhà cung cấp bạn chọn; 3012 không vận hành máy chủ trung gian.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -107,13 +126,33 @@ public struct AIProviderSettingsSheet: View {
         let isActive = aiService.activeProfile?.id == profile.id
         let model = profile.resolvedModelID
         return HStack(spacing: 10) {
-            AIProviderLogo(brand: profile.displayBrand, size: 22)
+            if profile.format == .githubCopilot {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.indigo)
+                    .frame(width: 22, height: 22)
+            } else {
+                AIProviderLogo(brand: profile.displayBrand, size: 22)
+            }
             Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
                 .foregroundColor(isActive ? .green : .secondary)
                 .font(.system(size: 17))
             VStack(alignment: .leading, spacing: 2) {
-                Text(profile.name)
-                    .font(.system(size: 14, weight: .semibold))
+                HStack(spacing: 5) {
+                    Text(profile.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    if let kind = profile.localWorkspaceKind {
+                        let isBiz = (kind == WorkspaceClassification.business.rawValue)
+                        let isEdu = (kind == WorkspaceClassification.edu.rawValue)
+                        Text(isBiz ? "Business" : (isEdu ? "Edu" : "Personal"))
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill((isBiz ? Color.blue : (isEdu ? Color.purple : Color.green)).opacity(0.16)))
+                            .foregroundColor(isBiz ? .blue : (isEdu ? .purple : .green))
+                    }
+                }
                 Text("\(profile.selectionMode.title) • \(model.isEmpty ? "chưa chọn model" : model)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary)
@@ -161,7 +200,11 @@ struct AIProviderProfileEditor: View {
     let profileID: UUID
 
     @Environment(\.dismiss) private var dismiss
+    @State private var draftProfile: AIProviderProfile? = nil
     @State private var apiKeyInput: String = ""
+    @State private var hasLoadedKey: Bool = false
+    @State private var keySaveTask: Task<Void, Never>? = nil
+    @State private var profileSaveTask: Task<Void, Never>? = nil
     @State private var revealKey: Bool = false
     @State private var modelSearch: String = ""
     @State private var showAllModels: Bool = false
@@ -183,43 +226,89 @@ struct AIProviderProfileEditor: View {
         "{{api_key}}"
     ]
 
+    private var editableManualFormats: [AIAPIFormat] {
+        AIAPIFormat.allCases.filter {
+            ![.appleOnDevice, .codexAccount, .chatgptLocalOAuth, .githubCopilot].contains($0)
+        }
+    }
+
     var body: some View {
         Form {
             if let binding = profileBinding {
-                if binding.wrappedValue.format == .codexAccount {
+                let format = binding.wrappedValue.format
+                if format == .codexAccount {
                     CodexAccountSection(ai: aiService, service: aiService.codexAccount, profileID: profileID)
                     Section("Model Codex") {
                         TextField("Tên hiển thị", text: binding.name)
-                        Picker("Model", selection: binding.fixedModelID) {
-                            ForEach(binding.wrappedValue.cachedModels, id: \.id) { model in
-                                Text(model.displayName).tag(model.id)
+                        if binding.wrappedValue.cachedModels.isEmpty {
+                            Text(L10n.tr("Chưa tải được danh sách model Codex. Hãy kết nối SSH và bấm Cập nhật model.", "No Codex models loaded yet. Connect SSH and tap Refresh."))
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        } else {
+                            Picker("Model", selection: binding.fixedModelID) {
+                                ForEach(binding.wrappedValue.cachedModels, id: \.id) { model in
+                                    Text(model.displayName).tag(model.id)
+                                }
                             }
                         }
-                        Button("Cập nhật model theo tài khoản") { Task { await aiService.refreshModels(for: profileID) } }
+                        Button("Cập nhật model theo tài khoản") {
+                            Task { await aiService.refreshModels(for: profileID) }
+                        }
+                        .disabled(aiService.isRefreshing(profileID))
                     }
-                } else { editorContent(binding) }
+                    accountProfileActionSection
+                } else if format == .chatgptLocalOAuth || format == .githubCopilot {
+                    localManagedAccountEditor(binding)
+                } else {
+                    editorContent(binding)
+                }
             } else {
                 Text("Cấu hình này đã bị xoá.")
                     .foregroundColor(.secondary)
             }
         }
-        .navigationTitle(aiService.profile(id: profileID)?.name ?? "Cấu hình")
+        .navigationTitle(draftProfile?.name ?? aiService.profile(id: profileID)?.name ?? "Cấu hình")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if let profile = aiService.profile(id: profileID) {
-                apiKeyInput = aiService.apiKey(for: profile)
+                draftProfile = profile
+                // Load ONLY this profile's dedicated Keychain entry (never copy/pin GitHubAccountService live token!).
+                hasLoadedKey = false
+                apiKeyInput = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+                hasLoadedKey = true
             }
         }
+        .onDisappear {
+            flushPendingSaves()
+        }
         .onChange(of: apiKeyInput) { newValue in
-            aiService.setAPIKey(newValue, for: profileID)
+            guard hasLoadedKey else { return }
+            scheduleKeySave(newValue)
+        }
+        .onChange(of: aiService.profile(id: profileID)?.lastModelRefresh) { _ in
+            syncRefreshedModelMetadata()
+        }
+        .onChange(of: aiService.profile(id: profileID)?.cachedModels.count) { _ in
+            syncRefreshedModelMetadata()
+        }
+        .onChange(of: aiService.profile(id: profileID)?.fixedModelID) { newFixed in
+            guard let newFixed, var current = draftProfile, current.fixedModelID != newFixed else { return }
+            current.fixedModelID = newFixed
+            if let serviceMode = aiService.profile(id: profileID)?.selectionMode {
+                current.selectionMode = serviceMode
+            }
+            draftProfile = current
+        }
+        .onChange(of: showCurlImportSheet) { isPresented in
+            if !isPresented {
+                curlImportText = ""
+                curlImportError = nil
+            }
         }
         .task {
             guard let profile = aiService.profile(id: profileID),
-                  profile.format != .customPost,
-                  profile.cachedModels.isEmpty else { return }
-            if !profile.requiresAPIKey || !aiService.apiKey(for: profile).isEmpty {
-                await aiService.refreshModels(for: profileID, announceChanges: false)
-            }
+                  shouldAutoRefreshModels(profile) else { return }
+            await aiService.refreshModels(for: profileID, announceChanges: false)
         }
         .sheet(isPresented: $showCurlImportSheet) {
             curlImportModal
@@ -240,13 +329,151 @@ struct AIProviderProfileEditor: View {
         }
     }
 
-    /// Binds directly to the service so background model refreshes are never overwritten by a stale copy.
+    private func shouldAutoRefreshModels(_ profile: AIProviderProfile) -> Bool {
+        guard profile.cachedModels.isEmpty,
+              profile.format != .customPost,
+              profile.format != .appleOnDevice,
+              profile.format != .codexAccount else {
+            return false
+        }
+        let cleanBase = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if profile.format != .chatgptLocalOAuth && profile.format != .githubCopilot {
+            if cleanBase.isEmpty || cleanBase == "https://" || cleanBase == "http://"
+                || cleanBase.contains("api.example.com")
+                || cleanBase.contains("192.168.1.10") {
+                return false
+            }
+        }
+        return aiService.isProfileReadyForRequest(profile)
+    }
+
+    private func syncRefreshedModelMetadata() {
+        guard let live = aiService.profile(id: profileID) else { return }
+        if var current = draftProfile {
+            current.cachedModels = live.cachedModels
+            current.lastModelRefresh = live.lastModelRefresh
+            current.fixedModelID = live.fixedModelID
+            current.selectionMode = live.selectionMode
+            draftProfile = current
+        } else {
+            draftProfile = live
+        }
+    }
+
+    private func scheduleKeySave(_ value: String) {
+        keySaveTask?.cancel()
+        keySaveTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+            aiService.setAPIKey(value, for: profileID)
+        }
+    }
+
+    private func scheduleProfileSave(_ updated: AIProviderProfile) {
+        draftProfile = updated
+        profileSaveTask?.cancel()
+        profileSaveTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            aiService.updateProfile(updated)
+        }
+    }
+
+    private func commitProfileImmediately(_ updated: AIProviderProfile) {
+        profileSaveTask?.cancel()
+        profileSaveTask = nil
+        draftProfile = updated
+        aiService.updateProfile(updated)
+    }
+
+    private func flushPendingSaves() {
+        if keySaveTask != nil {
+            keySaveTask?.cancel()
+            keySaveTask = nil
+            if hasLoadedKey {
+                aiService.setAPIKey(apiKeyInput, for: profileID)
+            }
+        }
+        if profileSaveTask != nil {
+            profileSaveTask?.cancel()
+            profileSaveTask = nil
+            if let draft = draftProfile {
+                aiService.updateProfile(draft)
+            }
+        }
+    }
+
+    /// Debounced binding over local draft state so typing in text fields never hammers disk/Keychain,
+    /// while background model refreshes merge cleanly via `syncRefreshedModelMetadata()`.
     private var profileBinding: Binding<AIProviderProfile>? {
-        guard let snapshot = aiService.profile(id: profileID) else { return nil }
+        guard let fallback = draftProfile ?? aiService.profile(id: profileID) else { return nil }
         return Binding(
-            get: { aiService.profile(id: profileID) ?? snapshot },
-            set: { aiService.updateProfile($0) }
+            get: { draftProfile ?? aiService.profile(id: profileID) ?? fallback },
+            set: { scheduleProfileSave($0) }
         )
+    }
+
+    @ViewBuilder
+    private var accountProfileActionSection: some View {
+        Section {
+            IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
+                flushPendingSaves()
+                aiService.setActiveProfile(profileID)
+                dismiss()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle")
+                    Text("Dùng cấu hình này")
+                }
+            }
+            .padding(.vertical, 2)
+
+            IDEActionButton(prominence: .destructive, tint: .red, fullWidth: true, compact: true) {
+                keySaveTask?.cancel()
+                profileSaveTask?.cancel()
+                aiService.deleteProfile(id: profileID)
+                dismiss()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "trash")
+                    Text("Xoá cấu hình")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func localManagedAccountEditor(_ p: Binding<AIProviderProfile>) -> some View {
+        let profile = p.wrappedValue
+        Section(L10n.tr("Tài khoản AI trên iPhone", "On-Device AI Account")) {
+            TextField("Tên hiển thị", text: p.name)
+            HStack {
+                Text(L10n.tr("Giao thức", "Protocol"))
+                Spacer()
+                Text(profile.format.displayName)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if profile.format == .chatgptLocalOAuth {
+                let wsTitle = profile.localWorkspaceName ?? L10n.tr("Mặc định", "Default")
+                let isBiz = profile.localWorkspaceKind == WorkspaceClassification.business.rawValue
+                HStack {
+                    Text("Workspace")
+                    Spacer()
+                    Text(wsTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(isBiz ? .blue : .green)
+                        .lineLimit(1)
+                }
+                Text(L10n.tr(
+                    "Cấu hình này bị khoá cứng vào Workspace trên để bảo vệ cách ly Personal ↔ Business. Để đổi Workspace, dùng mục Tài khoản AI trên iPhone ở màn hình trước.",
+                    "This profile is pinned to the workspace above for strict Personal ↔ Business isolation. Use the On-Device AI Accounts section to switch workspaces."
+                ))
+                .font(.caption)
+                .foregroundColor(.secondary)
+            }
+        }
+
+        modelManagementSections(p, profile: profile)
+        accountProfileActionSection
     }
 
     private func formatBinding(_ p: Binding<AIProviderProfile>) -> Binding<AIAPIFormat> {
@@ -294,6 +521,9 @@ struct AIProviderProfileEditor: View {
                 var copy = cfg.wrappedValue
                 if let idx = copy.headers.firstIndex(where: { $0.id == id }) {
                     copy.headers[idx][keyPath: keyPath] = newValue
+                    if !copy.headers[idx].isSecret && AICustomHeaderItem.looksSensitive(headerName: copy.headers[idx].key, value: copy.headers[idx].value) {
+                        copy.headers[idx].isSecret = true
+                    }
                     cfg.wrappedValue = copy
                 }
             }
@@ -348,7 +578,7 @@ struct AIProviderProfileEditor: View {
                 }
 
                 Picker("Định dạng API", selection: formatBinding(p)) {
-                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice }) { format in
+                    ForEach(editableManualFormats) { format in
                         Text(format.displayName).tag(format)
                     }
                 }
@@ -378,6 +608,15 @@ struct AIProviderProfileEditor: View {
                     }
                     .buttonStyle(.borderless)
                 }
+
+                if profile.presetID == "github_models" && apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(L10n.tr(
+                        "Đang tự dùng GitHub Token từ tài khoản GitHub đang đăng nhập trong 3012 (chỉ nhập ở trên nếu muốn ghi đè PAT riêng).",
+                        "Automatically reusing your active 3012 GitHub account token (enter a PAT above only to override)."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
             }
         }
 
@@ -399,6 +638,16 @@ struct AIProviderProfileEditor: View {
             }
 
             Section("Nâng cao") {
+                if profile.format == .anthropic {
+                    Toggle(isOn: p.enablePromptCaching) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.tr("Anthropic Prompt Caching", "Anthropic Prompt Caching"))
+                            Text(L10n.tr("Tự gắn cache_control cho ngữ cảnh project, giảm đến 90% phí input token.", "Caches system/project context with ephemeral cache_control, cutting repeat input token cost up to 90%."))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
                 Toggle("Tuỳ chỉnh temperature", isOn: p.useCustomTemperature)
                 if profile.useCustomTemperature {
                     HStack {
@@ -412,28 +661,7 @@ struct AIProviderProfileEditor: View {
             }
         }
 
-        Section {
-            IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
-                aiService.setActiveProfile(profileID)
-                dismiss()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle")
-                    Text("Dùng cấu hình này")
-                }
-            }
-            .padding(.vertical, 2)
-
-            IDEActionButton(prominence: .destructive, tint: .red, fullWidth: true, compact: true) {
-                aiService.deleteProfile(id: profileID)
-                dismiss()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "trash")
-                    Text("Xoá cấu hình")
-                }
-            }
-        }
+        accountProfileActionSection
     }
 
     @ViewBuilder
@@ -465,6 +693,7 @@ struct AIProviderProfileEditor: View {
                 }
 
                 IDEActionButton(prominence: .prominent, tint: .green, fullWidth: true, compact: true) {
+                    flushPendingSaves()
                     showCustomPostInspector = true
                 } label: {
                     HStack(spacing: 5) {
@@ -773,6 +1002,7 @@ struct AIProviderProfileEditor: View {
             .font(.system(size: 13, design: .monospaced))
 
         Button {
+            flushPendingSaves()
             Task { await aiService.refreshModels(for: profileID) }
         } label: {
             HStack {
@@ -840,7 +1070,11 @@ struct AIProviderProfileEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Huỷ") { showCurlImportSheet = false }
+                    Button("Huỷ") {
+                        curlImportText = ""
+                        curlImportError = nil
+                        showCurlImportSheet = false
+                    }
                 }
             }
         }
@@ -851,7 +1085,8 @@ struct AIProviderProfileEditor: View {
             curlImportError = "Không đọc được lệnh curl hoặc raw HTTP POST. Kiểm tra lại cú pháp và thử dán lại."
             return
         }
-        guard var current = aiService.profile(id: profileID) else {
+        guard var current = draftProfile ?? aiService.profile(id: profileID) else {
+            curlImportText = ""
             showCurlImportSheet = false
             return
         }
@@ -862,7 +1097,8 @@ struct AIProviderProfileEditor: View {
             current.fixedModelID = parsed.detectedModel
             current.selectionMode = .fixed
         }
-        aiService.updateProfile(current)
+        commitProfileImmediately(current)
+        curlImportText = ""
         curlImportError = nil
         templateNotice = "Đã import request từ \(parsed.config.endpointURL)"
         showCurlImportSheet = false

@@ -138,6 +138,10 @@ targets:
             CFBundleURLName: com.dev.app3012.pcsync
             CFBundleURLSchemes:
               - 3012sync
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.dev.app3012.oauth
+            CFBundleURLSchemes:
+              - 3012auth
         UIBackgroundModes:
           - audio
         NSAppTransportSecurity:
