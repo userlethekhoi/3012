@@ -26,6 +26,7 @@ BRIDGE_REVISION = 2
 VERSION = '0.177.3'
 MAX_REQUEST = 20 * 1024 * 1024
 MAX_TEXT = 64 * 1024
+STALE_REQUEST_SECONDS = 600
 ARTIFACTS = {
     'x86_64': ('x64', 'x86_64-unknown-linux-musl', 'l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=='),
     'aarch64': ('arm64', 'aarch64-unknown-linux-musl', 'UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA=='),
@@ -47,6 +48,19 @@ def atomic(path, value):
 
 def json_line(value):
     return json.dumps(value, ensure_ascii=False).encode('utf-8') + b'\n'
+
+
+def prune_stale_requests(root, max_age_seconds=STALE_REQUEST_SECONDS):
+    requests_dir = root / 'requests'
+    if not requests_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for path in requests_dir.glob('*.json'):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def runtime(root):
@@ -157,6 +171,7 @@ class CodexRPC:
                     atomic(path, job)
             except (ValueError, OSError):
                 pass
+        prune_stale_requests(root)
 
     def send(self, value):
         with self.write_lock:
@@ -508,10 +523,15 @@ def serve(root):
                 server.action_lock = threading.Lock()
                 atomic(root / 'bridge-revision.json', dict(revision=BRIDGE_REVISION))
                 def monitor():
+                    last_prune = time.monotonic()
                     while True:
                         time.sleep(1)
+                        now = time.monotonic()
+                        if now - last_prune >= 60:
+                            prune_stale_requests(root)
+                            last_prune = now
                         active = any(j['state'] in ('queued', 'running') for j in list(rpc.jobs.values()))
-                        if rpc.process.poll() is not None or (time.monotonic() - rpc.last_activity > 1800 and not active and rpc.challenge is None):
+                        if rpc.process.poll() is not None or (now - rpc.last_activity > 1800 and not active and rpc.challenge is None):
                             server.shutdown()
                             return
                 threading.Thread(target=monitor, daemon=True).start()
@@ -547,6 +567,7 @@ def upgrade_daemon(root):
         for path in (root / 'jobs').glob('*.json'):
             if json.loads(path.read_text()).get('state') in ('queued', 'running'):
                 raise ValueError('Finish/stop the previous Codex chat before updating the bridge')
+    terminated_pids = []
     for entry in daemons:
         try:
             # Recheck ownership/arguments immediately before terminating this installation.
@@ -562,9 +583,31 @@ def upgrade_daemon(root):
                         os.kill(int(child.name), signal.SIGTERM)
                 except (OSError, UnicodeError):
                     pass
-            os.kill(int(entry.name), signal.SIGTERM)
+            pid = int(entry.name)
+            os.kill(pid, signal.SIGTERM)
+            terminated_pids.append(pid)
         except (OSError, UnicodeError):
             continue
+    if terminated_pids:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            still_alive = False
+            for pid in terminated_pids:
+                proc_entry = Path('/proc') / str(pid)
+                if not proc_entry.exists():
+                    continue
+                try:
+                    status_text = (proc_entry / 'status').read_text()
+                    if re.search(r'^State:\s*Z', status_text, re.M):
+                        continue
+                    if matches(proc_entry):
+                        still_alive = True
+                        break
+                except (OSError, UnicodeError):
+                    continue
+            if not still_alive:
+                break
+            time.sleep(0.05)
 
 
 def client(root, request_file):
@@ -602,6 +645,7 @@ def client(root, request_file):
                 stream.close()
     finally:
         request_file.unlink(missing_ok=True)
+        prune_stale_requests(root)
 
 
 def main():

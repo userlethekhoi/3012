@@ -285,6 +285,17 @@ public final class LiveServerService: ObservableObject {
                         self.isRunning = true
                         self.refreshLANAddress()
                         self.updateBackgroundKeepAlive(enabled: keepAlive)
+                    case .waiting(let err):
+                        if case .posix = err {
+                            newListener.cancel()
+                            if self.listener === newListener {
+                                self.listener = nil
+                            }
+                            self.isRunning = false
+                            if attemptsRemaining > 0 && candidatePort < 65535 {
+                                self.tryStartListener(on: candidatePort + 1, attemptsRemaining: attemptsRemaining - 1, keepAlive: keepAlive)
+                            }
+                        }
                     case .failed:
                         newListener.cancel()
                         if self.listener === newListener {
@@ -500,10 +511,12 @@ public final class LiveServerService: ObservableObject {
             let pathOnly = pathComps.first ?? "/"
             let queryStr = pathComps.count > 1 ? pathComps[1] : ""
 
-            // Optional 4-digit PIN gate for external shared viewers (owner 127.0.0.1 always bypasses)
+            // Optional 4-digit PIN gate for external shared viewers (owner 127.0.0.1 always bypasses).
+            // Token-authenticated /__pair* routes enforce their own high-entropy room token and are exempt from the generic PIN HTML redirect.
+            let isPairRoute = (pathOnly == "/__pair" || pathOnly == "/__pair/state" || pathOnly == "/__pair/update")
             let requiredPIN = self.shareBox.pinCode
             let viewerHostKey = remoteHost.isEmpty ? "viewer" : remoteHost
-            if !isLocalOwner && !requiredPIN.isEmpty {
+            if !isLocalOwner && !requiredPIN.isEmpty && !isPairRoute {
                 let expectedCookie = "3012_auth=\(self.shareBox.sessionToken)"
                 let hasValidCookie = lines.contains { line in
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -565,8 +578,8 @@ public final class LiveServerService: ObservableObject {
                 }
             }
 
-            // Only count external viewers after PIN authentication has succeeded.
-            if !isLocalOwner {
+            // Only count external viewers after PIN authentication has succeeded (pair routes count after token check).
+            if !isLocalOwner && !isPairRoute {
                 Task { @MainActor [weak self] in
                     self?.recordRemoteViewer(host: viewerHostKey)
                 }
@@ -616,7 +629,7 @@ public final class LiveServerService: ObservableObject {
                 }
             }
 
-            if pathOnly == "/__pair" || pathOnly == "/__pair/state" || pathOnly == "/__pair/update" {
+            if isPairRoute {
                 let httpMethod = parts.first.map { String($0).uppercased() } ?? "GET"
                 if !isLocalOwner && !self.shareBox.enabled {
                     let resp = Self.buildHTTPResponse(
@@ -659,6 +672,12 @@ public final class LiveServerService: ObservableObject {
                         connection.cancel()
                     })
                     return
+                }
+
+                if !isLocalOwner {
+                    Task { @MainActor [weak self] in
+                        self?.recordRemoteViewer(host: viewerHostKey)
+                    }
                 }
 
                 let encoder = JSONEncoder()
@@ -1197,14 +1216,17 @@ public final class LiveServerService: ObservableObject {
 
         for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
             let interface = ptr.pointee
-            let addrFamily = interface.ifa_addr.pointee.sa_family
+            guard let ifaAddr = interface.ifa_addr else { continue }
+            let addrFamily = ifaAddr.pointee.sa_family
             if addrFamily == UInt8(AF_INET) {
-                let name = String(cString: interface.ifa_name)
+                guard let ifaName = interface.ifa_name else { continue }
+                let name = String(cString: ifaName)
                 if name == "en0" || name == "en1" {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
-                                &hostname, socklen_t(hostname.count),
-                                nil, socklen_t(0), NI_NUMERICHOST)
+                    let rc = getnameinfo(ifaAddr, socklen_t(ifaAddr.pointee.sa_len),
+                                         &hostname, socklen_t(hostname.count),
+                                         nil, socklen_t(0), NI_NUMERICHOST)
+                    guard rc == 0 else { continue }
                     let ip = String(cString: hostname)
                     if !ip.isEmpty && !ip.hasPrefix("127.") {
                         address = ip

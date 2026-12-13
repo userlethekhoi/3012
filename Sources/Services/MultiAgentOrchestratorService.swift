@@ -68,6 +68,7 @@ public struct VisualDesignLoopResult: Equatable, Sendable {
     public var savedRelativePath: String?
     public let modelLabel: String
     public let totalDurationMs: Int
+    public var workspacePath: String?
 
     public init(
         pass1HTML: String,
@@ -75,7 +76,8 @@ public struct VisualDesignLoopResult: Equatable, Sendable {
         finalHTML: String,
         savedRelativePath: String? = nil,
         modelLabel: String,
-        totalDurationMs: Int
+        totalDurationMs: Int,
+        workspacePath: String? = nil
     ) {
         self.pass1HTML = pass1HTML
         self.critiqueNotes = critiqueNotes
@@ -83,6 +85,7 @@ public struct VisualDesignLoopResult: Equatable, Sendable {
         self.savedRelativePath = savedRelativePath
         self.modelLabel = modelLabel
         self.totalDurationMs = totalDurationMs
+        self.workspacePath = workspacePath
     }
 }
 
@@ -145,6 +148,8 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     @Published public private(set) var nextEditSuggestions: [NextEditSuggestion] = []
 
     private let semanticIndex = CodebaseSemanticIndex()
+    private var indexedWorkspacePath: String? = nil
+    private var nextEditWorkspacePath: String? = nil
     private let usageStore = AITokenUsageStore(maxRecords: 500)
     private var pipelineTask: Task<Void, Never>?
     private var visualTask: Task<Void, Never>?
@@ -190,47 +195,92 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     // MARK: - #1, #3, #4 Workspace Rules, Semantic Index, Call Graph & Next-Edit
 
     public func refreshRulesAndIndex(workspace: WorkspaceManager) {
+        let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        if let previousCanon = indexedWorkspacePath, previousCanon != currentCanon {
+            lastSemanticHits = []
+            lastCallers = []
+            lastCallGraphSymbol = ""
+            if nextEditWorkspacePath != currentCanon {
+                nextEditSuggestions = []
+                nextEditWorkspacePath = nil
+            }
+            if let existingVisual = visualResult,
+               let visualWorkspace = existingVisual.workspacePath,
+               visualWorkspace != currentCanon {
+                visualResult = nil
+                visualLoopStatus = ""
+                visualError = nil
+            }
+        }
         activeRuleDocs = WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 6000)
         let files = collectWorkspaceTextFiles(workspace: workspace, maxFiles: 200, maxBytesPerFile: 96 * 1024)
         semanticIndex.index(files: files)
+        indexedWorkspacePath = currentCanon
         indexedFileCount = semanticIndex.indexedFileCount
         indexedSymbolCount = semanticIndex.symbolDefinitions.count
     }
 
     public func searchWorkspace(query: String, workspace: WorkspaceManager) {
+        let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            if indexedWorkspacePath != currentCanon {
+                refreshRulesAndIndex(workspace: workspace)
+            }
             lastSemanticHits = []
             return
         }
-        if semanticIndex.indexedFileCount == 0 {
+        if semanticIndex.indexedFileCount == 0 || indexedWorkspacePath != currentCanon {
             refreshRulesAndIndex(workspace: workspace)
         }
         lastSemanticHits = semanticIndex.query(trimmed, topK: 8)
     }
 
-    public func findCallers(symbol: String) {
+    public func findCallers(symbol: String, workspace: WorkspaceManager? = nil) {
         let trimmed = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
         lastCallGraphSymbol = trimmed
         guard !trimmed.isEmpty else {
             lastCallers = []
             return
         }
+        if let workspace {
+            let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+            if semanticIndex.indexedFileCount == 0 || indexedWorkspacePath != currentCanon {
+                refreshRulesAndIndex(workspace: workspace)
+            }
+        }
         lastCallers = semanticIndex.callers(of: trimmed)
     }
 
     public func computeNextEditPredictions(oldText: String, newText: String, workspace: WorkspaceManager) {
+        let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         let files = collectWorkspaceTextFiles(workspace: workspace, maxFiles: 150, maxBytesPerFile: 96 * 1024)
-        nextEditSuggestions = NextEditPredictorCore.predictFollowUpEdits(
+        let predicted = NextEditPredictorCore.predictFollowUpEdits(
             oldText: oldText,
             newText: newText,
             targetFiles: files
         )
+        nextEditWorkspacePath = currentCanon
+        nextEditSuggestions = predicted.map { item in
+            var copy = item
+            copy.workspacePath = currentCanon
+            return copy
+        }
     }
 
     @discardableResult
     public func applyNextEditSuggestion(_ suggestion: NextEditSuggestion, workspace: WorkspaceManager) -> Bool {
-        guard let currentContent = readSafeWorkspaceFile(relativePath: suggestion.filePath, workspace: workspace) else {
+        guard !workspace.isApplyingAgentCheckpoint else {
+            pipelineError = "Đang áp dụng checkpoint khác; thử lại sau / Another checkpoint mutation is in progress."
+            return false
+        }
+        let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        if let boundPath = suggestion.workspacePath ?? nextEditWorkspacePath, boundPath != currentCanon {
+            pipelineError = "Gợi ý sửa thuộc project khác / Next-edit suggestion belongs to another workspace."
+            return false
+        }
+        guard !isBlockedTargetPath(suggestion.filePath, workspace: workspace),
+              let currentContent = readSafeWorkspaceFile(relativePath: suggestion.filePath, workspace: workspace) else {
             return false
         }
         let usesCRLF = currentContent.contains("\r\n")
@@ -251,6 +301,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         let saved = workspace.applyAgentFileEdit(relativePath: suggestion.filePath, newContent: joined)
         if saved {
             nextEditSuggestions.removeAll { $0.id == suggestion.id }
+            pipelineError = nil
         }
         return saved
     }
@@ -507,22 +558,85 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 )
             }
 
-            // Extract final edits: prefer Reviewer's revised patches if present, else Coder's patches.
-            let fileReader: (String) -> String? = { [weak self] rel in
+            // Extract final edits: overlay Reviewer's edits onto Coder's edits by normalized path
+            // so untouched Coder files are preserved and Reviewer <file_patch> hunks resolve
+            // against Coder's working copy before falling back to disk.
+            let diskFileReader: (String) -> String? = { [weak self] rel in
                 guard let self else { return nil }
                 return self.readSafeWorkspaceFile(relativePath: rel, workspace: workspace)
             }
-            let (_, reviewerEdits) = AIAgentService.extractFileEdits(from: reviewerOutput, existingFileReader: fileReader)
-            let chosenRaw: [AgentProposedEdit]
-            if !reviewerEdits.isEmpty {
-                chosenRaw = reviewerEdits
-            } else {
-                let (_, coderEdits) = AIAgentService.extractFileEdits(from: coderOutput, existingFileReader: fileReader)
-                chosenRaw = coderEdits
+            let (_, rawCoderEdits) = AIAgentService.extractFileEdits(from: coderOutput, existingFileReader: diskFileReader)
+            let coderEdits = Self.deduplicateEditsByPath(rawCoderEdits)
+
+            var coderWorkingContentByPath: [String: String] = [:]
+            var originalBaselineByPath: [String: String?] = [:]
+            var mergedByPath: [String: AgentProposedEdit] = [:]
+            var orderedPaths: [String] = []
+
+            for edit in coderEdits {
+                let norm = Self.normalizedRelativePath(edit.relativePath)
+                coderWorkingContentByPath[norm] = edit.newContent
+                originalBaselineByPath[norm] = edit.previousContent
+                let normalizedEdit = AgentProposedEdit(
+                    relativePath: norm,
+                    oldContent: edit.previousContent,
+                    newContent: edit.newContent
+                )
+                mergedByPath[norm] = normalizedEdit
+                if !orderedPaths.contains(norm) {
+                    orderedPaths.append(norm)
+                }
             }
 
+            let reviewerFileReader: (String) -> String? = { rel in
+                let norm = Self.normalizedRelativePath(rel)
+                if let coderWorking = coderWorkingContentByPath[norm] {
+                    return coderWorking
+                }
+                return diskFileReader(norm)
+            }
+            let (_, rawReviewerEdits) = AIAgentService.extractFileEdits(from: reviewerOutput, existingFileReader: reviewerFileReader)
+            let reviewerEdits = Self.deduplicateEditsByPath(rawReviewerEdits)
+
+            func overlayReviewerEdit(_ revEdit: AgentProposedEdit) {
+                let norm = Self.normalizedRelativePath(revEdit.relativePath)
+                let baseline: String?
+                if let storedIdx = originalBaselineByPath.index(forKey: norm) {
+                    baseline = originalBaselineByPath[storedIdx].value
+                } else {
+                    baseline = diskFileReader(norm)
+                }
+                mergedByPath[norm] = AgentProposedEdit(
+                    relativePath: norm,
+                    oldContent: baseline,
+                    newContent: revEdit.newContent
+                )
+                if !orderedPaths.contains(norm) {
+                    orderedPaths.append(norm)
+                }
+            }
+
+            var reviewerCoveredPaths: Set<String> = []
+            for revEdit in reviewerEdits {
+                let norm = Self.normalizedRelativePath(revEdit.relativePath)
+                reviewerCoveredPaths.insert(norm)
+                overlayReviewerEdit(revEdit)
+            }
+
+            // Fallback: if Reviewer anchored a <file_patch> against disk instead of Coder's copy,
+            // pick up any remaining paths without overwriting edits that succeeded against Coder.
+            let (_, diskFallbackReviewerEdits) = AIAgentService.extractFileEdits(from: reviewerOutput, existingFileReader: diskFileReader)
+            for revEdit in Self.deduplicateEditsByPath(diskFallbackReviewerEdits) {
+                let norm = Self.normalizedRelativePath(revEdit.relativePath)
+                guard !reviewerCoveredPaths.contains(norm) else { continue }
+                reviewerCoveredPaths.insert(norm)
+                overlayReviewerEdit(revEdit)
+            }
+
+            let chosenRaw = orderedPaths.compactMap { mergedByPath[$0] }
             let deduped = Self.deduplicateEditsByPath(chosenRaw)
-            self.proposedEdits = deduped.map { edit in
+            self.proposedEdits = deduped.compactMap { edit -> AgentProposedEdit? in
+                guard !self.isBlockedTargetPath(edit.relativePath, workspace: workspace) else { return nil }
                 var copy = edit
                 copy.workspacePath = rootCanon
                 return copy
@@ -543,9 +657,17 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         workspace: WorkspaceManager,
         projectAgent: ProjectAgentService
     ) async -> Bool {
+        guard !workspace.isApplyingAgentCheckpoint else {
+            pipelineError = "Đang áp dụng checkpoint khác; thử lại sau / Another checkpoint mutation is in progress."
+            return false
+        }
         let currentRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
         guard edit.workspacePath == nil || edit.workspacePath == currentRoot else {
             pipelineError = "Đề xuất thuộc project khác / Proposal belongs to another workspace."
+            return false
+        }
+        guard !isBlockedTargetPath(edit.relativePath, workspace: workspace) else {
+            pipelineError = "File nhạy cảm hoặc chỉ đọc bị chặn / Sensitive or read-only file blocked: \(edit.relativePath)"
             return false
         }
         let change = ProjectFileChange(path: edit.relativePath, before: edit.previousContent, after: edit.newContent)
@@ -567,6 +689,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         workspace: WorkspaceManager,
         projectAgent: ProjectAgentService
     ) async -> Int {
+        guard !workspace.isApplyingAgentCheckpoint else {
+            pipelineError = "Đang áp dụng checkpoint khác; thử lại sau / Another checkpoint mutation is in progress."
+            return 0
+        }
         let pending = proposedEdits.filter { $0.state == .pending }
         guard !pending.isEmpty else { return 0 }
         let currentRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -575,6 +701,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             return 0
         }
         let dedupedPending = Self.deduplicateEditsByPath(pending)
+        guard dedupedPending.allSatisfy({ !isBlockedTargetPath($0.relativePath, workspace: workspace) }) else {
+            pipelineError = "Có file nhạy cảm hoặc chỉ đọc bị chặn / Sensitive or read-only target file blocked."
+            return 0
+        }
         let changes = dedupedPending.map { ProjectFileChange(path: $0.relativePath, before: $0.previousContent, after: $0.newContent) }
         do {
             try await projectAgent.applyVPSChanges(changes, label: "Multi-Agent • \(dedupedPending.count) files", workspace: workspace)
@@ -642,6 +772,8 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             height: compressed.height
         )
         let projectName = workspace.workspaceDisplayName
+        let boundRoot = workspace.rootURL
+        let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
         let cleanInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let task = Task { @MainActor [weak self] () -> Void in
@@ -672,6 +804,11 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 aiService: aiService
             )
             guard self.activeVisualRunID == runID, !Task.isCancelled else { return }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
+                self.visualLoopStatus = "Aborted (workspace switched)"
+                self.visualError = "Workspace changed while visual loop was running; aborted safely."
+                return
+            }
 
             let pass1Raw: String
             let usedModel: String
@@ -730,6 +867,11 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 aiService: aiService
             )
             guard self.activeVisualRunID == runID, !Task.isCancelled else { return }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
+                self.visualLoopStatus = "Aborted (workspace switched)"
+                self.visualError = "Workspace changed while visual loop was running; aborted safely."
+                return
+            }
 
             let totalMs = Int(Date().timeIntervalSince(overallStart) * 1000)
             switch pass2Res {
@@ -741,7 +883,8 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                     finalHTML: pass1HTML,
                     savedRelativePath: nil,
                     modelLabel: "\(usedProvider) • \(usedModel)",
-                    totalDurationMs: totalMs
+                    totalDurationMs: totalMs,
+                    workspacePath: rootCanon
                 )
                 self.visualLoopStatus = "Pass 1 ready (Pass 2 fallback)."
             case .success(let val):
@@ -763,7 +906,8 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                     finalHTML: finalHTML,
                     savedRelativePath: nil,
                     modelLabel: "\(val.profileName) • \(val.modelLabel)",
-                    totalDurationMs: totalMs
+                    totalDurationMs: totalMs,
+                    workspacePath: rootCanon
                 )
                 self.visualLoopStatus = "2-Pass Visual Loop complete (\(totalMs) ms)."
             }
@@ -778,24 +922,39 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         fileName: String = "design_preview.html",
         workspace: WorkspaceManager
     ) -> URL? {
+        guard !workspace.isApplyingAgentCheckpoint else {
+            visualError = "Đang áp dụng checkpoint khác; thử lại sau / Another checkpoint mutation is in progress."
+            return nil
+        }
         guard var current = visualResult, !current.finalHTML.isEmpty else { return nil }
+        let currentCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        guard current.workspacePath == nil || current.workspacePath == currentCanon else {
+            visualError = "Kết quả Visual Loop thuộc project khác / Visual design result belongs to another workspace."
+            return nil
+        }
         let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeName = (trimmed.isEmpty || !WorkspaceManager.isSafeRelativeSyncPath(trimmed))
             ? "design_preview.html"
             : trimmed
+        guard !isBlockedTargetPath(safeName, workspace: workspace) else {
+            visualError = "Không thể ghi đè file nhạy cảm hoặc chỉ đọc / Blocked sensitive or read-only target: \(safeName)"
+            return nil
+        }
         guard workspace.applyAgentFileEdit(relativePath: safeName, newContent: current.finalHTML) else {
             visualError = "Could not save \(safeName) into workspace."
             return nil
         }
         current.savedRelativePath = safeName
         visualResult = current
+        visualError = nil
         return workspace.rootURL.appendingPathComponent(safeName)
     }
 
     // MARK: - #7 Background Task Queue Runner
 
-    public func enqueueTask(_ goal: String) {
-        if AgentTaskQueueEngine.enqueue(goal, into: &queuedTasks) != nil {
+    public func enqueueTask(_ goal: String, workspace: WorkspaceManager? = nil) {
+        let boundPath = workspace.map { WorkspaceManager.canonicalPath($0.rootURL) } ?? indexedWorkspacePath
+        if AgentTaskQueueEngine.enqueue(goal, workspacePath: boundPath, into: &queuedTasks) != nil {
             persistQueue()
         }
     }
@@ -833,17 +992,21 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         projectAgent: ProjectAgentService
     ) async {
         guard !isRunningQueue else { return }
-        guard AgentTaskQueueEngine.nextPendingIndex(in: queuedTasks) != nil else { return }
+        let projectName = workspace.workspaceDisplayName
+        let boundRoot = workspace.rootURL
+        let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
+        guard AgentTaskQueueEngine.nextPendingIndex(in: queuedTasks, workspacePath: rootCanon) != nil else {
+            if queuedTasks.contains(where: { $0.status == .queued }) {
+                pipelineError = "Các tác vụ trong hàng đợi thuộc project khác / Queued tasks belong to another workspace."
+            }
+            return
+        }
 
         queueTask?.cancel()
         let runID = UUID()
         activeQueueRunID = runID
         isRunningQueue = true
         pipelineError = nil
-
-        let projectName = workspace.workspaceDisplayName
-        let boundRoot = workspace.rootURL
-        let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
 
         let runner = Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
@@ -862,11 +1025,14 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
             while self.activeQueueRunID == runID,
                   !Task.isCancelled,
-                  let nextIndex = AgentTaskQueueEngine.nextPendingIndex(in: self.queuedTasks) {
+                  let nextIndex = AgentTaskQueueEngine.nextPendingIndex(in: self.queuedTasks, workspacePath: rootCanon) {
                 guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
-                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks)
+                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
                     self.pipelineError = "Workspace changed while queue was running; stopped safely."
                     break
+                }
+                if self.queuedTasks[nextIndex].workspacePath == nil {
+                    self.queuedTasks[nextIndex].workspacePath = rootCanon
                 }
                 let taskID = self.queuedTasks[nextIndex].id
                 let goal = self.queuedTasks[nextIndex].goal
@@ -902,11 +1068,11 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
                 guard self.activeQueueRunID == runID else { return }
                 if Task.isCancelled {
-                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks)
+                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
                     break
                 }
                 guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
-                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks)
+                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
                     self.pipelineError = "Workspace changed while queue was running; stopped safely."
                     break
                 }
@@ -936,7 +1102,8 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                     }
                     let (cleaned, parsedEdits) = AIAgentService.extractFileEdits(from: val.text, existingFileReader: fileReader)
                     let deduped = Self.deduplicateEditsByPath(parsedEdits)
-                    let tagged = deduped.map { item -> AgentProposedEdit in
+                    let tagged = deduped.compactMap { item -> AgentProposedEdit? in
+                        guard !self.isBlockedTargetPath(item.relativePath, workspace: workspace) else { return nil }
                         var copy = item
                         copy.workspacePath = rootCanon
                         return copy
@@ -972,16 +1139,30 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         workspace: WorkspaceManager,
         projectAgent: ProjectAgentService
     ) async -> Int {
+        guard !workspace.isApplyingAgentCheckpoint else {
+            pipelineError = "Đang áp dụng checkpoint khác; thử lại sau / Another checkpoint mutation is in progress."
+            return 0
+        }
         guard var edits = queueProposedEdits[taskID] else { return 0 }
         let pending = edits.filter { $0.state == .pending }
         guard !pending.isEmpty else { return 0 }
         let currentRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+        if let task = queuedTasks.first(where: { $0.id == taskID }),
+           let taskWorkspace = task.workspacePath,
+           taskWorkspace != currentRoot {
+            pipelineError = "Đề xuất hàng đợi thuộc project khác / Queued proposals belong to another workspace."
+            return 0
+        }
         guard pending.allSatisfy({ $0.workspacePath == nil || $0.workspacePath == currentRoot }) else {
             pipelineError = "Đề xuất hàng đợi thuộc project khác / Queued proposals belong to another workspace."
             return 0
         }
 
         let dedupedPending = Self.deduplicateEditsByPath(pending)
+        guard dedupedPending.allSatisfy({ !isBlockedTargetPath($0.relativePath, workspace: workspace) }) else {
+            pipelineError = "Có file nhạy cảm hoặc chỉ đọc bị chặn / Sensitive or read-only target file blocked."
+            return 0
+        }
         let changes = dedupedPending.map { ProjectFileChange(path: $0.relativePath, before: $0.previousContent, after: $0.newContent) }
         do {
             try await projectAgent.applyVPSChanges(changes, label: "Queue Task • \(dedupedPending.count) files", workspace: workspace)
@@ -1082,14 +1263,66 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
     // MARK: - Workspace File & Stream Helpers
 
+    private static func normalizedRelativePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+    }
+
     private static func deduplicateEditsByPath(_ edits: [AgentProposedEdit]) -> [AgentProposedEdit] {
         var latestIndexByPath: [String: Int] = [:]
         for (idx, edit) in edits.enumerated() {
-            latestIndexByPath[edit.relativePath] = idx
+            latestIndexByPath[normalizedRelativePath(edit.relativePath)] = idx
         }
         return edits.enumerated().compactMap { idx, edit in
-            latestIndexByPath[edit.relativePath] == idx ? edit : nil
+            latestIndexByPath[normalizedRelativePath(edit.relativePath)] == idx ? edit : nil
         }
+    }
+
+    private func canonicalResolvedTargetPath(for relativePath: String, rootURL: URL) -> String? {
+        let fm = FileManager.default
+        let url = rootURL.appendingPathComponent(relativePath)
+        var ancestor = url
+        var suffix: [String] = []
+        while !fm.fileExists(atPath: ancestor.path) {
+            if let attrs = try? fm.attributesOfItem(atPath: ancestor.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                return nil
+            }
+            suffix.insert(ancestor.lastPathComponent, at: 0)
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { return nil }
+            ancestor = parent
+        }
+        var resolved = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        for component in suffix {
+            resolved.appendPathComponent(component)
+        }
+        return WorkspaceManager.canonicalPath(resolved)
+    }
+
+    private func isBlockedTargetPath(_ relativePath: String, workspace: WorkspaceManager) -> Bool {
+        let clean = Self.normalizedRelativePath(relativePath)
+        guard WorkspaceManager.isSafeRelativeSyncPath(clean),
+              !AgentContextSecretGuard.isSensitivePath(clean) else {
+            return true
+        }
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        guard let targetCanon = canonicalResolvedTargetPath(for: clean, rootURL: workspace.rootURL),
+              targetCanon.hasPrefix(rootPrefix) else {
+            return true
+        }
+        let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
+        if AgentContextSecretGuard.isSensitivePath(resolvedRel)
+            || AgentContextSecretGuard.isSensitivePath(targetCanon) {
+            return true
+        }
+        if let open = workspace.openTabs.first(where: {
+            WorkspaceManager.canonicalPath($0.fileURL) == targetCanon
+        }), open.isReadOnlyLargeFile || open.requiresDiskReview {
+            return true
+        }
+        return false
     }
 
     private func collectWorkspaceTextFiles(
@@ -1097,10 +1330,20 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         maxFiles: Int,
         maxBytesPerFile: Int
     ) -> [(path: String, content: String)] {
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         var openTabMap: [String: String] = [:]
-        for tab in workspace.openTabs where !tab.isReadOnlyLargeFile {
+        var blockedCanonPaths: Set<String> = []
+        for tab in workspace.openTabs {
+            let tabCanon = WorkspaceManager.canonicalPath(tab.fileURL)
+            if tab.isReadOnlyLargeFile || tab.requiresDiskReview {
+                blockedCanonPaths.insert(tabCanon)
+                continue
+            }
             guard let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
+                  !AgentContextSecretGuard.isSensitivePath(rel),
+                  !AgentContextSecretGuard.isSensitivePath(tabCanon) else {
+                blockedCanonPaths.insert(tabCanon)
                 continue
             }
             openTabMap[rel] = tab.content
@@ -1114,9 +1357,17 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             guard results.count < maxFiles else { break }
             let ext = url.pathExtension.lowercased()
             if Self.binaryExtensions.contains(ext) { continue }
+            let targetCanon = WorkspaceManager.canonicalPath(url)
+            guard targetCanon.hasPrefix(rootPrefix),
+                  !blockedCanonPaths.contains(targetCanon) else {
+                continue
+            }
+            let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
             guard let rel = workspace.relativePathIfInsideRoot(url),
                   !seen.contains(rel),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
+                  !AgentContextSecretGuard.isSensitivePath(rel),
+                  !AgentContextSecretGuard.isSensitivePath(resolvedRel),
+                  !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
                 continue
             }
             seen.insert(rel)
@@ -1131,7 +1382,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     }
 
     private func readSafeWorkspaceFile(relativePath: String, workspace: WorkspaceManager) -> String? {
-        let clean = relativePath.hasPrefix("./") ? String(relativePath.dropFirst(2)) : relativePath
+        let clean = Self.normalizedRelativePath(relativePath)
         guard WorkspaceManager.isSafeRelativeSyncPath(clean),
               !AgentContextSecretGuard.isSensitivePath(clean) else {
             return nil
@@ -1144,12 +1395,16 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             return nil
         }
         let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
-        guard !AgentContextSecretGuard.isSensitivePath(resolvedRel) else {
+        guard !AgentContextSecretGuard.isSensitivePath(resolvedRel),
+              !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
             return nil
         }
         if let open = workspace.openTabs.first(where: {
             WorkspaceManager.canonicalPath($0.fileURL) == targetCanon
         }) {
+            if open.isReadOnlyLargeFile || open.requiresDiskReview {
+                return nil
+            }
             return open.content
         }
         return TextFileTransaction.readSnapshot(at: targetURL, maxBytes: 256 * 1024)
@@ -1158,8 +1413,13 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     private func formatActiveFileContext(workspace: WorkspaceManager) -> String {
         guard let tab = workspace.activeTab else { return "Active file: None" }
         let rel = workspace.relativePath(for: tab.fileURL)
-        if AgentContextSecretGuard.isSensitivePath(rel) {
+        let targetCanon = WorkspaceManager.canonicalPath(tab.fileURL)
+        if AgentContextSecretGuard.isSensitivePath(rel)
+            || AgentContextSecretGuard.isSensitivePath(targetCanon) {
             return "Active file: \(rel) [redacted by 3012 Secret Guard]"
+        }
+        if tab.isReadOnlyLargeFile || tab.requiresDiskReview {
+            return "Active file: \(rel) [skipped: read-only large file or pending disk review]"
         }
         return "Active file (\(rel)):\n\(String(tab.content.prefix(4500)))"
     }

@@ -195,6 +195,7 @@ public final class SSHWorkspaceService: ObservableObject {
     }
     private var sftpClient: SFTPClient?
     private var ptyTask: Task<Void, Never>?
+    private var ptyGeneration: UInt64 = 0
     private var ptyStdinWriter: TTYStdinWriter?
     private var pendingPTYCommands: [String] = []
     private var ptyRecentTail: String = ""
@@ -824,14 +825,76 @@ public final class SSHWorkspaceService: ObservableObject {
         return (code, output)
     }
 
-    public func executeCommandOnVPS(_ command: String) async -> String {
+    private enum SSHCommandExecutionError: LocalizedError {
+        case timedOut(seconds: Int)
+        case responseTooLarge(maxBytes: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .timedOut(let seconds):
+                return L10n.tr(
+                    "Lệnh SSH vượt quá thời gian chờ (\(seconds)s).",
+                    "SSH command timed out after \(seconds)s."
+                )
+            case .responseTooLarge(let maxBytes):
+                return L10n.tr(
+                    "Kết quả lệnh SSH vượt giới hạn \(maxBytes / (1024 * 1024)) MiB.",
+                    "SSH command output exceeded \(maxBytes / (1024 * 1024)) MiB limit."
+                )
+            }
+        }
+    }
+
+    private func executeSSHExecWithTimeout(
+        client: SSHClient,
+        wrappedScript: String,
+        maxResponseSize: Int = 4 * 1024 * 1024,
+        timeoutSeconds: Int
+    ) async throws -> ByteBuffer {
+        let clampedTimeout = max(1, timeoutSeconds)
+        var data = ByteBuffer()
+        try await client.withExec("sh -c " + Self.shellQuote(wrappedScript)) { input, _ in
+            data = try await withThrowingTaskGroup(of: ByteBuffer.self) { group in
+                group.addTask {
+                    var buffer = ByteBuffer()
+                    for try await part in input {
+                        try Task.checkCancellation()
+                        switch part {
+                        case .stdout(let bytes), .stderr(let bytes):
+                            guard buffer.readableBytes + bytes.readableBytes <= maxResponseSize else {
+                                throw SSHCommandExecutionError.responseTooLarge(maxBytes: maxResponseSize)
+                            }
+                            buffer.writeImmutableBuffer(bytes)
+                        }
+                    }
+                    try Task.checkCancellation()
+                    return buffer
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(clampedTimeout) * 1_000_000_000)
+                    throw SSHCommandExecutionError.timedOut(seconds: clampedTimeout)
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            }
+        }
+        return data
+    }
+
+    public func executeCommandOnVPS(_ command: String, timeoutSeconds: Int = 120) async -> String {
         guard let client = sshClient else {
             return "Chưa kết nối SSH tới VPS."
         }
         let marker = "__3012_EXIT:"
         let wrapped = "(\n\(command)\n); printf '\\n\(marker)%d__' $?"
         do {
-            let buffer = try await client.executeCommand(wrapped, maxResponseSize: 4 * 1024 * 1024, mergeStreams: true, inShell: true)
+            let buffer = try await executeSSHExecWithTimeout(
+                client: client,
+                wrappedScript: wrapped,
+                maxResponseSize: 4 * 1024 * 1024,
+                timeoutSeconds: timeoutSeconds
+            )
             let raw = String(buffer: buffer)
             guard let markerRange = raw.range(of: marker, options: .backwards) else {
                 return raw
@@ -888,7 +951,7 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     /// Runs `git` on the connected SSH VPS with an ephemeral 0700 `GIT_ASKPASS` script deleted cleanly on shell exit.
-    public func executeGitCommandOnVPS(_ gitArgs: [String], in remoteDir: String, githubToken: String? = nil) async -> (exitCode: Int, output: String) {
+    public func executeGitCommandOnVPS(_ gitArgs: [String], in remoteDir: String, githubToken: String? = nil, timeoutSeconds: Int = 120) async -> (exitCode: Int, output: String) {
         guard let client = sshClient else {
             return (1, "Chưa kết nối SSH tới VPS.")
         }
@@ -922,7 +985,12 @@ public final class SSHWorkspaceService: ObservableObject {
         let marker = "__3012_EXIT:"
         let wrapped = "(\n\(script)\n); printf '\\n\(marker)%d__' $?"
         do {
-            let buffer = try await client.executeCommand(wrapped, maxResponseSize: 4 * 1024 * 1024, mergeStreams: true, inShell: true)
+            let buffer = try await executeSSHExecWithTimeout(
+                client: client,
+                wrappedScript: wrapped,
+                maxResponseSize: 4 * 1024 * 1024,
+                timeoutSeconds: timeoutSeconds
+            )
             let raw = String(buffer: buffer)
             guard let markerRange = raw.range(of: marker, options: .backwards) else {
                 return (0, raw)
@@ -934,6 +1002,13 @@ public final class SSHWorkspaceService: ObservableObject {
             return (exitCode, body)
         } catch let failed as SSHClient.CommandFailed {
             return (Int(failed.exitCode), "[Process exited with code \(failed.exitCode)]")
+        } catch let execErr as SSHCommandExecutionError {
+            switch execErr {
+            case .timedOut:
+                return (124, "[SSH Error] \(execErr.localizedDescription)")
+            case .responseTooLarge:
+                return (1, "[SSH Error] \(execErr.localizedDescription)")
+            }
         } catch {
             return (1, "[SSH Error] \(error.localizedDescription)")
         }
@@ -1139,7 +1214,7 @@ public final class SSHWorkspaceService: ObservableObject {
         python3 --version || true
         node --version || true
         """
-        return await executeCommandOnVPS(script)
+        return await executeCommandOnVPS(script, timeoutSeconds: 300)
     }
 
     public func provisionTheosOnVPS() async -> String {
@@ -1193,7 +1268,7 @@ public final class SSHWorkspaceService: ObservableObject {
         ls -d "$THEOS/sdks/"*.sdk 2>/dev/null | head -n 6 || echo "[!] Chua tim thay .sdk trong $THEOS/sdks"
         command -v make clang ldid dpkg || true
         """
-        let output = await executeCommandOnVPS(script)
+        let output = await executeCommandOnVPS(script, timeoutSeconds: 300)
         statusMessage = output.contains("[OK] THEOS=") ? "Đã cài xong Theos + iOS SDK trên VPS" : "Kiểm tra nhật ký cài Theos trên VPS"
         return output
     }
@@ -1205,9 +1280,18 @@ public final class SSHWorkspaceService: ObservableObject {
         ptyStdinWriter = nil
         isPTYReady = false
         ptyRecentTail = ""
+        ptyGeneration &+= 1
+        let ptyGen = ptyGeneration
         let gen = connectGeneration
 
-        ptyTask = Task { [weak self] in
+        ptyTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen {
+                    self.ptyStdinWriter = nil
+                    self.isPTYReady = false
+                    self.ptyTask = nil
+                }
+            }
             let ptyReq = SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true,
                 term: "xterm-256color",
@@ -1220,7 +1304,7 @@ public final class SSHWorkspaceService: ObservableObject {
             do {
                 try await client.withPTY(ptyReq) { inbound, outbound in
                     await MainActor.run {
-                        guard let self, self.connectGeneration == gen else { return }
+                        guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
                         self.ptyStdinWriter = outbound
                         self.isPTYReady = true
                         let queued = self.pendingPTYCommands
@@ -1234,7 +1318,7 @@ public final class SSHWorkspaceService: ObservableObject {
                         case .stdout(let buf), .stderr(let buf):
                             let bytes = Array(buf.readableBytesView)
                             await MainActor.run {
-                                guard let self, self.connectGeneration == gen else { return }
+                                guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
                                 self.ptyScrollbackBuffer.append(contentsOf: bytes)
                                 if self.ptyScrollbackBuffer.count > 65_536 {
                                     self.ptyScrollbackBuffer.removeFirst(self.ptyScrollbackBuffer.count - 65_536)
@@ -1256,7 +1340,7 @@ public final class SSHWorkspaceService: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    guard let self, self.connectGeneration == gen else { return }
+                    guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
                     self.ptyStdinWriter = nil
                     self.isPTYReady = false
                     let notice = Array("\r\n[SSH PTY disconnected: \(error.localizedDescription)]\r\n".utf8)
@@ -1365,6 +1449,34 @@ public final class SSHWorkspaceService: ObservableObject {
 
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 switch state {
+                case .ready:
+                    Task { @MainActor [weak self, weak listener] in
+                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
+                        if !self.activeTunnels.contains(where: { $0.localPort == localPort }) {
+                            self.activeTunnels.append(ActivePortTunnel(localPort: localPort, remoteHost: remoteHost, remotePort: remotePort))
+                        }
+                        self.statusMessage = L10n.tr(
+                            "Đã forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)",
+                            "Forwarded localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)"
+                        )
+                    }
+                case .waiting(let err):
+                    if case .posix = err {
+                        let message = err.localizedDescription
+                        listener?.cancel()
+                        Task { @MainActor [weak self, weak listener] in
+                            guard let self else { return }
+                            if let listener, self.tunnelListeners[localPort] === listener {
+                                self.tunnelListeners.removeValue(forKey: localPort)
+                            }
+                            self.tunnelConnectionStore.cancelAll(forPort: localPort)
+                            self.activeTunnels.removeAll { $0.localPort == localPort }
+                            self.statusMessage = L10n.tr(
+                                "Cổng forward \(localPort) lỗi: \(message)",
+                                "Port forward \(localPort) failed: \(message)"
+                            )
+                        }
+                    }
                 case .failed(let err):
                     let message = err.localizedDescription
                     Task { @MainActor [weak self, weak listener] in
@@ -1385,6 +1497,7 @@ public final class SSHWorkspaceService: ObservableObject {
                         if let listener, self.tunnelListeners[localPort] === listener {
                             self.tunnelListeners.removeValue(forKey: localPort)
                         }
+                        self.tunnelConnectionStore.cancelAll(forPort: localPort)
                         self.activeTunnels.removeAll { $0.localPort == localPort }
                     }
                 default:
@@ -1392,10 +1505,12 @@ public final class SSHWorkspaceService: ObservableObject {
                 }
             }
 
-            listener.start(queue: tunnelQueue)
             tunnelListeners[localPort] = listener
-            activeTunnels.append(ActivePortTunnel(localPort: localPort, remoteHost: remoteHost, remotePort: remotePort))
-            statusMessage = "Đã forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)"
+            statusMessage = L10n.tr(
+                "Đang mở cổng forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)...",
+                "Starting port forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)..."
+            )
+            listener.start(queue: tunnelQueue)
         } catch {
             statusMessage = "Không mở được cổng cục bộ \(localPort): \(error.localizedDescription)"
         }

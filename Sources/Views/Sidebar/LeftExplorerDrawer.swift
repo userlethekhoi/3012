@@ -1197,6 +1197,8 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
+                        .disabled(gitService.isBusy)
+                        .opacity(gitService.isBusy ? 0.55 : 1.0)
 
                         Button {
                             Task {
@@ -1228,6 +1230,8 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
+                        .disabled(gitService.isBusy)
+                        .opacity(gitService.isBusy ? 0.55 : 1.0)
 
                         Button {
                             let msg = commitMessageInput
@@ -1274,6 +1278,8 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
+                        .disabled(gitService.isBusy)
+                        .opacity(gitService.isBusy ? 0.55 : 1.0)
                     }
 
                     if gitService.lastPushRejectedNonFastForward && sshService.remoteDirectoryBound(to: workspace.rootURL) == nil {
@@ -1298,6 +1304,8 @@ public struct LeftExplorerDrawer: View {
                                     .cornerRadius(5)
                             }
                             .buttonStyle(.plain)
+                            .disabled(gitService.isBusy)
+                            .opacity(gitService.isBusy ? 0.55 : 1.0)
 
                             Button {
                                 let msg = commitMessageInput
@@ -1319,6 +1327,8 @@ public struct LeftExplorerDrawer: View {
                                     .cornerRadius(5)
                             }
                             .buttonStyle(.plain)
+                            .disabled(gitService.isBusy)
+                            .opacity(gitService.isBusy ? 0.55 : 1.0)
                         }
                     }
                 }
@@ -1412,22 +1422,15 @@ public struct LeftExplorerDrawer: View {
                                 } else {
                                     await gitService.discardChanges(for: item.relativePath, workspaceRoot: workspace.rootURL)
                                     let targetURL = workspace.rootURL.appendingPathComponent(item.relativePath)
-                                    let targetCanon = WorkspaceManager.canonicalPath(targetURL)
-                                    if FileManager.default.fileExists(atPath: targetURL.path) {
-                                        if let tabIdx = workspace.openTabs.firstIndex(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }),
-                                           let reloaded = try? String(contentsOf: targetURL, encoding: .utf8) {
-                                            workspace.openTabs[tabIdx].content = reloaded
-                                            workspace.openTabs[tabIdx].savedContent = reloaded
-                                            workspace.openTabs[tabIdx].selectedRangeLocation = min(
-                                                workspace.openTabs[tabIdx].selectedRangeLocation,
-                                                (reloaded as NSString).length
-                                            )
-                                            workspace.openTabs[tabIdx].selectedRangeLength = 0
+                                    workspace.reloadTabFromDisk(at: targetURL)
+                                    if !FileManager.default.fileExists(atPath: targetURL.path) {
+                                        let targetCanon = WorkspaceManager.canonicalPath(targetURL)
+                                        if let tabIdx = workspace.openTabs.firstIndex(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }) {
+                                            workspace.openTabs[tabIdx].savedContent = workspace.openTabs[tabIdx].content
+                                            workspace.openTabs[tabIdx].isRecoveredDraft = false
+                                            let tabID = workspace.openTabs[tabIdx].id
+                                            workspace.closeTab(tabID)
                                         }
-                                    } else if let tabIdx = workspace.openTabs.firstIndex(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }) {
-                                        workspace.openTabs[tabIdx].savedContent = workspace.openTabs[tabIdx].content
-                                        let tabID = workspace.openTabs[tabIdx].id
-                                        workspace.closeTab(tabID)
                                     }
                                     workspace.clearDeletedGhostEntry(relativePath: item.relativePath)
                                     workspace.reloadTree()
@@ -1438,6 +1441,7 @@ public struct LeftExplorerDrawer: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(statusColor)
                         }
+                        .disabled(gitService.isBusy)
                     }
                     .padding(.vertical, 3)
                 }

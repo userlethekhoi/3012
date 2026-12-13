@@ -1205,6 +1205,7 @@ public struct DevOpsCloudStudioSheet: View {
                         }
 
                         if let mem = snap.memory {
+                            let clampedMemPercent = min(max(mem.usedPercent.isFinite ? mem.usedPercent : 0, 0), 100)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Label(L10n.tr("Bộ nhớ RAM", "Memory"), systemImage: "memorychip")
@@ -1214,8 +1215,8 @@ public struct DevOpsCloudStudioSheet: View {
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundColor(.secondary)
                                 }
-                                ProgressView(value: mem.usedPercent, total: 100.0)
-                                    .tint(mem.usedPercent >= 90 ? .red : (mem.usedPercent >= 75 ? .orange : .green))
+                                ProgressView(value: clampedMemPercent, total: 100.0)
+                                    .tint(clampedMemPercent >= 90 ? .red : (clampedMemPercent >= 75 ? .orange : .green))
                             }
                         }
                     }
@@ -1229,6 +1230,7 @@ public struct DevOpsCloudStudioSheet: View {
                             Label(L10n.tr("Ổ đĩa (df -P)", "Disk Usage"), systemImage: "externaldrive.fill")
                                 .font(.system(size: 13, weight: .bold))
                             ForEach(snap.disks) { disk in
+                                let clampedDiskPercent = min(max(Double(disk.usedPercent), 0), 100)
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
                                         Text(disk.mountPoint)
@@ -1238,7 +1240,7 @@ public struct DevOpsCloudStudioSheet: View {
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(.secondary)
                                     }
-                                    ProgressView(value: Double(disk.usedPercent), total: 100.0)
+                                    ProgressView(value: clampedDiskPercent, total: 100.0)
                                         .tint(disk.usedPercent >= 90 ? .red : (disk.usedPercent >= 75 ? .orange : .blue))
                                 }
                             }
@@ -1733,27 +1735,34 @@ public struct DevOpsCloudStudioSheet: View {
                         }
 
                         if !res.columns.isEmpty {
+                            let visibleRows = res.rows.prefix(200)
+                            let columnWidths = DevOpsCloudStudioSheet.computeDBColumnWidths(
+                                columns: res.columns,
+                                rows: visibleRows
+                            )
                             ScrollView(.horizontal, showsIndicators: true) {
                                 VStack(alignment: .leading, spacing: 0) {
                                     HStack(spacing: 0) {
-                                        ForEach(Array(res.columns.enumerated()), id: \.offset) { _, col in
+                                        ForEach(Array(res.columns.enumerated()), id: \.offset) { colIdx, col in
                                             Text(col)
                                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                                .lineLimit(1)
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 6)
-                                                .frame(minWidth: 96, alignment: .leading)
+                                                .frame(width: columnWidths[colIdx], alignment: .leading)
                                         }
                                     }
                                     .background(Color.accentColor.opacity(0.14))
 
-                                    ForEach(Array(res.rows.prefix(200).enumerated()), id: \.offset) { rowIdx, row in
+                                    ForEach(Array(visibleRows.enumerated()), id: \.offset) { rowIdx, row in
                                         HStack(spacing: 0) {
-                                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                            ForEach(Array(res.columns.indices), id: \.self) { colIdx in
+                                                let cell = colIdx < row.count ? row[colIdx] : ""
                                                 Text(cell)
                                                     .font(.system(size: 11.5, design: .monospaced))
                                                     .padding(.horizontal, 8)
                                                     .padding(.vertical, 5)
-                                                    .frame(minWidth: 96, alignment: .leading)
+                                                    .frame(width: columnWidths[colIdx], alignment: .leading)
                                                     .lineLimit(2)
                                             }
                                         }
@@ -3120,5 +3129,20 @@ public struct DevOpsCloudStudioSheet: View {
         }
         generatedQRImage = LiveServerService.generateQRCodeImage(from: trimmed)
         errorNotice = nil
+    }
+
+    private static func computeDBColumnWidths(columns: [String], rows: ArraySlice<[String]>) -> [CGFloat] {
+        var maxChars = columns.map { $0.count }
+        for row in rows {
+            for colIdx in 0..<min(row.count, maxChars.count) {
+                let cell = row[colIdx]
+                let firstLineLen = cell.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first?.count ?? cell.count
+                maxChars[colIdx] = max(maxChars[colIdx], firstLineLen)
+            }
+        }
+        return maxChars.map { chars in
+            let estimated = CGFloat(chars) * 7.4 + 20.0
+            return min(max(estimated, 96.0), 260.0)
+        }
     }
 }

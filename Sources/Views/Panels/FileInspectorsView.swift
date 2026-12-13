@@ -1353,7 +1353,7 @@ public struct JupyterNotebookSheet: View {
             fileName: virtualFileName,
             stdin: "",
             sshService: isJavaScript ? nil : sshService,
-            projectRoot: workspace.rootURL,
+            projectRoot: nil,
             entryPath: nil,
             bypassCache: true
         )
@@ -1572,6 +1572,7 @@ public struct HexAndAssetStudioSheet: View {
     @State private var cachedJPEGBytes: Int? = nil
     @State private var svgMarkup: String = ""
     @State private var imageZoom: CGFloat = 1.0
+    @State private var baseImageZoom: CGFloat = 1.0
     @State private var jpegQuality: Double = 0.82
     @State private var forceHexMode: Bool = false
     @State private var statusBanner: String? = nil
@@ -1787,6 +1788,7 @@ public struct HexAndAssetStudioSheet: View {
                 HStack(spacing: 8) {
                     Button {
                         imageZoom = max(0.5, imageZoom - 0.25)
+                        baseImageZoom = imageZoom
                     } label: {
                         Image(systemName: "minus.magnifyingglass")
                     }
@@ -1798,6 +1800,7 @@ public struct HexAndAssetStudioSheet: View {
 
                     Button {
                         imageZoom = min(4.0, imageZoom + 0.25)
+                        baseImageZoom = imageZoom
                     } label: {
                         Image(systemName: "plus.magnifyingglass")
                     }
@@ -1805,6 +1808,7 @@ public struct HexAndAssetStudioSheet: View {
 
                     Button("100%") {
                         imageZoom = 1.0
+                        baseImageZoom = 1.0
                     }
                     .buttonStyle(.bordered)
 
@@ -1838,7 +1842,10 @@ public struct HexAndAssetStudioSheet: View {
                 .gesture(
                     MagnificationGesture()
                         .onChanged { scale in
-                            imageZoom = max(0.5, min(4.0, scale))
+                            imageZoom = max(0.5, min(4.0, baseImageZoom * scale))
+                        }
+                        .onEnded { _ in
+                            baseImageZoom = imageZoom
                         }
                 )
 
@@ -2078,6 +2085,7 @@ public struct HexAndAssetStudioSheet: View {
         totalFileBytes = read.totalBytes
         forceHexMode = false
         imageZoom = 1.0
+        baseImageZoom = 1.0
         errorBanner = nil
 
         let formatted = HexDumpCore.format(data: read.data, maxBytes: 16384)

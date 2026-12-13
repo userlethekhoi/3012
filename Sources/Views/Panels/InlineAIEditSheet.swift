@@ -20,6 +20,7 @@ public struct InlineAIEditSheet: View {
     @State private var statusMessage: String? = nil
     @State private var errorMessage: String? = nil
     @State private var streamTask: Task<Void, Never>? = nil
+    @State private var activeGenerationID = UUID()
 
     public init(
         fileName: String,
@@ -50,9 +51,28 @@ public struct InlineAIEditSheet: View {
             let r = NSRange(location: safeLoc, length: safeLen)
             return (r, ns.substring(with: r))
         }
-        // If no selection, capture the current line cleanly
-        let lineRange = ns.lineRange(for: NSRange(location: safeLoc, length: 0))
-        return (lineRange, ns.substring(with: lineRange))
+        // If no selection, capture the current line without consuming its trailing newline
+        // so replacing the line never concatenates it into the next line.
+        var lineRange = ns.lineRange(for: NSRange(location: safeLoc, length: 0))
+        var snippet = ns.substring(with: lineRange)
+        if snippet.hasSuffix("\r\n") && lineRange.length >= 2 {
+            lineRange.length -= 2
+            snippet = ns.substring(with: lineRange)
+        } else if (snippet.hasSuffix("\n") || snippet.hasSuffix("\r")) && lineRange.length >= 1 {
+            lineRange.length -= 1
+            snippet = ns.substring(with: lineRange)
+        }
+        return (lineRange, snippet)
+    }
+
+    private var isSensitiveFile: Bool {
+        AgentContextSecretGuard.isSensitivePath(fileName)
+    }
+
+    private var targetLineCount: Int {
+        let normalized = originalSnippet.replacingOccurrences(of: "\r\n", with: "\n")
+        let withoutTrailing = normalized.hasSuffix("\n") ? String(normalized.dropLast()) : normalized
+        return max(1, withoutTrailing.components(separatedBy: "\n").count)
     }
 
     private var quickPresets: [(title: String, prompt: String)] {
@@ -78,8 +98,8 @@ public struct InlineAIEditSheet: View {
                         Text("\(fileName) • \(languageName)")
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
                         Text(preferences.tr(
-                            "Chỉnh sửa trực tiếp \(originalSnippet.components(separatedBy: "\n").count) dòng (hỗ trợ Hoàn tác Undo)",
-                            "Inline edit \(originalSnippet.components(separatedBy: "\n").count) line(s) (Undo-safe)"
+                            "Chỉnh sửa trực tiếp \(targetLineCount) dòng (hỗ trợ Hoàn tác Undo)",
+                            "Inline edit \(targetLineCount) line(s) (Undo-safe)"
                         ))
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -104,6 +124,24 @@ public struct InlineAIEditSheet: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if isSensitiveFile {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "lock.shield.fill")
+                                    .foregroundColor(.orange)
+                                    .font(.system(size: 14))
+                                Text(preferences.tr(
+                                    "3012 Secret Guard đã chặn gửi file nhạy cảm (`\(fileName)`) lên Cloud AI để bảo vệ khóa và mật khẩu cục bộ.",
+                                    "3012 Secret Guard blocked sending sensitive file (`\(fileName)`) to Cloud AI to protect local secrets and credentials."
+                                ))
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.12))
+                            .cornerRadius(8)
+                        }
+
                         // Quick Preset Chips
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 7) {
@@ -121,7 +159,7 @@ public struct InlineAIEditSheet: View {
                                             .cornerRadius(7)
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(isGenerating)
+                                    .disabled(isGenerating || isSensitiveFile)
                                 }
                             }
                         }
@@ -134,12 +172,16 @@ public struct InlineAIEditSheet: View {
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 13))
+                            .disabled(isSensitiveFile)
                             .onSubmit { runInlineGeneration() }
 
                             if isGenerating {
                                 Button {
+                                    activeGenerationID = UUID()
                                     streamTask?.cancel()
+                                    streamTask = nil
                                     isGenerating = false
+                                    statusMessage = nil
                                 } label: {
                                     Image(systemName: "stop.circle.fill")
                                         .font(.system(size: 24))
@@ -151,9 +193,9 @@ public struct InlineAIEditSheet: View {
                                 } label: {
                                     Image(systemName: "arrow.up.circle.fill")
                                         .font(.system(size: 26))
-                                        .foregroundColor(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : .accentColor)
+                                        .foregroundColor((isSensitiveFile || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? .gray : .accentColor)
                                 }
-                                .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled(isSensitiveFile || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
 
@@ -265,18 +307,31 @@ public struct InlineAIEditSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(preferences.tr("Đóng", "Close")) {
+                        activeGenerationID = UUID()
                         streamTask?.cancel()
+                        streamTask = nil
                         dismiss()
                     }
                 }
             }
             .onDisappear {
+                activeGenerationID = UUID()
                 streamTask?.cancel()
+                streamTask = nil
             }
         }
     }
 
     private func runInlineGeneration() {
+        if isSensitiveFile {
+            errorMessage = preferences.tr(
+                "3012 Secret Guard đã chặn gửi `\(fileName)` lên Cloud AI.",
+                "3012 Secret Guard blocked sending `\(fileName)` to Cloud AI."
+            )
+            statusMessage = nil
+            return
+        }
+
         let prompt = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isGenerating else { return }
 
@@ -302,34 +357,106 @@ public struct InlineAIEditSheet: View {
         """
 
         streamTask?.cancel()
+        let generationID = UUID()
+        activeGenerationID = generationID
         streamTask = Task { @MainActor in
-            defer { isGenerating = false }
+            defer {
+                if activeGenerationID == generationID {
+                    isGenerating = false
+                    streamTask = nil
+                }
+            }
             let result = await aiService.collectSingleCompletionWithFallback(
                 systemPrompt: sysPrompt,
                 history: [AIChatTurn(role: .user, text: userTurn)]
             )
-            if Task.isCancelled { return }
+            guard !Task.isCancelled, activeGenerationID == generationID else { return }
             switch result {
             case .failure(let err):
                 errorMessage = err.localizedDescription
                 statusMessage = nil
             case .success(let res):
-                generatedCode = Self.stripCodeFences(res.text)
+                generatedCode = Self.normalizeReplacement(res.text, matching: originalSnippet)
                 let fallbackNote = res.switchedFrom.map { " (Fallback from \($0))" } ?? ""
                 statusMessage = preferences.tr("Hoàn tất • ", "Ready • ") + res.modelLabel + fallbackNote
+
+                if !res.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let projectName: String
+                    if let path = aiService.currentProjectPath, !path.isEmpty {
+                        let last = URL(fileURLWithPath: path).lastPathComponent
+                        projectName = last.isEmpty ? "Workspace" : last
+                    } else {
+                        projectName = "Workspace"
+                    }
+                    let labelParts = res.modelLabel.components(separatedBy: " • ")
+                    let providerName = labelParts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "AI"
+                    let modelID = labelParts.count > 1
+                        ? labelParts.dropFirst().joined(separator: " • ").trimmingCharacters(in: .whitespacesAndNewlines)
+                        : res.modelLabel
+                    let inputTokens = AITokenUsageStore.estimateTokens(for: sysPrompt + "\n" + userTurn)
+                    let outputTokens = AITokenUsageStore.estimateTokens(for: res.text)
+                    _ = MultiAgentOrchestratorService.shared.recordUsage(
+                        projectName: projectName,
+                        providerName: providerName,
+                        modelID: modelID,
+                        inputTokens: inputTokens,
+                        outputTokens: outputTokens
+                    )
+                }
             }
         }
     }
 
+    private static func stripOuterNewlines(_ text: String) -> String {
+        var result = text
+        while let first = result.first, first == "\r\n" || first == "\n" || first == "\r" {
+            result.removeFirst()
+        }
+        while let last = result.last, last == "\r\n" || last == "\n" || last == "\r" {
+            result.removeLast()
+        }
+        return result
+    }
+
     private static func stripCodeFences(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("```") else { return trimmed }
-        var lines = trimmed.components(separatedBy: "\n")
-        if !lines.isEmpty { lines.removeFirst() }
+        let strippedOuter = stripOuterNewlines(raw)
+        let leadingTrimmed = strippedOuter.drop(while: { $0 == " " || $0 == "\t" })
+        guard leadingTrimmed.hasPrefix("```") else {
+            return strippedOuter
+        }
+        var lines = strippedOuter
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+        if let first = lines.first, first.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            lines.removeFirst()
+        }
         if let last = lines.last, last.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
             lines.removeLast()
         }
-        return lines.joined(separator: "\n")
+        return stripOuterNewlines(lines.joined(separator: "\n"))
+    }
+
+    private static func normalizeReplacement(_ raw: String, matching original: String) -> String {
+        let usesCRLF = original.contains("\r\n")
+            && !original.replacingOccurrences(of: "\r\n", with: "").contains("\n")
+        var cleaned = stripCodeFences(raw)
+        if usesCRLF {
+            cleaned = cleaned
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\n", with: "\r\n")
+        } else {
+            cleaned = cleaned.replacingOccurrences(of: "\r\n", with: "\n")
+        }
+        if original.hasSuffix("\r\n") {
+            if !cleaned.isEmpty && !cleaned.hasSuffix("\r\n") {
+                cleaned += "\r\n"
+            }
+        } else if original.hasSuffix("\n") {
+            if !cleaned.isEmpty && !cleaned.hasSuffix("\n") {
+                cleaned += "\n"
+            }
+        }
+        return cleaned
     }
 
     private func diffLineColor(_ line: String, palette: IDEColorPalette) -> Color {

@@ -164,6 +164,9 @@ public final class ProjectAgentService: ObservableObject {
         } catch {
             workspace.reloadOpenTabsFromDisk()
             workspace.reloadTree()
+            if self.root == project {
+                self.checkpoints = (try? await repository.checkpoints()) ?? self.checkpoints
+            }
             throw error
         }
     }

@@ -58,14 +58,18 @@ public enum SQLiteRunnerCore {
         return lines.joined(separator: "\n")
     }
 
-    /// Executes a SQL script offline using iOS/macOS built-in `libsqlite3` with strict timeout and row limits.
+    /// Executes a SQL script offline using iOS/macOS built-in `libsqlite3` with strict timeout, cancellation, and row limits.
     public static func execute(
         sql: String,
         databasePath: String = ":memory:",
         timeoutSeconds: TimeInterval = 5.0,
-        maxRowsPerQuery: Int = 200
+        maxRowsPerQuery: Int = 200,
+        isCancelled: (() -> Bool)? = nil
     ) -> SQLiteExecutionResult {
         #if canImport(SQLite3)
+        if isCancelled?() == true {
+            return SQLiteExecutionResult(output: "[SQLite Cancelled] Execution stopped.", failed: true, statementsExecuted: 0, rowsReturned: 0)
+        }
         let trimmed = sql.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return SQLiteExecutionResult(output: "(Empty SQL script)", failed: false, statementsExecuted: 0, rowsReturned: 0)
@@ -80,17 +84,29 @@ public enum SQLiteRunnerCore {
         }
         defer { sqlite3_close(handle) }
 
-        final class DeadlineBox {
+        final class ExecutionControlBox {
             let deadline: TimeInterval
-            init(deadline: TimeInterval) { self.deadline = deadline }
+            let isCancelled: (() -> Bool)?
+            var wasCancelled: Bool = false
+            init(deadline: TimeInterval, isCancelled: (() -> Bool)?) {
+                self.deadline = deadline
+                self.isCancelled = isCancelled
+            }
         }
-        let deadlineBox = DeadlineBox(deadline: Date().timeIntervalSinceReferenceDate + max(0.5, timeoutSeconds))
-        let rawBox = Unmanaged.passRetained(deadlineBox)
+        let controlBox = ExecutionControlBox(
+            deadline: Date().timeIntervalSinceReferenceDate + max(0.5, timeoutSeconds),
+            isCancelled: isCancelled
+        )
+        let rawBox = Unmanaged.passRetained(controlBox)
         defer { rawBox.release() }
 
         sqlite3_progress_handler(handle, 5000, { ctx -> Int32 in
             guard let ctx else { return 0 }
-            let box = Unmanaged<DeadlineBox>.fromOpaque(ctx).takeUnretainedValue()
+            let box = Unmanaged<ExecutionControlBox>.fromOpaque(ctx).takeUnretainedValue()
+            if box.isCancelled?() == true {
+                box.wasCancelled = true
+                return 1
+            }
             return Date().timeIntervalSinceReferenceDate > box.deadline ? 1 : 0
         }, rawBox.toOpaque())
         defer { sqlite3_progress_handler(handle, 0, nil, nil) }
@@ -104,6 +120,12 @@ public enum SQLiteRunnerCore {
             var currentPtr: UnsafePointer<CChar>? = buffer.baseAddress
 
             while let ptr = currentPtr, ptr.pointee != 0 {
+                if controlBox.isCancelled?() == true {
+                    controlBox.wasCancelled = true
+                    sections.append("[SQLite Cancelled] Execution stopped.")
+                    executionFailed = true
+                    break
+                }
                 var stmt: OpaquePointer?
                 var tail: UnsafePointer<CChar>?
                 let prepRC = sqlite3_prepare_v2(handle, ptr, -1, &stmt, &tail)
@@ -150,7 +172,11 @@ public enum SQLiteRunnerCore {
                         } else if stepRC == SQLITE_DONE {
                             break
                         } else if stepRC == SQLITE_INTERRUPT {
-                            sections.append("[SQLite Timeout] Query exceeded \(Int(timeoutSeconds))s limit.")
+                            if controlBox.wasCancelled || controlBox.isCancelled?() == true {
+                                sections.append("[SQLite Cancelled] Execution stopped.")
+                            } else {
+                                sections.append("[SQLite Timeout] Query exceeded \(Int(timeoutSeconds))s limit.")
+                            }
                             executionFailed = true
                             break
                         } else {
@@ -177,7 +203,11 @@ public enum SQLiteRunnerCore {
                             sections.append("OK (\(changed) row\(changed == 1 ? "" : "s") affected)")
                         }
                     } else if stepRC == SQLITE_INTERRUPT {
-                        sections.append("[SQLite Timeout] Statement exceeded \(Int(timeoutSeconds))s limit.")
+                        if controlBox.wasCancelled || controlBox.isCancelled?() == true {
+                            sections.append("[SQLite Cancelled] Execution stopped.")
+                        } else {
+                            sections.append("[SQLite Timeout] Statement exceeded \(Int(timeoutSeconds))s limit.")
+                        }
                         executionFailed = true
                         break
                     } else {

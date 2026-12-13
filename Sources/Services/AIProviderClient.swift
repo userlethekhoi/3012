@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -229,6 +232,41 @@ public enum AIProviderClient {
         }
     }
 
+    private static let placeholderRegex: NSRegularExpression = {
+        // Pattern is a compile-time constant and cannot fail.
+        try! NSRegularExpression(pattern: #"\{\{[a-z_]+\}\}"#)
+    }()
+
+    private static let rfc3986Unreserved: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
+    private static func substitutePlaceholders(in template: String, values: [String: String]) -> String {
+        let ns = template as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        let matches = placeholderRegex.matches(in: template, range: fullRange)
+        guard !matches.isEmpty else { return template }
+
+        var result = ""
+        result.reserveCapacity(template.count)
+        var cursor = 0
+        for match in matches {
+            let range = match.range
+            if range.location > cursor {
+                result += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+            }
+            let token = ns.substring(with: range)
+            result += values[token] ?? token
+            cursor = range.location + range.length
+        }
+        if cursor < ns.length {
+            result += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+        }
+        return result
+    }
+
     private static let isoLock = NSLock()
     private static let isoFractionalFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -322,7 +360,10 @@ public enum AIProviderClient {
         var result: [AIModelInfo] = []
         var pageToken: String? = nil
         for _ in 0..<6 {
-            guard var comps = URLComponents(string: base + "/models") else { throw AIProviderError.invalidURL(base) }
+            guard let modelsURL = AIURLBuilder.modelsURL(base: base),
+                  var comps = URLComponents(url: modelsURL, resolvingAgainstBaseURL: false) else {
+                throw AIProviderError.invalidURL(base)
+            }
             var query = [URLQueryItem(name: "pageSize", value: "1000")]
             if let token = pageToken { query.append(URLQueryItem(name: "pageToken", value: token)) }
             comps.queryItems = query
@@ -463,11 +504,22 @@ public enum AIProviderClient {
     }
 
     private static func isReasoningModel(_ model: String) -> Bool {
-        let lower = model.lowercased()
-        let lastSeg = lower.split(separator: "/").last.map(String.init) ?? lower
-        return lastSeg.hasPrefix("o1") || lastSeg.hasPrefix("o3") || lastSeg.hasPrefix("o4")
-            || lastSeg.hasPrefix("gpt-5")
-            || lastSeg.hasSuffix("-pro") || lastSeg.contains("-pro-")
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let segments = lower.split(separator: "/").map(String.init)
+        let lastSeg = segments.last ?? lower
+        let vendorPrefix = segments.count > 1 ? segments.first : nil
+
+        let isOpenAIReasoningPrefix = lastSeg.hasPrefix("o1") || lastSeg.hasPrefix("o3")
+            || lastSeg.hasPrefix("o4") || lastSeg.hasPrefix("gpt-5")
+        if isOpenAIReasoningPrefix && (vendorPrefix == nil || vendorPrefix == "openai") {
+            return true
+        }
+        let isOpenAIModelPrefix = (vendorPrefix == "openai")
+            || (vendorPrefix == nil && (lastSeg.hasPrefix("gpt-") || lastSeg.hasPrefix("o1") || lastSeg.hasPrefix("o3") || lastSeg.hasPrefix("o4")))
+        if isOpenAIModelPrefix && (lastSeg.hasSuffix("-pro") || lastSeg.contains("-pro-")) {
+            return true
+        }
+        return false
     }
 
     private static func streamOpenAICompatible(
@@ -509,7 +561,11 @@ public enum AIProviderClient {
            let choices = obj["choices"] as? [[String: Any]],
            let message = choices.first?["message"] as? [String: Any],
            let content = message["content"] as? String, !content.isEmpty {
+            produced = true
             emit(content)
+        }
+        if !produced {
+            throw AIProviderError.emptyResponse
         }
     }
 
@@ -571,7 +627,8 @@ public enum AIProviderClient {
         let leftover = try await consumeSSE(req) { event in
             let eventType = (event["type"] as? String) ?? ""
             if eventType == "response.failed" || eventType == "error" {
-                let errObj = event["error"] ?? (event["response"] as? [String: Any])?["error"]
+                let errObj = nonNullError(from: event)
+                    ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
                 throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
             }
             if eventType == "response.output_text.delta",
@@ -595,15 +652,21 @@ public enum AIProviderClient {
 
         if !produced {
             if !completedFallbackText.isEmpty {
+                produced = true
                 emit(completedFallbackText)
             } else if let obj = jsonObject(leftover), let extracted = extractResponsesOutputText(from: obj) {
+                produced = true
                 emit(extracted)
             } else if let obj = jsonObject(leftover),
                       let choices = obj["choices"] as? [[String: Any]],
                       let message = choices.first?["message"] as? [String: Any],
                       let content = message["content"] as? String, !content.isEmpty {
+                produced = true
                 emit(content)
             }
+        }
+        if !produced {
+            throw AIProviderError.emptyResponse
         }
     }
 
@@ -669,8 +732,12 @@ public enum AIProviderClient {
            let contentBlocks = obj["content"] as? [[String: Any]] {
             let text = contentBlocks.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }.joined()
             if !text.isEmpty {
+                produced = true
                 emit(text)
             }
+        }
+        if !produced {
+            throw AIProviderError.emptyResponse
         }
     }
 
@@ -697,13 +764,23 @@ public enum AIProviderClient {
         req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
+        var blockedFinishReason: String? = nil
+        let blockedFinishReasons: Set<String> = [
+            "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "LANGUAGE"
+        ]
+
         func emitGeminiEvent(_ event: [String: Any]) throws -> Bool {
             if let feedback = event["promptFeedback"] as? [String: Any],
-               let reason = feedback["blockReason"] as? String {
+               let reason = feedback["blockReason"] as? String, !reason.isEmpty {
                 throw AIProviderError.unavailable("Gemini đã chặn yêu cầu: \(reason)")
             }
             guard let candidates = event["candidates"] as? [[String: Any]],
-                  let content = candidates.first?["content"] as? [String: Any],
+                  let firstCandidate = candidates.first else { return false }
+            if let finishReason = firstCandidate["finishReason"] as? String,
+               blockedFinishReasons.contains(finishReason.uppercased()) {
+                blockedFinishReason = finishReason
+            }
+            guard let content = firstCandidate["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { return false }
             var emitted = false
             for part in parts where (part["thought"] as? Bool) != true {
@@ -723,16 +800,26 @@ public enum AIProviderClient {
         }
         if !produced, !leftover.isEmpty {
             if let obj = jsonObject(leftover) {
-                _ = try emitGeminiEvent(obj)
+                if try emitGeminiEvent(obj) {
+                    produced = true
+                }
             } else if let data = leftover.data(using: .utf8),
                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 for item in arr {
-                    if let err = item["error"] {
+                    if let err = nonNullError(from: item) {
                         throw AIProviderError.http(0, messageText(from: err))
                     }
-                    _ = try emitGeminiEvent(item)
+                    if try emitGeminiEvent(item) {
+                        produced = true
+                    }
                 }
             }
+        }
+        if !produced {
+            if let reason = blockedFinishReason {
+                throw AIProviderError.unavailable("Gemini đã chặn phản hồi (\(reason)).")
+            }
+            throw AIProviderError.emptyResponse
         }
     }
 
@@ -758,21 +845,22 @@ public enum AIProviderClient {
         let maxTokStr = String(max(256, maxTokens))
         let streamStr = stream ? "true" : "false"
 
-        var output = template
-        output = output.replacingOccurrences(of: "{{messages_no_system}}", with: messagesNoSysJSON)
-        output = output.replacingOccurrences(of: "{{messages}}", with: messagesJSON)
-        output = output.replacingOccurrences(of: "{{responses_input}}", with: responsesInputJSON)
-        output = output.replacingOccurrences(of: "{{gemini_contents}}", with: geminiContentsJSON)
-        output = output.replacingOccurrences(of: "{{prompt_json}}", with: jsonQuotedString(lastUserPrompt))
-        output = output.replacingOccurrences(of: "{{system_json}}", with: jsonQuotedString(system))
-        output = output.replacingOccurrences(of: "{{model}}", with: jsonEscapedInnerString(model))
-        output = output.replacingOccurrences(of: "{{system}}", with: jsonEscapedInnerString(system))
-        output = output.replacingOccurrences(of: "{{prompt}}", with: jsonEscapedInnerString(lastUserPrompt))
-        output = output.replacingOccurrences(of: "{{api_key}}", with: jsonEscapedInnerString(apiKey))
-        output = output.replacingOccurrences(of: "{{temperature}}", with: tempNum)
-        output = output.replacingOccurrences(of: "{{max_tokens}}", with: maxTokStr)
-        output = output.replacingOccurrences(of: "{{stream}}", with: streamStr)
-        return output
+        let replacements: [String: String] = [
+            "{{messages_no_system}}": messagesNoSysJSON,
+            "{{messages}}": messagesJSON,
+            "{{responses_input}}": responsesInputJSON,
+            "{{gemini_contents}}": geminiContentsJSON,
+            "{{prompt_json}}": jsonQuotedString(lastUserPrompt),
+            "{{system_json}}": jsonQuotedString(system),
+            "{{model}}": jsonEscapedInnerString(model),
+            "{{system}}": jsonEscapedInnerString(system),
+            "{{prompt}}": jsonEscapedInnerString(lastUserPrompt),
+            "{{api_key}}": jsonEscapedInnerString(apiKey),
+            "{{temperature}}": tempNum,
+            "{{max_tokens}}": maxTokStr,
+            "{{stream}}": streamStr
+        ]
+        return substitutePlaceholders(in: template, values: replacements)
     }
 
     public static func buildCustomPostURLRequest(
@@ -784,16 +872,63 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int
     ) throws -> (request: URLRequest, renderedPreview: String) {
+        let built = try buildCustomPostURLRequestInternal(
+            config: config,
+            apiKey: apiKey,
+            model: model,
+            system: system,
+            history: history,
+            temperature: temperature,
+            maxTokens: maxTokens
+        )
+        return (built.request, built.renderedPreview)
+    }
+
+    private static func buildCustomPostURLRequestInternal(
+        config: AICustomPostConfig,
+        apiKey: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int
+    ) throws -> (request: URLRequest, renderedPreview: String, maskedEndpointURL: String) {
         let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? config.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
             : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let rawURL = config.endpointURL
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "{{model}}", with: effectiveModel.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? effectiveModel)
-            .replacingOccurrences(of: "{{api_key}}", with: apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey)
+        let trimmedEndpoint = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let encodedModel = effectiveModel.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? effectiveModel
+        let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? apiKey
+        let maskedKeyToken = apiKey.isEmpty ? "" : maskSecretPreview(apiKey)
+
+        let rawURL = substitutePlaceholders(
+            in: trimmedEndpoint,
+            values: [
+                "{{model}}": encodedModel,
+                "{{api_key}}": encodedKey
+            ]
+        )
         guard let url = URL(string: rawURL), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             throw AIProviderError.invalidURL(config.endpointURL)
+        }
+
+        let sentinel = "__3012_MASKED_API_KEY__"
+        let sentinelURLString = substitutePlaceholders(
+            in: trimmedEndpoint,
+            values: [
+                "{{model}}": encodedModel,
+                "{{api_key}}": apiKey.isEmpty ? "" : sentinel
+            ]
+        )
+        let maskedEndpointURL = sentinelURLString.replacingOccurrences(of: sentinel, with: maskedKeyToken)
+        let previewPathWithQuery: String
+        if let pURL = URL(string: sentinelURLString) {
+            let rawPathWithQuery = (pURL.path.isEmpty ? "/" : pURL.path) + (pURL.query.map { "?\($0)" } ?? "")
+            previewPathWithQuery = rawPathWithQuery.replacingOccurrences(of: sentinel, with: maskedKeyToken)
+        } else {
+            let rawPathWithQuery = (url.path.isEmpty ? "/" : url.path) + (url.query.map { "?\($0)" } ?? "")
+            previewPathWithQuery = encodedKey.isEmpty ? rawPathWithQuery : rawPathWithQuery.replacingOccurrences(of: encodedKey, with: maskedKeyToken)
         }
 
         var req = URLRequest(url: url)
@@ -806,9 +941,13 @@ public enum AIProviderClient {
         for item in config.headers where item.isEnabled {
             let headerKey = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !headerKey.isEmpty else { continue }
-            let resolvedVal = item.value
-                .replacingOccurrences(of: "{{api_key}}", with: apiKey)
-                .replacingOccurrences(of: "{{model}}", with: effectiveModel)
+            let resolvedVal = substitutePlaceholders(
+                in: item.value,
+                values: [
+                    "{{api_key}}": apiKey,
+                    "{{model}}": effectiveModel
+                ]
+            )
 
             if headerKey.caseInsensitiveCompare("Content-Type") == .orderedSame { hasContentType = true }
             if headerKey.caseInsensitiveCompare("Accept") == .orderedSame { hasAccept = true }
@@ -848,10 +987,19 @@ public enum AIProviderClient {
             maxTokens: maxTokens,
             stream: config.useSSEResponse
         )
+        let previewBodyText = renderCustomPostBody(
+            template: config.bodyTemplate,
+            model: effectiveModel,
+            system: system,
+            history: history,
+            apiKey: maskedKeyToken,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            stream: config.useSSEResponse
+        )
         req.httpBody = bodyText.data(using: .utf8)
 
-        let pathWithQuery = (url.path.isEmpty ? "/" : url.path) + (url.query.map { "?\($0)" } ?? "")
-        var lines: [String] = ["POST \(pathWithQuery) HTTP/1.1"]
+        var lines: [String] = ["POST \(previewPathWithQuery) HTTP/1.1"]
         if let host = url.host {
             let portSuffix = url.port.map { ":\($0)" } ?? ""
             lines.append("Host: \(host)\(portSuffix)")
@@ -860,9 +1008,9 @@ public enum AIProviderClient {
             lines.append("\(hk): \(hv)")
         }
         lines.append("")
-        lines.append(bodyText)
+        lines.append(previewBodyText)
 
-        return (req, lines.joined(separator: "\n"))
+        return (req, lines.joined(separator: "\n"), maskedEndpointURL)
     }
 
     public static func extractValue(atDotPath path: String, from root: Any) -> String? {
@@ -907,6 +1055,8 @@ public enum AIProviderClient {
             "response.content_part.done",
             "response.output_item.done",
             "response.completed",
+            "response.done",
+            "response.incomplete",
             "content_block_stop"
         ].contains(eventType)
 
@@ -914,10 +1064,24 @@ public enum AIProviderClient {
             return nil
         }
 
-        if let s = extractValue(atDotPath: primaryPath, from: event), !s.isEmpty {
+        let allowsBareDelta: Bool
+        if isFinalPass || eventType.isEmpty {
+            allowsBareDelta = true
+        } else if eventType.hasPrefix("response.") {
+            allowsBareDelta = (eventType == "response.output_text.delta")
+        } else {
+            allowsBareDelta = eventType.contains("delta")
+        }
+
+        let trimmedPrimary = primaryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFallback = fallbackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if (trimmedPrimary != "delta" || allowsBareDelta),
+           let s = extractValue(atDotPath: trimmedPrimary, from: event), !s.isEmpty {
             return s
         }
-        if let s = extractValue(atDotPath: fallbackPath, from: event), !s.isEmpty {
+        if (trimmedFallback != "delta" || allowsBareDelta),
+           let s = extractValue(atDotPath: trimmedFallback, from: event), !s.isEmpty {
             return s
         }
 
@@ -944,7 +1108,7 @@ public enum AIProviderClient {
                 "choices.0.message.content"
             ]
         for candidate in candidates {
-            if candidate == "delta" && !eventType.isEmpty && !eventType.contains("delta") {
+            if candidate == "delta" && !allowsBareDelta {
                 continue
             }
             if let s = extractValue(atDotPath: candidate, from: event), !s.isEmpty {
@@ -1019,6 +1183,9 @@ public enum AIProviderClient {
                     }
                 }
             }
+            if !produced {
+                throw AIProviderError.emptyResponse
+            }
         } else {
             let streamSession = makeStreamingSession()
             defer { streamSession.finishTasksAndInvalidate() }
@@ -1028,7 +1195,7 @@ public enum AIProviderClient {
             }
             if let json = try? JSONSerialization.jsonObject(with: data) {
                 if let dict = json as? [String: Any] {
-                    if let err = dict["error"] {
+                    if let err = nonNullError(from: dict) {
                         throw AIProviderError.http(0, messageText(from: err))
                     }
                     if let text = extractDeltaOrFullText(
@@ -1045,7 +1212,8 @@ public enum AIProviderClient {
                     return
                 }
             }
-            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let raw = String(decoding: trimIncompleteTrailingUTF8(data), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !raw.isEmpty {
                 emit(raw)
             } else {
@@ -1068,9 +1236,9 @@ public enum AIProviderClient {
         let start = CFAbsoluteTimeGetCurrent()
         let history = [AIChatTurn(role: .user, text: prompt.isEmpty ? "Hey" : prompt)]
 
-        let built: (request: URLRequest, renderedPreview: String)
+        let built: (request: URLRequest, renderedPreview: String, maskedEndpointURL: String)
         do {
-            built = try buildCustomPostURLRequest(
+            built = try buildCustomPostURLRequestInternal(
                 config: config,
                 apiKey: apiKey,
                 model: model,
@@ -1104,9 +1272,10 @@ public enum AIProviderClient {
 
         func makeSnapshot(error: String? = nil) -> AICustomPostInspectionResult {
             let elapsed = max(0, CFAbsoluteTimeGetCurrent() - start)
-            let rawText = String(data: rawData, encoding: .utf8) ?? "<binary \(rawData.count) bytes>"
+            let safeData = trimIncompleteTrailingUTF8(rawData)
+            let rawText = String(decoding: safeData, as: UTF8.self)
             return AICustomPostInspectionResult(
-                endpointURL: built.request.url?.absoluteString ?? config.endpointURL,
+                endpointURL: built.maskedEndpointURL,
                 statusCode: capturedStatus,
                 durationSeconds: elapsed,
                 responseByteCount: rawData.count,
@@ -1120,7 +1289,7 @@ public enum AIProviderClient {
         func consumeInspectorSSELine(_ bytesLine: [UInt8]) {
             var slice = bytesLine
             if slice.last == 0x0D { slice.removeLast() }
-            guard let line = String(bytes: slice, encoding: .utf8) else { return }
+            let line = String(decoding: slice, as: UTF8.self)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 let payload = eventDataLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1154,6 +1323,16 @@ public enum AIProviderClient {
                     }
                     eventDataLines.append(val)
                 }
+            } else if config.useSSEResponse && eventDataLines.isEmpty,
+                      trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+                      let obj = jsonObject(trimmed),
+                      let chunk = extractDeltaOrFullText(
+                          from: obj,
+                          primaryPath: config.streamDeltaPath,
+                          fallbackPath: config.streamEventTextFallback,
+                          isFinalPass: false
+                      ) {
+                extracted += chunk
             }
         }
 
@@ -1166,10 +1345,24 @@ public enum AIProviderClient {
                 await onLiveUpdate(makeSnapshot())
             }
 
+            var pendingCR = false
             for try await byte in bytes {
                 try Task.checkCancellation()
                 rawData.append(byte)
-                if byte == 0x0A {
+                if pendingCR {
+                    pendingCR = false
+                    if byte == 0x0A {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - lastPublishAt >= 0.08, let onLiveUpdate {
+                            lastPublishAt = now
+                            await onLiveUpdate(makeSnapshot())
+                        }
+                        if rawData.count > 2_000_000 { break }
+                        continue
+                    }
+                }
+                if byte == 0x0A || byte == 0x0D {
+                    if byte == 0x0D { pendingCR = true }
                     consumeInspectorSSELine(lineBuffer)
                     lineBuffer.removeAll(keepingCapacity: true)
                 } else {
@@ -1188,7 +1381,7 @@ public enum AIProviderClient {
             consumeInspectorSSELine([])
 
             if extracted.isEmpty {
-                let rawText = String(data: rawData, encoding: .utf8) ?? ""
+                let rawText = String(decoding: trimIncompleteTrailingUTF8(rawData), as: UTF8.self)
                 if let obj = jsonObject(rawText),
                    let full = extractDeltaOrFullText(
                        from: obj,
@@ -1278,6 +1471,8 @@ public enum AIProviderClient {
         var lineBytes: [UInt8] = []
         var eventDataLines: [String] = []
         var leftoverBytes: [UInt8] = []
+        var firstNDJSONLineBytes: [UInt8] = []
+        var ndjsonLineCount = 0
 
         func flushSSEEvent() throws -> Bool {
             guard !eventDataLines.isEmpty else { return false }
@@ -1286,7 +1481,7 @@ public enum AIProviderClient {
             if payload.isEmpty { return false }
             if payload == "[DONE]" { return true }
             guard let event = jsonObject(payload) else { return false }
-            if let err = event["error"] {
+            if let err = nonNullError(from: event) {
                 throw AIProviderError.http(0, messageText(from: err))
             }
             try onEvent(event)
@@ -1298,7 +1493,7 @@ public enum AIProviderClient {
             if slice.last == 0x0D {
                 slice.removeLast()
             }
-            guard let rawLine = String(bytes: slice, encoding: .utf8) else { return false }
+            let rawLine = String(decoding: slice, as: UTF8.self)
             if rawLine.isEmpty {
                 return try flushSSEEvent()
             }
@@ -1319,6 +1514,19 @@ public enum AIProviderClient {
                 eventDataLines.append(value)
             } else if trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") {
                 // SSE control fields
+            } else if eventDataLines.isEmpty && leftoverBytes.isEmpty,
+                      trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+                      let obj = jsonObject(trimmed) {
+                if let err = nonNullError(from: obj) {
+                    throw AIProviderError.http(0, messageText(from: err))
+                }
+                ndjsonLineCount += 1
+                if ndjsonLineCount == 1 {
+                    firstNDJSONLineBytes = slice
+                } else if ndjsonLineCount == 2 {
+                    firstNDJSONLineBytes.removeAll(keepingCapacity: false)
+                }
+                try onEvent(obj)
             } else {
                 leftoverBytes.append(contentsOf: slice)
                 leftoverBytes.append(0x0A)
@@ -1326,9 +1534,15 @@ public enum AIProviderClient {
             return false
         }
 
+        var pendingCR = false
         for try await byte in bytes {
             try Task.checkCancellation()
-            if byte == 0x0A {
+            if pendingCR {
+                pendingCR = false
+                if byte == 0x0A { continue }
+            }
+            if byte == 0x0A || byte == 0x0D {
+                if byte == 0x0D { pendingCR = true }
                 if try processLineBytes(lineBytes) {
                     lineBytes.removeAll(keepingCapacity: true)
                     break
@@ -1343,8 +1557,12 @@ public enum AIProviderClient {
         }
         _ = try flushSSEEvent()
 
-        let leftover = String(bytes: leftoverBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let obj = jsonObject(leftover), let err = obj["error"] {
+        let effectiveLeftoverBytes = (leftoverBytes.isEmpty && ndjsonLineCount == 1)
+            ? firstNDJSONLineBytes
+            : leftoverBytes
+        let leftover = String(decoding: effectiveLeftoverBytes, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let obj = jsonObject(leftover), let err = nonNullError(from: obj) {
             throw AIProviderError.http(0, messageText(from: err))
         }
         return leftover
@@ -1405,6 +1623,46 @@ public enum AIProviderClient {
         return "••••••••\(tail)"
     }
 
+    private static func trimIncompleteTrailingUTF8(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let tail = Array(data.suffix(4))
+        var idx = tail.count - 1
+        if tail[idx] < 0x80 { return data }
+        var contCount = 0
+        while idx > 0 && (tail[idx] & 0xC0) == 0x80 && contCount < 3 {
+            contCount += 1
+            idx -= 1
+        }
+        let lead = tail[idx]
+        let expectedLength: Int
+        if (lead & 0xE0) == 0xC0 {
+            expectedLength = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expectedLength = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expectedLength = 4
+        } else {
+            return data
+        }
+        let actualLength = tail.count - idx
+        if actualLength < expectedLength {
+            return data.dropLast(actualLength)
+        }
+        return data
+    }
+
+    private static func nonNullError(from dict: [String: Any]) -> Any? {
+        guard let raw = dict["error"] else { return nil }
+        if raw is NSNull { return nil }
+        if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+            if !num.boolValue { return nil }
+        }
+        if let str = raw as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return nil
+        }
+        return raw
+    }
+
     private static func messageText(from error: Any) -> String {
         if let dict = error as? [String: Any] {
             if let msg = dict["message"] as? String { return msg }
@@ -1417,24 +1675,28 @@ public enum AIProviderClient {
     static func extractErrorMessage(_ data: Data) -> String {
         if let json = try? JSONSerialization.jsonObject(with: data) {
             if let dict = json as? [String: Any] {
-                if let err = dict["error"] { return messageText(from: err) }
+                if let err = nonNullError(from: dict) { return messageText(from: err) }
                 if let msg = dict["message"] as? String { return msg }
                 if let detail = dict["detail"] as? String { return detail }
             }
-            if let arr = json as? [[String: Any]], let err = arr.first?["error"] {
+            if let arr = json as? [[String: Any]], let first = arr.first, let err = nonNullError(from: first) {
                 return messageText(from: err)
             }
         }
-        let raw = String(data: data.prefix(400), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safePrefix = trimIncompleteTrailingUTF8(data.prefix(400))
+        let raw = String(decoding: safePrefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? "Máy chủ không trả về nội dung." : raw
     }
 
     private static func intValue(_ any: Any?) -> Int? {
-        (any as? NSNumber)?.intValue
+        guard let num = any as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        return num.intValue
     }
 
     private static func unixDate(_ any: Any?) -> Date? {
-        guard let value = (any as? NSNumber)?.doubleValue, value > 0 else { return nil }
+        guard let num = any as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let value = num.doubleValue
+        guard value > 0 else { return nil }
         return Date(timeIntervalSince1970: value > 100_000_000_000 ? value / 1000 : value)
     }
 

@@ -162,6 +162,8 @@ public final class GitHubAccountService: ObservableObject {
     private var currentRepoPage: Int = 1
     private var pollingTask: Task<Void, Never>? = nil
     private var repoFetchGeneration: UInt64 = 0
+    private var deviceFlowGeneration: UInt64 = 0
+    private var authGeneration: UInt64 = 0
 
     public var effectiveOAuthClientID: String {
         let custom = customOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -178,12 +180,13 @@ public final class GitHubAccountService: ObservableObject {
     }
 
     public var activeToken: String {
-        if let acct = activeAccount,
-           let token = KeychainVault.loadString(forKey: tokenKey(for: acct.id))?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            return token
+        if let acct = activeAccount {
+            return (KeychainVault.loadString(forKey: tokenKey(for: acct.id)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return (KeychainVault.loadString(forKey: legacyPATKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard accounts.isEmpty else { return "" }
+        return (KeychainVault.loadString(forKey: legacyPATKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public init() {
@@ -236,6 +239,8 @@ public final class GitHubAccountService: ObservableObject {
            let token = KeychainVault.loadString(forKey: tokenKey(for: acct.id))?.trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty {
             KeychainVault.saveString(token, forKey: legacyPATKey)
+        } else {
+            KeychainVault.delete(forKey: legacyPATKey)
         }
     }
 
@@ -276,8 +281,25 @@ public final class GitHubAccountService: ObservableObject {
         return encoded.data(using: .utf8)
     }
 
+    private func validatedGitHubVerificationURI(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = (trimmed?.isEmpty == false) ? trimmed! : "https://github.com/login/device"
+        guard let url = URL(string: candidate),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              url.path.hasPrefix("/") else {
+            return nil
+        }
+        return url.absoluteString
+    }
+
     // MARK: - 1-Tap GitHub OAuth Device Flow
     public func startDeviceFlow(scope: String = "repo read:org user:email workflow gist") {
+        deviceFlowGeneration &+= 1
+        let flowGen = deviceFlowGeneration
         pollingTask?.cancel()
         pollingTask = nil
         errorMessage = nil
@@ -303,8 +325,9 @@ public final class GitHubAccountService: ObservableObject {
             ])
 
             do {
+                guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                 let (data, resp) = try await URLSession.shared.data(for: req)
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     let msg = L10n.tr("Không đọc được phản hồi từ GitHub (HTTP \(status)).", "Invalid GitHub response (HTTP \(status)).")
@@ -328,9 +351,14 @@ public final class GitHubAccountService: ObservableObject {
                     return
                 }
 
-                let verificationURI = (json["verification_uri"] as? String) ?? "https://github.com/login/device"
-                let expiresIn = (json["expires_in"] as? Int) ?? 900
-                var intervalSeconds = max(5, (json["interval"] as? Int) ?? 5)
+                guard let verificationURI = self.validatedGitHubVerificationURI(json["verification_uri"] as? String) else {
+                    let msg = L10n.tr("URL xác thực GitHub không hợp lệ.", "GitHub returned an untrusted verification URL.")
+                    self.deviceFlowState = .failed(msg)
+                    self.errorMessage = msg
+                    return
+                }
+                let expiresIn = max(30, (json["expires_in"] as? Int) ?? 900)
+                var intervalSeconds = max(5, min(300, (json["interval"] as? Int) ?? 5))
 
                 UIPasteboard.general.string = userCode
                 self.deviceFlowState = .awaitingUser(
@@ -349,9 +377,9 @@ public final class GitHubAccountService: ObservableObject {
                 }
 
                 let deadline = Date().addingTimeInterval(TimeInterval(expiresIn))
-                while !Task.isCancelled && Date() < deadline {
+                while !Task.isCancelled && self.deviceFlowGeneration == flowGen && Date() < deadline {
                     try? await Task.sleep(nanoseconds: UInt64(intervalSeconds) * 1_000_000_000)
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
 
                     var pollReq = URLRequest(url: tokenURL)
                     pollReq.httpMethod = "POST"
@@ -365,13 +393,17 @@ public final class GitHubAccountService: ObservableObject {
                         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
                     ])
 
-                    guard let (pollData, _) = try? await URLSession.shared.data(for: pollReq),
+                    let pollResult = try? await URLSession.shared.data(for: pollReq)
+                    guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
+                    guard let (pollData, _) = pollResult,
                           let pollJSON = try? JSONSerialization.jsonObject(with: pollData) as? [String: Any] else {
                         continue
                     }
 
                     if let accessToken = pollJSON["access_token"] as? String, !accessToken.isEmpty {
+                        guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                         let ok = await self.signInWithToken(accessToken, authKind: "oauth_device")
+                        guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                         if ok, let login = self.activeAccount?.login {
                             self.deviceFlowState = .authorized(login: login)
                         } else if !ok {
@@ -386,7 +418,11 @@ public final class GitHubAccountService: ObservableObject {
                         case "authorization_pending":
                             continue
                         case "slow_down":
-                            intervalSeconds += 5
+                            if let serverInterval = pollJSON["interval"] as? Int, serverInterval > intervalSeconds {
+                                intervalSeconds = min(300, serverInterval)
+                            } else {
+                                intervalSeconds = min(300, intervalSeconds + 5)
+                            }
                         case "expired_token":
                             let msg = L10n.tr("Mã xác nhận đã hết hạn. Vui lòng thử lại.", "Device code expired. Please try again.")
                             self.deviceFlowState = .failed(msg)
@@ -406,13 +442,13 @@ public final class GitHubAccountService: ObservableObject {
                     }
                 }
 
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.deviceFlowGeneration == flowGen {
                     let msg = L10n.tr("Hết thời gian chờ xác nhận GitHub.", "Timed out waiting for GitHub authorization.")
                     self.deviceFlowState = .failed(msg)
                     self.errorMessage = msg
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.deviceFlowGeneration == flowGen {
                     let msg = error.localizedDescription
                     self.deviceFlowState = .failed(msg)
                     self.errorMessage = msg
@@ -422,6 +458,7 @@ public final class GitHubAccountService: ObservableObject {
     }
 
     public func cancelDeviceFlow() {
+        deviceFlowGeneration &+= 1
         pollingTask?.cancel()
         pollingTask = nil
         deviceFlowState = .idle
@@ -440,16 +477,33 @@ public final class GitHubAccountService: ObservableObject {
         }
         guard let userURL = githubAPIURL(pathSegments: ["user"]) else { return false }
 
+        if authKind != "oauth_device" {
+            deviceFlowGeneration &+= 1
+            pollingTask?.cancel()
+            pollingTask = nil
+            if deviceFlowState != .idle {
+                deviceFlowState = .idle
+            }
+        }
+
+        authGeneration &+= 1
+        let currentAuthGen = authGeneration
         isAuthenticating = true
         if !silentMigration {
             errorMessage = nil
             statusMessage = L10n.tr("Đang kiểm tra tài khoản GitHub...", "Verifying GitHub account...")
         }
-        defer { isAuthenticating = false }
+        defer {
+            if self.authGeneration == currentAuthGen {
+                self.isAuthenticating = false
+            }
+        }
 
         do {
+            guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
             let userReq = makeGitHubAPIRequest(url: userURL, token: token)
             let (data, resp) = try await URLSession.shared.data(for: userReq)
+            guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
             guard let http = resp as? HTTPURLResponse else {
                 if !silentMigration {
                     errorMessage = L10n.tr("Không nhận được phản hồi HTTP từ GitHub.", "No HTTP response from GitHub.")
@@ -460,6 +514,9 @@ public final class GitHubAccountService: ObservableObject {
             guard (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let login = json["login"] as? String, !login.isEmpty else {
+                if silentMigration && http.statusCode == 401 {
+                    KeychainVault.delete(forKey: legacyPATKey)
+                }
                 if !silentMigration {
                     let apiMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
                     if http.statusCode == 401 {
@@ -482,6 +539,7 @@ public final class GitHubAccountService: ObservableObject {
             var resolvedEmail = ((json["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
             if resolvedEmail.isEmpty {
                 resolvedEmail = await fetchPrimaryEmail(token: token) ?? "\(idString)+\(login)@users.noreply.github.com"
+                guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
             }
 
             // Classic PATs & OAuth tokens report X-OAuth-Scopes header; Fine-grained PATs (github_pat_...) omit it.
@@ -502,6 +560,7 @@ public final class GitHubAccountService: ObservableObject {
                     : scopes.joined(separator: ", ")
             } else {
                 let canReadPrivate = await probePrivateRepoAccess(token: token, userJSON: json)
+                guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
                 hasPrivateAccess = canReadPrivate
                 scopesSummary = canReadPrivate
                     ? L10n.tr("Fine-grained / App Token (Private OK)", "Fine-grained / App Token (Private OK)")
@@ -535,7 +594,7 @@ public final class GitHubAccountService: ObservableObject {
             await refreshRepositories(reset: true)
             return true
         } catch {
-            if !silentMigration {
+            if !Task.isCancelled && self.authGeneration == currentAuthGen && !silentMigration {
                 errorMessage = L10n.tr("Lỗi kết nối GitHub: \(error.localizedDescription)", "GitHub connection error: \(error.localizedDescription)")
             }
             return false
@@ -638,13 +697,21 @@ public final class GitHubAccountService: ObservableObject {
             return false
         }
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        if let rawTok = (items.first(where: { $0.name == "token" })?.value ?? items.first(where: { $0.name == "pat" })?.value)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawTok.isEmpty {
-            Task { @MainActor [weak self] () -> Void in
-                guard let self else { return }
-                _ = await self.signInWithToken(rawTok, authKind: "pat")
-            }
+        let hasRawToken = items.contains {
+            ($0.name == "token" || $0.name == "pat")
+                && !($0.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        if hasRawToken {
+            errorMessage = L10n.tr(
+                "Vì lý do bảo mật, 3012 không tự động đăng nhập từ token trong liên kết ngoài. Hãy dùng GitHub Device Flow hoặc dán PAT thủ công trong Cài đặt GitHub.",
+                "For security, 3012 rejects automatic sign-in from tokens in external URLs. Please use GitHub Device Flow or paste your PAT manually in GitHub Settings."
+            )
+            statusMessage = ""
+        } else {
+            statusMessage = L10n.tr(
+                "Hãy đăng nhập GitHub bằng Device Flow hoặc dán PAT trong Cài đặt GitHub.",
+                "Sign in to GitHub using Device Flow or a Personal Access Token in GitHub Settings."
+            )
         }
         return true
     }

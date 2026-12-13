@@ -20,10 +20,14 @@ private enum ProductivityFileSafetyHelper {
         "p12", "pfx", "cer", "crt", "der", "p8", "key", "mobileprovision", "provisionprofile", "keystore", "jks"
     ]
 
-    static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+    static func lstatFileType(_ path: String) -> UInt32? {
         var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        return UInt32(st.st_mode) & UInt32(S_IFMT)
+    }
+
+    static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+        lstatFileType(path) == UInt32(S_IFLNK)
     }
 
     static func isRegularNonSymlinkFile(atPath path: String, maxBytes: Int64? = nil) -> Bool {
@@ -111,19 +115,14 @@ private enum ProductivityFileSafetyHelper {
         for case let url as URL in enumerator {
             if Task.isCancelled || visited >= maxEntries { break }
             visited += 1
-            if isSymbolicLinkViaLstat(url.path) {
-                enumerator.skipDescendants()
+            guard let fileType = lstatFileType(url.path) else { continue }
+            if fileType == UInt32(S_IFLNK) {
                 continue
             }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
             if ignoredDirectoryNames.contains(name) {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if vals?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
             let canon = WorkspaceManager.canonicalPath(url)
@@ -161,22 +160,18 @@ private enum ProductivityFileSafetyHelper {
                 break
             }
             visitedEntries += 1
-            if isSymbolicLinkViaLstat(url.path) {
-                enumerator.skipDescendants()
+            guard let fileType = lstatFileType(url.path) else { continue }
+            if fileType == UInt32(S_IFLNK) {
                 continue
             }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
             if ignoredDirectoryNames.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             let ext = url.pathExtension.lowercased()
             if binaryFileExtensions.contains(ext) {

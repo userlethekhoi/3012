@@ -8,10 +8,15 @@ public enum KeychainVault {
     private static let lock = NSLock()
     private static let encryptedMagic = Data("3012V2".utf8)
 
-    private static var fallbackDirectory: URL {
+    private static func ensureFallbackDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         var dir = base.appendingPathComponent(".3012vault", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         try? dir.setResourceValues(rv)
@@ -19,69 +24,145 @@ public enum KeychainVault {
     }
 
     private static func fallbackFileURL(forKey key: String) -> URL {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return ensureFallbackDirectory().appendingPathComponent("k2_\(hex)")
+    }
+
+    private static func legacyFallbackFileURL(forKey key: String) -> URL? {
         let safe = Data(key.utf8).base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        return fallbackDirectory.appendingPathComponent(safe)
+        guard !safe.isEmpty, safe.utf8.count <= 255 else { return nil }
+        return ensureFallbackDirectory().appendingPathComponent(safe)
     }
 
-    private static func writeProtectedData(_ data: Data, to url: URL) {
+    @discardableResult
+    private static func writeProtectedData(_ data: Data, to url: URL) -> Bool {
         var targetURL = url
+        let wrote: Bool
         do {
             try data.write(to: targetURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            wrote = true
         } catch {
             // TrollStore / custom entitlement builds may fail completeFileProtectionUntilFirstUserAuthentication
-            try? data.write(to: targetURL, options: [.atomic])
+            do {
+                try data.write(to: targetURL, options: [.atomic])
+                wrote = true
+            } catch {
+                wrote = false
+            }
         }
+        guard wrote else { return false }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
         var rv = URLResourceValues()
         rv.isExcludedFromBackup = true
         try? targetURL.setResourceValues(rv)
+        return true
     }
 
-    private static func fallbackSymmetricKey() -> SymmetricKey {
-        let keyURL = fallbackDirectory.appendingPathComponent(".vault_key")
+    private static func fallbackSymmetricKey(createIfMissing: Bool) -> SymmetricKey? {
+        let keyURL = ensureFallbackDirectory().appendingPathComponent(".vault_key")
         if let existing = try? Data(contentsOf: keyURL), existing.count == 32 {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
             return SymmetricKey(data: existing)
         }
+        guard createIfMissing else { return nil }
         let generated = SymmetricKey(size: .bits256)
         let raw = generated.withUnsafeBytes { Data($0) }
-        writeProtectedData(raw, to: keyURL)
+        guard writeProtectedData(raw, to: keyURL) else {
+            return nil
+        }
         return generated
     }
 
-    public static func saveData(_ data: Data, forKey key: String) {
-        lock.lock()
-        defer { lock.unlock() }
+    private static func decodeFallbackPayload(_ raw: Data) -> Data? {
+        if raw.starts(with: encryptedMagic) {
+            let cipherData = Data(raw.dropFirst(encryptedMagic.count))
+            guard let keyObj = fallbackSymmetricKey(createIfMissing: false),
+                  let box = try? AES.GCM.SealedBox(combined: cipherData),
+                  let opened = try? AES.GCM.open(box, using: keyObj) else {
+                return nil
+            }
+            return opened
+        }
+        return raw
+    }
 
-        let query: [String: Any] = [
+    private static func saveDataUnlocked(_ data: Data, forKey key: String) {
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
+        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
 
-        var insert = query
+        var insert = baseQuery
         insert[kSecValueData as String] = data
         insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
+        var status = SecItemAdd(insert as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        }
+
         let fallbackURL = fallbackFileURL(forKey: key)
+        let legacyURL = legacyFallbackFileURL(forKey: key)
         if status == errSecSuccess {
             try? FileManager.default.removeItem(at: fallbackURL)
+            if let legacyURL, legacyURL != fallbackURL {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
         } else {
-            let keyObj = fallbackSymmetricKey()
-            if let sealed = try? AES.GCM.seal(data, using: keyObj).combined {
+            if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+                SecItemDelete(baseQuery as CFDictionary)
+            }
+            // Never seal with an unsaved ephemeral key and never fall back to plaintext on disk.
+            if let keyObj = fallbackSymmetricKey(createIfMissing: true),
+               let sealed = try? AES.GCM.seal(data, using: keyObj).combined {
                 var payload = encryptedMagic
                 payload.append(sealed)
-                writeProtectedData(payload, to: fallbackURL)
-            } else {
-                writeProtectedData(data, to: fallbackURL)
+                if writeProtectedData(payload, to: fallbackURL),
+                   let legacyURL, legacyURL != fallbackURL {
+                    try? FileManager.default.removeItem(at: legacyURL)
+                }
             }
         }
     }
 
-    public static func loadData(forKey key: String) -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
+    private static func loadDataUnlocked(forKey key: String) -> Data? {
+        let fallbackURL = fallbackFileURL(forKey: key)
+        let legacyURL = legacyFallbackFileURL(forKey: key)
+        let baseDeleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: key
+        ]
+
+        // A fallback file only exists when the most recent save could not persist to Keychain.
+        // Give fallback authority over any stale Keychain item so transient Keychain failures
+        // never shadow a newer write.
+        if FileManager.default.fileExists(atPath: fallbackURL.path) {
+            guard let raw = try? Data(contentsOf: fallbackURL),
+                  let decoded = decodeFallbackPayload(raw) else {
+                return nil
+            }
+            SecItemDelete(baseDeleteQuery as CFDictionary)
+            return decoded
+        }
+
+        if let legacyURL, legacyURL != fallbackURL,
+           FileManager.default.fileExists(atPath: legacyURL.path) {
+            guard let raw = try? Data(contentsOf: legacyURL),
+                  let decoded = decodeFallbackPayload(raw) else {
+                return nil
+            }
+            SecItemDelete(baseDeleteQuery as CFDictionary)
+            return decoded
+        }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -95,18 +176,33 @@ public enum KeychainVault {
         if status == errSecSuccess, let data = result as? Data {
             return data
         }
-        guard let raw = try? Data(contentsOf: fallbackFileURL(forKey: key)) else {
-            return nil
+        return nil
+    }
+
+    private static func deleteUnlocked(forKey key: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: key
+        ]
+        SecItemDelete(query as CFDictionary)
+        let fallbackURL = fallbackFileURL(forKey: key)
+        try? FileManager.default.removeItem(at: fallbackURL)
+        if let legacyURL = legacyFallbackFileURL(forKey: key), legacyURL != fallbackURL {
+            try? FileManager.default.removeItem(at: legacyURL)
         }
-        if raw.starts(with: encryptedMagic) {
-            let cipherData = Data(raw.dropFirst(encryptedMagic.count))
-            guard let box = try? AES.GCM.SealedBox(combined: cipherData),
-                  let opened = try? AES.GCM.open(box, using: fallbackSymmetricKey()) else {
-                return nil
-            }
-            return opened
-        }
-        return raw
+    }
+
+    public static func saveData(_ data: Data, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        saveDataUnlocked(data, forKey: key)
+    }
+
+    public static func loadData(forKey key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadDataUnlocked(forKey: key)
     }
 
     public static func saveString(_ value: String, forKey key: String) {
@@ -121,14 +217,7 @@ public enum KeychainVault {
     public static func delete(forKey key: String) {
         lock.lock()
         defer { lock.unlock() }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: key
-        ]
-        SecItemDelete(query as CFDictionary)
-        try? FileManager.default.removeItem(at: fallbackFileURL(forKey: key))
+        deleteUnlocked(forKey: key)
     }
 
     // MARK: - Ed25519 SSH Key Pair Generation & Storage
@@ -140,16 +229,18 @@ public enum KeychainVault {
 
     public static func generateOrLoadDeviceEd25519Key(keyID: String = "default-ed25519", regenerate: Bool = false) -> GeneratedSSHKeyPair {
         let storageKey = "ssh.ed25519.\(keyID)"
-        let privateKey: Curve25519.Signing.PrivateKey
-        if !regenerate,
-           let existingRaw = loadData(forKey: storageKey),
-           let restored = try? Curve25519.Signing.PrivateKey(rawRepresentation: existingRaw) {
-            privateKey = restored
-        } else {
+        let privateKey: Curve25519.Signing.PrivateKey = {
+            lock.lock()
+            defer { lock.unlock() }
+            if !regenerate,
+               let existingRaw = loadDataUnlocked(forKey: storageKey),
+               let restored = try? Curve25519.Signing.PrivateKey(rawRepresentation: existingRaw) {
+                return restored
+            }
             let fresh = Curve25519.Signing.PrivateKey()
-            saveData(fresh.rawRepresentation, forKey: storageKey)
-            privateKey = fresh
-        }
+            saveDataUnlocked(fresh.rawRepresentation, forKey: storageKey)
+            return fresh
+        }()
 
         let pubLine = formatOpenSSHEd25519PublicKey(privateKey.publicKey.rawRepresentation, comment: "3012-mobile-ide")
         let privPEM = privateKey.makeSSHRepresentation(comment: "3012-mobile-ide")

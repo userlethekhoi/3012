@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -83,6 +84,30 @@ public final class WorkspaceManager: ObservableObject {
     @Published public private(set) var fileStatuses: [String: WorkspaceFileDiffStatus] = [:]
 
     public var canReopenClosedTab: Bool { !recentlyClosedTabs.isEmpty }
+
+    nonisolated public static let maxEditableFileBytes: Int = 2 * 1024 * 1024
+
+    private static func lstatFileType(atPath path: String) -> UInt32? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        return UInt32(st.st_mode) & UInt32(S_IFMT)
+    }
+
+    private static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+        lstatFileType(atPath: path) == UInt32(S_IFLNK)
+    }
+
+    private static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in components {
+            current = current.appendingPathComponent(String(part))
+            if isSymbolicLinkViaLstat(current.path) {
+                return true
+            }
+        }
+        return false
+    }
 
     private static let ignoredStatusNames: Set<String> = [".git", ".3012", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".theos", "node_modules", ".build", "DerivedData", "__pycache__"]
     private func tracksStatus(for path: String) -> Bool {
@@ -535,7 +560,7 @@ public final class WorkspaceManager: ObservableObject {
             activeTabID = existing.id
             return
         }
-        let maxEditableBytes = 2 * 1024 * 1024
+        let maxEditableBytes = Self.maxEditableFileBytes
         let fileSize = resourceValues?.fileSize ?? 0
         let text: String
         var isReadOnlyLarge = false
@@ -867,10 +892,27 @@ public final class WorkspaceManager: ObservableObject {
     @discardableResult
     public func applyAgentFileEdit(relativePath: String, newContent: String,
                                    expectedContent: String? = nil, checkForConflicts: Bool = false) -> Bool {
+        guard !isApplyingAgentCheckpoint else { return false }
         guard let cleaned = sanitizedSafeRelativePath(relativePath) else { return false }
+        guard !Self.hasSymlinkInRelativeChain(cleaned, under: rootURL) else { return false }
         let targetURL = rootURL.appendingPathComponent(cleaned)
-        guard canonicalPath(targetURL).hasPrefix(canonicalPath(rootURL) + "/") else { return false }
+        guard !isArchiveOrBinaryExtension(targetURL.pathExtension.lowercased()) else { return false }
+        guard newContent.utf8.count <= Self.maxEditableFileBytes else { return false }
+        var st = Darwin.stat()
+        if Darwin.lstat(targetURL.path, &st) == 0 {
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            guard fileType == UInt32(S_IFREG),
+                  st.st_size <= Int64(Self.maxEditableFileBytes) else {
+                return false
+            }
+        }
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        guard canonicalPath(targetURL).hasPrefix(rootPrefix) else { return false }
         let tab = openTabs.first { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }
+        if let tab, tab.isReadOnlyLargeFile || tab.requiresDiskReview {
+            return false
+        }
         do {
             if checkForConflicts {
                 try TextFileTransaction.validate(at: targetURL, expected: expectedContent,
@@ -945,7 +987,11 @@ public final class WorkspaceManager: ObservableObject {
     @discardableResult
     public func deleteItem(at url: URL) -> Bool {
         guard !isApplyingAgentCheckpoint else { return false }
-        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        var rootStat = Darwin.stat()
+        let rootExists = Darwin.lstat(url.path, &rootStat) == 0
+        let rootFileType = rootExists ? (UInt32(rootStat.st_mode) & UInt32(S_IFMT)) : 0
+        let isRootSymlink = rootExists && rootFileType == UInt32(S_IFLNK)
+        let isDir = rootExists && rootFileType == UInt32(S_IFDIR)
         let path = url.standardizedFileURL.path
         let prefix = path + "/"
         let insideRel = relativePathIfInsideRoot(url)
@@ -958,17 +1004,23 @@ public final class WorkspaceManager: ObservableObject {
                 ghosts[relativePath(for: file)] = text
             }
         }
-        if isDir, let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+        if isDir && !isRootSymlink, let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
             for case let child as URL in enumerator {
+                var childStat = Darwin.stat()
+                guard Darwin.lstat(child.path, &childStat) == 0 else { continue }
+                let childType = UInt32(childStat.st_mode) & UInt32(S_IFMT)
+                if childType == UInt32(S_IFLNK) { continue }
+                let childIsDir = childType == UInt32(S_IFDIR)
                 if [".git", ".theos", "node_modules"].contains(child.lastPathComponent) {
-                    enumerator.skipDescendants(); continue
+                    if childIsDir { enumerator.skipDescendants() }
+                    continue
                 }
-                let info = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if info?.isSymbolicLink == true { enumerator.skipDescendants(); continue }
-                if info?.isDirectory == false { capture(child) }
+                if childType == UInt32(S_IFREG) { capture(child) }
                 if ghosts.count >= 50 { break }
             }
-        } else { capture(url) }
+        } else if !isRootSymlink {
+            capture(url)
+        }
         do {
             // External deletion is a separately reviewed Files/iCloud operation.
             try FileManager.default.removeItem(at: url)
@@ -1723,17 +1775,19 @@ public final class WorkspaceManager: ObservableObject {
         let ignoredNames = Self.ignoredStatusNames
         let rootPrefix = canonicalPath(root)
         for case let fileURL as URL in enumerator {
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) { continue }
+            let isDir = fileType == UInt32(S_IFDIR)
             let name = fileURL.lastPathComponent
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
             if ignoredNames.contains(name) {
-                if vals?.isDirectory == true { enumerator.skipDescendants() }
+                if isDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true { continue }
-            let isDir = vals?.isDirectory ?? false
-            guard !isDir else { continue }
+            guard !isDir, fileType == UInt32(S_IFREG) else { continue }
             guard !isArchiveOrBinaryExtension(fileURL.pathExtension.lowercased()),
-                  let size = vals?.fileSize, size < 512_000,
+                  st.st_size < 512_000,
                   let text = TextFileTransaction.readSnapshot(at: fileURL) else { continue }
             var rel = canonicalPath(fileURL)
             if rel.hasPrefix(rootPrefix) {
@@ -1818,8 +1872,16 @@ public final class WorkspaceManager: ObservableObject {
         }
         var hits: [(url: URL, line: Int, preview: String)] = []
         for fileURL in flattenFiles(in: fileTree) {
+            let ext = fileURL.pathExtension.lowercased()
+            guard !isArchiveOrBinaryExtension(ext) else { continue }
+            guard !Self.isSymbolicLinkViaLstat(fileURL.path) else { continue }
+            let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true { continue }
+            if let fileSize = vals?.fileSize, fileSize > Self.maxEditableFileBytes { continue }
             let stdURL = fileURL.standardizedFileURL
-            let bufferContent = openTabs.first(where: { $0.fileURL.standardizedFileURL == stdURL })?.content
+            let openTab = openTabs.first(where: { $0.fileURL.standardizedFileURL == stdURL })
+            if openTab?.isReadOnlyLargeFile == true { continue }
+            let bufferContent = openTab?.content
             guard let content = bufferContent ?? readTextWithEncodingFallback(from: fileURL) else { continue }
             let normalized = content
                 .replacingOccurrences(of: "\r\n", with: "\n")
@@ -1841,18 +1903,36 @@ public final class WorkspaceManager: ObservableObject {
 
     @discardableResult
     public func performWorkspaceReplace(query: String, replacement: String, caseSensitive: Bool = false) -> (filesUpdated: Int, replacements: Int) {
+        guard !isApplyingAgentCheckpoint else { return (0, 0) }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (0, 0) }
         var filesUpdated = 0
         var totalReplacements = 0
         let compareOpts: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
 
         for fileURL in flattenFiles(in: fileTree) {
             let ext = fileURL.pathExtension.lowercased()
             guard !isArchiveOrBinaryExtension(ext) else { continue }
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size <= Int64(Self.maxEditableFileBytes) else {
+                continue
+            }
+            guard canonicalPath(fileURL).hasPrefix(rootPrefix) else { continue }
+            if let relCheck = relativePathIfInsideRoot(fileURL),
+               Self.hasSymlinkInRelativeChain(relCheck, under: rootURL) {
+                continue
+            }
             let stdURL = fileURL.standardizedFileURL
             let openIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == stdURL })
+            if let openIdx, openTabs[openIdx].isReadOnlyLargeFile || openTabs[openIdx].requiresDiskReview {
+                continue
+            }
             guard let original = openIdx.map({ openTabs[$0].content }) ?? readTextWithEncodingFallback(from: fileURL) else { continue }
+            guard original.utf8.count <= Self.maxEditableFileBytes else { continue }
 
             var countInFile = 0
             var searchStart = original.startIndex
@@ -1863,6 +1943,14 @@ public final class WorkspaceManager: ObservableObject {
             guard countInFile > 0 else { continue }
 
             let updatedText = original.replacingOccurrences(of: trimmed, with: replacement, options: compareOpts)
+            guard updatedText.utf8.count <= Self.maxEditableFileBytes else { continue }
+
+            if let openIdx {
+                let tabID = openTabs[openIdx].id
+                pendingAutoSaves[tabID]?.cancel()
+                pendingAutoSaves[tabID] = nil
+            }
+
             FileTimelineAndArchiveService.shared.recordSnapshot(for: fileURL, content: original, label: "Find & Replace")
             do {
                 try syncFileChangeBackToExternalMirror(localFileURL: fileURL, content: updatedText)
@@ -1875,6 +1963,8 @@ public final class WorkspaceManager: ObservableObject {
             if let openIdx {
                 openTabs[openIdx].content = updatedText
                 openTabs[openIdx].savedContent = updatedText
+                openTabs[openIdx].isRecoveredDraft = false
+                openTabs[openIdx].requiresDiskReview = false
                 onAnyTabSavedWithURL?(fileURL, updatedText)
             }
 
@@ -2332,6 +2422,50 @@ public final class WorkspaceManager: ObservableObject {
         if let change = changes.first(where: { (restoring ? $0.before : $0.after) != nil }),
            let url = try? ProjectFileAccess.target(change.path, root: rootURL) { openFile(at: url) }
         onFileSavedOrChanged?()
+    }
+
+    public func reloadTabFromDisk(at url: URL) {
+        let targetCanon = Self.canonicalPath(url)
+        guard let tabIdx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) else {
+            return
+        }
+        let tabID = openTabs[tabIdx].id
+        pendingAutoSaves[tabID]?.cancel()
+        pendingAutoSaves[tabID] = nil
+
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let ext = url.pathExtension.lowercased()
+        guard !isArchiveOrBinaryExtension(ext) else { return }
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            return
+        }
+
+        if st.st_size > Int64(Self.maxEditableFileBytes) {
+            let preview = readLargeFilePreview(from: url, byteLimit: 256 * 1024, totalBytes: Int(st.st_size))
+            openTabs[tabIdx].isReadOnlyLargeFile = true
+            openTabs[tabIdx].content = preview
+            openTabs[tabIdx].savedContent = preview
+            openTabs[tabIdx].isRecoveredDraft = false
+            openTabs[tabIdx].requiresDiskReview = false
+            openTabs[tabIdx].selectedRangeLocation = min(openTabs[tabIdx].selectedRangeLocation, (preview as NSString).length)
+            openTabs[tabIdx].selectedRangeLength = 0
+            return
+        }
+
+        guard let reloaded = readTextWithEncodingFallback(from: url) else { return }
+        openTabs[tabIdx].isReadOnlyLargeFile = false
+        openTabs[tabIdx].content = reloaded
+        openTabs[tabIdx].savedContent = reloaded
+        openTabs[tabIdx].isRecoveredDraft = false
+        openTabs[tabIdx].requiresDiskReview = false
+        openTabs[tabIdx].selectedRangeLocation = min(
+            openTabs[tabIdx].selectedRangeLocation,
+            (reloaded as NSString).length
+        )
+        openTabs[tabIdx].selectedRangeLength = 0
+        updateSingleFileStatus(for: openTabs[tabIdx].fileURL, liveContent: reloaded)
     }
 
     public func reloadOpenTabsFromDisk() {

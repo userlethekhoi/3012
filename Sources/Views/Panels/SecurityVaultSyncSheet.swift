@@ -67,10 +67,14 @@ private enum SecurityVaultScannerHelper {
         "mp3", "mp4", "mov", "sqlite", "db", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
     ]
 
-    static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+    static func lstatFileType(_ path: String) -> UInt32? {
         var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        return UInt32(st.st_mode) & UInt32(S_IFMT)
+    }
+
+    static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+        lstatFileType(path) == UInt32(S_IFLNK)
     }
 
     static func isRegularNonSymlinkFile(atPath path: String, maxBytes: Int64? = nil) -> Bool {
@@ -125,22 +129,18 @@ private enum SecurityVaultScannerHelper {
 
         for case let url as URL in enumerator {
             if Task.isCancelled || collected.count >= maxFiles { break }
+            guard let fileType = lstatFileType(url.path) else { continue }
+            if fileType == UInt32(S_IFLNK) {
+                continue
+            }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            if isSymbolicLinkViaLstat(url.path) {
-                enumerator.skipDescendants()
-                continue
-            }
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
             if ignoredDirectoryNames.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             let fileCanon = WorkspaceManager.canonicalPath(url)
             guard fileCanon.hasPrefix(rootPrefix) else { continue }
@@ -190,22 +190,18 @@ private enum SecurityVaultScannerHelper {
             if Task.isCancelled { break }
             visited += 1
             if visited > maxVisitedEntries || manifestPaths.count >= maxManifests { break }
-            if isSymbolicLinkViaLstat(url.path) {
-                enumerator.skipDescendants()
+            guard let fileType = lstatFileType(url.path) else { continue }
+            if fileType == UInt32(S_IFLNK) {
                 continue
             }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
             if ignoredDirectoryNames.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
             guard DependencyAuditCore.supportedManifestFilenames.contains(name) else { continue }
 
             let fileCanon = WorkspaceManager.canonicalPath(url)
@@ -1704,13 +1700,14 @@ public struct SecurityVaultSyncSheet: View {
         }
 
         vaultService.reloadPreferencesFromDefaults()
+        NotificationCenter.default.post(name: .editorPreferencesDidSync, object: nil)
         pendingImportBundle = nil
         pendingImportMerge = nil
         pendingImportRejectedKeys = []
         errorNotice = nil
         actionNotice = L10n.tr(
-            "Đã áp dụng \(appliedCount) cài đặt không chứa bí mật. Một số giao diện sẽ cập nhật khi mở lại.",
-            "Applied \(appliedCount) validated non-secret preferences. Reload views if needed for theme/font updates."
+            "Đã áp dụng và đồng bộ trực tiếp \(appliedCount) cài đặt không chứa bí mật.",
+            "Applied and live-reloaded \(appliedCount) validated non-secret preferences."
         )
     }
 

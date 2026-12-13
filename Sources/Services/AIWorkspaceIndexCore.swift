@@ -293,24 +293,64 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
         return compiled
     }()
 
+    static func isHashCommentPath(_ filePath: String) -> Bool {
+        let lower = filePath.replacingOccurrences(of: "\\", with: "/").lowercased()
+        let fileName = lower.split(separator: "/").last.map(String.init) ?? lower
+        if fileName == "makefile"
+            || fileName == "gnumakefile"
+            || fileName.hasPrefix("makefile.")
+            || fileName == "dockerfile"
+            || fileName.hasPrefix("dockerfile.")
+            || fileName == "gemfile"
+            || fileName == "rakefile"
+            || fileName == "podfile" {
+            return true
+        }
+        guard let dotIdx = fileName.lastIndex(of: ".") else { return false }
+        let ext = String(fileName[fileName.index(after: dotIdx)...])
+        let hashExts: Set<String> = [
+            "py", "pyw", "pyi",
+            "rb", "rake", "gemspec", "podspec",
+            "sh", "bash", "zsh", "fish", "ksh",
+            "yml", "yaml",
+            "mk", "mak", "makefile",
+            "toml",
+            "dockerfile",
+            "r", "rmd",
+            "pl", "pm"
+        ]
+        return hashExts.contains(ext)
+    }
+
     static func extractSymbols(from lines: [String], filePath: String) -> [SymbolDefinition] {
         var found: [SymbolDefinition] = []
         var seen: Set<String> = []
+        let usesHashComments = isHashCommentPath(filePath)
+        var inBlockComment = false
 
         for (zeroIdx, rawLine) in lines.enumerated() {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty
-                || trimmed.hasPrefix("//")
-                || trimmed.hasPrefix("#")
-                || trimmed.hasPrefix("/*")
-                || trimmed.hasPrefix("*") {
+            if !inBlockComment {
+                if trimmed.isEmpty
+                    || (!usesHashComments && trimmed.hasPrefix("//"))
+                    || (usesHashComments && trimmed.hasPrefix("#")) {
+                    continue
+                }
+            }
+            let codeLine = stripCommentsAndStrings(
+                from: rawLine,
+                usesHashComments: usesHashComments,
+                inBlockComment: &inBlockComment
+            )
+            guard !codeLine.trimmingCharacters(in: .whitespaces).isEmpty else {
                 continue
             }
-            let nsLine = rawLine as NSString
+
+            let nsLine = codeLine as NSString
             let fullRange = NSRange(location: 0, length: nsLine.length)
 
             for (override, regex) in declPatterns {
-                guard let match = regex.firstMatch(in: rawLine, options: [], range: fullRange) else {
+                guard let match = regex.firstMatch(in: codeLine, options: [], range: fullRange) else {
                     continue
                 }
                 let kind: String
@@ -368,6 +408,8 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                 symbolsByLine[sym.lineNumber] = sym
             }
             var currentEnclosingCallable: String?
+            let usesHashComments = isHashCommentPath(doc.filePath)
+            var inBlockComment = false
 
             for (zeroIdx, rawLine) in doc.lines.enumerated() {
                 let lineNumber = zeroIdx + 1
@@ -375,16 +417,23 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                 if let decl = symbolsByLine[lineNumber], callableKinds.contains(decl.kind) {
                     currentEnclosingCallable = decl.name
                 }
-                if trimmed.isEmpty
-                    || trimmed.hasPrefix("//")
-                    || trimmed.hasPrefix("#")
-                    || trimmed.hasPrefix("/*")
-                    || trimmed.hasPrefix("*")
-                    || trimmed.hasPrefix("import ") {
-                    continue
+                if !inBlockComment {
+                    if trimmed.isEmpty
+                        || (!usesHashComments && trimmed.hasPrefix("//"))
+                        || (usesHashComments && trimmed.hasPrefix("#"))
+                        || trimmed.hasPrefix("import ") {
+                        continue
+                    }
                 }
 
-                let codePart = stripCommentsAndStrings(from: rawLine)
+                let codePart = stripCommentsAndStrings(
+                    from: rawLine,
+                    usesHashComments: usesHashComments,
+                    inBlockComment: &inBlockComment
+                )
+                guard !codePart.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    continue
+                }
                 let nsCode = codePart as NSString
                 let matches = identRx.matches(in: codePart, options: [], range: NSRange(location: 0, length: nsCode.length))
 
@@ -408,7 +457,11 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
         return graph
     }
 
-    private static func stripCommentsAndStrings(from line: String) -> String {
+    private static func stripCommentsAndStrings(
+        from line: String,
+        usesHashComments: Bool,
+        inBlockComment: inout Bool
+    ) -> String {
         let chars = Array(line)
         var out = ""
         out.reserveCapacity(chars.count)
@@ -418,6 +471,18 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
 
         while i < chars.count {
             let c = chars[i]
+            if inBlockComment {
+                if c == "*" && i + 1 < chars.count && chars[i + 1] == "/" {
+                    inBlockComment = false
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                } else {
+                    out.append(" ")
+                    i += 1
+                }
+                continue
+            }
             if let q = quote {
                 if escaped {
                     escaped = false
@@ -430,13 +495,22 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                 i += 1
                 continue
             }
-            if c == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
+            if !usesHashComments && c == "/" && i + 1 < chars.count {
+                if chars[i + 1] == "/" {
+                    break
+                }
+                if chars[i + 1] == "*" {
+                    inBlockComment = true
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    continue
+                }
+            }
+            if usesHashComments && c == "#" {
                 break
             }
-            if c == "#" {
-                break
-            }
-            if c == "\"" || c == "'" {
+            if c == "\"" || c == "'" || (!usesHashComments && c == "`") {
                 quote = c
                 out.append(" ")
                 i += 1
@@ -482,6 +556,7 @@ public struct NextEditSuggestion: Identifiable, Equatable, Sendable {
     public let originalLine: String
     public let suggestedLine: String
     public let reason: String
+    public var workspacePath: String?
 
     public init(
         id: String? = nil,
@@ -489,7 +564,8 @@ public struct NextEditSuggestion: Identifiable, Equatable, Sendable {
         lineNumber: Int,
         originalLine: String,
         suggestedLine: String,
-        reason: String
+        reason: String,
+        workspacePath: String? = nil
     ) {
         self.id = id ?? "\(filePath):\(lineNumber)"
         self.filePath = filePath
@@ -497,6 +573,7 @@ public struct NextEditSuggestion: Identifiable, Equatable, Sendable {
         self.originalLine = originalLine
         self.suggestedLine = suggestedLine
         self.reason = reason
+        self.workspacePath = workspacePath
     }
 }
 
@@ -544,20 +621,27 @@ public enum NextEditPredictorCore {
             let cleanPath = target.path.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanPath.isEmpty, !AgentContextSecretGuard.isSensitivePath(cleanPath) else { continue }
 
+            let usesHashComments = CodebaseSemanticIndex.isHashCommentPath(cleanPath)
+            let isPython = isPythonPath(cleanPath)
+            var inBlockComment = false
             let lines = target.content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
             for (zeroIdx, originalLine) in lines.enumerated() {
                 guard suggestions.count < maxSuggestions else { break }
-                let trimmed = originalLine.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") {
-                    continue
-                }
+                let lineChars = Array(originalLine)
+                let mask = codeCharacterMask(
+                    for: lineChars,
+                    usesHashComments: usesHashComments,
+                    inBlockComment: &inBlockComment
+                )
+                guard mask.contains(true) else { continue }
+
                 let lineNumber = zeroIdx + 1
                 let lineKey = "\(cleanPath)#\(lineNumber)"
                 if seenLineKeys.contains(lineKey) { continue }
 
                 var matchedSuggestion: NextEditSuggestion?
                 for (oldIdent, newIdent) in renames {
-                    let replaced = replaceWholeIdentifier(oldIdent, with: newIdent, in: originalLine)
+                    let replaced = replaceWholeIdentifier(oldIdent, with: newIdent, in: originalLine, codeMask: mask)
                     if replaced != originalLine {
                         matchedSuggestion = NextEditSuggestion(
                             filePath: cleanPath,
@@ -572,7 +656,12 @@ public enum NextEditPredictorCore {
 
                 if matchedSuggestion == nil {
                     for sig in sigChanges {
-                        if let updated = suggestCallSiteUpdate(in: originalLine, signature: sig) {
+                        if let updated = suggestCallSiteUpdate(
+                            in: originalLine,
+                            signature: sig,
+                            codeMask: mask,
+                            isPython: isPython
+                        ) {
                             matchedSuggestion = NextEditSuggestion(
                                 filePath: cleanPath,
                                 lineNumber: lineNumber,
@@ -666,82 +755,55 @@ public enum NextEditPredictorCore {
         return renames
     }
 
-    private static let signatureRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?:^|\s)(?:func|def|function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"#,
+    private static let signatureHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:^|\s)(?:func|def|function)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*<[^>{}\n]*>)?\s*\("#,
         options: []
     )
 
-    private static func detectSignatureChanges(changedPairs: [(String, String)]) -> [SignatureChange] {
-        guard let sigRx = signatureRegex else { return [] }
-        var changes: [SignatureChange] = []
-        var seenNames: Set<String> = []
-
-        for (oldLine, newLine) in changedPairs {
-            let nsOld = oldLine as NSString
-            let nsNew = newLine as NSString
-            guard let oldMatch = sigRx.firstMatch(in: oldLine, range: NSRange(location: 0, length: nsOld.length)),
-                  let newMatch = sigRx.firstMatch(in: newLine, range: NSRange(location: 0, length: nsNew.length)) else {
-                continue
-            }
-            let oldName = nsOld.substring(with: oldMatch.range(at: 1))
-            let newName = nsNew.substring(with: newMatch.range(at: 1))
-            guard oldName == newName, !seenNames.contains(oldName) else { continue }
-
-            let oldParams = splitTopLevelArguments(nsOld.substring(with: oldMatch.range(at: 2)))
-            let newParams = splitTopLevelArguments(nsNew.substring(with: newMatch.range(at: 2)))
-            guard oldParams.count != newParams.count else { continue }
-
-            var added: [String] = []
-            if newParams.count > oldParams.count {
-                for rawParam in newParams.dropFirst(oldParams.count) {
-                    let cleaned = rawParam
-                        .split(separator: ":")
-                        .first?
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .split(separator: " ")
-                        .first
-                        .map(String.init) ?? "arg"
-                    added.append(cleaned == "_" ? "arg" : cleaned)
-                }
-            }
-            seenNames.insert(oldName)
-            changes.append(SignatureChange(
-                name: oldName,
-                oldCount: oldParams.count,
-                newCount: newParams.count,
-                addedParams: added
-            ))
-        }
-        return changes
+    private static func isPythonPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasSuffix(".py") || lower.hasSuffix(".pyw") || lower.hasSuffix(".pyi")
     }
 
-    private static func suggestCallSiteUpdate(in line: String, signature: SignatureChange) -> String? {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("func ") || trimmed.hasPrefix("def ") || trimmed.hasPrefix("function ")
-            || trimmed.contains(" func \(signature.name)(") || trimmed.contains(" def \(signature.name)(") {
-            return nil
-        }
-
-        let escaped = NSRegularExpression.escapedPattern(for: signature.name)
-        guard let callRx = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])\(escaped)\\s*\\(", options: []) else {
-            return nil
-        }
+    private static func extractSignature(from line: String) -> (name: String, paramsText: String)? {
+        guard let sigRx = signatureHeaderRegex else { return nil }
         let nsLine = line as NSString
-        guard let match = callRx.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else {
+        guard let match = sigRx.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else {
             return nil
         }
-        let openParenOffset = match.range.location + match.range.length - 1
-        guard let openIdx = Range(NSRange(location: openParenOffset, length: 1), in: line)?.lowerBound else {
+        let name = nsLine.substring(with: match.range(at: 1))
+        let openParenUTF16 = match.range.location + match.range.length - 1
+        guard let openRange = Range(NSRange(location: openParenUTF16, length: 1), in: line) else {
             return nil
         }
 
         var depth = 0
+        var quote: Character?
+        var escaped = false
+        var idx = openRange.lowerBound
         var closeIdx: String.Index?
-        var idx = openIdx
+
         while idx < line.endIndex {
             let c = line[idx]
-            if c == "(" { depth += 1 }
-            else if c == ")" {
+            if let q = quote {
+                if escaped {
+                    escaped = false
+                } else if c == "\\" {
+                    escaped = true
+                } else if c == q {
+                    quote = nil
+                }
+                idx = line.index(after: idx)
+                continue
+            }
+            if c == "\"" || c == "'" {
+                quote = c
+                idx = line.index(after: idx)
+                continue
+            }
+            if c == "(" {
+                depth += 1
+            } else if c == ")" {
                 depth -= 1
                 if depth == 0 {
                     closeIdx = idx
@@ -750,43 +812,284 @@ public enum NextEditPredictorCore {
             }
             idx = line.index(after: idx)
         }
+
         guard let closeIdx else { return nil }
-
-        let innerStart = line.index(after: openIdx)
-        let inner = String(line[innerStart..<closeIdx])
-        let existingArgs = splitTopLevelArguments(inner)
-        guard existingArgs.count == signature.oldCount else { return nil }
-
-        let updatedArgs: [String]
-        if signature.newCount > signature.oldCount {
-            let placeholders = signature.addedParams.map { "/* \($0) */" }
-            updatedArgs = existingArgs + placeholders
-        } else {
-            updatedArgs = Array(existingArgs.prefix(signature.newCount))
-        }
-        let replacementInner = updatedArgs.joined(separator: ", ")
-        var updatedLine = line
-        updatedLine.replaceSubrange(innerStart..<closeIdx, with: replacementInner)
-        return updatedLine == line ? nil : updatedLine
+        let innerStart = line.index(after: openRange.lowerBound)
+        return (name, String(line[innerStart..<closeIdx]))
     }
 
-    private static func splitTopLevelArguments(_ text: String) -> [String] {
+    private static func detectSignatureChanges(changedPairs: [(String, String)]) -> [SignatureChange] {
+        var changes: [SignatureChange] = []
+        var seenNames: Set<String> = []
+
+        for (oldLine, newLine) in changedPairs {
+            guard let oldSig = extractSignature(from: oldLine),
+                  let newSig = extractSignature(from: newLine) else {
+                continue
+            }
+            guard oldSig.name == newSig.name, !seenNames.contains(oldSig.name) else { continue }
+
+            let oldParams = splitTopLevelArguments(oldSig.paramsText)
+            let newParams = splitTopLevelArguments(newSig.paramsText)
+            guard oldParams.count != newParams.count else { continue }
+
+            var added: [String] = []
+            if newParams.count > oldParams.count {
+                for rawParam in newParams.dropFirst(oldParams.count) {
+                    let beforeDefault = rawParam.split(separator: "=", maxSplits: 1).first.map(String.init) ?? rawParam
+                    let beforeColon = beforeDefault.split(separator: ":", maxSplits: 1).first.map(String.init) ?? beforeDefault
+                    let words = beforeColon
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .map(String.init)
+                    let label: String
+                    if let first = words.first {
+                        if first == "_", words.count >= 2 {
+                            label = words[1]
+                        } else if first == "_" {
+                            label = "arg"
+                        } else {
+                            label = first
+                        }
+                    } else {
+                        label = "arg"
+                    }
+                    added.append(label)
+                }
+            }
+            seenNames.insert(oldSig.name)
+            changes.append(SignatureChange(
+                name: oldSig.name,
+                oldCount: oldParams.count,
+                newCount: newParams.count,
+                addedParams: added
+            ))
+        }
+        return changes
+    }
+
+    private static func codeCharacterMask(
+        for chars: [Character],
+        usesHashComments: Bool,
+        inBlockComment: inout Bool
+    ) -> [Bool] {
+        var mask = Array(repeating: false, count: chars.count)
+        var i = 0
+        var quote: Character?
+        var escaped = false
+
+        while i < chars.count {
+            let c = chars[i]
+            if inBlockComment {
+                if c == "*" && i + 1 < chars.count && chars[i + 1] == "/" {
+                    inBlockComment = false
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if let q = quote {
+                if escaped {
+                    escaped = false
+                } else if c == "\\" {
+                    escaped = true
+                } else if c == q {
+                    quote = nil
+                }
+                i += 1
+                continue
+            }
+            if !usesHashComments && c == "/" && i + 1 < chars.count {
+                if chars[i + 1] == "/" {
+                    break
+                }
+                if chars[i + 1] == "*" {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+            }
+            if usesHashComments && c == "#" {
+                break
+            }
+            if c == "\"" || c == "'" || (!usesHashComments && c == "`") {
+                quote = c
+                i += 1
+                continue
+            }
+            mask[i] = true
+            i += 1
+        }
+        return mask
+    }
+
+    private static func suggestCallSiteUpdate(
+        in line: String,
+        signature: SignatureChange,
+        codeMask: [Bool],
+        isPython: Bool
+    ) -> String? {
+        let chars = Array(line)
+        guard chars.count == codeMask.count else { return nil }
+
+        var codeOnly = ""
+        codeOnly.reserveCapacity(chars.count)
+        for idx in chars.indices {
+            codeOnly.append(codeMask[idx] ? chars[idx] : " ")
+        }
+        let trimmed = codeOnly.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("func ") || trimmed.hasPrefix("def ") || trimmed.hasPrefix("function ")
+            || trimmed.contains(" func \(signature.name)(")
+            || trimmed.contains(" func \(signature.name)<")
+            || trimmed.contains(" def \(signature.name)(")
+            || trimmed.contains(" function \(signature.name)(") {
+            return nil
+        }
+
+        let nameChars = Array(signature.name)
+        guard !nameChars.isEmpty else { return nil }
+
+        var scanIdx = 0
+        while scanIdx + nameChars.count < chars.count {
+            let prevOK = (scanIdx == 0) || !isIdentChar(chars[scanIdx - 1])
+            if prevOK && codeMask[scanIdx] && chars[scanIdx] == nameChars[0] {
+                var matchedName = true
+                for offset in 0..<nameChars.count {
+                    if !codeMask[scanIdx + offset] || chars[scanIdx + offset] != nameChars[offset] {
+                        matchedName = false
+                        break
+                    }
+                }
+                if matchedName {
+                    var afterIdx = scanIdx + nameChars.count
+                    while afterIdx < chars.count && codeMask[afterIdx] && chars[afterIdx].isWhitespace {
+                        afterIdx += 1
+                    }
+                    if afterIdx < chars.count && codeMask[afterIdx] && chars[afterIdx] == "(" {
+                        var depth = 0
+                        var closeIdx: Int?
+                        var parenScan = afterIdx
+                        while parenScan < chars.count {
+                            if codeMask[parenScan] {
+                                let ch = chars[parenScan]
+                                if ch == "(" {
+                                    depth += 1
+                                } else if ch == ")" {
+                                    depth -= 1
+                                    if depth == 0 {
+                                        closeIdx = parenScan
+                                        break
+                                    }
+                                }
+                            }
+                            parenScan += 1
+                        }
+
+                        if let closeIdx {
+                            let inner = String(chars[(afterIdx + 1)..<closeIdx])
+                            let existingArgs = splitTopLevelArguments(inner)
+                            if existingArgs.count == signature.oldCount {
+                                let updatedArgs: [String]
+                                if signature.newCount > signature.oldCount {
+                                    let placeholders = signature.addedParams.map { param in
+                                        isPython ? "# \(param)" : "/* \(param) */"
+                                    }
+                                    updatedArgs = existingArgs + placeholders
+                                } else {
+                                    updatedArgs = Array(existingArgs.prefix(signature.newCount))
+                                }
+                                let replacementInner = updatedArgs.joined(separator: ", ")
+                                let updatedLine = String(chars[0...afterIdx])
+                                    + replacementInner
+                                    + String(chars[closeIdx...])
+                                return updatedLine == line ? nil : updatedLine
+                            }
+                        }
+                    }
+                }
+            }
+            scanIdx += 1
+        }
+        return nil
+    }
+
+    private static func isLikelyGenericOpen(in chars: [Character], at openIdx: Int) -> Bool {
+        guard openIdx > 0, openIdx + 1 < chars.count else { return false }
+        let prev = chars[openIdx - 1]
+        guard prev.isLetter || prev.isNumber || prev == "_" || prev == ":" else {
+            return false
+        }
+        let next = chars[openIdx + 1]
+        if next == "=" || next == "<" || next == ">" || next.isWhitespace {
+            return false
+        }
+
+        var depth = 0
+        var idx = openIdx
+        while idx < chars.count {
+            let c = chars[idx]
+            if c == "<" {
+                depth += 1
+            } else if c == ">" {
+                if idx > openIdx && (chars[idx - 1] == "-" || chars[idx - 1] == "=") {
+                    idx += 1
+                    continue
+                }
+                depth -= 1
+                if depth == 0 {
+                    if idx + 1 < chars.count {
+                        let after = chars[idx + 1]
+                        if after.isLetter || after.isNumber || after == "_" {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            } else if c == ";" || c == "{" || c == "}" || c == "\"" || c == "'" || c == "+" || c == "/" || c == "%" {
+                return false
+            } else if c == "=" {
+                let isArrow = (idx + 1 < chars.count && chars[idx + 1] == ">")
+                if !isArrow {
+                    return false
+                }
+            } else if c == "&" && idx + 1 < chars.count && chars[idx + 1] == "&" {
+                return false
+            } else if c == "|" && idx + 1 < chars.count && chars[idx + 1] == "|" {
+                return false
+            }
+            idx += 1
+        }
+        return false
+    }
+
+    static func splitTopLevelArguments(_ text: String) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let chars = Array(trimmed)
         var args: [String] = []
         var current = ""
         var paren = 0
         var bracket = 0
+        var brace = 0
         var angle = 0
         var quote: Character?
+        var escaped = false
 
-        for c in trimmed {
+        for idx in chars.indices {
+            let c = chars[idx]
             if let q = quote {
                 current.append(c)
-                if c == q { quote = nil }
+                if escaped {
+                    escaped = false
+                } else if c == "\\" {
+                    escaped = true
+                } else if c == q {
+                    quote = nil
+                }
                 continue
             }
-            if c == "\"" || c == "'" {
+            if c == "\"" || c == "'" || c == "`" {
                 quote = c
                 current.append(c)
                 continue
@@ -795,10 +1098,20 @@ public enum NextEditPredictorCore {
             else if c == ")" { paren = max(0, paren - 1) }
             else if c == "[" { bracket += 1 }
             else if c == "]" { bracket = max(0, bracket - 1) }
-            else if c == "<" { angle += 1 }
-            else if c == ">" { angle = max(0, angle - 1) }
+            else if c == "{" { brace += 1 }
+            else if c == "}" { brace = max(0, brace - 1) }
+            else if c == "<" {
+                if isLikelyGenericOpen(in: chars, at: idx) {
+                    angle += 1
+                }
+            } else if c == ">" {
+                let isArrowOrCmp = (idx > 0 && (chars[idx - 1] == "-" || chars[idx - 1] == "="))
+                if !isArrowOrCmp && angle > 0 {
+                    angle -= 1
+                }
+            }
 
-            if c == "," && paren == 0 && bracket == 0 && angle == 0 {
+            if c == "," && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
                 args.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
                 current = ""
             } else {
@@ -810,13 +1123,21 @@ public enum NextEditPredictorCore {
         return args
     }
 
+    private static func isIdentStart(_ c: Character) -> Bool {
+        c.isLetter || c == "_"
+    }
+
+    private static func isIdentChar(_ c: Character) -> Bool {
+        c.isLetter || c.isNumber || c == "_"
+    }
+
     private static func structuralTokens(_ line: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var currentIsIdent = false
 
         for c in line {
-            let isIdentChar = c.isLetter || c.isNumber || c == "_"
+            let isIdent = c.isLetter || c.isNumber || c == "_"
             if c.isWhitespace {
                 if !current.isEmpty {
                     tokens.append(current)
@@ -824,7 +1145,7 @@ public enum NextEditPredictorCore {
                 }
                 continue
             }
-            if isIdentChar {
+            if isIdent {
                 if !current.isEmpty && !currentIsIdent {
                     tokens.append(current)
                     current = ""
@@ -860,18 +1181,36 @@ public enum NextEditPredictorCore {
         return rx.numberOfMatches(in: text, range: NSRange(location: 0, length: ns.length))
     }
 
-    private static func replaceWholeIdentifier(_ oldIdent: String, with newIdent: String, in line: String) -> String {
-        let escaped = NSRegularExpression.escapedPattern(for: oldIdent)
-        guard let rx = try? NSRegularExpression(pattern: "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])") else {
-            return line
+    private static func replaceWholeIdentifier(
+        _ oldIdent: String,
+        with newIdent: String,
+        in line: String,
+        codeMask: [Bool]
+    ) -> String {
+        let chars = Array(line)
+        guard chars.count == codeMask.count else { return line }
+        var out = ""
+        out.reserveCapacity(chars.count + 16)
+        var i = 0
+        while i < chars.count {
+            if codeMask[i] && isIdentStart(chars[i]) {
+                var j = i + 1
+                while j < chars.count && codeMask[j] && isIdentChar(chars[j]) {
+                    j += 1
+                }
+                let word = String(chars[i..<j])
+                if word == oldIdent {
+                    out.append(newIdent)
+                } else {
+                    out.append(word)
+                }
+                i = j
+            } else {
+                out.append(chars[i])
+                i += 1
+            }
         }
-        let ns = line as NSString
-        return rx.stringByReplacingMatches(
-            in: line,
-            options: [],
-            range: NSRange(location: 0, length: ns.length),
-            withTemplate: NSRegularExpression.escapedTemplate(for: newIdent)
-        )
+        return out
     }
 }
 
@@ -1243,6 +1582,7 @@ public struct AgentQueuedTask: Identifiable, Codable, Equatable, Sendable {
     public let createdAt: Date
     public var completedAt: Date?
     public var modelLabel: String
+    public var workspacePath: String?
 
     public init(
         id: UUID = UUID(),
@@ -1251,7 +1591,8 @@ public struct AgentQueuedTask: Identifiable, Codable, Equatable, Sendable {
         report: String = "",
         createdAt: Date = Date(),
         completedAt: Date? = nil,
-        modelLabel: String = ""
+        modelLabel: String = "",
+        workspacePath: String? = nil
     ) {
         self.id = id
         self.goal = goal
@@ -1260,6 +1601,7 @@ public struct AgentQueuedTask: Identifiable, Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.completedAt = completedAt
         self.modelLabel = modelLabel
+        self.workspacePath = workspacePath
     }
 }
 
@@ -1267,19 +1609,34 @@ public enum AgentTaskQueueEngine {
     @discardableResult
     public static func enqueue(
         _ goal: String,
+        workspacePath: String? = nil,
         into tasks: inout [AgentQueuedTask],
         now: Date = Date()
     ) -> AgentQueuedTask? {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let item = AgentQueuedTask(goal: trimmed, status: .queued, createdAt: now)
+        let item = AgentQueuedTask(
+            goal: trimmed,
+            status: .queued,
+            createdAt: now,
+            workspacePath: workspacePath
+        )
         tasks.append(item)
         return item
     }
 
-    public static func nextPendingIndex(in tasks: [AgentQueuedTask]) -> Int? {
+    public static func nextPendingIndex(
+        in tasks: [AgentQueuedTask],
+        workspacePath: String? = nil
+    ) -> Int? {
         guard !tasks.contains(where: { $0.status == .running }) else { return nil }
-        return tasks.firstIndex(where: { $0.status == .queued })
+        return tasks.firstIndex { task in
+            guard task.status == .queued else { return false }
+            if let workspacePath, let bound = task.workspacePath {
+                return bound == workspacePath
+            }
+            return true
+        }
     }
 
     public static func markRunning(
@@ -1311,8 +1668,15 @@ public enum AgentTaskQueueEngine {
         }
     }
 
-    public static func cancelPending(in tasks: inout [AgentQueuedTask], now: Date = Date()) {
+    public static func cancelPending(
+        in tasks: inout [AgentQueuedTask],
+        workspacePath: String? = nil,
+        now: Date = Date()
+    ) {
         for idx in tasks.indices where tasks[idx].status == .queued || tasks[idx].status == .running {
+            if let workspacePath, let bound = tasks[idx].workspacePath, bound != workspacePath {
+                continue
+            }
             tasks[idx].status = .cancelled
             if tasks[idx].completedAt == nil {
                 tasks[idx].completedAt = now

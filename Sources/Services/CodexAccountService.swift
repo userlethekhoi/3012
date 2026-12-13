@@ -13,6 +13,8 @@ final class CodexAccountService: ObservableObject {
     private weak var ssh: SSHWorkspaceService?
     private var observation: AnyCancellable?
     private var observedHost: String?
+    private var observedHostLabel: String = ""
+    private var inFlightRefreshTask: Task<Void, Never>?
     private let clientID: String
 
     init() {
@@ -28,18 +30,45 @@ final class CodexAccountService: ObservableObject {
     func attach(_ ssh: SSHWorkspaceService) {
         guard self.ssh !== ssh else { return }
         self.ssh = ssh
+        let initialHostKey = currentHostKey
+        let initialHostLabel = hostLabel
+        let hostChangedOnAttach = (observedHost != initialHostKey)
+        let labelChangedOnAttach = (observedHostLabel != initialHostLabel)
+        observedHost = initialHostKey
+        observedHostLabel = initialHostLabel
+        if hostChangedOnAttach {
+            status = nil
+            challenge = nil
+            preferredModelID = nil
+            workspaceCatalog = nil
+            workspaceError = nil
+            errorMessage = nil
+        }
+        if hostChangedOnAttach || labelChangedOnAttach {
+            objectWillChange.send()
+        }
         observation = ssh.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.observedHost != self.currentHostKey {
+                let newHostKey = self.currentHostKey
+                let newHostLabel = self.hostLabel
+                let hostChanged = (self.observedHost != newHostKey)
+                let labelChanged = (self.observedHostLabel != newHostLabel)
+                if hostChanged {
                     self.status = nil
                     self.challenge = nil
+                    self.preferredModelID = nil
                     self.workspaceCatalog = nil
                     self.workspaceError = nil
                     self.errorMessage = nil
-                    self.observedHost = self.currentHostKey
+                    self.observedHost = newHostKey
                 }
-                self.objectWillChange.send()
+                if labelChanged {
+                    self.observedHostLabel = newHostLabel
+                }
+                if hostChanged || labelChanged {
+                    self.objectWillChange.send()
+                }
             }
         }
     }
@@ -94,8 +123,15 @@ final class CodexAccountService: ObservableObject {
         _ = try await command("umask 077; mkdir -p -- " + AgentTestScript.quote(root + "/requests"), ssh: ssh, host: host, epoch: epoch)
         try check(ssh, host: host, epoch: epoch)
         try await ssh.uploadDataViaSFTP(data: data, remotePath: request)
-        let raw = try await command("python3 " + AgentTestScript.quote(root + "/codex_bridge.py") + " client " + AgentTestScript.quote(root) + " " + AgentTestScript.quote(request), ssh: ssh, host: host, epoch: epoch)
-        return try CodexAccountProtocol.decode(type, from: Data(raw.utf8))
+        do {
+            let raw = try await command("python3 " + AgentTestScript.quote(root + "/codex_bridge.py") + " client " + AgentTestScript.quote(root) + " " + AgentTestScript.quote(request), ssh: ssh, host: host, epoch: epoch)
+            return try CodexAccountProtocol.decode(type, from: Data(raw.utf8))
+        } catch {
+            if ssh.isConnected && ssh.connectionEpoch == epoch && currentHostKey == host {
+                _ = try? await ssh.executeAgentCommand("rm -f -- " + AgentTestScript.quote(request))
+            }
+            throw error
+        }
     }
 
     func setup() async {
@@ -118,8 +154,25 @@ final class CodexAccountService: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
     func refresh() async {
+        if let existing = inFlightRefreshTask {
+            await existing.value
+            return
+        }
         guard !busy else { return }
-        busy = true; defer { busy = false }
+        busy = true
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.busy = false
+                self.inFlightRefreshTask = nil
+            }
+            await self.performRefresh()
+        }
+        inFlightRefreshTask = task
+        await task.value
+    }
+
+    private func performRefresh() async {
         do {
             let reply = try await call(CodexAccountStatus.self, action: "status")
             guard reply.protocolVersion == 1, reply.version == "0.177.3",
@@ -132,18 +185,44 @@ final class CodexAccountService: ObservableObject {
             status = reply
             challenge = reply.challenge
             observedHost = currentHostKey
+            observedHostLabel = hostLabel
             errorMessage = reply.loginError ?? reply.install?.detail
             if reply.account?.isChatGPT == true {
                 do {
-                    workspaceCatalog = try await call(CodexWorkspaces.self, action: "workspaces")
-                    workspaceError = workspaceCatalog?.selectedWorkspaceId == nil
+                    let catalog = try await call(CodexWorkspaces.self, action: "workspaces")
+                    workspaceCatalog = catalog
+                    workspaceError = catalog.selectedWorkspaceId == nil
                         ? "Phiên đăng nhập chưa cung cấp danh sách workspace. Đăng nhập lại để chọn Personal/Business." : nil
+                    if var account = reply.account,
+                       (account.workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                       let selectedID = catalog.selectedWorkspaceId,
+                       let matched = catalog.workspaces.first(where: { $0.id == selectedID }) {
+                        let trimmedName = matched.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        account.workspaceName = (trimmedName?.isEmpty == false)
+                            ? trimmedName
+                            : (matched.kind == "personal" ? "Personal" : matched.label)
+                        status = CodexAccountStatus(
+                            protocolVersion: reply.protocolVersion,
+                            bridgeRevision: reply.bridgeRevision,
+                            version: reply.version,
+                            ready: reply.ready,
+                            account: account,
+                            challenge: reply.challenge,
+                            loginError: reply.loginError,
+                            install: reply.install
+                        )
+                    }
                 } catch {
                     workspaceCatalog = nil
                     workspaceError = "Không tải được workspace: \(error.localizedDescription). Có thể đăng xuất/đăng nhập lại."
                 }
-            } else { workspaceCatalog = nil; workspaceError = nil }
-        } catch { errorMessage = error.localizedDescription }
+            } else {
+                workspaceCatalog = nil
+                workspaceError = nil
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
     func login() async {
         guard !busy else { return }
@@ -168,7 +247,7 @@ final class CodexAccountService: ObservableObject {
         busy = true; defer { busy = false }
         do {
             _ = try await call(CodexBridgeAck.self, action: "logout")
-            status = nil; challenge = nil; workspaceCatalog = nil; workspaceError = nil; errorMessage = nil
+            status = nil; challenge = nil; preferredModelID = nil; workspaceCatalog = nil; workspaceError = nil; errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
     }
     func switchWorkspace(to id: String) async throws {

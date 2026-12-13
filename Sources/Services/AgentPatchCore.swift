@@ -193,7 +193,13 @@ public enum AgentFilePatchEngine {
             // 1. Exact substring match (must be unique)
             let exactRanges = allRanges(of: search, in: current)
             if exactRanges.count == 1 {
-                current.replaceSubrange(exactRanges[0], with: replace)
+                let effectiveRange = rangeForExactReplacement(
+                    matchedRange: exactRanges[0],
+                    search: search,
+                    replace: replace,
+                    in: current
+                )
+                current.replaceSubrange(effectiveRange, with: replace)
                 continue
             }
             if exactRanges.count > 1 {
@@ -224,12 +230,41 @@ public enum AgentFilePatchEngine {
 
             if matchStarts.count == 1 {
                 let start = matchStarts[0]
-                let replacementLines = replace.components(separatedBy: "\n")
+                let matchedLines = Array(curLines[start..<(start + searchLines.count)])
+                let replacementLines = adjustedReplacementLines(
+                    replace: replace,
+                    searchLines: searchLines,
+                    matchedLines: matchedLines
+                )
                 var updated = curLines
                 updated.replaceSubrange(start..<(start + searchLines.count), with: replacementLines)
                 current = updated.joined(separator: "\n")
-            } else if matchStarts.count > 1 {
+                continue
+            }
+            if matchStarts.count > 1 {
                 return .failed("Hunk #\(index + 1) matched \(matchStarts.count) locations (trimmed); add more context lines.")
+            }
+
+            // 3. Stage-3 fuzzy line-match fallback (>= 3 non-empty lines, >= 90% similarity, strictly unique)
+            let fuzzyStarts = findFuzzyLineMatchStarts(
+                curLines: curLines,
+                searchLines: searchLines,
+                minSimilarity: 0.90,
+                minNonEmptyLines: 3
+            )
+            if fuzzyStarts.count == 1 {
+                let start = fuzzyStarts[0]
+                let matchedLines = Array(curLines[start..<(start + searchLines.count)])
+                let replacementLines = adjustedReplacementLines(
+                    replace: replace,
+                    searchLines: searchLines,
+                    matchedLines: matchedLines
+                )
+                var updated = curLines
+                updated.replaceSubrange(start..<(start + searchLines.count), with: replacementLines)
+                current = updated.joined(separator: "\n")
+            } else if fuzzyStarts.count > 1 {
+                return .failed("Hunk #\(index + 1) matched \(fuzzyStarts.count) locations (fuzzy); add more context lines.")
             } else {
                 return .failed("Hunk #\(index + 1) SEARCH block not found in file.")
             }
@@ -324,5 +359,232 @@ public enum AgentFilePatchEngine {
             searchStart = range.upperBound
         }
         return ranges
+    }
+
+    private static func rangeForExactReplacement(
+        matchedRange: Range<String.Index>,
+        search: String,
+        replace: String,
+        in current: String
+    ) -> Range<String.Index> {
+        guard replace.isEmpty, !search.hasSuffix("\n") else {
+            return matchedRange
+        }
+        let startsAtLineStart = matchedRange.lowerBound == current.startIndex
+            || current[current.index(before: matchedRange.lowerBound)] == "\n"
+        let endsAtLineEnd = matchedRange.upperBound == current.endIndex
+            || current[matchedRange.upperBound] == "\n"
+        guard startsAtLineStart && endsAtLineEnd else {
+            return matchedRange
+        }
+        if matchedRange.upperBound < current.endIndex && current[matchedRange.upperBound] == "\n" {
+            return matchedRange.lowerBound..<current.index(after: matchedRange.upperBound)
+        }
+        if matchedRange.lowerBound > current.startIndex {
+            return current.index(before: matchedRange.lowerBound)..<matchedRange.upperBound
+        }
+        return matchedRange
+    }
+
+    private static func leadingIndentation(of line: String) -> String {
+        var prefix = ""
+        for ch in line {
+            if ch == " " || ch == "\t" {
+                prefix.append(ch)
+            } else {
+                break
+            }
+        }
+        return prefix
+    }
+
+    private static func adjustedReplacementLines(
+        replace: String,
+        searchLines: [String],
+        matchedLines: [String]
+    ) -> [String] {
+        guard !replace.isEmpty else { return [] }
+        let rawLines = replace.components(separatedBy: "\n")
+
+        var origIndent: String?
+        var searchIndent: String?
+        let pairCount = min(searchLines.count, matchedLines.count)
+        for idx in 0..<pairCount {
+            if !searchLines[idx].trimmingCharacters(in: .whitespaces).isEmpty,
+               !matchedLines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+                origIndent = leadingIndentation(of: matchedLines[idx])
+                searchIndent = leadingIndentation(of: searchLines[idx])
+                break
+            }
+        }
+        if origIndent == nil {
+            origIndent = matchedLines
+                .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+                .map(leadingIndentation)
+        }
+        if searchIndent == nil {
+            searchIndent = searchLines
+                .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+                .map(leadingIndentation)
+        }
+
+        guard let originalPrefix = origIndent,
+              let searchPrefix = searchIndent,
+              originalPrefix != searchPrefix else {
+            return rawLines
+        }
+
+        if originalPrefix.hasPrefix(searchPrefix) {
+            let extraIndent = String(originalPrefix.dropFirst(searchPrefix.count))
+            return rawLines.map { line in
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return ""
+                }
+                return extraIndent + line
+            }
+        }
+
+        if searchPrefix.hasPrefix(originalPrefix) {
+            let excessIndent = String(searchPrefix.dropFirst(originalPrefix.count))
+            return rawLines.map { line in
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return ""
+                }
+                if line.hasPrefix(excessIndent) {
+                    return String(line.dropFirst(excessIndent.count))
+                }
+                var dropCount = 0
+                for ch in line {
+                    if dropCount < excessIndent.count && (ch == " " || ch == "\t") {
+                        dropCount += 1
+                    } else {
+                        break
+                    }
+                }
+                return String(line.dropFirst(dropCount))
+            }
+        }
+
+        return rawLines.map { line in
+            if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                return ""
+            }
+            if !searchPrefix.isEmpty && line.hasPrefix(searchPrefix) {
+                return originalPrefix + String(line.dropFirst(searchPrefix.count))
+            }
+            return line
+        }
+    }
+
+    private static func normalizeLineForFuzzy(_ line: String) -> String {
+        line
+            .trimmingCharacters(in: .whitespaces)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private static func boundedEditDistance(_ a: [Character], _ b: [Character], maxDistance: Int) -> Int {
+        if a == b { return 0 }
+        let m = a.count
+        let n = b.count
+        if abs(m - n) > maxDistance { return maxDistance + 1 }
+        if m == 0 { return n }
+        if n == 0 { return m }
+
+        var prev = Array(0...n)
+        var curr = Array(repeating: 0, count: n + 1)
+        for i in 1...m {
+            curr[0] = i
+            var rowMin = curr[0]
+            let ai = a[i - 1]
+            for j in 1...n {
+                let cost = (ai == b[j - 1]) ? 0 : 1
+                let del = prev[j] + 1
+                let ins = curr[j - 1] + 1
+                let sub = prev[j - 1] + cost
+                let val = min(del, min(ins, sub))
+                curr[j] = val
+                if val < rowMin { rowMin = val }
+            }
+            if rowMin > maxDistance {
+                return maxDistance + 1
+            }
+            swap(&prev, &curr)
+        }
+        return prev[n]
+    }
+
+    private static func findFuzzyLineMatchStarts(
+        curLines: [String],
+        searchLines: [String],
+        minSimilarity: Double = 0.90,
+        minNonEmptyLines: Int = 3
+    ) -> [Int] {
+        guard searchLines.count <= curLines.count else { return [] }
+        let normSearch = searchLines.map(normalizeLineForFuzzy)
+        let nonEmptyCount = normSearch.filter { !$0.isEmpty }.count
+        guard nonEmptyCount >= minNonEmptyLines else { return [] }
+
+        let normCur = curLines.map(normalizeLineForFuzzy)
+        let searchChars = normSearch.map(Array.init)
+        let curChars = normCur.map(Array.init)
+
+        var matchedStarts: [Int] = []
+        let maxStart = curLines.count - searchLines.count
+        for start in 0...maxStart {
+            var totalMaxChars = 0
+            for offset in 0..<searchLines.count {
+                totalMaxChars += max(curChars[start + offset].count, searchChars[offset].count)
+            }
+            guard totalMaxChars > 0 else { continue }
+            let maxAllowedDistance = Int((Double(totalMaxChars) * (1.0 - minSimilarity) + 1e-9).rounded(.down))
+
+            var totalDistance = 0
+            var matchedNonEmptyLines = 0
+            var failed = false
+            for offset in 0..<searchLines.count {
+                let a = curChars[start + offset]
+                let b = searchChars[offset]
+                let lineMax = max(a.count, b.count)
+                if a == b {
+                    if !b.isEmpty { matchedNonEmptyLines += 1 }
+                    continue
+                }
+                if a.isEmpty || b.isEmpty {
+                    totalDistance += lineMax
+                    if totalDistance > maxAllowedDistance {
+                        failed = true
+                        break
+                    }
+                    continue
+                }
+                let remainingBudget = maxAllowedDistance - totalDistance
+                if abs(a.count - b.count) > remainingBudget {
+                    failed = true
+                    break
+                }
+                let dist: Int
+                if lineMax > 2000 {
+                    dist = remainingBudget + 1
+                } else {
+                    dist = boundedEditDistance(a, b, maxDistance: remainingBudget)
+                }
+                totalDistance += dist
+                if totalDistance > maxAllowedDistance {
+                    failed = true
+                    break
+                }
+                let lineSim = 1.0 - (Double(dist) / Double(max(1, lineMax)))
+                if !b.isEmpty && lineSim >= 0.75 {
+                    matchedNonEmptyLines += 1
+                }
+            }
+            if failed { continue }
+            let similarity = 1.0 - (Double(totalDistance) / Double(totalMaxChars))
+            if similarity >= minSimilarity && matchedNonEmptyLines >= minNonEmptyLines {
+                matchedStarts.append(start)
+            }
+        }
+        return matchedStarts
     }
 }

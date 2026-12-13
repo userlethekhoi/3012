@@ -2,6 +2,23 @@ import Foundation
 import CryptoKit
 import Combine
 
+private final class SQLiteCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    func isCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
 @MainActor
 public final class CodeRunnerService: ObservableObject {
     @Published public var consoleOutput: String = "Ready. Tap Run to execute any file without configuring PATH or compilers.\n"
@@ -83,7 +100,7 @@ public final class CodeRunnerService: ObservableObject {
             isRunning = false
         }
 
-        stopActionTitle = (sshService?.isConnected == true || language == .javascript) ? "Stop" : "Cancel request"
+        stopActionTitle = (sshService?.isConnected == true || language == .javascript || language == .sql) ? "Stop" : "Cancel request"
         let task = Task { @MainActor in await self.executeCodeSnapshot(
             code: code,
             language: language,
@@ -121,8 +138,22 @@ public final class CodeRunnerService: ObservableObject {
             return ("[Runtime Error] " + reason, true, 0, "Unsupported document")
         }
         if let ssh = sshService, ssh.isConnected {
-            let result = await ssh.executeProjectSnapshot(code: code, language: language, root: projectRoot,
-                                                          entry: entryPath ?? fileName, stdin: stdin)
+            let effectiveEntry = entryPath ?? fileName
+            let effectiveRoot: URL?
+            if let projectRoot {
+                if entryPath != nil {
+                    effectiveRoot = projectRoot
+                } else if WorkspaceManager.isSafeRelativeSyncPath(effectiveEntry) {
+                    let candidate = projectRoot.appendingPathComponent(effectiveEntry)
+                    effectiveRoot = FileManager.default.fileExists(atPath: candidate.path) ? projectRoot : nil
+                } else {
+                    effectiveRoot = nil
+                }
+            } else {
+                effectiveRoot = nil
+            }
+            let result = await ssh.executeProjectSnapshot(code: code, language: language, root: effectiveRoot,
+                                                          entry: effectiveEntry, stdin: stdin)
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             return (result.output, result.exitCode != 0, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
         }
@@ -134,14 +165,28 @@ public final class CodeRunnerService: ObservableObject {
             return (jsResult.output, jsResult.failed, elapsed, "Local QuickJS")
         }
 
-        // 1.5 Offline native SQLite3 execution (zero JIT, zero network)
+        // 1.5 Offline native SQLite3 execution (zero JIT, zero network, interruptible on Stop)
         if language == .sql {
             let dbPath = Self.resolveWorkspaceSQLitePath(projectRoot: projectRoot) ?? ":memory:"
-            let sqlResult = await Task.detached(priority: .userInitiated) {
-                SQLiteRunnerCore.execute(sql: code, databasePath: dbPath)
-            }.value
+            let cancelFlag = SQLiteCancellationFlag()
+            let sqlTask = Task.detached(priority: .userInitiated) {
+                SQLiteRunnerCore.execute(
+                    sql: code,
+                    databasePath: dbPath,
+                    isCancelled: { cancelFlag.isCancelled() }
+                )
+            }
+            let sqlResult = await withTaskCancellationHandler {
+                await sqlTask.value
+            } onCancel: {
+                cancelFlag.cancel()
+                sqlTask.cancel()
+            }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             let dbLabel = dbPath == ":memory:" ? ":memory:" : URL(fileURLWithPath: dbPath).lastPathComponent
+            if Task.isCancelled || cancelFlag.isCancelled() {
+                return ("[Cancelled] Local SQLite3 execution stopped.", true, elapsed, "Cancelled")
+            }
             return (sqlResult.output, sqlResult.failed, elapsed, "Local SQLite3 (\(dbLabel))")
         }
 
@@ -452,10 +497,55 @@ public final class CodeRunnerService: ObservableObject {
     }
 
     // MARK: - Local Workspace Shell
+    private static func resolveSafeShellTarget(
+        _ rawArg: String,
+        cwd: URL,
+        workspaceRoot: URL,
+        allowRoot: Bool
+    ) -> URL? {
+        let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+
+        let candidate: URL
+        if trimmed == "~" || trimmed == "/" {
+            candidate = workspaceRoot
+        } else if trimmed.hasPrefix("~/") {
+            candidate = workspaceRoot.appendingPathComponent(String(trimmed.dropFirst(2))).standardizedFileURL
+        } else if trimmed.hasPrefix("/") {
+            let absURL = URL(fileURLWithPath: trimmed).standardizedFileURL
+            let absCanon = WorkspaceManager.canonicalPath(absURL)
+            guard absCanon == rootCanon || absCanon.hasPrefix(rootPrefix) else { return nil }
+            candidate = absURL
+        } else {
+            candidate = cwd.appendingPathComponent(trimmed).standardizedFileURL
+        }
+
+        let targetCanon = WorkspaceManager.canonicalPath(candidate)
+        if targetCanon == rootCanon {
+            return allowRoot ? workspaceRoot : nil
+        }
+        guard targetCanon.hasPrefix(rootPrefix) else { return nil }
+        let parentCanon = WorkspaceManager.canonicalPath(candidate.deletingLastPathComponent())
+        guard parentCanon == rootCanon || parentCanon.hasPrefix(rootPrefix) else { return nil }
+        return candidate
+    }
+
     public func executeLocalShellCommand(_ rawCommand: String, workspaceRoot: URL, onFilesystemMutated: () -> Void) {
         let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let cwd = currentShellDirectory ?? workspaceRoot
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let rawCwd = currentShellDirectory ?? workspaceRoot
+        let rawCwdCanon = WorkspaceManager.canonicalPath(rawCwd)
+        let cwd: URL
+        if rawCwdCanon == rootCanon || rawCwdCanon.hasPrefix(rootPrefix) {
+            cwd = rawCwd
+        } else {
+            cwd = workspaceRoot
+            currentShellDirectory = workspaceRoot
+        }
         shellHistory.append("$ \(trimmed)")
 
         let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
@@ -481,14 +571,25 @@ public final class CodeRunnerService: ObservableObject {
         case "pwd":
             shellHistory.append(cwd.path)
         case "ls":
-            let target = arg.isEmpty ? cwd : cwd.appendingPathComponent(arg)
+            let target: URL
+            if arg.isEmpty {
+                target = cwd
+            } else if let safeTarget = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: true) {
+                target = safeTarget
+            } else {
+                shellHistory.append("ls: refusing to access path outside workspace: \(arg)")
+                return
+            }
             let items = (try? fm.contentsOfDirectory(atPath: target.path))?.sorted() ?? []
             shellHistory.append(items.isEmpty ? "(empty)" : items.joined(separator: "  "))
         case "cd":
             if arg.isEmpty || arg == "~" || arg == "/" {
                 currentShellDirectory = workspaceRoot
             } else {
-                let candidate = cwd.appendingPathComponent(arg).standardizedFileURL
+                guard let candidate = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: true) else {
+                    shellHistory.append("cd: cannot leave workspace root: \(arg)")
+                    return
+                }
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
                     currentShellDirectory = candidate
@@ -498,7 +599,15 @@ public final class CodeRunnerService: ObservableObject {
             }
         case "cat":
             guard !arg.isEmpty else { shellHistory.append("usage: cat <file>"); return }
-            let target = cwd.appendingPathComponent(arg)
+            guard let target = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: false) else {
+                shellHistory.append("cat: refusing to read path outside workspace: \(arg)")
+                return
+            }
+            if let fileSize = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               fileSize > WorkspaceManager.maxEditableFileBytes {
+                shellHistory.append("cat: file exceeds 2 MiB limit: \(arg)")
+                return
+            }
             if let text = try? String(contentsOf: target, encoding: .utf8) {
                 shellHistory.append(text)
             } else {
@@ -506,22 +615,37 @@ public final class CodeRunnerService: ObservableObject {
             }
         case "touch":
             guard !arg.isEmpty else { shellHistory.append("usage: touch <file>"); return }
-            let target = cwd.appendingPathComponent(arg)
-            try? "".write(to: target, atomically: true, encoding: .utf8)
-            onFilesystemMutated()
-            shellHistory.append("Created \(arg)")
+            guard let target = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: false) else {
+                shellHistory.append("touch: refusing to write outside workspace: \(arg)")
+                return
+            }
+            do {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !fm.fileExists(atPath: target.path) {
+                    try "".write(to: target, atomically: true, encoding: .utf8)
+                }
+                onFilesystemMutated()
+                shellHistory.append("Created \(arg)")
+            } catch {
+                shellHistory.append("touch: \(error.localizedDescription)")
+            }
         case "mkdir":
             guard !arg.isEmpty else { shellHistory.append("usage: mkdir <dir>"); return }
-            let target = cwd.appendingPathComponent(arg, isDirectory: true)
-            try? fm.createDirectory(at: target, withIntermediateDirectories: true)
-            onFilesystemMutated()
-            shellHistory.append("Directory created: \(arg)")
+            guard let target = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: false) else {
+                shellHistory.append("mkdir: refusing to create directory outside workspace: \(arg)")
+                return
+            }
+            do {
+                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                onFilesystemMutated()
+                shellHistory.append("Directory created: \(arg)")
+            } catch {
+                shellHistory.append("mkdir: \(error.localizedDescription)")
+            }
         case "rm":
             guard !arg.isEmpty else { shellHistory.append("usage: rm <path>"); return }
-            let target = cwd.appendingPathComponent(arg).standardizedFileURL
-            let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
-            let targetCanon = WorkspaceManager.canonicalPath(target)
-            guard arg != ".", arg != "..", targetCanon != rootCanon, targetCanon.hasPrefix(rootCanon + "/") else {
+            guard arg != ".", arg != "..",
+                  let target = Self.resolveSafeShellTarget(arg, cwd: cwd, workspaceRoot: workspaceRoot, allowRoot: false) else {
                 shellHistory.append("rm: refusing to remove workspace root or path outside workspace: \(arg)")
                 return
             }

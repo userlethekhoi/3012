@@ -338,13 +338,14 @@ enum AgentTestSnapshot {
 
     static func create(root: URL, destination: URL) throws -> [String] {
         let fm = FileManager.default
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]) else {
+        guard let enumerator = fm.enumerator(at: resolvedRoot, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]) else {
             throw ProjectAgentFailure.limit("Cannot read project")
         }
         var files: [String] = []
         var bytes = 0
-        let prefix = root.standardizedFileURL.path + "/"
+        let prefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : (resolvedRoot.path + "/")
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
             let attributes = try fm.attributesOfItem(atPath: url.path)
@@ -353,7 +354,10 @@ enum AgentTestSnapshot {
                 if type == .typeDirectory { enumerator.skipDescendants() }
                 continue
             }
-            if type == .typeSymbolicLink { continue }
+            if type == .typeSymbolicLink {
+                enumerator.skipDescendants()
+                continue
+            }
             if type == .typeDirectory { continue }
             guard type == .typeRegular else { throw ProjectAgentFailure.invalidPath(name) }
             let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
@@ -362,9 +366,10 @@ enum AgentTestSnapshot {
             if ["p12", "pfx", "key", "pem", "mobileprovision", "ipa", "deb", "dylib", "o", "a", "zip"].contains(url.pathExtension.lowercased()) { continue }
             guard let size = info.fileSize, size <= 2 * 1024 * 1024, files.count < 500,
                   bytes + size <= 20 * 1024 * 1024 else { throw ProjectAgentFailure.limit("Test snapshot: 500 files, 2 MiB/file, 20 MiB total") }
-            guard url.standardizedFileURL.path.hasPrefix(prefix) else { throw ProjectAgentFailure.invalidPath(name) }
-            let path = String(url.standardizedFileURL.path.dropFirst(prefix.count))
-            _ = try ProjectFileAccess.target(path, root: root)
+            let resolvedURLPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedURLPath.hasPrefix(prefix) else { throw ProjectAgentFailure.invalidPath(name) }
+            let path = String(resolvedURLPath.dropFirst(prefix.count))
+            _ = try ProjectFileAccess.target(path, root: resolvedRoot)
             let target = try ProjectFileAccess.target(path, root: destination)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.copyItem(at: url, to: target)

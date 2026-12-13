@@ -131,22 +131,20 @@ private enum GitSecretScanHelper {
         var paths: [String] = []
         for case let url as URL in enumerator {
             if Task.isCancelled || paths.count >= maxFiles { break }
-            if isSymbolicLinkViaLstat(url.path) {
-                enumerator.skipDescendants()
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) {
                 continue
             }
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
             if ignoredEntries.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             let canon = WorkspaceManager.canonicalPath(url)
             guard canon.hasPrefix(rootPrefix) else { continue }
@@ -471,6 +469,7 @@ public final class GitService: ObservableObject {
         selectedPaths: Set<String>? = nil,
         bypassSecretGuard: Bool = false
     ) async {
+        guard !isBusy else { return }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else {
             statusBanner = L10n.tr("Vui lòng nhập nội dung commit.", "Please enter a commit message.")
@@ -771,6 +770,7 @@ public final class GitService: ObservableObject {
         into parentDocumentsURL: URL,
         branchOverride: String? = nil
     ) async -> URL? {
+        guard !isBusy else { return nil }
         guard let (owner, repo) = parseGitHubOwnerRepo(repoInput) else {
             statusBanner = L10n.tr("Nhập dạng owner/repo hoặc https://github.com/owner/repo", "Enter owner/repo or https://github.com/owner/repo")
             return nil
@@ -905,6 +905,7 @@ public final class GitService: ObservableObject {
         pushAllWorkspaceFiles: Bool = false,
         bypassSecretGuard: Bool = false
     ) async -> Bool {
+        guard !isBusy else { return false }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         lastPushRejectedNonFastForward = false
 
@@ -1603,6 +1604,7 @@ public final class GitService: ObservableObject {
         isPrivate: Bool,
         workspaceRoot: URL
     ) async -> Bool {
+        guard !isBusy else { return false }
         isBusy = true
         statusBanner = L10n.tr("Đang tạo Repository '\(name)' trên GitHub...", "Creating repository '\(name)' on GitHub...")
         do {
@@ -1654,14 +1656,18 @@ public final class GitService: ObservableObject {
         var updates: [(source: URL, destination: URL)] = []
         var conflict: Error?
         for case let srcURL as URL in enumerator {
-            let values = try? srcURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if values?.isSymbolicLink == true { throw ProjectAgentFailure.invalidPath(srcURL.lastPathComponent) }
+            var st = Darwin.stat()
+            guard Darwin.lstat(srcURL.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) { throw ProjectAgentFailure.invalidPath(srcURL.lastPathComponent) }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = srcURL.lastPathComponent
             if [".git", ".3012", ".3012meta", ".ExternalMirror", ".3012git.json", ".3012baseline.json", ".3012deleted.json", "__MACOSX", ".DS_Store"].contains(name) {
-                if values?.isDirectory == true { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if values?.isDirectory == true { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             let srcCanon = WorkspaceManager.canonicalPath(srcURL)
             guard srcCanon.hasPrefix(rootPrefix) else { continue }
@@ -1742,14 +1748,18 @@ public final class GitService: ObservableObject {
         let rootCanon = WorkspaceManager.canonicalPath(root)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         for case let fileURL as URL in enumerator {
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) { continue }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = fileURL.lastPathComponent
             if Self.ignoredWorkspaceEntries.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true || isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             guard let text = TextFileTransaction.readSnapshot(at: fileURL) else { continue }
             let fileCanon = WorkspaceManager.canonicalPath(fileURL)
@@ -1773,14 +1783,18 @@ public final class GitService: ObservableObject {
         let rootCanon = WorkspaceManager.canonicalPath(root)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         for case let fileURL as URL in enumerator {
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = vals?.isDirectory ?? false
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) { continue }
+            let isRealDir = fileType == UInt32(S_IFDIR)
             let name = fileURL.lastPathComponent
             if Self.ignoredWorkspaceEntries.contains(name) {
-                if isDir { enumerator.skipDescendants() }
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            if vals?.isSymbolicLink == true || isDir { continue }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG) else { continue }
 
             let fileCanon = WorkspaceManager.canonicalPath(fileURL)
             guard fileCanon.hasPrefix(rootPrefix) else { continue }

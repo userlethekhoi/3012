@@ -627,7 +627,13 @@ public enum VSCodeThemeImporter {
     }
 }
 
+public extension Notification.Name {
+    static let editorPreferencesDidSync = Notification.Name("3012.editorPreferencesDidSync")
+}
+
 public final class EditorPreferences: ObservableObject {
+    private var isReloadingFromDefaults: Bool = false
+    private var syncObserver: NSObjectProtocol?
     public static let availableFonts: [String] = [
         "System Mono",
         "Menlo-Regular",
@@ -647,66 +653,70 @@ public final class EditorPreferences: ObservableObject {
 
     @Published public var appLanguage: AppLanguage {
         didSet {
-            AppLanguage.current = appLanguage
+            if !isReloadingFromDefaults {
+                AppLanguage.current = appLanguage
+            }
         }
     }
     @Published public var selectedThemeID: String {
-        didSet { UserDefaults.standard.set(selectedThemeID, forKey: "3012.themeID") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(selectedThemeID, forKey: "3012.themeID") } }
     }
     @Published public var customAccentHex: String {
-        didSet { UserDefaults.standard.set(customAccentHex, forKey: "3012.customAccentHex") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(customAccentHex, forKey: "3012.customAccentHex") } }
     }
     @Published public var fontName: String {
-        didSet { UserDefaults.standard.set(fontName, forKey: "3012.fontName") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(fontName, forKey: "3012.fontName") } }
     }
     @Published public var fontSize: CGFloat {
         didSet {
             let clamped = min(max(fontSize, 10), 28)
             if fontSize != clamped { fontSize = clamped }
-            UserDefaults.standard.set(Double(clamped), forKey: "3012.fontSize")
+            if !isReloadingFromDefaults {
+                UserDefaults.standard.set(Double(clamped), forKey: "3012.fontSize")
+            }
         }
     }
     @Published public var lineHeightMultiplier: Double {
-        didSet { UserDefaults.standard.set(lineHeightMultiplier, forKey: "3012.lineHeight") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(lineHeightMultiplier, forKey: "3012.lineHeight") } }
     }
     @Published public var tabWidth: Int {
-        didSet { UserDefaults.standard.set(tabWidth, forKey: "3012.tabWidth") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(tabWidth, forKey: "3012.tabWidth") } }
     }
     @Published public var wordWrap: Bool {
-        didSet { UserDefaults.standard.set(wordWrap, forKey: "3012.wordWrap") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(wordWrap, forKey: "3012.wordWrap") } }
     }
     @Published public var showLineNumbers: Bool {
-        didSet { UserDefaults.standard.set(showLineNumbers, forKey: "3012.showLineNumbers") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(showLineNumbers, forKey: "3012.showLineNumbers") } }
     }
     @Published public var showInvisibleCharacters: Bool {
-        didSet { UserDefaults.standard.set(showInvisibleCharacters, forKey: "3012.showInvisibles") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(showInvisibleCharacters, forKey: "3012.showInvisibles") } }
     }
     @Published public var enableCodeFolding: Bool {
-        didSet { UserDefaults.standard.set(enableCodeFolding, forKey: "3012.codeFolding") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableCodeFolding, forKey: "3012.codeFolding") } }
     }
     @Published public var enableCodeCompletion: Bool {
-        didSet { UserDefaults.standard.set(enableCodeCompletion, forKey: "3012.codeCompletion") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableCodeCompletion, forKey: "3012.codeCompletion") } }
     }
     @Published public var enableLiveDiagnostics: Bool {
-        didSet { UserDefaults.standard.set(enableLiveDiagnostics, forKey: "3012.liveDiagnostics") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableLiveDiagnostics, forKey: "3012.liveDiagnostics") } }
     }
     @Published public var enableAutoSave: Bool {
-        didSet { UserDefaults.standard.set(enableAutoSave, forKey: "3012.autoSave") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableAutoSave, forKey: "3012.autoSave") } }
     }
     @Published public var formatOnSave: Bool {
-        didSet { UserDefaults.standard.set(formatOnSave, forKey: "3012.formatOnSave") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(formatOnSave, forKey: "3012.formatOnSave") } }
     }
     @Published public var autoIndentOnReturn: Bool {
-        didSet { UserDefaults.standard.set(autoIndentOnReturn, forKey: "3012.autoIndentReturn") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(autoIndentOnReturn, forKey: "3012.autoIndentReturn") } }
     }
     @Published public var showBreadcrumbs: Bool {
-        didSet { UserDefaults.standard.set(showBreadcrumbs, forKey: "3012.showBreadcrumbs") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(showBreadcrumbs, forKey: "3012.showBreadcrumbs") } }
     }
     @Published public var keepServerInBackground: Bool {
-        didSet { UserDefaults.standard.set(keepServerInBackground, forKey: "3012.keepServerBg") }
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(keepServerInBackground, forKey: "3012.keepServerBg") } }
     }
     @Published public var customThemes: [IDEColorPalette] = [] {
-        didSet { saveCustomThemes() }
+        didSet { if !isReloadingFromDefaults { saveCustomThemes() } }
     }
 
     public var allThemes: [IDEColorPalette] {
@@ -757,6 +767,57 @@ public final class EditorPreferences: ObservableObject {
         self.autoIndentOnReturn = UserDefaults.standard.object(forKey: "3012.autoIndentReturn") as? Bool ?? true
         self.showBreadcrumbs = UserDefaults.standard.object(forKey: "3012.showBreadcrumbs") as? Bool ?? true
         self.keepServerInBackground = UserDefaults.standard.object(forKey: "3012.keepServerBg") as? Bool ?? true
+        loadCustomThemes()
+        self.syncObserver = NotificationCenter.default.addObserver(
+            forName: .editorPreferencesDidSync,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reloadFromDefaults()
+        }
+    }
+
+    deinit {
+        if let syncObserver {
+            NotificationCenter.default.removeObserver(syncObserver)
+        }
+    }
+
+    public func reloadFromDefaults() {
+        isReloadingFromDefaults = true
+        defer { isReloadingFromDefaults = false }
+
+        let defaults = UserDefaults.standard
+        let savedLang = defaults.string(forKey: AppLanguage.storageKey)
+            .flatMap(AppLanguage.init(rawValue:)) ?? .vietnamese
+        appLanguage = savedLang
+        AppLanguage.current = savedLang
+
+        selectedThemeID = defaults.string(forKey: "3012.themeID") ?? "tokyo-night"
+        customAccentHex = defaults.string(forKey: "3012.customAccentHex") ?? ""
+        fontName = defaults.string(forKey: "3012.fontName") ?? "Menlo-Regular"
+
+        let savedSize = defaults.double(forKey: "3012.fontSize")
+        let resolvedSize = savedSize > 0 ? CGFloat(savedSize) : 14.0
+        fontSize = min(max(resolvedSize, 10), 28)
+
+        let savedLH = defaults.double(forKey: "3012.lineHeight")
+        lineHeightMultiplier = savedLH > 0 ? savedLH : 1.22
+
+        let savedTab = defaults.integer(forKey: "3012.tabWidth")
+        tabWidth = savedTab > 0 ? savedTab : 2
+
+        wordWrap = defaults.object(forKey: "3012.wordWrap") as? Bool ?? true
+        showLineNumbers = defaults.object(forKey: "3012.showLineNumbers") as? Bool ?? true
+        showInvisibleCharacters = defaults.object(forKey: "3012.showInvisibles") as? Bool ?? false
+        enableCodeFolding = defaults.object(forKey: "3012.codeFolding") as? Bool ?? true
+        enableCodeCompletion = defaults.object(forKey: "3012.codeCompletion") as? Bool ?? true
+        enableLiveDiagnostics = defaults.object(forKey: "3012.liveDiagnostics") as? Bool ?? true
+        enableAutoSave = defaults.object(forKey: "3012.autoSave") as? Bool ?? true
+        formatOnSave = defaults.object(forKey: "3012.formatOnSave") as? Bool ?? true
+        autoIndentOnReturn = defaults.object(forKey: "3012.autoIndentReturn") as? Bool ?? true
+        showBreadcrumbs = defaults.object(forKey: "3012.showBreadcrumbs") as? Bool ?? true
+        keepServerInBackground = defaults.object(forKey: "3012.keepServerBg") as? Bool ?? true
         loadCustomThemes()
     }
 

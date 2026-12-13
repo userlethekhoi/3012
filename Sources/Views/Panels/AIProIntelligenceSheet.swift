@@ -1,3 +1,5 @@
+import Darwin
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -14,6 +16,7 @@ public struct AIProIntelligenceSheet: View {
     @ObservedObject var projectAgent: ProjectAgentService
     @ObservedObject var preferences: EditorPreferences
     private let liveServer: LiveServerService?
+    private let onJumpToLocation: ((URL, Int) -> Void)?
 
     private enum StudioTab: Int, CaseIterable {
         case multiAgent = 0
@@ -55,7 +58,8 @@ public struct AIProIntelligenceSheet: View {
         workspace: WorkspaceManager,
         projectAgent: ProjectAgentService,
         liveServer: LiveServerService? = nil,
-        preferences: EditorPreferences
+        preferences: EditorPreferences,
+        onJumpToLocation: ((URL, Int) -> Void)? = nil
     ) {
         self.orchestrator = orchestrator ?? MultiAgentOrchestratorService.shared
         self.aiService = aiService
@@ -63,6 +67,7 @@ public struct AIProIntelligenceSheet: View {
         self.projectAgent = projectAgent
         self.liveServer = liveServer
         self.preferences = preferences
+        self.onJumpToLocation = onJumpToLocation
     }
 
     public var body: some View {
@@ -1318,7 +1323,7 @@ public struct AIProIntelligenceSheet: View {
 
                         HStack(spacing: 12) {
                             Button {
-                                openRelativeFile(suggestion.filePath)
+                                openRelativeFile(suggestion.filePath, lineNumber: suggestion.lineNumber)
                             } label: {
                                 Label(preferences.tr("Mở file", "Jump"), systemImage: "arrow.right.circle")
                                     .font(.system(size: 11, weight: .semibold))
@@ -1555,7 +1560,55 @@ public struct AIProIntelligenceSheet: View {
 
     // MARK: - Helpers
 
-    private func openRelativeFile(_ rawPath: String, stripCallerSuffix: Bool = false) {
+    private static let blockedBinaryExtensions: Set<String> = [
+        "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "woff", "woff2", "ttf", "otf",
+        "mp3", "mp4", "mov", "sqlite", "db",
+        "p12", "pfx", "cer", "crt", "der", "p8", "key", "mobileprovision", "provisionprofile",
+        "keystore", "jks", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
+    ]
+
+    private static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    private static func isRegularNonSymlinkFile(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+    }
+
+    private static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in components {
+            current = current.appendingPathComponent(String(part))
+            if isSymbolicLinkViaLstat(current.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func utf16Offset(forOneBasedLine targetLine: Int, in text: String) -> Int {
+        guard targetLine > 1 else { return 0 }
+        let ns = text as NSString
+        var currentLine = 1
+        var offset = 0
+        while offset < ns.length && currentLine < targetLine {
+            let range = ns.range(of: "\n", options: [], range: NSRange(location: offset, length: ns.length - offset))
+            if range.location == NSNotFound {
+                return ns.length
+            }
+            offset = range.location + range.length
+            currentLine += 1
+        }
+        return min(offset, ns.length)
+    }
+
+    private func openRelativeFile(_ rawPath: String, stripCallerSuffix: Bool = false, lineNumber: Int? = nil) {
         let stripped: String
         if stripCallerSuffix,
            rawPath.hasSuffix(")"),
@@ -1565,16 +1618,44 @@ public struct AIProIntelligenceSheet: View {
             stripped = rawPath
         }
         let cleaned = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard WorkspaceManager.isSafeRelativeSyncPath(cleaned) else { return }
+        guard WorkspaceManager.isSafeRelativeSyncPath(cleaned),
+              AgentFilePatchEngine.isSafeRelativePath(cleaned),
+              !AgentContextSecretGuard.isSensitivePath(cleaned),
+              !Self.hasSymlinkInRelativeChain(cleaned, under: workspace.rootURL) else {
+            return
+        }
         let targetURL = workspace.rootURL.appendingPathComponent(cleaned)
+        guard Self.isRegularNonSymlinkFile(targetURL.path),
+              !Self.blockedBinaryExtensions.contains(targetURL.pathExtension.lowercased()) else {
+            return
+        }
         let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
         guard targetCanon.hasPrefix(rootPrefix) else { return }
-        if FileManager.default.fileExists(atPath: targetURL.path) {
-            workspace.openFile(at: targetURL)
-            actionNotice = preferences.tr("Đã mở \(cleaned)", "Opened \(cleaned)")
+        let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
+        guard !resolvedRel.isEmpty,
+              !AgentContextSecretGuard.isSensitivePath(resolvedRel) else {
+            return
         }
+
+        if let lineNumber, lineNumber > 0 {
+            if let onJumpToLocation {
+                onJumpToLocation(targetURL, lineNumber)
+            } else {
+                workspace.openFile(at: targetURL)
+                if let openedTab = workspace.activeTab,
+                   WorkspaceManager.canonicalPath(openedTab.fileURL) == targetCanon {
+                    let offset = Self.utf16Offset(forOneBasedLine: lineNumber, in: openedTab.content)
+                    let clamped = max(0, min(offset, (openedTab.content as NSString).length))
+                    workspace.updateSelectionOnly(NSRange(location: clamped, length: 0))
+                }
+            }
+        } else {
+            workspace.openFile(at: targetURL)
+        }
+        actionNotice = preferences.tr("Đã mở \(resolvedRel)", "Opened \(resolvedRel)")
+        dismiss()
     }
 
     private func diffLineColor(_ line: String, palette: IDEColorPalette) -> Color {

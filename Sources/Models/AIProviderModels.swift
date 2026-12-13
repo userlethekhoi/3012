@@ -271,26 +271,28 @@ public enum AICurlAndRawRequestParser {
             i = 1
         }
 
+        func appendHeader(_ rawHeader: String) {
+            guard let colon = rawHeader.firstIndex(of: ":") else { return }
+            let k = String(rawHeader[..<colon]).trimmingCharacters(in: .whitespaces)
+            let v = String(rawHeader[rawHeader.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            let lowerK = k.lowercased()
+            if lowerK == "content-type" { hasExplicitContentType = true }
+            if lowerK != "content-length" && lowerK != "accept-encoding" {
+                headers.append(AICustomHeaderItem(
+                    key: k,
+                    value: v,
+                    isSecret: AICustomHeaderItem.looksSensitive(headerName: k, value: v),
+                    isEnabled: true
+                ))
+            }
+        }
+
         while i < tokens.count {
             let tok = tokens[i]
             switch tok {
             case "-H", "--header":
                 if i + 1 < tokens.count {
-                    let h = tokens[i + 1]
-                    if let colon = h.firstIndex(of: ":") {
-                        let k = String(h[..<colon]).trimmingCharacters(in: .whitespaces)
-                        let v = String(h[h.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                        if k.lowercased() == "content-type" { hasExplicitContentType = true }
-                        let lowerK = k.lowercased()
-                        if lowerK != "content-length" && lowerK != "accept-encoding" {
-                            headers.append(AICustomHeaderItem(
-                                key: k,
-                                value: v,
-                                isSecret: AICustomHeaderItem.looksSensitive(headerName: k, value: v),
-                                isEnabled: true
-                            ))
-                        }
-                    }
+                    appendHeader(tokens[i + 1])
                     i += 2
                     continue
                 }
@@ -333,17 +335,7 @@ public enum AICurlAndRawRequestParser {
                 } else if tok.hasPrefix("--url=") {
                     urlCandidate = String(tok.dropFirst("--url=".count))
                 } else if tok.hasPrefix("--header=") {
-                    let h = String(tok.dropFirst("--header=".count))
-                    if let colon = h.firstIndex(of: ":") {
-                        let k = String(h[..<colon]).trimmingCharacters(in: .whitespaces)
-                        let v = String(h[h.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                        headers.append(AICustomHeaderItem(
-                            key: k,
-                            value: v,
-                            isSecret: AICustomHeaderItem.looksSensitive(headerName: k, value: v),
-                            isEnabled: true
-                        ))
-                    }
+                    appendHeader(String(tok.dropFirst("--header=".count)))
                 }
             }
             i += 1
@@ -370,19 +362,24 @@ public enum AICurlAndRawRequestParser {
             finalHeaders.insert(AICustomHeaderItem(key: "Content-Type", value: "application/json", isSecret: false, isEnabled: true), at: 0)
         }
 
+        let lowerURL = endpointURL.lowercased()
+        let isAnthropicStyle = lowerURL.contains("/messages") && !lowerURL.contains("chat/completions")
+
         let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         var detectedModel = ""
         var finalBody = trimmedBody
         if injectPlaceholders && !trimmedBody.isEmpty {
-            finalBody = injectTemplatePlaceholders(in: trimmedBody, detectedModel: &detectedModel)
+            finalBody = injectTemplatePlaceholders(
+                in: trimmedBody,
+                detectedModel: &detectedModel,
+                isAnthropicStyle: isAnthropicStyle
+            )
         } else {
             detectedModel = extractModelString(fromJSONText: trimmedBody)
         }
 
-        let lowerURL = endpointURL.lowercased()
         let isResponsesStyle = lowerURL.contains("/responses") || finalBody.contains("\"responses_input\"") || finalBody.contains("{{responses_input}}")
         let isGeminiStyle = finalBody.contains("{{gemini_contents}}") || lowerURL.contains("generatecontent")
-        let isAnthropicStyle = lowerURL.contains("/messages") && !lowerURL.contains("chat/completions")
 
         let sseFlag = !trimmedBody.contains("\"stream\":false") && !trimmedBody.contains("\"stream\": false")
         let responsePath: String
@@ -430,9 +427,13 @@ public enum AICurlAndRawRequestParser {
         return m.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Replaces literal top-level JSON fields (`model`, `messages`, `input`, `contents`, `prompt`, `stream`)
+    /// Replaces literal top-level JSON fields (`model`, `messages`, `system`, `input`, `contents`, `prompt`, `stream`)
     /// with 3012 placeholders so imported requests immediately work dynamically in AI Agent chats.
-    public static func injectTemplatePlaceholders(in body: String, detectedModel: inout String) -> String {
+    public static func injectTemplatePlaceholders(
+        in body: String,
+        detectedModel: inout String,
+        isAnthropicStyle: Bool = false
+    ) -> String {
         var result = body
         if let extracted = extractJSONStringFieldValue(named: "model", in: result) {
             if !extracted.contains("{{") {
@@ -440,7 +441,12 @@ public enum AICurlAndRawRequestParser {
                 result = replaceTopLevelJSONFieldValue(named: "model", in: result, withRawLiteral: "\"{{model}}\"")
             }
         }
-        result = replaceTopLevelJSONFieldValue(named: "messages", in: result, withRawLiteral: "{{messages}}")
+        if isAnthropicStyle {
+            result = replaceTopLevelJSONFieldValue(named: "messages", in: result, withRawLiteral: "{{messages_no_system}}")
+            result = replaceTopLevelJSONFieldValue(named: "system", in: result, withRawLiteral: "\"{{system}}\"")
+        } else {
+            result = replaceTopLevelJSONFieldValue(named: "messages", in: result, withRawLiteral: "{{messages}}")
+        }
         result = replaceTopLevelJSONFieldValue(named: "input", in: result, withRawLiteral: "{{responses_input}}")
         result = replaceTopLevelJSONFieldValue(named: "contents", in: result, withRawLiteral: "{{gemini_contents}}")
         result = replaceTopLevelJSONFieldValue(named: "prompt", in: result, withRawLiteral: "\"{{prompt}}\"")
@@ -878,6 +884,10 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         }
         return preset?.requiresAPIKey ?? (format != .appleOnDevice)
     }
+    public var needsAuthToken: Bool {
+        if presetID == "github_models" { return true }
+        return requiresAPIKey
+    }
     public var isLocal: Bool { preset?.isLocal ?? false }
 
     /// The model actually used for the next request.
@@ -981,13 +991,19 @@ public enum AIModelRanker {
                 let next = ns.substring(with: NSRange(location: end, length: 1))
                 if next == "b" || next == "k" || next == "x" || next == "m" { idx += 1; continue } // param sizes
             }
-            let majorInt = Int(major) ?? 0
-            var minorInt = 0
-            var patchInt = 0
+            let majorVal = Double(Int(major) ?? 0)
+            var minorVal = 0.0
+            var patchVal = 0.0
             if m.range(at: 2).location != NSNotFound {
-                minorInt = Int(ns.substring(with: m.range(at: 2))) ?? 0
-                if m.range(at: 3).location != NSNotFound {
-                    patchInt = Int(ns.substring(with: m.range(at: 3))) ?? 0
+                let minorStr = ns.substring(with: m.range(at: 2))
+                if minorStr.count < 4 {
+                    minorVal = Double(Int(minorStr) ?? 0)
+                    if m.range(at: 3).location != NSNotFound {
+                        let patchStr = ns.substring(with: m.range(at: 3))
+                        if patchStr.count < 4 {
+                            patchVal = Double(Int(patchStr) ?? 0)
+                        }
+                    }
                 }
             } else if idx + 1 < matches.count, end < ns.length {
                 let n = matches[idx + 1]
@@ -997,25 +1013,61 @@ public enum AIModelRanker {
                 let followedBySize = nEnd < ns.length && ["b", "k", "x", "m"].contains(ns.substring(with: NSRange(location: nEnd, length: 1)))
                 if separator == "-", n.range.location == end + 1, minorStr.count <= 2,
                    n.range(at: 2).location == NSNotFound, !followedBySize {
-                    minorInt = Int(minorStr) ?? 0
+                    minorVal = Double(Int(minorStr) ?? 0)
                 }
             }
-            return Double(majorInt * 10_000 + minorInt * 100 + patchInt)
+            return majorVal * 10_000.0 + minorVal * 100.0 + patchVal
         }
         return 0
     }
 
-    static func isNewer(_ a: AIModelInfo, than b: AIModelInfo) -> Bool {
-        if let da = a.createdAt, let db = b.createdAt, abs(da.timeIntervalSince(db)) > 2 * 86_400 {
-            return da > db
+    private struct RankKey {
+        let hasValidEpoch: Int
+        let epochBucket: Int64
+        let versionScore: Double
+        let isStable: Int
+        let exactTime: Double
+        let idLength: Int
+        let id: String
+    }
+
+    private static func rankKey(for model: AIModelInfo) -> RankKey {
+        let validTime: Double? = model.createdAt.flatMap { date in
+            let t = date.timeIntervalSince1970
+            return t.isFinite ? t : nil
         }
-        let va = versionScore(a.id), vb = versionScore(b.id)
-        if va != vb { return va > vb }
-        let sa = isSnapshotOrPreview(a.id), sb = isSnapshotOrPreview(b.id)
-        if sa != sb { return !sa }
-        if let da = a.createdAt, let db = b.createdAt, da != db { return da > db }
-        if a.id.count != b.id.count { return a.id.count < b.id.count }
-        return a.id < b.id
+        let hasValidEpoch = validTime != nil ? 1 : 0
+        let epochBucket: Int64
+        if let t = validTime {
+            let rawBucket = (t / 172_800.0).rounded(.down)
+            let clamped = min(max(rawBucket, Double(Int64.min / 2)), Double(Int64.max / 2))
+            epochBucket = Int64(clamped)
+        } else {
+            epochBucket = 0
+        }
+        let score = versionScore(model.id)
+        let safeScore = score.isFinite ? score : 0.0
+        return RankKey(
+            hasValidEpoch: hasValidEpoch,
+            epochBucket: epochBucket,
+            versionScore: safeScore,
+            isStable: isSnapshotOrPreview(model.id) ? 0 : 1,
+            exactTime: validTime ?? 0.0,
+            idLength: model.id.count,
+            id: model.id
+        )
+    }
+
+    static func isNewer(_ a: AIModelInfo, than b: AIModelInfo) -> Bool {
+        let ka = rankKey(for: a)
+        let kb = rankKey(for: b)
+        if ka.hasValidEpoch != kb.hasValidEpoch { return ka.hasValidEpoch > kb.hasValidEpoch }
+        if ka.epochBucket != kb.epochBucket { return ka.epochBucket > kb.epochBucket }
+        if ka.versionScore != kb.versionScore { return ka.versionScore > kb.versionScore }
+        if ka.isStable != kb.isStable { return ka.isStable > kb.isStable }
+        if ka.exactTime != kb.exactTime { return ka.exactTime > kb.exactTime }
+        if ka.idLength != kb.idLength { return ka.idLength < kb.idLength }
+        return ka.id < kb.id
     }
 
     public static func rankedCandidates(
