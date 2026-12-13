@@ -588,6 +588,986 @@ public enum AIProviderClient {
         }
     }
 
+    // MARK: Unified Agent Event Streaming (Text + Thinking + Native Tool Calls + Usage)
+
+    public static func streamAgentEvents(
+        profile: AIProviderProfile,
+        apiKey: String,
+        systemPrompt: String,
+        history: [AIChatTurn],
+        tools: [AgentToolKind],
+        extraHeaders: [String: String] = [:]
+    ) -> AsyncThrowingStream<AgentStreamChunk, Error> {
+        let format = profile.format
+        let rawBase = profile.baseURL
+        let base = normalizedBase(profile.baseURL)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = profile.resolvedModelID
+        let temperature: Double? = profile.useCustomTemperature ? profile.temperature : nil
+        let maxOutputTokens = profile.maxOutputTokens
+        let customConfig = profile.customPostConfig
+        let enablePromptCaching = profile.enablePromptCaching
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var reasoningParser = AgentReasoningParser()
+                    let emitRaw: (AgentStreamChunk) -> Void = { chunk in
+                        continuation.yield(chunk)
+                    }
+                    let emitVisibleText: (String) -> Void = { delta in
+                        let parsed = reasoningParser.ingest(delta)
+                        if !parsed.thinkingText.isEmpty {
+                            continuation.yield(.thinking(parsed.thinkingText))
+                        }
+                        if !parsed.visibleText.isEmpty {
+                            continuation.yield(.text(parsed.visibleText))
+                        }
+                    }
+
+                    switch format {
+                    case .codexAccount:
+                        throw AIProviderError.unavailable("Use the Codex account bridge through the native AI Chat.")
+                    case .chatgptLocalOAuth:
+                        try await streamResponsesEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: nil,
+                            maxTokens: 0,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            isChatGPTLocal: true,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .githubCopilot:
+                        try await streamGitHubCopilotEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .openAICompatible:
+                        try await streamOpenAICompatibleEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .openAIResponses:
+                        try await streamResponsesEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            isChatGPTLocal: false,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .anthropic:
+                        try await streamAnthropicEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            enablePromptCaching: enablePromptCaching,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .gemini:
+                        try await streamGeminiEvents(
+                            base: rawBase,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            tools: tools,
+                            extraHeaders: extraHeaders,
+                            emit: emitRaw,
+                            emitText: emitVisibleText
+                        )
+                    case .customPost:
+                        let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
+                        try await streamCustomPost(
+                            config: cfg,
+                            key: key,
+                            model: model,
+                            system: systemPrompt,
+                            history: history,
+                            temperature: temperature,
+                            maxTokens: maxOutputTokens,
+                            emit: emitVisibleText
+                        )
+                    case .appleOnDevice:
+                        try await runAppleOnDevice(
+                            system: systemPrompt,
+                            history: history,
+                            emit: emitVisibleText
+                        )
+                    }
+
+                    let flushed = reasoningParser.flush()
+                    if !flushed.thinkingText.isEmpty {
+                        continuation.yield(.thinking(flushed.thinkingText))
+                    }
+                    if !flushed.visibleText.isEmpty {
+                        continuation.yield(.text(flushed.visibleText))
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
+        }
+    }
+
+    private static func supportsOpenAIStreamOptionsUsage(base: String) -> Bool {
+        let low = base.lowercased()
+        let hosts = [
+            "api.openai.com",
+            "openrouter.ai",
+            "api.deepseek.com",
+            "api.groq.com",
+            "api.x.ai",
+            "api.cerebras.ai"
+        ]
+        return hosts.contains(where: { low.contains($0) })
+    }
+
+    private static func streamGitHubCopilotEvents(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        tools: [AgentToolKind],
+        extraHeaders: [String: String],
+        emit: (AgentStreamChunk) -> Void,
+        emitText: (String) -> Void
+    ) async throws {
+        let effectiveBase = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "https://api.githubcopilot.com"
+            : base
+        var mergedHeaders = extraHeaders
+        mergedHeaders["Copilot-Integration-Id"] = "vscode-chat"
+        mergedHeaders["Editor-Version"] = "3012/8.0"
+        mergedHeaders["Editor-Plugin-Version"] = "3012-copilot/1.0"
+        mergedHeaders["Openai-Intent"] = "conversation-panel"
+        try await streamOpenAICompatibleEvents(
+            base: effectiveBase,
+            key: key,
+            model: model,
+            system: system,
+            history: history,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            tools: tools,
+            extraHeaders: mergedHeaders,
+            emit: emit,
+            emitText: emitText
+        )
+    }
+
+    private static func streamOpenAICompatibleEvents(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        tools: [AgentToolKind],
+        extraHeaders: [String: String] = [:],
+        allowToolFallbackRetry: Bool = true,
+        emit: (AgentStreamChunk) -> Void,
+        emitText: (String) -> Void
+    ) async throws {
+        guard let url = AIURLBuilder.chatCompletionsURL(base: base) else { throw AIProviderError.invalidURL(base) }
+        let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
+        let reasoning = isReasoningModel(model)
+        let lowerModel = model.lowercased()
+        let attachTools = !tools.isEmpty
+            && !lowerModel.contains("o1-mini")
+            && !lowerModel.contains("o1-preview")
+
+        var payload: [String: Any] = ["model": model, "messages": messages, "stream": true]
+        if let temperature, !reasoning { payload["temperature"] = temperature }
+        if maxTokens > 0 {
+            payload[reasoning ? "max_completion_tokens" : "max_tokens"] = maxTokens
+        }
+        if attachTools {
+            payload["tools"] = AgentToolSchemaBuilder.openAIChatTools(for: tools)
+            payload["tool_choice"] = "auto"
+        }
+        if allowToolFallbackRetry && supportsOpenAIStreamOptionsUsage(base: base) {
+            payload["stream_options"] = ["include_usage": true]
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        applyStandardHeaders(to: &req)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if base.contains("openrouter.ai") {
+            req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        var produced = false
+        var toolBuilders: [Int: (id: String, name: String, args: String)] = [:]
+
+        func flushToolBuilders() {
+            guard !toolBuilders.isEmpty else { return }
+            let sorted = toolBuilders.sorted { $0.key < $1.key }
+            toolBuilders.removeAll(keepingCapacity: false)
+            for (_, entry) in sorted {
+                let cleanName = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanName.isEmpty else { continue }
+                let call = AgentNativeToolCall(
+                    id: entry.id.isEmpty ? UUID().uuidString : entry.id,
+                    name: cleanName,
+                    argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
+                )
+                produced = true
+                emit(.toolCall(call))
+            }
+        }
+
+        do {
+            let leftover = try await consumeSSE(req) { event in
+                if let usage = event["usage"] as? [String: Any] {
+                    let inTok = intValue(usage["prompt_tokens"]) ?? intValue(usage["input_tokens"]) ?? 0
+                    let outTok = intValue(usage["completion_tokens"]) ?? intValue(usage["output_tokens"]) ?? 0
+                    if inTok > 0 || outTok > 0 {
+                        emit(.usage(inputTokens: inTok, outputTokens: outTok))
+                    }
+                }
+                guard let choices = event["choices"] as? [[String: Any]],
+                      let firstChoice = choices.first else { return }
+                if let delta = firstChoice["delta"] as? [String: Any] {
+                    if let reasoningDelta = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
+                       !reasoningDelta.isEmpty {
+                        produced = true
+                        emit(.thinking(reasoningDelta))
+                    }
+                    if let content = delta["content"] as? String, !content.isEmpty {
+                        produced = true
+                        emitText(content)
+                    }
+                    if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                        for tc in tcs {
+                            let idx = intValue(tc["index"]) ?? toolBuilders.count
+                            var entry = toolBuilders[idx] ?? (id: "", name: "", args: "")
+                            if let tid = tc["id"] as? String, !tid.isEmpty {
+                                entry.id = tid
+                            }
+                            if let fn = tc["function"] as? [String: Any] {
+                                if let n = fn["name"] as? String, !n.isEmpty {
+                                    if entry.name.isEmpty {
+                                        entry.name = n
+                                    } else if n != entry.name {
+                                        entry.name += n
+                                    }
+                                }
+                                if let a = fn["arguments"] as? String, !a.isEmpty {
+                                    entry.args += a
+                                }
+                            }
+                            toolBuilders[idx] = entry
+                            produced = true
+                        }
+                    }
+                }
+                if let finishReason = firstChoice["finish_reason"] as? String, finishReason == "tool_calls" {
+                    flushToolBuilders()
+                }
+            }
+
+            flushToolBuilders()
+
+            // Non-streaming JSON fallback
+            if !produced, let obj = jsonObject(leftover) {
+                if let usage = obj["usage"] as? [String: Any] {
+                    let inTok = intValue(usage["prompt_tokens"]) ?? intValue(usage["input_tokens"]) ?? 0
+                    let outTok = intValue(usage["completion_tokens"]) ?? intValue(usage["output_tokens"]) ?? 0
+                    if inTok > 0 || outTok > 0 {
+                        emit(.usage(inputTokens: inTok, outputTokens: outTok))
+                    }
+                }
+                if let choices = obj["choices"] as? [[String: Any]],
+                   let message = choices.first?["message"] as? [String: Any] {
+                    if let reasoningText = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String),
+                       !reasoningText.isEmpty {
+                        produced = true
+                        emit(.thinking(reasoningText))
+                    }
+                    if let content = message["content"] as? String, !content.isEmpty {
+                        produced = true
+                        emitText(content)
+                    }
+                    if let tcs = message["tool_calls"] as? [[String: Any]] {
+                        for tc in tcs {
+                            guard let fn = tc["function"] as? [String: Any],
+                                  let name = fn["name"] as? String, !name.isEmpty else { continue }
+                            let tid = (tc["id"] as? String) ?? UUID().uuidString
+                            let argsStr: String
+                            if let s = fn["arguments"] as? String {
+                                argsStr = s
+                            } else if let dict = fn["arguments"] as? [String: Any] {
+                                argsStr = jsonSerializedString(dict, fallback: "{}")
+                            } else {
+                                argsStr = "{}"
+                            }
+                            produced = true
+                            emit(.toolCall(AgentNativeToolCall(id: tid, name: name, argumentsJSON: argsStr)))
+                        }
+                    }
+                }
+            }
+
+            if !produced {
+                throw AIProviderError.emptyResponse
+            }
+        } catch let err as AIProviderError {
+            // Gracefully fall back to XML tool protocol if a provider/model rejects native `tools` parameter
+            if allowToolFallbackRetry && attachTools && !produced,
+               case .http(let code, let detail) = err,
+               (code == 400 || code == 404 || code == 422) {
+                let low = detail.lowercased()
+                if low.contains("tool") || low.contains("function") || low.contains("unsupported") || low.contains("stream_options") {
+                    try await streamOpenAICompatibleEvents(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        tools: [],
+                        extraHeaders: extraHeaders,
+                        allowToolFallbackRetry: false,
+                        emit: emit,
+                        emitText: emitText
+                    )
+                    return
+                }
+            }
+            throw err
+        }
+    }
+
+    private static func streamResponsesEvents(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        tools: [AgentToolKind],
+        extraHeaders: [String: String],
+        isChatGPTLocal: Bool,
+        emit: (AgentStreamChunk) -> Void,
+        emitText: (String) -> Void
+    ) async throws {
+        let url: URL
+        if isChatGPTLocal {
+            let endpointString = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "https://chatgpt.com/backend-api/codex/responses"
+                : base.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = URL(string: endpointString) else {
+                throw AIProviderError.invalidURL(endpointString)
+            }
+            url = parsed
+        } else {
+            guard let parsed = AIURLBuilder.responsesURL(base: base) else {
+                throw AIProviderError.invalidURL(base)
+            }
+            url = parsed
+        }
+
+        let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payload: [String: Any] = [
+            "model": model,
+            "input": buildResponsesInput(history: history),
+            "stream": true
+        ]
+        if isChatGPTLocal {
+            payload["instructions"] = trimmedSystem.isEmpty ? "You are a helpful coding assistant." : trimmedSystem
+            payload["store"] = false
+        } else {
+            if !trimmedSystem.isEmpty { payload["instructions"] = system }
+            if let temperature, !isReasoningModel(model) { payload["temperature"] = temperature }
+            if maxTokens > 0 { payload["max_output_tokens"] = maxTokens }
+        }
+        if !tools.isEmpty {
+            payload["tools"] = AgentToolSchemaBuilder.openAIResponsesTools(for: tools)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if isChatGPTLocal {
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+        }
+        applyStandardHeaders(to: &req)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if !isChatGPTLocal && base.contains("openrouter.ai") {
+            req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        var produced = false
+        var completedFallbackText = ""
+        var callsByItemID: [String: (callID: String, name: String, args: String)] = [:]
+        var callOrder: [String] = []
+        var itemIDByOutputIndex: [Int: String] = [:]
+        var emittedItemIDs: Set<String> = []
+
+        func extractResponsesOutputText(from dict: [String: Any]) -> String? {
+            if let t = dict["output_text"] as? String, !t.isEmpty { return t }
+            let target = (dict["response"] as? [String: Any]) ?? dict
+            if let t = target["output_text"] as? String, !t.isEmpty { return t }
+            if let output = target["output"] as? [[String: Any]] {
+                var joined = ""
+                for item in output {
+                    if let contents = item["content"] as? [[String: Any]] {
+                        for part in contents {
+                            if let txt = part["text"] as? String { joined += txt }
+                        }
+                    }
+                }
+                if !joined.isEmpty { return joined }
+            }
+            return nil
+        }
+
+        func emitCompletedFunctionCalls(from dict: [String: Any]) {
+            let target = (dict["response"] as? [String: Any]) ?? dict
+            guard let output = target["output"] as? [[String: Any]] else { return }
+            for item in output where (item["type"] as? String) == "function_call" {
+                let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                guard emittedItemIDs.insert(itemID).inserted else { continue }
+                guard let name = item["name"] as? String, !name.isEmpty else { continue }
+                let callID = (item["call_id"] as? String) ?? itemID
+                let args = (item["arguments"] as? String) ?? "{}"
+                produced = true
+                emit(.toolCall(AgentNativeToolCall(id: callID, name: name, argumentsJSON: args.isEmpty ? "{}" : args)))
+            }
+        }
+
+        do {
+            let leftover = try await consumeSSE(req) { event in
+                let eventType = (event["type"] as? String) ?? ""
+                if eventType == "response.failed" || eventType == "error" {
+                    let errObj = nonNullError(from: event)
+                        ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
+                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
+                }
+
+                if eventType == "response.reasoning_summary_text.delta"
+                    || eventType == "response.reasoning.delta"
+                    || eventType == "response.reasoning_text.delta",
+                   let delta = event["delta"] as? String, !delta.isEmpty {
+                    produced = true
+                    emit(.thinking(delta))
+                    return
+                }
+
+                if eventType == "response.output_text.delta",
+                   let delta = event["delta"] as? String, !delta.isEmpty {
+                    produced = true
+                    emitText(delta)
+                    return
+                }
+
+                if eventType == "response.output_item.added",
+                   let item = event["item"] as? [String: Any],
+                   (item["type"] as? String) == "function_call" {
+                    let outIdx = intValue(event["output_index"])
+                    let itemID = (item["id"] as? String) ?? outIdx.map { "out_\($0)" } ?? UUID().uuidString
+                    let callID = (item["call_id"] as? String) ?? itemID
+                    let name = (item["name"] as? String) ?? ""
+                    let args = (item["arguments"] as? String) ?? ""
+                    if callsByItemID[itemID] == nil {
+                        callOrder.append(itemID)
+                    }
+                    callsByItemID[itemID] = (callID: callID, name: name, args: args)
+                    if let outIdx { itemIDByOutputIndex[outIdx] = itemID }
+                    produced = true
+                    return
+                }
+
+                if eventType == "response.function_call_arguments.delta",
+                   let delta = event["delta"] as? String, !delta.isEmpty {
+                    let itemID = (event["item_id"] as? String)
+                        ?? intValue(event["output_index"]).flatMap { itemIDByOutputIndex[$0] }
+                        ?? callOrder.last
+                    if let itemID, var existing = callsByItemID[itemID] {
+                        existing.args += delta
+                        callsByItemID[itemID] = existing
+                    }
+                    produced = true
+                    return
+                }
+
+                if eventType == "response.function_call_arguments.done" {
+                    let itemID = (event["item_id"] as? String)
+                        ?? intValue(event["output_index"]).flatMap { itemIDByOutputIndex[$0] }
+                        ?? callOrder.last
+                    if let itemID, var existing = callsByItemID[itemID],
+                       let fullArgs = event["arguments"] as? String, !fullArgs.isEmpty, existing.args.isEmpty {
+                        existing.args = fullArgs
+                        callsByItemID[itemID] = existing
+                    }
+                    return
+                }
+
+                if eventType == "response.output_item.done",
+                   let item = event["item"] as? [String: Any],
+                   (item["type"] as? String) == "function_call" {
+                    let outIdx = intValue(event["output_index"])
+                    let itemID = (item["id"] as? String)
+                        ?? outIdx.flatMap { itemIDByOutputIndex[$0] }
+                        ?? UUID().uuidString
+                    let accumulated = callsByItemID.removeValue(forKey: itemID)
+                    let name = ((item["name"] as? String)?.isEmpty == false ? (item["name"] as? String) : nil) ?? accumulated?.name ?? ""
+                    let callID = ((item["call_id"] as? String)?.isEmpty == false ? (item["call_id"] as? String) : nil) ?? accumulated?.callID ?? itemID
+                    let itemArgs = (item["arguments"] as? String) ?? ""
+                    let finalArgs = !itemArgs.isEmpty ? itemArgs : (accumulated?.args ?? "{}")
+                    if !name.isEmpty, emittedItemIDs.insert(itemID).inserted {
+                        produced = true
+                        emit(.toolCall(AgentNativeToolCall(id: callID, name: name, argumentsJSON: finalArgs.isEmpty ? "{}" : finalArgs)))
+                    }
+                    return
+                }
+
+                // Proxy compatibility for OpenAI Chat Completions deltas on /responses
+                if let choices = event["choices"] as? [[String: Any]],
+                   let delta = choices.first?["delta"] as? [String: Any] {
+                    if let r = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !r.isEmpty {
+                        produced = true
+                        emit(.thinking(r))
+                    }
+                    if let content = delta["content"] as? String, !content.isEmpty {
+                        produced = true
+                        emitText(content)
+                        return
+                    }
+                }
+
+                if eventType == "response.completed" || eventType == "response.done" {
+                    let respObj = (event["response"] as? [String: Any]) ?? event
+                    if let usage = respObj["usage"] as? [String: Any] {
+                        let inTok = intValue(usage["input_tokens"]) ?? intValue(usage["prompt_tokens"]) ?? 0
+                        let outTok = intValue(usage["output_tokens"]) ?? intValue(usage["completion_tokens"]) ?? 0
+                        if inTok > 0 || outTok > 0 {
+                            emit(.usage(inputTokens: inTok, outputTokens: outTok))
+                        }
+                    }
+                    if completedFallbackText.isEmpty {
+                        completedFallbackText = extractResponsesOutputText(from: event) ?? ""
+                    }
+                    emitCompletedFunctionCalls(from: event)
+                }
+            }
+
+            // Flush any unfinished function_call builders
+            for itemID in callOrder {
+                guard let pending = callsByItemID.removeValue(forKey: itemID),
+                      !pending.name.isEmpty,
+                      emittedItemIDs.insert(itemID).inserted else { continue }
+                produced = true
+                emit(.toolCall(AgentNativeToolCall(
+                    id: pending.callID.isEmpty ? itemID : pending.callID,
+                    name: pending.name,
+                    argumentsJSON: pending.args.isEmpty ? "{}" : pending.args
+                )))
+            }
+
+            if !produced {
+                if !completedFallbackText.isEmpty {
+                    produced = true
+                    emitText(completedFallbackText)
+                } else if let obj = jsonObject(leftover) {
+                    emitCompletedFunctionCalls(from: obj)
+                    if let extracted = extractResponsesOutputText(from: obj) {
+                        produced = true
+                        emitText(extracted)
+                    } else if let choices = obj["choices"] as? [[String: Any]],
+                              let message = choices.first?["message"] as? [String: Any],
+                              let content = message["content"] as? String, !content.isEmpty {
+                        produced = true
+                        emitText(content)
+                    }
+                }
+            }
+
+            if !produced {
+                throw AIProviderError.emptyResponse
+            }
+        } catch let err as AIProviderError {
+            if isChatGPTLocal, case .http(let code, let detail) = err, code == 401 || code == 403 {
+                throw AIProviderError.http(
+                    code,
+                    "\(detail) — Nếu tài khoản Business/Org yêu cầu SSO hoặc hạn chế endpoint trực tiếp, hãy bấm 'SSO / Đăng nhập lại' trong Cấu hình AI hoặc thử model khác."
+                )
+            }
+            throw err
+        }
+    }
+
+    private static func streamAnthropicEvents(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        tools: [AgentToolKind],
+        extraHeaders: [String: String] = [:],
+        enablePromptCaching: Bool = true,
+        emit: (AgentStreamChunk) -> Void,
+        emitText: (String) -> Void
+    ) async throws {
+        guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
+        let formattedMessages: [[String: Any]] = history.map { turn in
+            if turn.attachments.isEmpty {
+                return ["role": turn.role.rawValue, "content": turn.text]
+            }
+            var blocks: [[String: Any]] = turn.attachments.map { img in
+                [
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": img.base64JPEG
+                    ]
+                ]
+            }
+            if !turn.text.isEmpty {
+                blocks.append(["type": "text", "text": turn.text])
+            }
+            return ["role": turn.role.rawValue, "content": blocks]
+        }
+        let lowerModel = model.lowercased()
+        let isLegacyClaude3 = lowerModel.contains("claude-3-")
+            && !lowerModel.contains("3-5")
+            && !lowerModel.contains("3.5")
+            && !lowerModel.contains("3-7")
+            && !lowerModel.contains("3.7")
+        let effectiveMax = isLegacyClaude3 ? min(maxTokens, 4096) : maxTokens
+        let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var payload: [String: Any] = [
+            "model": model,
+            "max_tokens": max(1024, effectiveMax),
+            "messages": formattedMessages,
+            "stream": true
+        ]
+        var betaFlags: [String] = []
+        if enablePromptCaching && !trimmedSystem.isEmpty {
+            payload["system"] = [
+                [
+                    "type": "text",
+                    "text": system,
+                    "cache_control": ["type": "ephemeral"]
+                ]
+            ]
+            betaFlags.append("prompt-caching-2024-07-31")
+        } else {
+            payload["system"] = system
+        }
+        if !tools.isEmpty {
+            payload["tools"] = AgentToolSchemaBuilder.anthropicTools(for: tools)
+        }
+        if let temperature { payload["temperature"] = min(1.0, temperature) }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        applyStandardHeaders(to: &req)
+        if extraHeaders["X-Anthropic-Auth-Mode"] == "oauth" {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            betaFlags.append("oauth-2025-04-20")
+        } else {
+            req.setValue(key, forHTTPHeaderField: "x-api-key")
+        }
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        if !betaFlags.isEmpty {
+            req.setValue(betaFlags.joined(separator: ","), forHTTPHeaderField: "anthropic-beta")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        var produced = false
+        var inputTokens = 0
+        var outputTokens = 0
+        var toolBlocks: [Int: (id: String, name: String, args: String)] = [:]
+
+        let leftover = try await consumeSSE(req) { event in
+            let eventType = (event["type"] as? String) ?? ""
+            switch eventType {
+            case "message_start":
+                if let msg = event["message"] as? [String: Any],
+                   let usage = msg["usage"] as? [String: Any] {
+                    inputTokens = (intValue(usage["input_tokens"]) ?? 0)
+                        + (intValue(usage["cache_read_input_tokens"]) ?? 0)
+                        + (intValue(usage["cache_creation_input_tokens"]) ?? 0)
+                }
+            case "message_delta":
+                if let usage = event["usage"] as? [String: Any],
+                   let outTok = intValue(usage["output_tokens"]) {
+                    outputTokens = outTok
+                }
+            case "content_block_start":
+                let idx = intValue(event["index"]) ?? toolBlocks.count
+                if let block = event["content_block"] as? [String: Any],
+                   (block["type"] as? String) == "tool_use" {
+                    let tid = (block["id"] as? String) ?? UUID().uuidString
+                    let name = (block["name"] as? String) ?? ""
+                    var initialArgs = ""
+                    if let inputDict = block["input"] as? [String: Any], !inputDict.isEmpty {
+                        initialArgs = jsonSerializedString(inputDict, fallback: "")
+                    }
+                    toolBlocks[idx] = (id: tid, name: name, args: initialArgs)
+                    produced = true
+                }
+            case "content_block_delta":
+                let idx = intValue(event["index"]) ?? 0
+                guard let delta = event["delta"] as? [String: Any],
+                      let deltaType = delta["type"] as? String else { return }
+                if deltaType == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+                    produced = true
+                    emitText(text)
+                } else if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+                    produced = true
+                    emit(.thinking(thinking))
+                } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
+                    if var entry = toolBlocks[idx] {
+                        entry.args += partial
+                        toolBlocks[idx] = entry
+                    }
+                }
+            case "content_block_stop":
+                let idx = intValue(event["index"]) ?? 0
+                if let entry = toolBlocks.removeValue(forKey: idx), !entry.name.isEmpty {
+                    produced = true
+                    emit(.toolCall(AgentNativeToolCall(
+                        id: entry.id,
+                        name: entry.name,
+                        argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
+                    )))
+                }
+            default:
+                break
+            }
+        }
+
+        // Flush any unclosed tool blocks
+        for (_, entry) in toolBlocks.sorted(by: { $0.key < $1.key }) where !entry.name.isEmpty {
+            produced = true
+            emit(.toolCall(AgentNativeToolCall(
+                id: entry.id,
+                name: entry.name,
+                argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
+            )))
+        }
+
+        // Non-streaming JSON fallback
+        if !produced, let obj = jsonObject(leftover) {
+            if let usage = obj["usage"] as? [String: Any] {
+                inputTokens = intValue(usage["input_tokens"]) ?? inputTokens
+                outputTokens = intValue(usage["output_tokens"]) ?? outputTokens
+            }
+            if let contentBlocks = obj["content"] as? [[String: Any]] {
+                for block in contentBlocks {
+                    let bType = (block["type"] as? String) ?? ""
+                    if bType == "thinking", let th = block["thinking"] as? String, !th.isEmpty {
+                        produced = true
+                        emit(.thinking(th))
+                    } else if bType == "text", let txt = block["text"] as? String, !txt.isEmpty {
+                        produced = true
+                        emitText(txt)
+                    } else if bType == "tool_use", let name = block["name"] as? String, !name.isEmpty {
+                        let tid = (block["id"] as? String) ?? UUID().uuidString
+                        let argsJSON = (block["input"] as? [String: Any]).map { jsonSerializedString($0, fallback: "{}") } ?? "{}"
+                        produced = true
+                        emit(.toolCall(AgentNativeToolCall(id: tid, name: name, argumentsJSON: argsJSON)))
+                    }
+                }
+            }
+        }
+
+        if inputTokens > 0 || outputTokens > 0 {
+            emit(.usage(inputTokens: inputTokens, outputTokens: outputTokens))
+        }
+        if !produced {
+            throw AIProviderError.emptyResponse
+        }
+    }
+
+    private static func streamGeminiEvents(
+        base: String,
+        key: String,
+        model: String,
+        system: String,
+        history: [AIChatTurn],
+        temperature: Double?,
+        maxTokens: Int,
+        tools: [AgentToolKind],
+        extraHeaders: [String: String] = [:],
+        emit: (AgentStreamChunk) -> Void,
+        emitText: (String) -> Void
+    ) async throws {
+        guard let url = AIURLBuilder.geminiStreamURL(base: base, model: model) else {
+            throw AIProviderError.invalidURL(base)
+        }
+        var payload: [String: Any] = [
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": buildGeminiContents(history: history)
+        ]
+        var genConfig: [String: Any] = [:]
+        if let temperature { genConfig["temperature"] = temperature }
+        if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }
+        if !genConfig.isEmpty { payload["generationConfig"] = genConfig }
+        if !tools.isEmpty {
+            payload["tools"] = AgentToolSchemaBuilder.geminiTools(for: tools)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyStandardHeaders(to: &req)
+        if extraHeaders["X-Google-Auth-Mode"] == "oauth" {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        }
+        applyExtraHeaders(extraHeaders, to: &req)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        var blockedFinishReason: String? = nil
+        var lastInputTokens = 0
+        var lastOutputTokens = 0
+        let blockedFinishReasons: Set<String> = [
+            "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "LANGUAGE"
+        ]
+
+        func emitGeminiEvent(_ event: [String: Any]) throws -> Bool {
+            if let feedback = event["promptFeedback"] as? [String: Any],
+               let reason = feedback["blockReason"] as? String, !reason.isEmpty {
+                throw AIProviderError.unavailable("Gemini đã chặn yêu cầu: \(reason)")
+            }
+            if let usage = event["usageMetadata"] as? [String: Any] {
+                if let inTok = intValue(usage["promptTokenCount"]) { lastInputTokens = inTok }
+                if let outTok = intValue(usage["candidatesTokenCount"]) { lastOutputTokens = outTok }
+            }
+            guard let candidates = event["candidates"] as? [[String: Any]],
+                  let firstCandidate = candidates.first else { return false }
+            if let finishReason = firstCandidate["finishReason"] as? String,
+               blockedFinishReasons.contains(finishReason.uppercased()) {
+                blockedFinishReason = finishReason
+            }
+            guard let content = firstCandidate["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else { return false }
+            var emitted = false
+            for part in parts {
+                if (part["thought"] as? Bool) == true {
+                    if let thoughtText = part["text"] as? String, !thoughtText.isEmpty {
+                        emit(.thinking(thoughtText))
+                        emitted = true
+                    }
+                    continue
+                }
+                if let text = part["text"] as? String, !text.isEmpty {
+                    emitText(text)
+                    emitted = true
+                }
+                if let fc = part["functionCall"] as? [String: Any],
+                   let name = fc["name"] as? String, !name.isEmpty {
+                    let argsJSON = fc["args"].map { jsonSerializedString($0, fallback: "{}") } ?? "{}"
+                    emit(.toolCall(AgentNativeToolCall(id: UUID().uuidString, name: name, argumentsJSON: argsJSON)))
+                    emitted = true
+                }
+            }
+            return emitted
+        }
+
+        var produced = false
+        let leftover = try await consumeSSE(req) { event in
+            if try emitGeminiEvent(event) {
+                produced = true
+            }
+        }
+        if !produced, !leftover.isEmpty {
+            if let obj = jsonObject(leftover) {
+                if try emitGeminiEvent(obj) {
+                    produced = true
+                }
+            } else if let data = leftover.data(using: .utf8),
+                      let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for item in arr {
+                    if let err = nonNullError(from: item) {
+                        throw AIProviderError.http(0, messageText(from: err))
+                    }
+                    if try emitGeminiEvent(item) {
+                        produced = true
+                    }
+                }
+            }
+        }
+        if lastInputTokens > 0 || lastOutputTokens > 0 {
+            emit(.usage(inputTokens: lastInputTokens, outputTokens: lastOutputTokens))
+        }
+        if !produced {
+            if let reason = blockedFinishReason {
+                throw AIProviderError.unavailable("Gemini đã chặn phản hồi (\(reason)).")
+            }
+            throw AIProviderError.emptyResponse
+        }
+    }
+
     private static func buildOpenAIMessages(system: String, history: [AIChatTurn], includeSystem: Bool) -> [[String: Any]] {
         var messages: [[String: Any]] = []
         if includeSystem && !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

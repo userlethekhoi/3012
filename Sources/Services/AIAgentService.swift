@@ -111,8 +111,9 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable, Sendable {
     public var state: DecisionState
     public let existedBeforeEdit: Bool
     public var workspacePath: String? = nil
+    public var checkpointID: UUID? = nil
 
-    public init(relativePath: String, oldContent: String?, newContent: String) {
+    public init(relativePath: String, oldContent: String?, newContent: String, checkpointID: UUID? = nil) {
         self.id = UUID()
         self.relativePath = relativePath
         self.previousContent = oldContent
@@ -123,6 +124,7 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable, Sendable {
         self.addedCount = added
         self.removedCount = removed
         self.state = .pending
+        self.checkpointID = checkpointID
     }
 
     public init(from decoder: Decoder) throws {
@@ -138,6 +140,7 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable, Sendable {
         self.state = try container.decode(DecisionState.self, forKey: .state)
         self.existedBeforeEdit = try container.decodeIfPresent(Bool.self, forKey: .existedBeforeEdit) ?? (prev != nil)
         self.workspacePath = try container.decodeIfPresent(String.self, forKey: .workspacePath)
+        self.checkpointID = try container.decodeIfPresent(UUID.self, forKey: .checkpointID)
     }
 
     private static func computeOrderedDiff(oldText: String, newText: String) -> ([String], Int, Int) {
@@ -165,6 +168,12 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var providerLabel: String? = nil
     public var pendingCodexOperationID: UUID? = nil
     public var pendingCodexProfileID: UUID? = nil
+    public var thinkingText: String? = nil
+    public var thinkingDurationSec: Double? = nil
+    public var toolSteps: [AgentInlineToolStep] = []
+    public var executionPlan: AgentExecutionPlan? = nil
+    public var messageCheckpointID: UUID? = nil
+    public var modeRaw: String? = nil
     public let timestamp: Date
 
     public init(
@@ -175,7 +184,13 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         proposedEdits: [AgentProposedEdit] = [],
         isStreaming: Bool = false,
         modelLabel: String? = nil,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        thinkingText: String? = nil,
+        thinkingDurationSec: Double? = nil,
+        toolSteps: [AgentInlineToolStep] = [],
+        executionPlan: AgentExecutionPlan? = nil,
+        messageCheckpointID: UUID? = nil,
+        modeRaw: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -185,6 +200,44 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.isStreaming = isStreaming
         self.modelLabel = modelLabel
         self.timestamp = timestamp
+        self.thinkingText = thinkingText
+        self.thinkingDurationSec = thinkingDurationSec
+        self.toolSteps = toolSteps
+        self.executionPlan = executionPlan
+        self.messageCheckpointID = messageCheckpointID
+        self.modeRaw = modeRaw
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, attachedImages, proposedEdits, proposedTestCommand
+        case workspacePath, isStreaming, modelLabel, providerBrandID, providerLabel
+        case pendingCodexOperationID, pendingCodexProfileID
+        case thinkingText, thinkingDurationSec, toolSteps, executionPlan
+        case messageCheckpointID, modeRaw, timestamp
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.role = try c.decodeIfPresent(Role.self, forKey: .role) ?? .assistant
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.attachedImages = try c.decodeIfPresent([AIAttachmentImage].self, forKey: .attachedImages) ?? []
+        self.proposedEdits = try c.decodeIfPresent([AgentProposedEdit].self, forKey: .proposedEdits) ?? []
+        self.proposedTestCommand = try c.decodeIfPresent(String.self, forKey: .proposedTestCommand)
+        self.workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        self.isStreaming = try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        self.modelLabel = try c.decodeIfPresent(String.self, forKey: .modelLabel)
+        self.providerBrandID = try c.decodeIfPresent(String.self, forKey: .providerBrandID)
+        self.providerLabel = try c.decodeIfPresent(String.self, forKey: .providerLabel)
+        self.pendingCodexOperationID = try c.decodeIfPresent(UUID.self, forKey: .pendingCodexOperationID)
+        self.pendingCodexProfileID = try c.decodeIfPresent(UUID.self, forKey: .pendingCodexProfileID)
+        self.thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText)
+        self.thinkingDurationSec = try c.decodeIfPresent(Double.self, forKey: .thinkingDurationSec)
+        self.toolSteps = try c.decodeIfPresent([AgentInlineToolStep].self, forKey: .toolSteps) ?? []
+        self.executionPlan = try c.decodeIfPresent(AgentExecutionPlan.self, forKey: .executionPlan)
+        self.messageCheckpointID = try c.decodeIfPresent(UUID.self, forKey: .messageCheckpointID)
+        self.modeRaw = try c.decodeIfPresent(String.self, forKey: .modeRaw)
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
 }
 
@@ -215,6 +268,10 @@ public final class AIAgentService: ObservableObject {
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
     private static let autoFallbackKey = "3012.ai.enableAutoFallback.v1"
+    private static let activeChatModeKey = "3012.ai.activeChatMode.v1"
+    private static let enableSmartRoutingKey = "3012.ai.enableSmartRouting.v1"
+    private static let fastRouteProfileKey = "3012.ai.fastRouteProfileID.v1"
+    private static let strongRouteProfileKey = "3012.ai.strongRouteProfileID.v1"
     public static let tokenUsageStorageKey = "3012.ai.tokenUsageRecords.v1"
     public static let tokenUsageRecordedNotification = Notification.Name("3012.ai.tokenUsageRecorded")
     /// How often the model catalogue is re-fetched to pick up newly released models.
@@ -232,6 +289,20 @@ public final class AIAgentService: ObservableObject {
     @Published public var enableAutoFallback: Bool = true {
         didSet { UserDefaults.standard.set(enableAutoFallback, forKey: Self.autoFallbackKey) }
     }
+    @Published public var activeChatMode: AgentChatMode = .agent {
+        didSet { UserDefaults.standard.set(activeChatMode.rawValue, forKey: Self.activeChatModeKey) }
+    }
+    @Published public var enableSmartRouting: Bool = false {
+        didSet { UserDefaults.standard.set(enableSmartRouting, forKey: Self.enableSmartRoutingKey) }
+    }
+    @Published public var fastRouteProfileID: UUID? = nil {
+        didSet { UserDefaults.standard.set(fastRouteProfileID?.uuidString, forKey: Self.fastRouteProfileKey) }
+    }
+    @Published public var strongRouteProfileID: UUID? = nil {
+        didSet { UserDefaults.standard.set(strongRouteProfileID?.uuidString, forKey: Self.strongRouteProfileKey) }
+    }
+    @Published public var queuedPrompts: [QueuedAgentPrompt] = []
+    @Published public var lastCompactionSummary: String? = nil
     @Published public private(set) var customSkills: [AgentSkill] = []
     @Published public private(set) var sessions: [AIChatSession] = []
     @Published public var activeSessionID: UUID?
@@ -259,10 +330,24 @@ public final class AIAgentService: ObservableObject {
     }
 
     public init() {
-        if UserDefaults.standard.object(forKey: Self.autoFallbackKey) != nil {
-            self.enableAutoFallback = UserDefaults.standard.bool(forKey: Self.autoFallbackKey)
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.autoFallbackKey) != nil {
+            self.enableAutoFallback = defaults.bool(forKey: Self.autoFallbackKey)
         } else {
             self.enableAutoFallback = true
+        }
+        if let rawMode = defaults.string(forKey: Self.activeChatModeKey),
+           let parsedMode = AgentChatMode(rawValue: rawMode) {
+            self.activeChatMode = parsedMode
+        } else {
+            self.activeChatMode = .agent
+        }
+        self.enableSmartRouting = defaults.bool(forKey: Self.enableSmartRoutingKey)
+        if let rawFast = defaults.string(forKey: Self.fastRouteProfileKey) {
+            self.fastRouteProfileID = UUID(uuidString: rawFast)
+        }
+        if let rawStrong = defaults.string(forKey: Self.strongRouteProfileKey) {
+            self.strongRouteProfileID = UUID(uuidString: rawStrong)
         }
         loadProfiles()
         loadCustomSkills()
@@ -319,17 +404,45 @@ public final class AIAgentService: ObservableObject {
         return dir.appendingPathComponent("sessions.json")
     }
 
+    private static let maxDecodedAttachmentBytesTotal = 16 * 1024 * 1024
+
+    private func setMessagesWithoutSync(_ newMessages: [AIChatMessage]) {
+        let wasLoading = isLoadingSession
+        isLoadingSession = true
+        messages = newMessages
+        isLoadingSession = wasLoading
+    }
+
     private func loadSessions() {
         isLoadingSession = true
         defer { isLoadingSession = false }
         if let data = try? Data(contentsOf: sessionsFileURL),
            let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
            !decoded.isEmpty {
+            var remainingAttachmentBudget = Self.maxDecodedAttachmentBytesTotal
             sessions = decoded.map { session in
                 var restored = session
-                for index in restored.messages.indices where restored.messages[index].isStreaming {
-                    restored.messages[index].isStreaming = false
-                    restored.messages[index].text += "\n\n_(Phiên trước bị gián đoạn / Previous response interrupted)_"
+                let keepAttachmentsFromIndex = max(0, restored.messages.count - 4)
+                for index in restored.messages.indices {
+                    if restored.messages[index].isStreaming {
+                        restored.messages[index].isStreaming = false
+                        restored.messages[index].text += "\n\n_(Phiên trước bị gián đoạn / Previous response interrupted)_"
+                    }
+                    if !restored.messages[index].attachedImages.isEmpty {
+                        if index < keepAttachmentsFromIndex {
+                            restored.messages[index].attachedImages = []
+                        } else {
+                            var keptImages: [AIAttachmentImage] = []
+                            for img in restored.messages[index].attachedImages {
+                                let sz = img.jpegData.count
+                                if sz <= remainingAttachmentBudget {
+                                    keptImages.append(img)
+                                    remainingAttachmentBudget -= sz
+                                }
+                            }
+                            restored.messages[index].attachedImages = keptImages
+                        }
+                    }
                 }
                 return restored
             }
@@ -426,7 +539,7 @@ public final class AIAgentService: ObservableObject {
             .sorted(by: { $0.updatedAt > $1.updatedAt })
             .first {
             activeSessionID = session.id
-            messages = session.messages
+            setMessagesWithoutSync(session.messages)
         } else { createNewSession() }
     }
 
@@ -437,7 +550,7 @@ public final class AIAgentService: ObservableObject {
         sessions.insert(fresh, at: 0)
         sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
         activeSessionID = fresh.id
-        messages = fresh.messages
+        setMessagesWithoutSync(fresh.messages)
         persistSessions()
     }
 
@@ -447,10 +560,14 @@ public final class AIAgentService: ObservableObject {
         flushHistoryToDisk()
         guard let index = sessions.firstIndex(where: { $0.id == id }),
               sessions[index].workspacePath == nil || sessions[index].workspacePath == currentProjectPath else { return }
+        let boundPathChanged = (sessions[index].workspacePath != currentProjectPath)
         sessions[index].workspacePath = currentProjectPath
         let target = sessions[index]
         activeSessionID = id
-        messages = target.messages
+        setMessagesWithoutSync(target.messages)
+        if boundPathChanged {
+            persistSessions()
+        }
     }
 
     public func deleteSession(id: UUID) {
@@ -458,13 +575,256 @@ public final class AIAgentService: ObservableObject {
         sessions.removeAll { $0.id == id }
         if sessions.isEmpty {
             createNewSession()
+            return
         } else if activeSessionID == id {
             if let target = sessions.first(where: { $0.workspacePath == currentProjectPath }) {
                 activeSessionID = target.id
-                messages = target.messages
-            } else { createNewSession() }
+                setMessagesWithoutSync(target.messages)
+            } else {
+                createNewSession()
+                return
+            }
         }
         persistSessions()
+    }
+
+    // MARK: - Prompt Queue, Time-Travel, Compaction & Smart Routing (Wave 2A)
+
+    public func enqueuePrompt(_ text: String, mode: AgentChatMode? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        queuedPrompts.append(QueuedAgentPrompt(text: trimmed, mode: mode ?? activeChatMode))
+    }
+
+    @discardableResult
+    public func dequeueNextPrompt() -> QueuedAgentPrompt? {
+        guard !queuedPrompts.isEmpty else { return nil }
+        return queuedPrompts.removeFirst()
+    }
+
+    public func removeQueuedPrompt(id: UUID) {
+        queuedPrompts.removeAll { $0.id == id }
+    }
+
+    public func clearPromptQueue() {
+        queuedPrompts.removeAll()
+    }
+
+    /// Truncates the active chat thread up to and including `messageID` (Time-Travel restore).
+    public func truncateMessages(toIncluding messageID: UUID) {
+        stopGenerating()
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let kept = Array(messages.prefix(idx + 1))
+        setMessagesWithoutSync(kept)
+        syncMessagesToActiveSession()
+        streamRevision &+= 1
+    }
+
+    /// Creates a new branched session copying messages up to and including `messageID`.
+    @discardableResult
+    public func forkSession(fromMessageID messageID: UUID) -> UUID? {
+        stopGenerating()
+        flushHistoryToDisk()
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return nil }
+        let branchedMessages = Array(messages.prefix(idx + 1))
+        let baseTitle = sessions.first(where: { $0.id == activeSessionID })?.title ?? "Phiên mới"
+        let forkTitle = baseTitle.hasPrefix("Branch:") ? baseTitle : "Branch: \(String(baseTitle.prefix(26)))"
+        var forked = AIChatSession(title: forkTitle, messages: branchedMessages)
+        forked.workspacePath = currentProjectPath
+        sessions.insert(forked, at: 0)
+        sessions = Self.pruneSessions(sessions, keepingActiveID: forked.id)
+        activeSessionID = forked.id
+        setMessagesWithoutSync(forked.messages)
+        persistSessions()
+        streamRevision &+= 1
+        return forked.id
+    }
+
+    public func currentContextUsage(systemPromptChars: Int = 4000) -> AgentContextUsage {
+        let turns: [(role: String, text: String)] = messages
+            .filter { $0.role != .system && !$0.isStreaming }
+            .map { ($0.role.rawValue, $0.text) }
+        let sysSample = systemPromptChars > 0 ? String(repeating: "a", count: min(systemPromptChars, 40_000)) : ""
+        return AgentContextCompactor.measure(
+            systemPrompt: sysSample,
+            turns: turns,
+            modelID: activeProfile?.resolvedModelID ?? modelName
+        )
+    }
+
+    @discardableResult
+    public func compactActiveConversation(keepRecent: Int = 6) -> String? {
+        let nonStreaming = messages.filter { !$0.isStreaming }
+        let conversationalIndices = nonStreaming.indices.filter { nonStreaming[$0].role != .system }
+        let safeKeep = max(1, keepRecent)
+        guard conversationalIndices.count > safeKeep else { return nil }
+
+        let turns: [(role: String, text: String)] = conversationalIndices.map { idx in
+            (nonStreaming[idx].role.rawValue, nonStreaming[idx].text)
+        }
+        let result = AgentContextCompactor.compact(turns: turns, keepRecent: safeKeep)
+        guard !result.summary.isEmpty else { return nil }
+
+        let keepStartConvIdx = conversationalIndices[conversationalIndices.count - safeKeep]
+        var compactedMessages: [AIChatMessage] = []
+        if let first = nonStreaming.first, first.id == Self.defaultWelcomeMessage.id {
+            compactedMessages.append(first)
+        }
+        compactedMessages.append(AIChatMessage(
+            role: .system,
+            text: result.summary
+        ))
+        compactedMessages.append(contentsOf: nonStreaming[keepStartConvIdx...])
+
+        lastCompactionSummary = result.summary
+        setMessagesWithoutSync(compactedMessages)
+        syncMessagesToActiveSession()
+        streamRevision &+= 1
+        return result.summary
+    }
+
+    public func isProfileBusinessIsolated(_ profile: AIProviderProfile) -> Bool {
+        profile.localWorkspaceKind == WorkspaceClassification.business.rawValue
+    }
+
+    public func resolvedProfileForIntent(_ intent: SmartModelRouter.RouteIntent) -> AIProviderProfile? {
+        guard let active = activeProfile else { return nil }
+        if !enableSmartRouting && intent != .crossModelReview {
+            return active
+        }
+        func toCandidate(_ p: AIProviderProfile) -> SmartModelRouter.ProfileCandidate {
+            let modelID = p.resolvedModelID
+            let fast = AIModelRanker.isFast(modelID)
+                || p.selectionMode == .latestFast
+                || p.presetID == "groq"
+                || p.presetID == "cerebras"
+            return SmartModelRouter.ProfileCandidate(
+                id: p.id,
+                presetID: p.presetID,
+                modelID: modelID,
+                isBusinessIsolated: isProfileBusinessIsolated(p),
+                isReady: isProfileReadyForRequest(p),
+                isFast: fast
+            )
+        }
+        let selectedID = SmartModelRouter.selectProfile(
+            intent: intent,
+            active: toCandidate(active),
+            all: profiles.map(toCandidate),
+            preferredFastID: fastRouteProfileID,
+            preferredStrongID: strongRouteProfileID
+        )
+        return self.profile(id: selectedID) ?? active
+    }
+
+    public func reviewChangesWithAlternateModel(
+        diffSummary: String,
+        workspaceTree: String
+    ) async -> Result<(reviewText: String, modelLabel: String, usedAlternateModel: Bool), AIProviderError> {
+        guard let active = activeProfile else {
+            return .failure(.unavailable(L10n.tr("Chưa cấu hình AI nào.", "No AI provider configured.")))
+        }
+        let target = resolvedProfileForIntent(.crossModelReview) ?? active
+        let usedAlternate = (target.id != active.id)
+        let system = """
+        You are an independent Principal Code & Security Reviewer inside 3012 Mobile IDE.
+        Audit the provided diff strictly for logic bugs, race conditions, nil/bounds crashes, security flaws, and missing edge cases.
+        Reply concisely in the user's language with severity tags ([CRITICAL], [WARN], [OK]).
+        """
+        let user = """
+        Workspace Tree:
+        \(String(workspaceTree.prefix(3000)))
+
+        Changes to review:
+        \(String(diffSummary.prefix(16_000)))
+        """
+        let prepared = await streamDirectTurn(
+            profileID: target.id,
+            systemPrompt: system,
+            history: [AIChatTurn(role: .user, text: user)]
+        )
+        switch prepared {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let req):
+            do {
+                var acc = ""
+                for try await chunk in req.stream {
+                    if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
+                    acc += chunk
+                }
+                let trimmed = acc.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    return .failure(.emptyResponse)
+                }
+                recordTokenTelemetry(
+                    projectPath: currentProjectPath,
+                    providerName: req.profileName,
+                    modelID: req.modelLabel,
+                    promptText: system + "\n" + user,
+                    outputText: trimmed
+                )
+                return .success((trimmed, "\(req.profileName) • \(req.modelLabel)", usedAlternate))
+            } catch {
+                return .failure(.unavailable(error.localizedDescription))
+            }
+        }
+    }
+
+    public func appendMessage(_ message: AIChatMessage) {
+        messages.append(message)
+        streamRevision &+= 1
+    }
+
+    public func mutateMessage(_ id: UUID, _ mutate: (inout AIChatMessage) -> Void) {
+        updateMessage(id, mutate)
+    }
+
+    public func bumpStreamRevision() {
+        streamRevision &+= 1
+    }
+
+    public func conversationHistoryTurns(maxTurns: Int = 14) -> [AIChatTurn] {
+        buildHistory(maxTurns: maxTurns)
+    }
+
+    public func resolveOutboundCredentials(
+        for profileID: UUID
+    ) async -> Result<(profile: AIProviderProfile, apiKey: String, extraHeaders: [String: String], model: String), AIProviderError> {
+        guard let raw = self.profile(id: profileID) else {
+            return .failure(.unavailable(L10n.tr("Không tìm thấy cấu hình AI.", "AI profile not found.")))
+        }
+        var hydrated = hydratedProfile(raw)
+        let resolvedAuth: (apiKey: String, extraHeaders: [String: String])
+        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
+            do {
+                resolvedAuth = try await resolveOutboundAuth(for: hydrated)
+            } catch {
+                return .failure(.unavailable(error.localizedDescription))
+            }
+        } else {
+            let key = apiKey(for: hydrated)
+            if hydrated.requiresAPIKey && key.isEmpty {
+                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
+            }
+            if hydrated.presetID == "github_models" && key.isEmpty {
+                return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
+            }
+            resolvedAuth = (key, [:])
+        }
+        var model = hydrated.resolvedModelID
+        if model.isEmpty && hydrated.format != .customPost {
+            _ = await refreshModels(for: profileID, announceChanges: false)
+            if let refreshed = self.profile(id: profileID) {
+                hydrated = hydratedProfile(refreshed)
+                model = hydrated.resolvedModelID
+            }
+        }
+        let allowsEmptyModel = (hydrated.format == .customPost) && (hydrated.customPostConfig?.allowEmptyModel ?? true)
+        guard !model.isEmpty || allowsEmptyModel else {
+            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for \(hydrated.name).")))
+        }
+        return .success((hydrated, resolvedAuth.apiKey, resolvedAuth.extraHeaders, model.isEmpty ? "custom-post" : model))
     }
 
     // MARK: - Profile Accessors
@@ -614,10 +974,10 @@ public final class AIAgentService: ObservableObject {
             return .failure(.unavailable(L10n.tr("Chưa cấu hình AI nào. Mở Cấu hình AI để thêm provider miễn phí hoặc API key.", "No AI provider configured. Open AI Settings to add a free provider or API key.")))
         }
         var candidateIDs: [UUID] = [primary.id]
-        if enableAutoFallback {
+        if enableAutoFallback && !isProfileBusinessIsolated(primary) {
             let backups = AIFallbackPolicy.fallbackCandidates(
                 excluding: primary.id,
-                available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0)) }
+                available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)) }
             )
             candidateIDs.append(contentsOf: backups.prefix(2))
         }
@@ -629,7 +989,7 @@ public final class AIAgentService: ObservableObject {
             switch prepared {
             case .failure(let err):
                 lastError = err
-                if idx == 0 && !enableAutoFallback { return .failure(err) }
+                if idx == 0 && (!enableAutoFallback || isProfileBusinessIsolated(primary)) { return .failure(err) }
                 continue
             case .success(let req):
                 do {
@@ -638,17 +998,36 @@ public final class AIAgentService: ObservableObject {
                         if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
                         acc += chunk
                     }
+                    guard !acc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw AIProviderError.emptyResponse
+                    }
+                    let historyPromptText = history.map(\.text).joined(separator: "\n")
+                    recordTokenTelemetry(
+                        projectPath: currentProjectPath,
+                        providerName: req.profileName,
+                        modelID: req.modelLabel,
+                        promptText: systemPrompt + "\n" + historyPromptText,
+                        outputText: acc
+                    )
                     let switched = idx > 0 ? primary.name : nil
                     return .success((acc, "\(req.profileName) • \(req.modelLabel)", switched))
                 } catch {
                     lastError = error
                     let code = (error as? AIProviderError)?.statusCode
-                    if enableAutoFallback && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription) && idx + 1 < candidateIDs.count {
+                    if enableAutoFallback && !isProfileBusinessIsolated(primary)
+                        && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription)
+                        && idx + 1 < candidateIDs.count {
                         continue
+                    }
+                    if let aiErr = error as? AIProviderError {
+                        return .failure(aiErr)
                     }
                     return .failure(.unavailable(error.localizedDescription))
                 }
             }
+        }
+        if let aiErr = lastError as? AIProviderError {
+            return .failure(aiErr)
         }
         return .failure(.unavailable(lastError.localizedDescription))
     }
@@ -1141,9 +1520,23 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func markEditState(messageID: UUID, editID: UUID, newState: AgentProposedEdit.DecisionState) {
-        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
-              let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
-        messages[mIdx].proposedEdits[eIdx].state = newState
+        var didMutateMessages = false
+        if let mIdx = messages.firstIndex(where: { $0.id == messageID }),
+           let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) {
+            messages[mIdx].proposedEdits[eIdx].state = newState
+            didMutateMessages = true
+        }
+        var didMutateSessions = false
+        for sIdx in sessions.indices {
+            if let mIdx = sessions[sIdx].messages.firstIndex(where: { $0.id == messageID }),
+               let eIdx = sessions[sIdx].messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) {
+                sessions[sIdx].messages[mIdx].proposedEdits[eIdx].state = newState
+                didMutateSessions = true
+            }
+        }
+        if didMutateSessions && !didMutateMessages {
+            persistSessions()
+        }
     }
 
     public func acceptAllEdits(in messageID: UUID, applyHandler: (AgentProposedEdit) -> Bool) {
@@ -1202,14 +1595,18 @@ public final class AIAgentService: ObservableObject {
 
         if let workspaceRootPath { activateProject(workspaceRootPath) }
         let userText = cleanPrompt.isEmpty ? "Hãy phân tích hình ảnh đính kèm và đề xuất chỉnh sửa." : cleanPrompt
-        messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages))
+        messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages, modeRaw: activeChatMode.rawValue))
 
-        guard let profile = activeProfile else {
+        let routeIntent: SmartModelRouter.RouteIntent = (activeChatMode == .ask) ? .fastLookupOrCompact : .deepCoding
+        guard let profile = resolvedProfileForIntent(routeIntent) ?? activeProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
                 text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
             ))
             return
+        }
+        if currentContextUsage(systemPromptChars: 6000).shouldAutoCompact {
+            _ = compactActiveConversation(keepRecent: 6)
         }
         let key = apiKey(for: profile)
         if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
@@ -1313,7 +1710,11 @@ public final class AIAgentService: ObservableObject {
 
         for m in matches where sections.count < 5 {
             let rawToken = ns.substring(with: m.range(at: 1))
-            let token = rawToken.hasPrefix("./") ? String(rawToken.dropFirst(2)) : rawToken
+            var token = rawToken.hasPrefix("./") ? String(rawToken.dropFirst(2)) : rawToken
+            while let last = token.last, [".", ",", ";", ":", ")", "]", "!", "?"].contains(last) {
+                token.removeLast()
+            }
+            guard !token.isEmpty else { continue }
             let low = token.lowercased()
             if reserved.contains(low) || seen.contains(token) { continue }
             guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
@@ -1377,8 +1778,10 @@ public final class AIAgentService: ObservableObject {
             for p in profiles {
                 let mark = (p.id == activeProfile?.id) ? "*" : " "
                 let mod = p.resolvedModelID.isEmpty ? "(auto-latest)" : p.resolvedModelID
-                let hasKey = !p.requiresAPIKey || !apiKey(for: p).isEmpty
-                onPrint("  \(mark) \(p.name) | model: \(mod) | key: \(hasKey ? "OK" : "MISSING")\n")
+                let hasCreds = !p.needsAuthToken
+                    || !apiKey(for: p).isEmpty
+                    || (p.localAccountID != nil && localAuth.hasCredentials(for: p))
+                onPrint("  \(mark) \(p.name) | model: \(mod) | key: \(hasCreds ? "OK" : "MISSING")\n")
             }
             return
         }
@@ -1475,6 +1878,10 @@ public final class AIAgentService: ObservableObject {
             await offlineSynthesizeCLIResponse(cliName: cliName, prompt: promptText, cwd: cwd, workspace: workspace, scannedTree: scannedTree, onPrint: onPrint)
             return
         }
+        guard !isThinking else {
+            onPrint("\u{001B}[33m[\(cliName.uppercased())]\u{001B}[0m Another agent request started while preparing models. Please try again.\n")
+            return
+        }
 
         let displayModel = model.isEmpty ? "custom-post" : model
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
@@ -1483,10 +1890,18 @@ public final class AIAgentService: ObservableObject {
         let cliRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
             from: WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 3000)
         )
+        let activeTabInfo: (relPath: String?, contentAppend: String) = {
+            guard let tab = workspace.activeTab else { return (nil, "") }
+            let rel = workspace.relativePath(for: tab.fileURL)
+            if AgentContextSecretGuard.isSensitivePath(rel) || tab.isReadOnlyLargeFile {
+                return (rel, "")
+            }
+            return (rel, "\n--- ACTIVE TAB ---\n\(String(tab.content.prefix(12_000)))")
+        }()
         let cliContext = PromptContext(
             workspaceTree: scannedTree,
-            activeFilePath: workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) },
-            activeFileContent: scannedSnapshot + (workspace.activeTab.map { "\n--- ACTIVE TAB ---\n\($0.content)" } ?? ""),
+            activeFilePath: activeTabInfo.relPath,
+            activeFileContent: scannedSnapshot + activeTabInfo.contentAppend,
             selectedSnippet: nil,
             lastConsoleOutput: lastConsoleOutput,
             diagnosticsSummary: "",
@@ -1549,11 +1964,17 @@ public final class AIAgentService: ObservableObject {
                     onPrint("\n")
                     for idx in finalEdits.indices {
                         let finalRel = self.resolveWorkspaceRelativePath(finalEdits[idx].relativePath, cwd: cwd, workspace: workspace)
-                        let targetURL = workspace.rootURL.appendingPathComponent(finalRel)
+                        let safeTargetURL = try? ProjectFileAccess.target(finalRel, root: workspace.rootURL)
                         guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
+                              !AgentContextSecretGuard.isSensitivePath(finalRel),
+                              let targetURL = safeTargetURL,
                               WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else {
                             finalEdits[idx].state = .rejected
-                            onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe path rejected: \(finalEdits[idx].relativePath)\n")
+                            onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe or sensitive path rejected: \(finalEdits[idx].relativePath)\n")
+                            continue
+                        }
+                        if workspace.isApplyingAgentCheckpoint {
+                            onPrint("\u{001B}[33m[PENDING]\u{001B}[0m Checkpoint busy; kept \(finalRel) pending.\n")
                             continue
                         }
                         var resolvedEdit = AgentProposedEdit(relativePath: finalRel,
@@ -1757,7 +2178,14 @@ public final class AIAgentService: ObservableObject {
         let history = buildHistory()
 
         let displayModel = model.isEmpty ? "custom-post" : model
-        var placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        let currentMode = activeChatMode
+        var placeholder = AIChatMessage(
+            role: .assistant,
+            text: "",
+            isStreaming: true,
+            modelLabel: displayModel,
+            modeRaw: currentMode.rawValue
+        )
         placeholder.providerBrandID = profile.chatBrand?.rawValue
         placeholder.providerLabel = profile.name
         placeholder.workspacePath = workspaceRootPath
@@ -1768,51 +2196,101 @@ public final class AIAgentService: ObservableObject {
         messages.append(placeholder)
         let messageID = placeholder.id
 
-        let stream: AsyncThrowingStream<String, Error>
-        if profile.format == .codexAccount {
-            stream = codexAccount.stream(profile: profile, system: systemPrompt, history: history, operation: messageID)
-        } else {
-            let outboundAuth: (apiKey: String, extraHeaders: [String: String])
-            if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || (profile.localAccountID != nil && apiKey.isEmpty) {
-                do {
-                    outboundAuth = try await resolveOutboundAuth(for: profile)
-                } catch {
-                    updateMessage(messageID) {
-                        $0.text = error.localizedDescription
-                        $0.isStreaming = false
-                    }
-                    streamRevision &+= 1
-                    return
-                }
-            } else {
-                outboundAuth = (apiKey, [:])
-            }
-            stream = AIProviderClient.streamChat(
-                format: profile.format,
-                baseURL: profile.baseURL,
-                apiKey: outboundAuth.apiKey,
-                model: model,
-                systemPrompt: systemPrompt,
-                history: history,
-                temperature: profile.useCustomTemperature ? profile.temperature : nil,
-                maxOutputTokens: profile.maxOutputTokens,
-                customConfig: profile.customPostConfig,
-                extraHeaders: outboundAuth.extraHeaders,
-                enablePromptCaching: profile.enablePromptCaching
-            )
-        }
-
         var accumulated = ""
+        var accumulatedThinking = ""
+        var thinkingStartDate: Date? = nil
+        var thinkingDurationSec: Double? = nil
+        var reportedInputTokens: Int? = nil
+        var reportedOutputTokens: Int? = nil
         var lastFlush = Date.distantPast
+
         do {
-            for try await chunk in stream {
-                guard self.activeGenerationID == generationID else { return }
-                accumulated += chunk
-                let now = Date()
-                if now.timeIntervalSince(lastFlush) > 0.05 {
-                    updateMessage(messageID) { $0.text = accumulated }
-                    streamRevision &+= 1
-                    lastFlush = now
+            if profile.format == .codexAccount {
+                let codexStream = codexAccount.stream(profile: profile, system: systemPrompt, history: history, operation: messageID)
+                var reasoningParser = AgentReasoningParser()
+                for try await chunk in codexStream {
+                    guard self.activeGenerationID == generationID else { return }
+                    let parsed = reasoningParser.ingest(chunk)
+                    if !parsed.thinkingText.isEmpty {
+                        if thinkingStartDate == nil { thinkingStartDate = Date() }
+                        accumulatedThinking += parsed.thinkingText
+                    }
+                    if !parsed.visibleText.isEmpty {
+                        if let start = thinkingStartDate, thinkingDurationSec == nil {
+                            thinkingDurationSec = max(0.1, Date().timeIntervalSince(start))
+                        }
+                        accumulated += parsed.visibleText
+                    }
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                        let liveThinking = accumulatedThinking.isEmpty ? nil : accumulatedThinking
+                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, now.timeIntervalSince($0)) }
+                        updateMessage(messageID) {
+                            $0.text = accumulated
+                            $0.thinkingText = liveThinking
+                            $0.thinkingDurationSec = liveDur
+                        }
+                        streamRevision &+= 1
+                        lastFlush = now
+                    }
+                }
+                let tail = reasoningParser.flush()
+                accumulatedThinking += tail.thinkingText
+                accumulated += tail.visibleText
+            } else {
+                let outboundAuth: (apiKey: String, extraHeaders: [String: String])
+                if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || (profile.localAccountID != nil && apiKey.isEmpty) {
+                    do {
+                        outboundAuth = try await resolveOutboundAuth(for: profile)
+                    } catch {
+                        updateMessage(messageID) {
+                            $0.text = error.localizedDescription
+                            $0.isStreaming = false
+                        }
+                        streamRevision &+= 1
+                        return
+                    }
+                } else {
+                    outboundAuth = (apiKey, [:])
+                }
+                guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
+                let eventStream = AIProviderClient.streamAgentEvents(
+                    profile: profile,
+                    apiKey: outboundAuth.apiKey,
+                    systemPrompt: systemPrompt,
+                    history: history,
+                    tools: [],
+                    extraHeaders: outboundAuth.extraHeaders
+                )
+                for try await event in eventStream {
+                    guard self.activeGenerationID == generationID else { return }
+                    switch event {
+                    case .thinking(let t):
+                        if thinkingStartDate == nil { thinkingStartDate = Date() }
+                        accumulatedThinking += t
+                    case .text(let s):
+                        if let start = thinkingStartDate, thinkingDurationSec == nil {
+                            thinkingDurationSec = max(0.1, Date().timeIntervalSince(start))
+                        }
+                        accumulated += s
+                    case .usage(let inTok, let outTok):
+                        if inTok > 0 { reportedInputTokens = inTok }
+                        if outTok > 0 { reportedOutputTokens = outTok }
+                    case .toolCall:
+                        break
+                    }
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                        let liveThinking = accumulatedThinking.isEmpty ? nil : accumulatedThinking
+                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, now.timeIntervalSince($0)) }
+                        updateMessage(messageID) {
+                            $0.text = accumulated
+                            $0.thinkingText = liveThinking
+                            $0.thinkingDurationSec = liveDur
+                        }
+                        streamRevision &+= 1
+                        lastFlush = now
+                    }
                 }
             }
             guard self.activeGenerationID == generationID else { return }
@@ -1825,11 +2303,22 @@ public final class AIAgentService: ObservableObject {
                     edit.workspacePath = workspaceRootPath
                     return edit
                 }
-                let testProposal = AgentTestProposal.extract(from: cleaned)
+                let extractedPlan = (currentMode == .plan || cleaned.contains("<execution_plan"))
+                    ? AgentPlanParser.extract(from: cleaned)
+                    : nil
+                let withoutPlanTag = extractedPlan != nil ? AgentPlanParser.stripPlanTags(from: cleaned) : cleaned
+                let testProposal = AgentTestProposal.extract(from: withoutPlanTag)
+                let finalThinking = accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, Date().timeIntervalSince($0)) }
                 updateMessage(messageID) {
-                    $0.text = testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text
+                    $0.text = testProposal.text.isEmpty
+                        ? (extractedPlan != nil ? L10n.tr("Đã lập kế hoạch bên dưới — bấm duyệt để chạy.", "Execution plan ready below — approve to run.") : "(Xem đề xuất bên dưới / Review proposals below.)")
+                        : testProposal.text
                     $0.proposedTestCommand = testProposal.command
                     $0.proposedEdits = edits
+                    $0.thinkingText = finalThinking.isEmpty ? nil : finalThinking
+                    $0.thinkingDurationSec = finalThinking.isEmpty ? nil : finalDur
+                    $0.executionPlan = extractedPlan
                     $0.isStreaming = false
                     $0.pendingCodexOperationID = nil
                     $0.pendingCodexProfileID = nil
@@ -1840,7 +2329,9 @@ public final class AIAgentService: ObservableObject {
                     providerName: profile.name,
                     modelID: displayModel,
                     promptText: systemPrompt + "\n" + historyPromptText,
-                    outputText: accumulated
+                    outputText: accumulated.isEmpty ? finalThinking : accumulated,
+                    exactInputTokens: reportedInputTokens,
+                    exactOutputTokens: reportedOutputTokens
                 )
             }
         } catch {
@@ -1848,20 +2339,23 @@ public final class AIAgentService: ObservableObject {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 finishStopped(messageID, accumulated: accumulated)
             } else if enableAutoFallback && accumulated.isEmpty && profile.format != .codexAccount
-                        && !(profile.format == .chatgptLocalOAuth && profile.localWorkspaceKind == WorkspaceClassification.business.rawValue) &&
+                        && !isProfileBusinessIsolated(profile) &&
                         AIFallbackPolicy.shouldFallback(
                             statusCode: (error as? AIProviderError)?.statusCode,
                             errorMessage: error.localizedDescription
                         ) {
                 let backups = AIFallbackPolicy.fallbackCandidates(
                     excluding: profile.id,
-                    available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0)) }
+                    available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)) }
                 )
                 if let backupID = backups.first,
                    case .success(let backupReq) = await streamDirectTurn(profileID: backupID, systemPrompt: systemPrompt, history: history) {
+                    guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
+                    let backupProfile = self.profile(id: backupID)
                     updateMessage(messageID) {
                         $0.modelLabel = backupReq.modelLabel
                         $0.providerLabel = "\(backupReq.profileName) (Fallback)"
+                        $0.providerBrandID = backupProfile?.chatBrand?.rawValue
                         $0.text = "_⚡ \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
                     }
                     var fallbackAccumulated = ""
@@ -1869,6 +2363,10 @@ public final class AIAgentService: ObservableObject {
                     do {
                         for try await chunk in backupReq.stream {
                             guard self.activeGenerationID == generationID else { return }
+                            if Task.isCancelled {
+                                finishStopped(messageID, accumulated: fallbackAccumulated)
+                                return
+                            }
                             fallbackAccumulated += chunk
                             let now = Date()
                             if now.timeIntervalSince(fbFlush) > 0.05 {
@@ -1880,6 +2378,10 @@ public final class AIAgentService: ObservableObject {
                             }
                         }
                         guard self.activeGenerationID == generationID else { return }
+                        if Task.isCancelled {
+                            finishStopped(messageID, accumulated: fallbackAccumulated)
+                            return
+                        }
                         let (cleaned, parsedEdits) = Self.extractFileEdits(from: fallbackAccumulated, existingFileReader: existingFileReader)
                         let edits = parsedEdits.map { parsed -> AgentProposedEdit in
                             var edit = parsed
@@ -1907,7 +2409,7 @@ public final class AIAgentService: ObservableObject {
                         if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                             finishStopped(messageID, accumulated: fallbackAccumulated)
                         } else {
-                            let errorText = friendlyErrorText(error, profile: profile, model: model)
+                            let errorText = friendlyErrorText(error, profile: backupProfile ?? profile, model: backupReq.modelLabel)
                             updateMessage(messageID) {
                                 $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
                                 $0.isStreaming = false
@@ -1915,6 +2417,7 @@ public final class AIAgentService: ObservableObject {
                         }
                     }
                 } else {
+                    guard self.activeGenerationID == generationID else { return }
                     let errorText = friendlyErrorText(error, profile: profile, model: model)
                     updateMessage(messageID) {
                         $0.text = errorText
@@ -2062,12 +2565,24 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
-    private func buildHistory() -> [AIChatTurn] {
-        let nonStreaming = messages.filter { $0.role != .system && !$0.isStreaming }
+    private func buildHistory(maxTurns: Int = 12) -> [AIChatTurn] {
+        let nonStreaming = messages.filter { !$0.isStreaming }
+        var compactionPrefix: String? = nil
+        var conversational: [AIChatMessage] = []
+        for msg in nonStreaming {
+            if msg.role == .system {
+                if msg.text.hasPrefix("[Compacted Conversation Memory") {
+                    compactionPrefix = msg.text
+                }
+                continue
+            }
+            conversational.append(msg)
+        }
+
         var turns: [AIChatTurn] = []
-        for (idx, msg) in nonStreaming.enumerated() {
+        for (idx, msg) in conversational.enumerated() {
             var text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if idx < nonStreaming.count - 1 {
+            if idx < conversational.count - 1 {
                 text = Self.compactFileEditBlocks(in: text)
             }
             guard !text.isEmpty || !msg.attachedImages.isEmpty else { continue }
@@ -2082,9 +2597,26 @@ public final class AIAgentService: ObservableObject {
                 turns.append(AIChatTurn(role: role, text: text, attachments: msg.attachedImages))
             }
         }
-        var recent = Array(turns.suffix(12))
+        var recent = Array(turns.suffix(max(2, maxTurns)))
         while let first = recent.first, first.role == .assistant {
             recent.removeFirst()
+        }
+        // Only attach heavy image payloads on the last 2 turns so older images are never re-uploaded repeatedly.
+        let keepImagesFrom = max(0, recent.count - 2)
+        for i in 0..<keepImagesFrom where !recent[i].attachments.isEmpty {
+            let count = recent[i].attachments.count
+            let note = recent[i].text.isEmpty ? "[Attached \(count) image(s)]" : recent[i].text
+            recent[i] = AIChatTurn(role: recent[i].role, text: note, attachments: [])
+        }
+        if let summary = compactionPrefix, !summary.isEmpty {
+            if let firstUserIdx = recent.firstIndex(where: { $0.role == .user }) {
+                let original = recent[firstUserIdx]
+                recent[firstUserIdx] = AIChatTurn(
+                    role: .user,
+                    text: summary + "\n\n" + original.text,
+                    attachments: original.attachments
+                )
+            }
         }
         return recent
     }
@@ -2133,6 +2665,7 @@ public final class AIAgentService: ObservableObject {
         ]
 
         if !ctx.workspaceRulesBlock.isEmpty { sections.append(ctx.workspaceRulesBlock) }
+        sections.append(activeChatMode.systemInstruction)
         if !ctx.projectMemoryContext.isEmpty { sections.append(ctx.projectMemoryContext) }
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
@@ -2246,18 +2779,30 @@ public final class AIAgentService: ObservableObject {
 
     // MARK: - Token Telemetry (#6)
 
-    private func recordTokenTelemetry(
+    public func recordTokenTelemetry(
         projectPath: String?,
         providerName: String,
         modelID: String,
         promptText: String,
-        outputText: String
+        outputText: String,
+        exactInputTokens: Int? = nil,
+        exactOutputTokens: Int? = nil
     ) {
         let trimmedOutput = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedOutput.isEmpty else { return }
+        guard !trimmedOutput.isEmpty || (exactOutputTokens ?? 0) > 0 else { return }
 
-        let inputTokens = AITokenUsageStore.estimateTokens(for: promptText)
-        let outputTokens = AITokenUsageStore.estimateTokens(for: trimmedOutput)
+        let inputTokens: Int
+        if let exactIn = exactInputTokens, exactIn > 0 {
+            inputTokens = exactIn
+        } else {
+            inputTokens = AITokenUsageStore.estimateTokens(for: promptText)
+        }
+        let outputTokens: Int
+        if let exactOut = exactOutputTokens, exactOut > 0 {
+            outputTokens = exactOut
+        } else {
+            outputTokens = AITokenUsageStore.estimateTokens(for: trimmedOutput)
+        }
         let resolvedPath = projectPath ?? currentProjectPath
         let projectName = resolvedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Workspace"
 
@@ -2285,46 +2830,89 @@ public final class AIAgentService: ObservableObject {
         from rawText: String,
         existingFileReader: (String) -> String?
     ) -> (String, [AgentProposedEdit]) {
+        let safeReader: (String) -> String? = { raw in
+            let clean = raw.hasPrefix("./") ? String(raw.dropFirst(2)) : raw
+            guard !AgentContextSecretGuard.isSensitivePath(clean) else { return nil }
+            return existingFileReader(clean)
+        }
         // 1. Parse and apply surgical <file_patch> SEARCH/REPLACE blocks first.
-        let patchResult = AgentFilePatchEngine.extractAndApplyPatches(in: rawText, existingFileReader: existingFileReader)
+        let patchResult = AgentFilePatchEngine.extractAndApplyPatches(in: rawText, existingFileReader: safeReader)
         var stripped = patchResult.text
-        var edits: [AgentProposedEdit] = patchResult.patches.map { patch in
-            AgentProposedEdit(relativePath: patch.path, oldContent: patch.oldContent, newContent: patch.newContent)
+
+        // Maintain deterministic ordered composition by normalized path so multiple edits
+        // targeting the same file never produce duplicate path entries for Accept All.
+        var originalByPath: [String: String?] = [:]
+        var workingByPath: [String: String] = [:]
+        var orderedPaths: [String] = []
+
+        for patch in patchResult.patches {
+            let norm = patch.path.hasPrefix("./") ? String(patch.path.dropFirst(2)) : patch.path
+            guard !AgentContextSecretGuard.isSensitivePath(norm) else { continue }
+            if originalByPath.index(forKey: norm) == nil {
+                originalByPath.updateValue(patch.oldContent, forKey: norm)
+                if !orderedPaths.contains(norm) {
+                    orderedPaths.append(norm)
+                }
+            }
+            workingByPath[norm] = patch.newContent
         }
 
-        // 2. Parse full-file <file_edit> blocks.
+        // 2. Parse full-file <file_edit> blocks forward so sequential edits compose cleanly.
         let pattern = #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n[ \t]*)?</file_edit>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
-        }
-        let nsText = stripped as NSString
-        let matches = regex.matches(in: stripped, options: [], range: NSRange(location: 0, length: nsText.length))
-        guard !matches.isEmpty else {
-            return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
+        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            let nsText = stripped as NSString
+            let matches = regex.matches(in: stripped, options: [], range: NSRange(location: 0, length: nsText.length))
+            var replacementNotes: [(NSRange, String)] = []
+
+            for match in matches {
+                let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
+                guard !rawPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(normalizedPath) else {
+                    continue
+                }
+                if AgentContextSecretGuard.isSensitivePath(normalizedPath) {
+                    replacementNotes.append((match.range, "\n*SecretGuard đã chặn đề xuất chỉnh sửa file nhạy cảm `\(normalizedPath)`*\n"))
+                    continue
+                }
+                var code = nsText.substring(with: match.range(at: 2))
+                // Unwrap accidental outer markdown code fence inside <file_edit>
+                if code.hasPrefix("```") {
+                    var lines = code.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+                    if lines.first?.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("```") == true {
+                        lines.removeFirst()
+                    }
+                    if lines.last?.trimmingCharacters(in: .whitespacesAndNewlines) == "```" {
+                        lines.removeLast()
+                    }
+                    code = lines.joined(separator: "\n")
+                }
+                if originalByPath.index(forKey: normalizedPath) == nil {
+                    originalByPath.updateValue(safeReader(normalizedPath), forKey: normalizedPath)
+                    if !orderedPaths.contains(normalizedPath) {
+                        orderedPaths.append(normalizedPath)
+                    }
+                }
+                workingByPath[normalizedPath] = code
+                replacementNotes.append((match.range, "\n*Đề xuất cập nhật file `\(normalizedPath)` (xem bảng Diff bên dưới)*\n"))
+            }
+
+            for (nsRange, note) in replacementNotes.reversed() {
+                if let swiftRange = Range(nsRange, in: stripped) {
+                    stripped.replaceSubrange(swiftRange, with: note)
+                }
+            }
         }
 
-        var fullEdits: [AgentProposedEdit] = []
-        for match in matches.reversed() {
-            let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
-            guard !rawPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(normalizedPath) else {
-                continue
+        let edits: [AgentProposedEdit] = orderedPaths.compactMap { path in
+            guard let finalCode = workingByPath[path] else { return nil }
+            let baseline: String?
+            if let idx = originalByPath.index(forKey: path) {
+                baseline = originalByPath[idx].value
+            } else {
+                baseline = nil
             }
-            var code = nsText.substring(with: match.range(at: 2))
-            // Unwrap accidental outer markdown code fence inside <file_edit>
-            if code.hasPrefix("```") {
-                var lines = code.components(separatedBy: "\n")
-                if lines.first?.hasPrefix("```") == true { lines.removeFirst() }
-                if lines.last?.trimmingCharacters(in: .whitespaces) == "```" { lines.removeLast() }
-                code = lines.joined(separator: "\n")
-            }
-            let existing = existingFileReader(normalizedPath)
-            fullEdits.insert(AgentProposedEdit(relativePath: normalizedPath, oldContent: existing, newContent: code), at: 0)
-            if let swiftRange = Range(match.range, in: stripped) {
-                stripped.replaceSubrange(swiftRange, with: "\n*Đề xuất cập nhật file `\(normalizedPath)` (xem bảng Diff bên dưới)*\n")
-            }
+            return AgentProposedEdit(relativePath: path, oldContent: baseline, newContent: finalCode)
         }
-        edits.append(contentsOf: fullEdits)
 
         return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
     }
