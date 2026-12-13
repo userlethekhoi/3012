@@ -68,6 +68,12 @@ enum JavaScriptInterruptTests {
         precondition(rejected.failed && appjs_live_count() == 4)
         for runtime in pool { await runtime.closeAndWait() }
         precondition(appjs_live_count() == 0)
+        var idleOwner: InterruptibleJavaScriptRuntime? = InterruptibleJavaScriptRuntime(root: nil)
+        let idleResult = await withCheckedContinuation { continuation in idleOwner!.evaluate("1+1") { continuation.resume(returning: $0) } }
+        precondition(!idleResult.failed)
+        idleOwner = nil // Scene/service teardown must not leak an idle C VM or consume a pool slot.
+        for _ in 0..<100 where appjs_live_count() != 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+        precondition(appjs_live_count() == 0)
         for source in [
             "new ArrayBuffer(128*1024*1024)",
             "function recurse(){ recurse() } recurse()",

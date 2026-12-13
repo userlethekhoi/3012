@@ -32,7 +32,11 @@ final class InterruptibleJavaScriptRuntime: @unchecked Sendable {
         self.resolver = root.map(CommonJSModuleResolver.init(root:))
         self.host = host
     }
-    deinit { assert(engine == nil); appjs_control_free(control) }
+    deinit {
+        // Queued evaluations retain self, so a remaining engine is idle here.
+        if let engine { appjs_control_cancel(control); appjs_free(engine) }
+        appjs_control_free(control)
+    }
 
     var isClosing: Bool { lock.lock(); defer { lock.unlock() }; return closing }
     var hadConsoleError: Bool { lock.lock(); defer { lock.unlock() }; return consoleError }

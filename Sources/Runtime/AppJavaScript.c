@@ -125,6 +125,7 @@ int appjs_eval(AppJSEngine *engine, const char *source, uint32_t timeout_ms) {
 const char *appjs_error(AppJSEngine *engine) { return engine ? engine->error : "Runtime unavailable"; }
 void appjs_free(AppJSEngine *engine) {
     if (!engine) return;
+    if (engine->runtime) JS_UpdateStackTop(engine->runtime);
     if (engine->context) JS_FreeContext(engine->context);
     if (engine->runtime) JS_FreeRuntime(engine->runtime);
     free(engine);
