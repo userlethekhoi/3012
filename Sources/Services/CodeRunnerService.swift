@@ -143,8 +143,7 @@ public final class CodeRunnerService: ObservableObject {
             if let projectRoot {
                 if entryPath != nil {
                     effectiveRoot = projectRoot
-                } else if WorkspaceManager.isSafeRelativeSyncPath(effectiveEntry) {
-                    let candidate = projectRoot.appendingPathComponent(effectiveEntry)
+                } else if let candidate = try? ProjectFileAccess.target(effectiveEntry, root: projectRoot) {
                     effectiveRoot = FileManager.default.fileExists(atPath: candidate.path) ? projectRoot : nil
                 } else {
                     effectiveRoot = nil
@@ -604,7 +603,7 @@ public final class CodeRunnerService: ObservableObject {
                 return
             }
             if let fileSize = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-               fileSize > WorkspaceManager.maxEditableFileBytes {
+               fileSize > 2 * 1024 * 1024 {
                 shellHistory.append("cat: file exceeds 2 MiB limit: \(arg)")
                 return
             }
