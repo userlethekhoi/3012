@@ -97,7 +97,13 @@ jobs:
             Sources/Services/SnapshotTarArchive.swift \
             Sources/Services/ProjectTestPresets.swift \
             Sources/Services/CodeSnapCore.swift \
+            Sources/Services/OnDeviceAgentCore.swift \
+            Sources/Services/GitHubPRCore.swift \
+            Sources/Services/SQLiteRunnerCore.swift \
+            Sources/Services/WebhookInspectorCore.swift \
+            Sources/Services/SkillHubCore.swift \
             Tests/CoreRegressionTests.swift \
+            -lsqlite3 \
             -o build/core-regression-tests
           build/core-regression-tests
 

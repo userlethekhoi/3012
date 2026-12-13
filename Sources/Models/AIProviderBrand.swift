@@ -32,6 +32,7 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case "openai_responses": return .openai
         case "anthropic", "claude-code": return .claude
         case "moonshot": return .kimi
+        case "openrouter_free": return .openrouter
         default: return Self(rawValue: presetID.lowercased())
         }
     }

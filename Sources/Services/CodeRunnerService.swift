@@ -134,6 +134,17 @@ public final class CodeRunnerService: ObservableObject {
             return (jsResult.output, jsResult.failed, elapsed, "Local QuickJS")
         }
 
+        // 1.5 Offline native SQLite3 execution (zero JIT, zero network)
+        if language == .sql {
+            let dbPath = Self.resolveWorkspaceSQLitePath(projectRoot: projectRoot) ?? ":memory:"
+            let sqlResult = await Task.detached(priority: .userInitiated) {
+                SQLiteRunnerCore.execute(sql: code, databasePath: dbPath)
+            }.value
+            let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
+            let dbLabel = dbPath == ":memory:" ? ":memory:" : URL(fileURLWithPath: dbPath).lastPathComponent
+            return (sqlResult.output, sqlResult.failed, elapsed, "Local SQLite3 (\(dbLabel))")
+        }
+
         // 2. Private VPS Runner URL
         let trimmedVPS = vpsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedVPS.isEmpty {
@@ -184,6 +195,21 @@ public final class CodeRunnerService: ObservableObject {
             }
         }
         executionCache[key] = CachedExecutionResult(output: output, backend: backend, failed: failed, timestamp: Date())
+    }
+
+    private static func resolveWorkspaceSQLitePath(projectRoot: URL?) -> String? {
+        guard let root = projectRoot,
+              let entries = try? FileManager.default.contentsOfDirectory(
+                  at: root,
+                  includingPropertiesForKeys: [.isRegularFileKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return nil }
+        let dbExts: Set<String> = ["sqlite", "sqlite3", "db"]
+        if let found = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first(where: { dbExts.contains($0.pathExtension.lowercased()) }) {
+            return found.path
+        }
+        return nil
     }
 
     private static func computeCacheKey(language: CodeLanguage, code: String, stdin: String) -> String {

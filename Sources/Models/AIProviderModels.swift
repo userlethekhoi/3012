@@ -714,9 +714,17 @@ public struct AIProviderPreset: Identifiable, Hashable {
         AIProviderPreset(id: "anthropic", name: "Anthropic Claude", format: .anthropic,
                          baseURL: "https://api.anthropic.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "Claude Opus / Sonnet / Haiku"),
-        AIProviderPreset(id: "gemini", name: "Google Gemini", format: .gemini,
+        AIProviderPreset(id: "gemini", name: "Google Gemini (Free Tier)", format: .gemini,
                          baseURL: "https://generativelanguage.googleapis.com/v1beta", requiresAPIKey: true, isLocal: false,
-                         symbol: "cloud", defaultModelFilter: "gemini", note: "Gemini Pro / Flash"),
+                         symbol: "cloud", defaultModelFilter: "gemini", note: "Có gói miễn phí lớn (AI Studio) — Gemini Pro / Flash"),
+        AIProviderPreset(id: "github_models", name: "GitHub Models (Free)", format: .openAICompatible,
+                         baseURL: "https://models.inference.ai.azure.com", requiresAPIKey: false, isLocal: false,
+                         symbol: "sparkles.rectangle.stack", defaultModelFilter: "",
+                         note: "Miễn phí bằng GitHub Token đã đăng nhập trong 3012 (GPT-4o / DeepSeek / Llama)"),
+        AIProviderPreset(id: "openrouter_free", name: "OpenRouter Free (:free)", format: .openAICompatible,
+                         baseURL: "https://openrouter.ai/api/v1", requiresAPIKey: true, isLocal: false,
+                         symbol: "gift.fill", defaultModelFilter: ":free",
+                         note: "Tự lọc model miễn phí (:free) — DeepSeek / Qwen / Llama / Gemini"),
         AIProviderPreset(id: "deepseek", name: "DeepSeek", format: .openAICompatible,
                          baseURL: "https://api.deepseek.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "DeepSeek Chat / Reasoner"),
@@ -727,12 +735,15 @@ public struct AIProviderPreset: Identifiable, Hashable {
         AIProviderPreset(id: "xai", name: "xAI Grok", format: .openAICompatible,
                          baseURL: "https://api.x.ai/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "Grok"),
-        AIProviderPreset(id: "mistral", name: "Mistral AI", format: .openAICompatible,
+        AIProviderPreset(id: "mistral", name: "Mistral AI (Free Tier)", format: .openAICompatible,
                          baseURL: "https://api.mistral.ai/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "cloud", defaultModelFilter: "", note: "Mistral / Codestral"),
-        AIProviderPreset(id: "groq", name: "Groq", format: .openAICompatible,
+                         symbol: "cloud", defaultModelFilter: "", note: "Có gói miễn phí — Mistral / Codestral"),
+        AIProviderPreset(id: "groq", name: "Groq (Free Ultra-Fast)", format: .openAICompatible,
                          baseURL: "https://api.groq.com/openai/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "bolt", defaultModelFilter: "", note: "Suy luận tốc độ cao"),
+                         symbol: "bolt", defaultModelFilter: "", note: "Gói miễn phí siêu tốc (Llama 3.3 / Qwen / DeepSeek)"),
+        AIProviderPreset(id: "cerebras", name: "Cerebras (Free Ultra-Fast)", format: .openAICompatible,
+                         baseURL: "https://api.cerebras.ai/v1", requiresAPIKey: true, isLocal: false,
+                         symbol: "bolt.circle", defaultModelFilter: "", note: "Gói miễn phí tốc độ cực nhanh (~2000 tok/s)"),
         AIProviderPreset(id: "together", name: "Together AI", format: .openAICompatible,
                          baseURL: "https://api.together.xyz/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "Model mã nguồn mở"),
@@ -767,6 +778,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          baseURL: "http://192.168.1.10:1234/v1", requiresAPIKey: false, isLocal: true,
                          symbol: "desktopcomputer", defaultModelFilter: "", note: "Máy tính trong mạng Wi-Fi")
     ]
+
+    public var isFreeTierReady: Bool {
+        ["github_models", "openrouter_free", "gemini", "groq", "cerebras", "mistral", "apple", "ollama", "lmstudio"].contains(id)
+    }
 
     public static func preset(id: String) -> AIProviderPreset? {
         all.first { $0.id == id }

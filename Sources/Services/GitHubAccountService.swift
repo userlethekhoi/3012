@@ -941,6 +941,167 @@ public final class GitHubAccountService: ObservableObject {
         }
     }
 
+    // MARK: - Pull Requests & Issues Pro (Mobile Review, Approve, Merge, Issues)
+
+    public func fetchPullRequests(owner: String, repo: String, state: String = "open", limit: Int = 20) async throws -> [GitHubPullRequestItem] {
+        guard let url = githubAPIURL(
+            pathSegments: ["repos", owner, repo, "pulls"],
+            queryItems: [
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 30)))")
+            ]
+        ) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid PR URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, token: activeToken)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Pull Requests (HTTP \(status)).", "Could not load Pull Requests (HTTP \(status)).")
+            ])
+        }
+        return GitHubPRCore.parsePullRequests(from: data, owner: owner, repo: repo)
+    }
+
+    public func fetchPullRequestFiles(owner: String, repo: String, number: Int) async throws -> [GitHubPRFileChange] {
+        guard let url = githubAPIURL(
+            pathSegments: ["repos", owner, repo, "pulls", "\(number)", "files"],
+            queryItems: [URLQueryItem(name: "per_page", value: "50")]
+        ) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid PR files URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, token: activeToken)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Không tải được file diff PR (HTTP \(status)).", "Could not load PR diff files (HTTP \(status)).")
+            ])
+        }
+        return GitHubPRCore.parsePRFiles(from: data)
+    }
+
+    public func submitPullRequestReview(
+        owner: String,
+        repo: String,
+        number: Int,
+        event: GitHubReviewEvent,
+        body: String
+    ) async throws {
+        let token = activeToken
+        guard !token.isEmpty else {
+            throw NSError(domain: "GitHubAccountService", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Cần đăng nhập GitHub để duyệt PR.", "Sign in to GitHub to review PRs.")
+            ])
+        }
+        guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "pulls", "\(number)", "reviews"]) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid review URL"])
+        }
+        var req = makeGitHubAPIRequest(url: url, method: "POST", token: token)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = ["event": event.rawValue]
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            payload["body"] = trimmed
+        } else if event != .approve {
+            payload["body"] = "Reviewed from 3012 Mobile IDE"
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Gửi review PR thất bại (HTTP \(status)).", "PR review failed (HTTP \(status)).")
+            ])
+        }
+    }
+
+    public func mergePullRequest(
+        owner: String,
+        repo: String,
+        number: Int,
+        method: GitHubMergeMethod,
+        commitTitle: String? = nil
+    ) async throws -> String {
+        let token = activeToken
+        guard !token.isEmpty else {
+            throw NSError(domain: "GitHubAccountService", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Cần đăng nhập GitHub để Merge PR.", "Sign in to GitHub to merge PRs.")
+            ])
+        }
+        guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "pulls", "\(number)", "merge"]) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid merge URL"])
+        }
+        var req = makeGitHubAPIRequest(url: url, method: "PUT", token: token)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = ["merge_method": method.rawValue]
+        if let title = commitTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            payload["commit_title"] = title
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (200...299).contains(status) else {
+            let apiMsg = json?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Merge PR thất bại (HTTP \(status)).", "PR merge failed (HTTP \(status)).")
+            ])
+        }
+        return (json?["message"] as? String) ?? "Pull Request #\(number) merged!"
+    }
+
+    public func fetchIssues(owner: String, repo: String, state: String = "open", limit: Int = 20) async throws -> [GitHubIssueItem] {
+        guard let url = githubAPIURL(
+            pathSegments: ["repos", owner, repo, "issues"],
+            queryItems: [
+                URLQueryItem(name: "state", value: state),
+                URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 30)))")
+            ]
+        ) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid issues URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, token: activeToken)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Issues (HTTP \(status)).", "Could not load Issues (HTTP \(status)).")
+            ])
+        }
+        return GitHubPRCore.parseIssues(from: data, owner: owner, repo: repo)
+    }
+
+    public func createIssue(owner: String, repo: String, title: String, body: String) async throws -> GitHubIssueItem {
+        let token = activeToken
+        guard !token.isEmpty else {
+            throw NSError(domain: "GitHubAccountService", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Cần đăng nhập GitHub để tạo Issue.", "Sign in to GitHub to create issues.")
+            ])
+        }
+        guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "issues"]) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid issue URL"])
+        }
+        var req = makeGitHubAPIRequest(url: url, method: "POST", token: token)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = ["title": title, "body": body]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status),
+              let parsed = GitHubPRCore.parseIssues(from: Data("[\(String(data: data, encoding: .utf8) ?? "{}")]".utf8), owner: owner, repo: repo).first else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Tạo Issue thất bại (HTTP \(status)).", "Could not create Issue (HTTP \(status)).")
+            ])
+        }
+        return parsed
+    }
+
     private func parseRepoJSON(_ dict: [String: Any], activeLoginOverride: String? = nil, forcedStarred: Bool = false) -> GitHubRepoItem? {
         guard let id = dict["id"] as? Int,
               let name = dict["name"] as? String,

@@ -38,7 +38,7 @@
 
 **3012** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc của **VS Code** và **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh**, đảm bảo cuộn mượt 120Hz ProMotion, tích hợp sẵn máy chủ Web `localhost:5500`, hệ thống chạy ngầm **24/7 On-Device Daemon & Telegram Bot**, trình tạo/biên dịch **Theos Tweak** (`.deb`/`.dylib`) và **xtool Studio** (build `.ipa` từ SwiftPM & nhúng `.dylib`), thiết bị đầu cuối **`SwiftTerm`** (`xterm-256color`), kết nối **`SSH/SFTP`** (`Citadel`) và **Coding Agent** hỗ trợ duyệt Diff.
+Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh**, đảm bảo cuộn mượt 120Hz ProMotion, tích hợp sẵn **On-Device Autonomous AI Agent** (ma trận cấp quyền 4 mức + 10 công cụ thực có Checkpoint hoàn tác), **AI Miễn Phí** (GitHub Models / OpenRouter `:free` / Gemini / Groq / Cerebras + tự động chuyển dự phòng 429), **Inline AI Edit (`⌘K`)**, **SnapCode Studio (`@3x` PNG)**, **AI Model Arena**, **Skill Hub**, **GitHub PR Review/Merge & Actions CI**, trình chạy offline **QuickJS + SQLite3**, **Live Server `:5500` + Web F12 Pro (`Console`/`Network`/`DOM`) + Webhook Inspector + iPhone Server Kiosk**, `SwiftTerm` (`xterm-256color`), `SSH/SFTP` (`Citadel`), **Theos Builder** và **xtool Studio**.
 
 ---
 
@@ -65,10 +65,10 @@ Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Action
 ```mermaid
 flowchart TB
     subgraph UI["Presentation & Gesture Layer (SwiftUI + UIKit 120Hz)"]
-        Editor["Runestone Code Editor + Ghost Text + Pro Coding Bar"]
+        Editor["Runestone Code Editor + Ghost Text + Pro Coding Bar + Cmd+K + SnapCode"]
         Explorer["Activity Sidebar (Explorer • Search • Git • SSH/SFTP • Open VSX)"]
-        Console["Resizable Bottom Panel (SwiftTerm • Output • Problems • Live Preview F12)"]
-        AgentUI["Resizable Side/Drawer Coding Agent + Diff Review"]
+        Console["Resizable Bottom Panel (SwiftTerm • Output • Problems • Live Preview F12 Pro)"]
+        AgentUI["Side/Drawer AI Agent (Chat • Auto Agent 4-Level Permissions • Arena • Skill Hub)"]
     end
 
     subgraph Intelligence["Language, Build & Packaging Engine"]
@@ -78,11 +78,11 @@ flowchart TB
         MobileBuild["Theos Builder (.deb/.dylib) & xtool Studio (SwiftPM .ipa + Mach-O .dylib Injector)"]
     end
 
-    subgraph Runtime["Local, 24/7 Daemon & Remote Execution"]
-        LiveSrv["Network.framework HTTP + WebSocket Server (127.0.0.1:5500)"]
-        Daemon247["LocalDaemonService (24/7 Keep-Alive, Multi-PID Bot & Script Runner)"]
-        ZeroCfg["Zero-Config Cloud Sandbox & JavaScriptCore Engine (30+ Languages)"]
-        SSH["Citadel NIOSSH + SFTP Mirroring + DirectTCPIP Local Port Forwarding"]
+    subgraph Runtime["Offline Native Runtimes, Kiosk Server & Remote SSH"]
+        LiveSrv["Network.framework HTTP Server (:5500) + Webhook Inspector + Kiosk Mode"]
+        LocalJS["Interruptible QuickJS C VM + Native SQLite3 Runner + On-Device JS Bots"]
+        ZeroCfg["Zero-Config Cloud Sandbox & Real Multi-Language SSH Supervisor"]
+        SSH["Citadel NIOSSH + SFTP Mirroring + Local Linux VM (UTM SE/iSH/LAN) Presets"]
     end
 
     Editor --> TS
@@ -90,7 +90,7 @@ flowchart TB
     Editor --> Formatter
     Explorer --> MobileBuild
     Console --> LiveSrv
-    Console --> Daemon247
+    Console --> LocalJS
     Console --> ZeroCfg
     Console --> SSH
 ```
@@ -122,11 +122,19 @@ flowchart TB
 | **`M`** | Modified | Vàng hổ phách (`#E2C08D`) | Tệp sửa đổi nội dung tại chỗ. |
 | **`D`** | Deleted | Đỏ (`#F14C4C` + gạch ngang) | Tệp đã xóa — vẫn hiện tại vị trí gốc kèm nút **Khôi phục 1 chạm**. |
 
-### 4. Built-in Live Server (`127.0.0.1:5500`) & Treo Bot / Script Ngầm 24/7 Trên Máy
-- **Live Server `:5500` & Mobile Web DevTools (`F12`):** Máy chủ HTTP + WebSocket viết trực tiếp bằng `Network.framework`, tự tiêm Hot-Reload khi lưu `.html`/`.css`/`.js`, xem ngay trên **Safari** hoặc khung **Split Preview** kèm bắt `console.log`/`error` và đổi khung nhìn (`390px`, `768px`, `1280px`).
-- **Treo Bot Telegram & Tiến trình Ngầm 24/7 Trên Thiết bị (`LocalDaemonService`):**
-  - Giữ ứng dụng, cổng `localhost:5500`, kết nối SSH PTY và các script đang chạy **không bị iOS đóng băng khi khóa màn hình hoặc thoát ra Home** (`AVAudioSession` Silent Loop + `beginBackgroundTask` + `NWPathMonitor`).
-  - Khởi tạo nhanh **Bot Telegram 1 chạm** kèm quản lý token trong `.env`, chạy trực tiếp file `.js` (`fetch`, `setInterval`, `fs`, `process.deviceStatus()` đọc % pin/mạng) hoặc chuyển đổi script Bot `.py`, quản lý đa tiến trình theo `PID`, tự khởi động lại khi lỗi mạng và xem log theo thời gian thực.
+### 4. Built-in Live Server (`127.0.0.1:5500`), Web F12 Pro, Webhook Inspector & iPhone Server Kiosk
+- **Live Server `:5500` & Web Inspector F12 Pro:** Máy chủ HTTP viết trực tiếp bằng `Network.framework` (hỗ trợ HTTP Range streaming, PIN bảo vệ LAN, Hot-Reload), đi kèm khung **Split Preview** tích hợp **Web F12 Pro** đầy đủ 3 tab: **Console + JS REPL** (1 chạm nhờ AI sửa lỗi JS), **Network (`fetch`/`XHR` waterfall + status + duration)** và **DOM & Storage (`localStorage`, cookies, cây DOM)**.
+- **Webhook Inspector (`/__webhook/*`) & Chế độ iPhone Server Kiosk (`ServerKioskModeSheet`):**
+  - Tận dụng iPhone phụ cắm sạc làm máy chủ LAN cục bộ với bảng theo dõi Pin / Nhiệt độ / RAM thực tế và màn hình tối **OLED Kiosk Shield**.
+  - Bật bắt request tại `/__webhook/*` để kiểm thử webhook GitHub / Stripe / Telegram ngay trong mạng Wi-Fi nội bộ.
+- **Chạy Offline 100% không cần JIT (`QuickJS` + `SQLite3` Native):**
+  - Thực thi JavaScript bằng **QuickJS C VM** có cờ dừng nguyên tử và timeout thật (`LocalDaemonService` chạy Bot Telegram / tác vụ JS cục bộ trong phạm vi vòng đời iOS non-JB).
+  - Thực thi truy vấn **`.sql` 100% offline** bằng `libsqlite3` tích hợp sẵn trên iOS kèm xuất bảng ASCII có giới hạn thời gian.
+
+### 4.5. On-Device Autonomous AI Agent, Free AI, Inline `⌘K`, SnapCode, Arena & Skill Hub
+- **On-Device Autonomous AI Agent (`OnDeviceAgentService`):** 10 công cụ thực trên workspace (`list_files`, `read_file`, `search_code`, `patch_file`, `write_file`, `delete_file`, `run_local_js`, `run_ssh_command`, `git_status`, `git_diff`), kiểm soát chặt bằng **Ma trận Cấp quyền 4 mức** (`L0 Read-Only`, `L1 Ask Every Action`, `L2 Workspace Safe Auto`, `L3 Full Auto + Guardrails`), tự tạo **Project Checkpoint** hoàn tác 1 chạm và chặn tuyệt đối file bí mật (`AgentContextSecretGuard`).
+- **AI Miễn Phí & Tự động Dự phòng 429:** Tích hợp sẵn preset **GitHub Models (Free — tự dùng lại GitHub Token đã đăng nhập)**, **OpenRouter `:free`**, **Google Gemini Free Tier**, **Groq**, **Cerebras**, **Mistral**, **Apple On-Device** và **Ollama/LM Studio** kèm cơ chế tự chuyển nhà cung cấp dự phòng khi gặp HTTP 429/503.
+- **Công cụ Lập trình Di động Chuyên sâu:** **Inline AI Edit (`⌘K`)** với Diff preview giữ nguyên Undo, **SnapCode Studio** chụp ảnh code Retina `@3x` PNG, **GitHub PR Diff Review / Approve / Merge & Issues**, **AI Model Arena** so sánh 2 model song song, và **Skill Hub** hỗ trợ thư viện mẫu lẫn `.3012/skills/*.md`.
 
 ### 5. Phát triển iOS Trên Máy: `xtool` Studio & Build Theos Tweak (`.deb` / `.dylib`)
 - **xtool Studio (`XtoolBuildService`):**

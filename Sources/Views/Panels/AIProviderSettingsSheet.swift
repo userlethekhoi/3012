@@ -37,8 +37,32 @@ public struct AIProviderSettingsSheet: View {
                     }
                 }
 
-                Section("Thêm nhà cung cấp — Online") {
-                    ForEach(AIProviderPreset.all.filter { !$0.isLocal && $0.format != .codexAccount }) { preset in
+                Section {
+                    Toggle(isOn: $aiService.enableAutoFallback) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Tự chuyển AI dự phòng khi quá hạn mức (429)")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text("Khi model miễn phí báo Rate Limit / Quota, 3012 tự thử tiếp cấu hình sẵn sàng khác của bạn.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Tự động dự phòng (Auto-Fallback)")
+                }
+
+                Section {
+                    ForEach(AIProviderPreset.all.filter { $0.isFreeTierReady && !$0.isLocal }) { preset in
+                        presetButton(preset)
+                    }
+                } header: {
+                    Text("⚡ AI Miễn Phí (Bắt đầu 0đ)")
+                } footer: {
+                    Text("GitHub Models tự dùng lại GitHub Token bạn đã đăng nhập trong 3012 (không cần tạo key riêng). Gemini, Groq, Cerebras, OpenRouter :free đều có gói miễn phí cho lập trình viên.")
+                }
+
+                Section("Thêm nhà cung cấp — Online (Khác)") {
+                    ForEach(AIProviderPreset.all.filter { !$0.isLocal && !$0.isFreeTierReady && $0.format != .codexAccount }) { preset in
                         presetButton(preset)
                     }
                 }

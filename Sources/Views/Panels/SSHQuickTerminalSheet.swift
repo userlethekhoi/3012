@@ -327,6 +327,41 @@ public struct SSHQuickTerminalSheet: View {
     private var addNewVPSSection: some View {
         Section(preferences.tr("Thêm & Kết Nối VPS Linux Mới", "Add & Connect New Linux VPS")) {
             DisclosureGroup(preferences.tr("Nhập IP / Tài khoản SSH", "Enter SSH Host / Credentials"), isExpanded: $showAddForm) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button("UTM SE / iSH (127.0.0.1:2222)") {
+                            draftProfile.label = "Local Linux VM"
+                            draftProfile.host = "127.0.0.1"
+                            draftProfile.port = 2222
+                            draftProfile.username = "root"
+                            draftProfile.initialRemotePath = "~"
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+
+                        Button("LAN Linux / Pi (:22)") {
+                            draftProfile.label = "Home LAN Linux"
+                            draftProfile.host = "192.168.1."
+                            draftProfile.port = 22
+                            draftProfile.username = "ubuntu"
+                            draftProfile.initialRemotePath = "~"
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+
+                        Button("Cloud VPS (:22)") {
+                            draftProfile.label = "Cloud Linux VPS"
+                            draftProfile.host = ""
+                            draftProfile.port = 22
+                            draftProfile.username = "root"
+                            draftProfile.initialRemotePath = "~"
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 TextField(preferences.tr("Tên gợi nhớ (vd: Build VPS)", "Label (e.g. Build VPS)"), text: $draftProfile.label)
                 TextField(preferences.tr("IP hoặc Domain (vd: 103.x.x.x)", "IP or Domain (e.g. 103.x.x.x)"), text: $draftProfile.host)
                     .autocorrectionDisabled()

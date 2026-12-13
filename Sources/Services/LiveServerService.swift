@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Network
 import UIKit
@@ -37,6 +38,10 @@ public final class LiveServerService: ObservableObject {
     @Published public private(set) var lanIPAddress: String = ""
     @Published public var activePublicTunnelURL: String = ""
     @Published public var isCreatingTunnel: Bool = false
+    @Published public var isWebhookInspectorEnabled: Bool = false {
+        didSet { webhookEnabledBox.enabled = isWebhookInspectorEnabled }
+    }
+    @Published public private(set) var capturedWebhooks: [CapturedWebhookRequest] = []
 
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "com.dev.app3012.liveserver", qos: .userInitiated)
@@ -131,9 +136,25 @@ public final class LiveServerService: ObservableObject {
         }
     }
 
+    private final class LockedBoolBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _enabled: Bool = false
+        var enabled: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _enabled }
+            set { lock.lock(); defer { lock.unlock() }; _enabled = newValue }
+        }
+    }
+
     private let rootBox = LockedRootBox()
     private let versionBox = VersionBox()
     private let shareBox = LockedShareBox()
+    private let webhookEnabledBox = LockedBoolBox()
+    private let webhookStore = WebhookInspectorStore(maxItems: 50)
+
+    public func clearCapturedWebhooks() {
+        webhookStore.clear()
+        capturedWebhooks = []
+    }
 
     public var serverBaseURLString: String {
         "http://127.0.0.1:\(port)"
@@ -309,7 +330,18 @@ public final class LiveServerService: ObservableObject {
                 return
             }
             let headerEnd = Data("\r\n\r\n".utf8)
-            if buffer.range(of: headerEnd) != nil || buffer.count >= 65536 || isComplete {
+            if let headerRange = buffer.range(of: headerEnd) {
+                let headerSlice = buffer[..<headerRange.lowerBound]
+                let expectedBodyLen: Int = {
+                    guard let headerStr = String(data: headerSlice, encoding: .utf8) else { return 0 }
+                    return min(max(0, 65536 - headerRange.upperBound), WebhookInspectorParser.extractContentLength(from: headerStr))
+                }()
+                let receivedBodyLen = buffer.count - headerRange.upperBound
+                if receivedBodyLen >= expectedBodyLen || buffer.count >= 65536 || isComplete {
+                    completion(buffer.isEmpty ? nil : buffer)
+                    return
+                }
+            } else if buffer.count >= 65536 || isComplete {
                 completion(buffer.isEmpty ? nil : buffer)
                 return
             }
@@ -461,6 +493,40 @@ public final class LiveServerService: ObservableObject {
                     connection.cancel()
                 })
                 return
+            }
+
+            if WebhookInspectorParser.isWebhookPath(pathOnly) {
+                guard self.webhookEnabledBox.enabled else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "403 Forbidden",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Webhook Inspector is disabled in 3012"}"#.utf8),
+                        allowCORS: true
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+                if let captured = WebhookInspectorParser.parse(rawData: data, remoteHost: viewerHostKey) {
+                    let updated = self.webhookStore.append(captured)
+                    Task { @MainActor [weak self] in
+                        self?.capturedWebhooks = updated
+                    }
+                    let replyJSON = #"{"ok":true,"captured":true,"id":"\#(captured.id)","method":"\#(captured.method)"}"#
+                    let resp = Self.buildHTTPResponse(
+                        status: "200 OK",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(replyJSON.utf8),
+                        allowCORS: true
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
             }
 
             guard let rootDir = self.rootBox.url else {

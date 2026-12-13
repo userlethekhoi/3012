@@ -43,6 +43,8 @@ public struct AIAgentSidePanel: View {
     @State private var showContextInspector: Bool = false
     @StateObject private var voiceDictation = VoiceDictationService()
     @State private var voiceBasePrompt: String = ""
+    @StateObject private var onDeviceAgent = OnDeviceAgentService()
+    @State private var agentPanelMode: Int = 0 // 0 = Chat, 1 = On-Device Auto Agent
 
     public init(
         aiService: AIAgentService,
@@ -229,6 +231,70 @@ public struct AIAgentSidePanel: View {
             .padding(.vertical, 8)
             .background(Color(hex: palette.headerBackground))
 
+            // Mode Switcher (Chat vs On-Device Auto Agent) + 4-Level Permission Matrix Shield
+            HStack(spacing: 6) {
+                Picker("", selection: $agentPanelMode) {
+                    Text("Chat").tag(0)
+                    Text(preferences.tr("Auto Agent", "Auto Agent")).tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 165)
+
+                Spacer(minLength: 4)
+
+                Menu {
+                    Section(preferences.tr("Ma trận Cấp quyền On-Device Agent", "On-Device Agent Permission Matrix")) {
+                        ForEach(AgentPermissionLevel.allCases) { level in
+                            Button {
+                                onDeviceAgent.permissionLevel = level
+                            } label: {
+                                if onDeviceAgent.permissionLevel == level {
+                                    Label(level.title(isVietnamese: preferences.appLanguage == .vietnamese), systemImage: "checkmark")
+                                } else {
+                                    Text(level.title(isVietnamese: preferences.appLanguage == .vietnamese))
+                                }
+                            }
+                        }
+                    }
+                    Section(preferences.tr("Giới hạn lượt tự động", "Max Autonomous Turns")) {
+                        ForEach([4, 8, 12, 16], id: \.self) { limit in
+                            Button {
+                                onDeviceAgent.maxSteps = limit
+                            } label: {
+                                if onDeviceAgent.maxSteps == limit {
+                                    Label("\(limit) \(preferences.tr("lượt", "turns"))", systemImage: "checkmark")
+                                } else {
+                                    Text("\(limit) \(preferences.tr("lượt", "turns"))")
+                                }
+                            }
+                        }
+                    }
+                    if !onDeviceAgent.sessionAllowedTools.isEmpty {
+                        Divider()
+                        Button(role: .destructive) {
+                            onDeviceAgent.resetSessionPermissions()
+                        } label: {
+                            Label(preferences.tr("Thu hồi quyền đã cấp phiên này", "Revoke Session Tool Grants"), systemImage: "lock.rotation")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: onDeviceAgent.permissionLevel.symbol)
+                            .font(.system(size: 10, weight: .bold))
+                        Text(onDeviceAgent.permissionLevel.shortBadge)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(permissionColor(onDeviceAgent.permissionLevel).opacity(0.18))
+                    .foregroundColor(permissionColor(onDeviceAgent.permissionLevel))
+                    .cornerRadius(6)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(hex: palette.sidebarBackground))
+
             // Active Context & Quick /Skill + @Mention Bar
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -320,6 +386,9 @@ public struct AIAgentSidePanel: View {
 
             Divider().overlay(Color.white.opacity(0.08))
 
+            if agentPanelMode == 1 {
+                onDeviceAutonomousAgentView(palette: palette)
+            } else {
             // Messages Stream
             ScrollViewReader { proxy in
                 ScrollView {
@@ -353,6 +422,7 @@ public struct AIAgentSidePanel: View {
                     }
                 }
             }
+            } // end else (Chat mode)
 
             // Live /Skill and @Mention Autocomplete Popover
             if let trigger = activeTrigger {
@@ -535,9 +605,13 @@ public struct AIAgentSidePanel: View {
                 }
                 .accessibilityLabel(preferences.tr("Nhập lệnh bằng giọng nói", "Voice Dictation"))
 
-                if aiService.isThinking {
+                if (agentPanelMode == 1 ? onDeviceAgent.isRunning : aiService.isThinking) {
                     Button {
-                        aiService.stopGenerating()
+                        if agentPanelMode == 1 {
+                            onDeviceAgent.stop()
+                        } else {
+                            aiService.stopGenerating()
+                        }
                     } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 26))
@@ -551,7 +625,19 @@ public struct AIAgentSidePanel: View {
                         promptInput = ""
                         pendingImages = []
                         attachmentNotice = nil
-                        submitPrompt(current, images: imgs)
+                        if agentPanelMode == 1 {
+                            onDeviceAgent.startGoal(
+                                goal: current,
+                                aiService: aiService,
+                                workspace: workspace,
+                                runner: runner,
+                                projectAgent: projectAgent,
+                                sshService: sshService,
+                                gitService: gitService
+                            )
+                        } else {
+                            submitPrompt(current, images: imgs)
+                        }
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 26))
@@ -571,6 +657,7 @@ public struct AIAgentSidePanel: View {
             showProjectTools = false
             proposedCommand = nil
             voiceDictation.stop()
+            onDeviceAgent.stop()
         }
         .onDisappear {
             voiceDictation.stop()
@@ -586,6 +673,235 @@ public struct AIAgentSidePanel: View {
         }
         .sheet(isPresented: $showSkillCreatorSheet) {
             skillCreatorSheet
+        }
+    }
+
+    // MARK: - On-Device Autonomous Agent View (4-Level Permission Matrix + Live Tool Timeline)
+    private func permissionColor(_ level: AgentPermissionLevel) -> Color {
+        switch level {
+        case .readOnly: return .blue
+        case .askEveryAction: return .orange
+        case .workspaceSafeAuto: return .green
+        case .fullAutoGuardrailed: return .purple
+        }
+    }
+
+    @ViewBuilder
+    private func onDeviceAutonomousAgentView(palette: IDEColorPalette) -> some View {
+        let isVN = preferences.appLanguage == .vietnamese
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                // Permission Policy Summary Card
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Image(systemName: onDeviceAgent.permissionLevel.symbol)
+                            .foregroundColor(permissionColor(onDeviceAgent.permissionLevel))
+                        Text(onDeviceAgent.permissionLevel.title(isVietnamese: isVN))
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(Color(hex: palette.foreground))
+                        Spacer()
+                        if !onDeviceAgent.steps.isEmpty && !onDeviceAgent.isRunning {
+                            Button(preferences.tr("Xóa log", "Clear")) {
+                                onDeviceAgent.clearLog()
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                        }
+                    }
+                    Text(onDeviceAgent.permissionLevel.detail(isVietnamese: isVN))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
+                .padding(9)
+                .background(Color(hex: palette.editorBackground))
+                .cornerRadius(8)
+
+                // Status Banner
+                if let banner = onDeviceAgent.statusBanner {
+                    HStack(spacing: 6) {
+                        if onDeviceAgent.isRunning {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: palette.accent))
+                        }
+                        Text(banner)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(hex: palette.foreground))
+                        Spacer()
+                        Button(preferences.tr("Checkpoints", "Checkpoints")) {
+                            showProjectTools = true
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(hex: palette.accent))
+                    }
+                    .padding(8)
+                    .background(Color(hex: palette.accent).opacity(0.12))
+                    .cornerRadius(7)
+                }
+
+                // Interactive Approval Request Card (blocks execution until user explicitly approves/denies)
+                if let approval = onDeviceAgent.pendingApproval {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hand.raised.fill")
+                                .foregroundColor(.orange)
+                            Text(preferences.tr("Yêu cầu cấp quyền thao tác", "Action Approval Required"))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.orange)
+                            Spacer()
+                            Text(approval.invocation.tool.rawValue)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.20))
+                                .foregroundColor(.orange)
+                                .cornerRadius(4)
+                        }
+
+                        Text(approval.reason)
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: palette.foreground))
+
+                        ScrollView {
+                            Text(approval.previewText)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 110)
+                        .padding(7)
+                        .background(Color(hex: palette.editorBackground))
+                        .cornerRadius(6)
+
+                        HStack(spacing: 6) {
+                            Button {
+                                onDeviceAgent.resolvePendingApproval(.approveOnce)
+                            } label: {
+                                Text(preferences.tr("Duyệt 1 lần", "Approve Once"))
+                                    .font(.system(size: 11, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(Color.green)
+                                    .foregroundColor(.black)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            if approval.invocation.tool != .deleteFile {
+                                Button {
+                                    onDeviceAgent.resolvePendingApproval(.allowToolForSession)
+                                } label: {
+                                    Text(preferences.tr("Cho cả phiên", "Allow Session"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                        .background(Color.blue.opacity(0.22))
+                                        .foregroundColor(.blue)
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                onDeviceAgent.resolvePendingApproval(.deny)
+                            } label: {
+                                Text(preferences.tr("Từ chối", "Deny"))
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.red.opacity(0.22))
+                                    .foregroundColor(.red)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.55), lineWidth: 1.2))
+                    .cornerRadius(9)
+                }
+
+                // Live Tool Steps Timeline
+                if onDeviceAgent.steps.isEmpty && onDeviceAgent.assistantNarrative.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(preferences.tr(
+                            "Giao 1 mục tiêu bên dưới — Agent sẽ tự đọc cây dự án, tìm code, đề xuất/áp dụng bản vá có Checkpoint, và chạy thử QuickJS hoặc SSH test đúng theo mức quyền bạn chọn.",
+                            "Enter a goal below — the Agent will inspect files, search code, patch with automatic Checkpoints, and run local QuickJS or SSH tests strictly within your chosen permission level."
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                    }
+                    .padding(10)
+                } else {
+                    ForEach(onDeviceAgent.steps) { step in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: step.tool.symbol)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(stepStatusColor(step.status))
+                                Text("#\(step.stepIndex) \(step.tool.rawValue)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                Text(step.summary)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(1)
+                                Spacer()
+                                if let ms = step.durationMs {
+                                    Text("\(ms)ms")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                }
+                                Text(step.status.rawValue)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(stepStatusColor(step.status).opacity(0.18))
+                                    .foregroundColor(stepStatusColor(step.status))
+                                    .cornerRadius(4)
+                            }
+                            if !step.detail.isEmpty {
+                                Text(step.detail)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(5)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color(hex: palette.editorBackground))
+                        .cornerRadius(7)
+                    }
+
+                    if !onDeviceAgent.assistantNarrative.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(preferences.tr("Tóm tắt Agent", "Agent Summary"))
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(hex: palette.accent))
+                            Text(onDeviceAgent.assistantNarrative)
+                                .font(.system(size: 12))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .textSelection(.enabled)
+                        }
+                        .padding(9)
+                        .background(Color(hex: palette.editorBackground))
+                        .cornerRadius(8)
+                    }
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    private func stepStatusColor(_ status: OnDeviceAgentStepStatus) -> Color {
+        switch status {
+        case .awaitingApproval: return .orange
+        case .running: return .cyan
+        case .succeeded: return .green
+        case .denied: return .yellow
+        case .failed: return .red
         }
     }
 

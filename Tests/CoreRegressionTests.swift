@@ -17,10 +17,15 @@ enum CoreRegressionTests {
         try testSnapshotTarArchive()
         try testProjectTestPresets()
         testCodeSnapCore()
+        testOnDeviceAgentCore()
+        testGitHubPRCore()
+        testSQLiteRunnerCore()
+        testWebhookInspectorCore()
+        testSkillHubCore()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets and CodeSnap.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector and SkillHub.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -584,5 +589,142 @@ enum CoreRegressionTests {
         }
         precondition(CodeSnapAspectRatio.auto.ratioValue == nil)
         precondition(CodeSnapAspectRatio.square1x1.ratioValue == 1.0)
+    }
+
+    static func testOnDeviceAgentCore() {
+        // 1. Parse XML+JSON and XML+raw body tool invocations
+        let raw = """
+        Checking files first.
+        <agent_tool name="read_file">{"path":"Sources/App.swift","start_line":"1","end_line":"40"}</agent_tool>
+        <agent_tool name="patch_file" path="Sources/App.swift">
+        <<<<<<< SEARCH
+        let x = 1
+        =======
+        let x = 2
+        >>>>>>> REPLACE
+        </agent_tool>
+        """
+        let parsed = OnDeviceAgentToolParser.extract(from: raw)
+        precondition(parsed.invocations.count == 2)
+        precondition(parsed.invocations[0].tool == .readFile && parsed.invocations[0].arguments["path"] == "Sources/App.swift")
+        precondition(parsed.invocations[1].tool == .patchFile && (parsed.invocations[1].arguments["patch"] ?? "").contains("<<<<<<< SEARCH"))
+        precondition(!parsed.cleanedText.contains("<agent_tool"))
+
+        // 2. 4-level permission matrix invariants
+        let readCall = AgentToolInvocation(tool: .readFile, arguments: ["path": "src/main.swift"])
+        let writeCall = AgentToolInvocation(tool: .writeFile, arguments: ["path": "src/main.swift", "content": "hi"])
+        let deleteCall = AgentToolInvocation(tool: .deleteFile, arguments: ["path": "src/old.swift"])
+        let jsCall = AgentToolInvocation(tool: .runLocalJS, arguments: ["code": "console.log(1)"])
+
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: readCall, level: .readOnly) == .allow)
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: writeCall, level: .readOnly) {} else {
+            fatalError("ReadOnly must deny writeFile")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: writeCall, level: .askEveryAction) {} else {
+            fatalError("AskEveryAction must require approval for writeFile")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: writeCall, level: .workspaceSafeAuto) == .allow)
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: deleteCall, level: .workspaceSafeAuto) {} else {
+            fatalError("WorkspaceSafeAuto must require approval for deleteFile")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: jsCall, level: .workspaceSafeAuto) {} else {
+            fatalError("WorkspaceSafeAuto must require approval for runLocalJS")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: jsCall, level: .fullAutoGuardrailed) == .allow)
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: deleteCall, level: .fullAutoGuardrailed) {} else {
+            fatalError("FullAuto must still gate deleteFile unless granted in session")
+        }
+
+        // 3. Hard security blocks at EVERY level (traversal + SecretGuard + dangerous shell)
+        let escapeCall = AgentToolInvocation(tool: .readFile, arguments: ["path": "../etc/passwd"])
+        let secretCall = AgentToolInvocation(tool: .readFile, arguments: ["path": ".env.production"])
+        let dangerSSH = AgentToolInvocation(tool: .runSSHCommand, arguments: ["command": "rm -rf /tmp/x && rm -rf /"])
+        for level in AgentPermissionLevel.allCases {
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: escapeCall, level: level) {} else {
+                fatalError("Path traversal must be denied at every level")
+            }
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: secretCall, level: level) {} else {
+                fatalError("Secret file must be denied at every level")
+            }
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.isDangerousShellCommand("rm -rf /"))
+        precondition(OnDeviceAgentPolicyEvaluator.isDangerousShellCommand("git push origin main --force"))
+        precondition(!OnDeviceAgentPolicyEvaluator.isDangerousShellCommand("pytest -q"))
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: dangerSSH, level: .fullAutoGuardrailed) {} else {
+            fatalError("Dangerous SSH command must require approval even at Level 3")
+        }
+
+        // 4. Smart Rate-Limit Auto-Fallback policy
+        precondition(AIFallbackPolicy.shouldFallback(statusCode: 429, errorMessage: ""))
+        precondition(AIFallbackPolicy.shouldFallback(statusCode: 503, errorMessage: ""))
+        precondition(AIFallbackPolicy.shouldFallback(statusCode: nil, errorMessage: "RESOURCE_EXHAUSTED quota exceeded"))
+        precondition(!AIFallbackPolicy.shouldFallback(statusCode: 400, errorMessage: "Invalid JSON payload"))
+        let a = UUID(), b = UUID(), c = UUID()
+        let ordered = AIFallbackPolicy.fallbackCandidates(excluding: a, available: [(a, true), (b, false), (c, true)])
+        precondition(ordered == [c])
+    }
+
+    static func testGitHubPRCore() {
+        let parsed = GitHubPRCore.parseOwnerAndRepo(from: "https://github.com/userlethekhoi/3012.git")
+        precondition(parsed?.owner == "userlethekhoi" && parsed?.repo == "3012")
+
+        let prJSON = Data(#"[{"id":1,"number":42,"title":"Add SnapCode","body":"desc","state":"open","draft":false,"user":{"login":"dev"},"head":{"ref":"feat/snap"},"base":{"ref":"main"},"html_url":"https://github.com/o/r/pull/42","updated_at":"2026-12-13T10:00:00Z"}]"#.utf8)
+        let prs = GitHubPRCore.parsePullRequests(from: prJSON, owner: "o", repo: "r")
+        precondition(prs.count == 1 && prs[0].number == 42 && prs[0].headRef == "feat/snap")
+
+        let filesJSON = Data(#"[{"filename":"Sources/A.swift","status":"modified","additions":12,"deletions":3,"patch":"@@ -1,2 +1,2 @@\n-old\n+new"}]"#.utf8)
+        let files = GitHubPRCore.parsePRFiles(from: filesJSON)
+        precondition(files.count == 1 && files[0].additions == 12 && files[0].patch.contains("+new"))
+
+        let issuesJSON = Data(#"[{"id":10,"number":7,"title":"Bug","state":"open","user":{"login":"u"},"labels":[{"name":"bug"}],"comments":2},{"id":11,"number":8,"title":"Actually a PR","state":"open","pull_request":{"url":"x"}}]"#.utf8)
+        let issues = GitHubPRCore.parseIssues(from: issuesJSON, owner: "o", repo: "r")
+        precondition(issues.count == 1 && issues[0].number == 7 && issues[0].labels == ["bug"])
+    }
+
+    static func testSQLiteRunnerCore() {
+        let table = SQLiteRunnerCore.formatTable(columns: ["id", "name"], rows: [["1", "3012"], ["2", "IDE"]])
+        precondition(table.contains("| id | name |") && table.contains("(2 rows)"))
+
+        #if canImport(SQLite3)
+        let ok = SQLiteRunnerCore.execute(sql: """
+        CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT);
+        INSERT INTO items (title) VALUES ('Alpha'), ('Beta');
+        SELECT id, title FROM items ORDER BY id;
+        """)
+        precondition(!ok.failed && ok.statementsExecuted == 3 && ok.rowsReturned == 2)
+        precondition(ok.output.contains("Alpha") && ok.output.contains("Beta"))
+
+        let bad = SQLiteRunnerCore.execute(sql: "SELECT * FROM nonexistent_table_xyz;")
+        precondition(bad.failed && bad.output.contains("[SQLite Error]"))
+        #endif
+    }
+
+    static func testWebhookInspectorCore() {
+        precondition(WebhookInspectorParser.isWebhookPath("/__webhook"))
+        precondition(WebhookInspectorParser.isWebhookPath("/__webhook/stripe"))
+        precondition(!WebhookInspectorParser.isWebhookPath("/index.html"))
+
+        let rawHTTP = "POST /__webhook/test?source=ci HTTP/1.1\r\nHost: 127.0.0.1:5500\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"ok\":true,\"v\":600}"
+        precondition(WebhookInspectorParser.extractContentLength(from: rawHTTP) == 19)
+        let parsed = WebhookInspectorParser.parse(rawData: Data(rawHTTP.utf8), remoteHost: "192.168.1.5")
+        precondition(parsed != nil && parsed?.method == "POST" && parsed?.path == "/__webhook/test" && parsed?.query == "source=ci")
+        precondition(parsed?.bodyPreview.contains("\"v\" : 600") == true || parsed?.bodyPreview.contains("\"v\": 600") == true)
+
+        let store = WebhookInspectorStore(maxItems: 2)
+        _ = store.append(parsed!)
+        _ = store.append(parsed!)
+        let capped = store.append(parsed!)
+        precondition(capped.count == 2)
+        store.clear()
+        precondition(store.all().isEmpty)
+    }
+
+    static func testSkillHubCore() {
+        precondition(CuratedSkillPack.catalog.count >= 8)
+        let sample = CuratedSkillPack.catalog[0]
+        let md = SkillHubCore.renderWorkspaceSkillMarkdown(skill: sample)
+        let reparsed = SkillHubCore.parseWorkspaceSkillMarkdown(fileName: "swiftui.md", content: md)
+        precondition(reparsed != nil && reparsed?.slashCommand == sample.slashCommand && reparsed?.title == sample.title)
+        precondition(reparsed?.sourceLabel == ".3012/skills/swiftui.md")
     }
 }

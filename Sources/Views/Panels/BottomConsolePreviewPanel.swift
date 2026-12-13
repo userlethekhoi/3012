@@ -58,6 +58,24 @@ public struct WebDevToolsLogEntry: Identifiable, Equatable {
     public let timestamp: Date = Date()
 }
 
+public struct WebDevToolsNetworkEntry: Identifiable, Equatable {
+    public let id = UUID()
+    public let method: String
+    public let url: String
+    public let status: Int
+    public let durationMs: Int
+    public let preview: String
+    public let timestamp: Date = Date()
+}
+
+private enum WebDevToolsTab: String, CaseIterable, Identifiable {
+    case console = "Console"
+    case network = "Network"
+    case domStorage = "DOM & Storage"
+
+    var id: String { rawValue }
+}
+
 public struct BottomConsolePreviewPanel: View {
     @Binding var selectedTab: BottomPanelTab
     @Binding var detent: BottomPanelDetent
@@ -83,7 +101,11 @@ public struct BottomConsolePreviewPanel: View {
     @State private var selectedPreviewPort: UInt16? = nil
     @State private var viewportPreset: WebViewportPreset = .auto
     @State private var showWebConsoleDrawer: Bool = false
+    @State private var webDevToolsTab: WebDevToolsTab = .console
     @State private var webConsoleLogs: [WebDevToolsLogEntry] = []
+    @State private var webNetworkLogs: [WebDevToolsNetworkEntry] = []
+    @State private var webDOMSnapshot: String = ""
+    @State private var domSnapshotToken: Int = 0
     @State private var jsEvalInput: String = ""
     @State private var jsEvalTrigger: (token: Int, script: String)? = nil
 
@@ -663,11 +685,21 @@ public struct BottomConsolePreviewPanel: View {
                             url: activeURL,
                             reloadToken: liveServer.reloadVersion,
                             jsEvalTrigger: jsEvalTrigger,
+                            domSnapshotToken: domSnapshotToken,
                             onConsoleLog: { entry in
                                 webConsoleLogs.append(entry)
                                 if webConsoleLogs.count > 120 {
                                     webConsoleLogs.removeFirst(webConsoleLogs.count - 120)
                                 }
+                            },
+                            onNetworkEvent: { netEntry in
+                                webNetworkLogs.insert(netEntry, at: 0)
+                                if webNetworkLogs.count > 80 {
+                                    webNetworkLogs.removeLast(webNetworkLogs.count - 80)
+                                }
+                            },
+                            onDOMSnapshot: { snap in
+                                webDOMSnapshot = snap
                             }
                         )
                         .frame(
@@ -677,16 +709,36 @@ public struct BottomConsolePreviewPanel: View {
                     }
                 }
 
-                // F12 Web DevTools Console + Live JS Eval Drawer
+                // F12 Web DevTools Pro Drawer (Console + Network + DOM & Storage)
                 if showWebConsoleDrawer {
                     Divider().overlay(Color.white.opacity(0.12))
                     VStack(spacing: 0) {
-                        HStack {
-                            Label("Web Console (F12)", systemImage: "terminal")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(Color(hex: palette.accent))
+                        HStack(spacing: 6) {
+                            ForEach(WebDevToolsTab.allCases) { tab in
+                                Button {
+                                    webDevToolsTab = tab
+                                    if tab == .domStorage {
+                                        domSnapshotToken += 1
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(tab.rawValue)
+                                            .font(.system(size: 10, weight: webDevToolsTab == tab ? .bold : .medium))
+                                        if tab == .network && !webNetworkLogs.isEmpty {
+                                            Text("\(webNetworkLogs.count)")
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        }
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(webDevToolsTab == tab ? Color(hex: palette.accent).opacity(0.22) : Color.clear)
+                                    .foregroundColor(webDevToolsTab == tab ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
+                                    .cornerRadius(4)
+                                }
+                                .buttonStyle(.plain)
+                            }
                             Spacer()
-                            if webConsoleLogs.contains(where: { $0.level == "error" }) {
+                            if webDevToolsTab == .console && webConsoleLogs.contains(where: { $0.level == "error" }) {
                                 Button {
                                     let joinedErrors = webConsoleLogs
                                         .filter { $0.level == "error" }
@@ -707,9 +759,21 @@ public struct BottomConsolePreviewPanel: View {
                                     .foregroundColor(.red)
                                     .cornerRadius(5)
                                 }
+                            } else if webDevToolsTab == .domStorage {
+                                Button {
+                                    domSnapshotToken += 1
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: palette.accent))
+                                }
                             }
                             Button {
-                                webConsoleLogs.removeAll()
+                                switch webDevToolsTab {
+                                case .console: webConsoleLogs.removeAll()
+                                case .network: webNetworkLogs.removeAll()
+                                case .domStorage: webDOMSnapshot = ""
+                                }
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 11))
@@ -720,61 +784,126 @@ public struct BottomConsolePreviewPanel: View {
                         .padding(.vertical, 4)
                         .background(Color(hex: palette.headerBackground))
 
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 3) {
-                                if webConsoleLogs.isEmpty {
-                                    Text("Chưa có log từ console.log / console.error hoặc chạy thử lệnh JS bên dưới...")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(Color(hex: palette.gutterForeground))
-                                } else {
-                                    ForEach(webConsoleLogs) { item in
-                                        HStack(alignment: .top, spacing: 6) {
-                                            Image(systemName: iconForWebLevel(item.level))
-                                                .font(.system(size: 10))
-                                                .foregroundColor(colorForWebLevel(item.level, palette: palette))
-                                                .padding(.top, 2)
-                                            Text(item.message)
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundColor(colorForWebLevel(item.level, palette: palette))
-                                                .textSelection(.enabled)
+                        if webDevToolsTab == .console {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 3) {
+                                    if webConsoleLogs.isEmpty {
+                                        Text("Chưa có log từ console.log / console.error hoặc chạy thử lệnh JS bên dưới...")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(Color(hex: palette.gutterForeground))
+                                    } else {
+                                        ForEach(webConsoleLogs) { item in
+                                            HStack(alignment: .top, spacing: 6) {
+                                                Image(systemName: iconForWebLevel(item.level))
+                                                    .font(.system(size: 10))
+                                                    .foregroundColor(colorForWebLevel(item.level, palette: palette))
+                                                    .padding(.top, 2)
+                                                Text(item.message)
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundColor(colorForWebLevel(item.level, palette: palette))
+                                                    .textSelection(.enabled)
+                                            }
                                         }
                                     }
                                 }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                        }
-                        .frame(height: 82)
-                        .background(Color(hex: palette.editorBackground))
+                            .frame(height: 86)
+                            .background(Color(hex: palette.editorBackground))
 
-                        Divider().overlay(Color.white.opacity(0.08))
+                            Divider().overlay(Color.white.opacity(0.08))
 
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(Color(hex: palette.accent))
-                            TextField("Chạy JS trên trang (vd: document.title)...", text: $jsEvalInput)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .onSubmit {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.accent))
+                                TextField("Chạy JS trên trang (vd: document.title)...", text: $jsEvalInput)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .onSubmit {
+                                        triggerJSEval()
+                                    }
+                                Button("Eval") {
                                     triggerJSEval()
                                 }
-                            Button("Eval") {
-                                triggerJSEval()
+                                .font(.system(size: 10.5, weight: .bold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(hex: palette.accent))
+                                .foregroundColor(.white)
+                                .cornerRadius(5)
                             }
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(hex: palette.accent))
-                            .foregroundColor(.white)
-                            .cornerRadius(5)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(hex: palette.headerBackground))
+                        } else if webDevToolsTab == .network {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 4) {
+                                    if webNetworkLogs.isEmpty {
+                                        Text(preferences.tr("Chưa có request fetch() / XHR nào từ trang xem trước.", "No fetch() / XHR requests recorded yet."))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(Color(hex: palette.gutterForeground))
+                                    } else {
+                                        ForEach(webNetworkLogs) { net in
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text(net.method)
+                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                        .foregroundColor(.cyan)
+                                                    Text(net.status > 0 ? "\(net.status)" : "ERR")
+                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 1)
+                                                        .background((net.status >= 200 && net.status < 400 ? Color.green : Color.red).opacity(0.20))
+                                                        .foregroundColor(net.status >= 200 && net.status < 400 ? .green : .red)
+                                                        .cornerRadius(3)
+                                                    Text(net.url)
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundColor(Color(hex: palette.foreground))
+                                                        .lineLimit(1)
+                                                    Spacer()
+                                                    Text("\(net.durationMs)ms")
+                                                        .font(.system(size: 9.5, design: .monospaced))
+                                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                                }
+                                                if !net.preview.isEmpty {
+                                                    Text(net.preview)
+                                                        .font(.system(size: 9.5, design: .monospaced))
+                                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                                        .lineLimit(2)
+                                                }
+                                            }
+                                            .padding(4)
+                                            .background(Color(hex: palette.currentLineBackground).opacity(0.55))
+                                            .cornerRadius(4)
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                            }
+                            .frame(height: 118)
+                            .background(Color(hex: palette.editorBackground))
+                        } else {
+                            ScrollView {
+                                Text(webDOMSnapshot.isEmpty
+                                     ? preferences.tr("Bấm nút làm mới (↻) để chụp nhanh DOM, Cookies & Storage...", "Tap refresh (↻) to inspect live DOM, Cookies & Storage...")
+                                     : webDOMSnapshot)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                            }
+                            .frame(height: 118)
+                            .background(Color(hex: palette.editorBackground))
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color(hex: palette.headerBackground))
                     }
                 }
             }
@@ -867,10 +996,13 @@ private struct LiveServerWebView: UIViewRepresentable {
     let url: URL
     let reloadToken: Int
     let jsEvalTrigger: (token: Int, script: String)?
+    let domSnapshotToken: Int
     let onConsoleLog: (WebDevToolsLogEntry) -> Void
+    let onNetworkEvent: (WebDevToolsNetworkEntry) -> Void
+    let onDOMSnapshot: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onConsoleLog: onConsoleLog)
+        Coordinator(onConsoleLog: onConsoleLog, onNetworkEvent: onNetworkEvent)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -889,18 +1021,76 @@ private struct LiveServerWebView: UIViewRepresentable {
               window.webkit.messageHandlers.ide3012Console.postMessage({ level: level, message: msg });
             } catch (_) {}
           }
-          var origLog = console.log, origWarn = console.warn, origErr = console.error;
+          function sendNet(method, url, status, ms, preview) {
+            try {
+              window.webkit.messageHandlers.ide3012Network.postMessage({
+                method: String(method || 'GET').toUpperCase(),
+                url: String(url || ''),
+                status: Number(status || 0),
+                durationMs: Math.max(0, Math.round(ms || 0)),
+                preview: String(preview || '').slice(0, 260)
+              });
+            } catch (_) {}
+          }
+          var origLog = console.log, origWarn = console.warn, origErr = console.error, origInfo = console.info;
           console.log = function() { sendTo3012('log', arguments); if (origLog) origLog.apply(console, arguments); };
+          console.info = function() { sendTo3012('log', arguments); if (origInfo) origInfo.apply(console, arguments); };
           console.warn = function() { sendTo3012('warn', arguments); if (origWarn) origWarn.apply(console, arguments); };
           console.error = function() { sendTo3012('error', arguments); if (origErr) origErr.apply(console, arguments); };
           window.addEventListener('error', function(ev) {
             sendTo3012('error', [ev.message + ' (' + (ev.filename || 'inline') + ':' + ev.lineno + ')']);
           });
+          window.addEventListener('unhandledrejection', function(ev) {
+            sendTo3012('error', ['Unhandled Promise Rejection: ' + (ev.reason ? String(ev.reason) : 'unknown')]);
+          });
+          if (typeof window.fetch === 'function') {
+            var origFetch = window.fetch;
+            window.fetch = function(input, init) {
+              var t0 = performance.now();
+              var method = (init && init.method) ? init.method : 'GET';
+              var reqUrl = (typeof input === 'string') ? input : ((input && input.url) ? input.url : '');
+              return origFetch.apply(this, arguments).then(function(resp) {
+                var elapsed = performance.now() - t0;
+                try {
+                  resp.clone().text().then(function(txt) {
+                    sendNet(method, reqUrl, resp.status, elapsed, txt);
+                  }).catch(function() { sendNet(method, reqUrl, resp.status, elapsed, ''); });
+                } catch (_) {
+                  sendNet(method, reqUrl, resp.status, elapsed, '');
+                }
+                return resp;
+              }).catch(function(err) {
+                sendNet(method, reqUrl, 0, performance.now() - t0, String(err));
+                throw err;
+              });
+            };
+          }
+          if (typeof XMLHttpRequest !== 'undefined') {
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(m, u) {
+              this.__3012m = m;
+              this.__3012u = u;
+              return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function() {
+              var xhr = this;
+              var t0 = performance.now();
+              xhr.addEventListener('loadend', function() {
+                var prev = '';
+                try { prev = typeof xhr.responseText === 'string' ? xhr.responseText : ''; } catch (_) {}
+                sendNet(xhr.__3012m || 'GET', xhr.__3012u || '', xhr.status, performance.now() - t0, prev);
+              });
+              return origSend.apply(this, arguments);
+            };
+          }
         })();
         """
         let userScript = WKUserScript(source: consoleBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         contentController.addUserScript(userScript)
-        contentController.add(WeakScriptMessageProxy(target: context.coordinator), name: "ide3012Console")
+        let proxy = WeakScriptMessageProxy(target: context.coordinator)
+        contentController.add(proxy, name: "ide3012Console")
+        contentController.add(proxy, name: "ide3012Network")
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -912,6 +1102,7 @@ private struct LiveServerWebView: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onConsoleLog = onConsoleLog
+        context.coordinator.onNetworkEvent = onNetworkEvent
         if context.coordinator.loadedURL != url {
             context.coordinator.loadedURL = url
             context.coordinator.lastReloadToken = reloadToken
@@ -933,29 +1124,93 @@ private struct LiveServerWebView: UIViewRepresentable {
                 }
             }
         }
+
+        if domSnapshotToken != context.coordinator.lastDOMToken {
+            context.coordinator.lastDOMToken = domSnapshotToken
+            let snapJS = """
+            (function() {
+              var out = [];
+              out.push('Title: ' + (document.title || '(none)'));
+              out.push('Viewport: ' + window.innerWidth + 'x' + window.innerHeight + ' (DPR ' + (window.devicePixelRatio || 1) + ')');
+              try {
+                var ls = [];
+                for (var i = 0; i < Math.min(localStorage.length, 15); i++) {
+                  var k = localStorage.key(i);
+                  ls.push('  ' + k + ' = ' + String(localStorage.getItem(k)).slice(0, 80));
+                }
+                out.push('localStorage (' + localStorage.length + '):' + (ls.length ? '\\n' + ls.join('\\n') : ' (empty)'));
+              } catch (_) { out.push('localStorage: unavailable'); }
+              out.push('Cookies: ' + (document.cookie ? document.cookie.slice(0, 200) : '(none)'));
+              function walk(node, depth, lines) {
+                if (!node || lines.length >= 35 || depth > 4) return;
+                if (node.nodeType === 1) {
+                  var tag = node.tagName.toLowerCase();
+                  var idPart = node.id ? ('#' + node.id) : '';
+                  var clsPart = (typeof node.className === 'string' && node.className.trim()) ? ('.' + node.className.trim().split(/\\s+/).slice(0, 2).join('.')) : '';
+                  lines.push('  '.repeat(depth) + '<' + tag + idPart + clsPart + '>');
+                  for (var c = 0; c < node.children.length; c++) walk(node.children[c], depth + 1, lines);
+                }
+              }
+              var domLines = [];
+              if (document.body) walk(document.body, 0, domLines);
+              out.push('DOM Tree:\\n' + (domLines.join('\\n') || '(empty body)'));
+              return out.join('\\n');
+            })();
+            """
+            webView.evaluateJavaScript(snapJS) { result, error in
+                if let str = result as? String {
+                    onDOMSnapshot(str)
+                } else if let error {
+                    onDOMSnapshot("DOM Inspector error: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Console")
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Network")
     }
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
         var loadedURL: URL?
         var lastReloadToken: Int = 0
         var lastEvalToken: Int = 0
+        var lastDOMToken: Int = 0
         var onConsoleLog: (WebDevToolsLogEntry) -> Void
+        var onNetworkEvent: (WebDevToolsNetworkEntry) -> Void
 
-        init(onConsoleLog: @escaping (WebDevToolsLogEntry) -> Void) {
+        init(
+            onConsoleLog: @escaping (WebDevToolsLogEntry) -> Void,
+            onNetworkEvent: @escaping (WebDevToolsNetworkEntry) -> Void
+        ) {
             self.onConsoleLog = onConsoleLog
+            self.onNetworkEvent = onNetworkEvent
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "ide3012Console",
-                  let body = message.body as? [String: Any] else { return }
-            let level = (body["level"] as? String) ?? "log"
-            let text = (body["message"] as? String) ?? ""
-            DispatchQueue.main.async { [weak self] in
-                self?.onConsoleLog(WebDevToolsLogEntry(level: level, message: text))
+            guard let body = message.body as? [String: Any] else { return }
+            if message.name == "ide3012Console" {
+                let level = (body["level"] as? String) ?? "log"
+                let text = (body["message"] as? String) ?? ""
+                DispatchQueue.main.async { [weak self] in
+                    self?.onConsoleLog(WebDevToolsLogEntry(level: level, message: text))
+                }
+            } else if message.name == "ide3012Network" {
+                let method = (body["method"] as? String) ?? "GET"
+                let url = (body["url"] as? String) ?? ""
+                let status = (body["status"] as? Int) ?? 0
+                let durationMs = (body["durationMs"] as? Int) ?? 0
+                let preview = (body["preview"] as? String) ?? ""
+                DispatchQueue.main.async { [weak self] in
+                    self?.onNetworkEvent(WebDevToolsNetworkEntry(
+                        method: method,
+                        url: url,
+                        status: status,
+                        durationMs: durationMs,
+                        preview: preview
+                    ))
+                }
             }
         }
     }

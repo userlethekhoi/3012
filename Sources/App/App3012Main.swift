@@ -82,6 +82,10 @@ public struct MainIDEWorkspaceView: View {
     @State private var showLanguagePickerSheet: Bool = false
     @State private var showTimelineSheet: Bool = false
     @State private var showCodeSnapSheet: Bool = false
+    @State private var showInlineAIEditSheet: Bool = false
+    @State private var showServerKioskSheet: Bool = false
+    @State private var showAIArenaSheet: Bool = false
+    @State private var showSkillHubSheet: Bool = false
     @State private var showThemeStudioDirect: Bool = false
     @State private var showTheosBuilderSheet: Bool = false
     @State private var showXtoolBuilderSheet: Bool = false
@@ -585,6 +589,55 @@ public struct MainIDEWorkspaceView: View {
                     showCodeSnapSheet = false
                 }
             }
+        }
+        .sheet(isPresented: $showInlineAIEditSheet) {
+            if let activeTab = workspace.activeTab {
+                InlineAIEditSheet(
+                    fileName: activeTab.title,
+                    languageName: activeTab.language.rawValue,
+                    fullCode: activeTab.content,
+                    selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
+                    aiService: aiService,
+                    preferences: preferences
+                ) { range, replacement in
+                    let nextToken = (completionRequest?.token ?? 0) + 1
+                    completionRequest = CompletionReplacementRequest(
+                        token: nextToken,
+                        range: range,
+                        replacement: replacement,
+                        cursorOffset: (replacement as NSString).length
+                    )
+                    refreshIntelligenceForActiveTab()
+                }
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    showInlineAIEditSheet = false
+                }
+            }
+        }
+        .sheet(isPresented: $showServerKioskSheet) {
+            ServerKioskModeSheet(
+                liveServer: liveServer,
+                daemonService: daemonService,
+                workspace: workspace,
+                preferences: preferences,
+                onOpenSSH: { showSSHQuickSheet = true },
+                onOpenDaemonManager: { showDaemonManagerSheet = true }
+            )
+        }
+        .sheet(isPresented: $showAIArenaSheet) {
+            AIArenaSheet(
+                aiService: aiService,
+                workspace: workspace,
+                preferences: preferences
+            )
+        }
+        .sheet(isPresented: $showSkillHubSheet) {
+            SkillHubSheet(
+                aiService: aiService,
+                workspace: workspace,
+                preferences: preferences
+            )
         }
         .onOpenURL { url in
             if githubAuth.handleIncomingURL(url) {
@@ -1463,6 +1516,23 @@ public struct MainIDEWorkspaceView: View {
                     }
 
                     Button {
+                        showInlineAIEditSheet = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("⌘K")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.22))
+                        .foregroundColor(.purple)
+                        .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
                         showCodeSnapSheet = true
                     } label: {
                         HStack(spacing: 3) {
@@ -1531,6 +1601,9 @@ public struct MainIDEWorkspaceView: View {
                     }
                     .disabled(!workspace.canReopenClosedTab)
                     Divider()
+                    Button { showInlineAIEditSheet = true } label: {
+                        Label(preferences.tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)"), systemImage: "wand.and.stars")
+                    }
                     Button { showCodeSnapSheet = true } label: {
                         Label(preferences.tr("Chụp ảnh Code (SnapCode)", "SnapCode Screenshot"), systemImage: "camera.viewfinder")
                     }
@@ -2017,6 +2090,18 @@ public struct MainIDEWorkspaceView: View {
                         showCodeSnapSheet = true
                     }
                 },
+                onOpenInlineAIEdit: {
+                    if workspace.activeTab != nil {
+                        showInlineAIEditSheet = true
+                    }
+                },
+                onOpenServerKiosk: { showServerKioskSheet = true },
+                onOpenAIArena: { showAIArenaSheet = true },
+                onOpenSkillHub: { showSkillHubSheet = true },
+                onOpenGitHubPRs: {
+                    githubSheetInitialTab = 4
+                    showGitHubSheet = true
+                },
                 onSetCodeCompletion: { preferences.enableCodeCompletion = $0 },
                 onSetLiveDiagnostics: { preferences.enableLiveDiagnostics = $0 },
                 onSetFormatOnSave: { preferences.formatOnSave = $0 },
@@ -2391,6 +2476,12 @@ public struct MainIDEWorkspaceView: View {
             .keyboardShortcut("j", modifiers: .command)
             Button("") { formatActiveFile() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("") {
+                if workspace.activeTab != nil {
+                    showInlineAIEditSheet = true
+                }
+            }
+            .keyboardShortcut("k", modifiers: .command)
         }
         .frame(width: 0, height: 0)
         .opacity(0)
@@ -3264,6 +3355,24 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("SnapCode: Xem trước & Chụp ảnh Code đẹp (PNG @3x)", "SnapCode: Preview & Export Code Screenshot (PNG @3x)"), "camera.viewfinder", {
                 if workspace.activeTab != nil { showCodeSnapSheet = true }
             }),
+            (preferences.tr("Sửa nhanh AI tại chỗ (Cmd+K Inline Edit)", "Inline AI Edit (Cmd+K)"), "wand.and.stars", {
+                if workspace.activeTab != nil { showInlineAIEditSheet = true }
+            }),
+            (preferences.tr("iPhone Server Kiosk & Webhook Inspector (/__webhook/*)", "iPhone Server Kiosk & Webhook Inspector (/__webhook/*)"), "server.rack", {
+                showServerKioskSheet = true
+            }),
+            (preferences.tr("AI Model Arena — So sánh 2 Model trực tiếp", "AI Model Arena — Side-by-Side Comparison"), "bolt.horizontal.circle", {
+                showAIArenaSheet = true
+            }),
+            (preferences.tr("Skill Hub — Thư viện & .3012/skills/*.md", "Skill Hub — Curated & Workspace Skills"), "sparkles.rectangle.stack", {
+                showSkillHubSheet = true
+            }),
+            (preferences.tr("GitHub Pull Requests & Issues (Review / Merge)", "GitHub Pull Requests & Issues (Review / Merge)"), "arrow.triangle.pull", {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    githubSheetInitialTab = 4
+                    showGitHubSheet = true
+                }
+            }),
             (preferences.tr("Chế độ Toàn Màn Hình (Full-Screen Zen)", "Toggle Full-Screen Zen Mode"), "arrow.up.left.and.arrow.down.right", {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isFullScreenZenMode.toggle()
@@ -3413,6 +3522,11 @@ private struct HeaderToolsMenuView: View, Equatable {
     let onSymbolOutline: () -> Void
     let onTimeline: () -> Void
     let onOpenCodeSnap: () -> Void
+    let onOpenInlineAIEdit: () -> Void
+    let onOpenServerKiosk: () -> Void
+    let onOpenAIArena: () -> Void
+    let onOpenSkillHub: () -> Void
+    let onOpenGitHubPRs: () -> Void
     let onSetCodeCompletion: (Bool) -> Void
     let onSetLiveDiagnostics: (Bool) -> Void
     let onSetFormatOnSave: (Bool) -> Void
@@ -3462,177 +3576,193 @@ private struct HeaderToolsMenuView: View, Equatable {
 
     var body: some View {
         Menu {
+            // Top 4 high-frequency quick actions
             Button(action: onOpenConnectionsHub) {
-                Label(tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI)", "Connections Hub (VPS / GitHub / PC Sync / AI)", nil, nil, nil, nil, nil), systemImage: "network")
+                Label(tr("Trung tâm Kết nối", "Connections Hub", nil, nil, nil, nil, nil), systemImage: "network")
             }
 
             Button(action: onCommandPalette) {
-                Label(tr("Command Palette & Mở nhanh", "Command Palette & Quick Open", nil, nil, nil, nil, nil), systemImage: "command")
+                Label(tr("Command Palette", "Command Palette", nil, nil, nil, nil, nil), systemImage: "command")
+            }
+
+            Button(action: onOpenCodeSnap) {
+                Label(tr("SnapCode — Chụp ảnh Code", "SnapCode — Code Screenshot", nil, nil, nil, nil, nil), systemImage: "camera.viewfinder")
             }
 
             Button(action: onToggleFullScreenZen) {
                 Label(
                     isFullScreenZen
                         ? tr("Thoát Toàn Màn Hình", "Exit Full-Screen Zen", nil, nil, nil, nil, nil)
-                        : tr("Toàn Màn Hình (Full-Screen Zen)", "Full-Screen Zen Mode", nil, nil, nil, nil, nil),
+                        : tr("Toàn Màn Hình (Zen)", "Full-Screen Zen Mode", nil, nil, nil, nil, nil),
                     systemImage: "arrow.up.left.and.arrow.down.right"
                 )
             }
 
-            Button(action: onSaveSnapshot) {
-                Label(tr("Lưu File & Tạo Mốc Lịch Sử", "Save File & Record Snapshot", nil, nil, nil, nil, nil), systemImage: "externaldrive.badge.checkmark")
-            }
-
-            Button(action: onSymbolOutline) {
-                Label(tr("Danh sách Hàm / Class (Symbol Outline)", "Symbol Outline (Functions / Classes)", nil, nil, nil, nil, nil), systemImage: "list.bullet.indent")
-            }
-
-            Button(action: onTimeline) {
-                Label(tr("Lịch sử Phiên bản File (Timeline)", "File Version Timeline", nil, nil, nil, nil, nil), systemImage: "clock.arrow.circlepath")
-            }
-
-            Button(action: onOpenCodeSnap) {
-                Label(tr("SnapCode — Chụp ảnh Code đẹp", "SnapCode — Code Screenshot", nil, nil, nil, nil, nil), systemImage: "camera.viewfinder")
-            }
-
             Divider()
 
-            Toggle(isOn: Binding(get: { enableCodeCompletion }, set: onSetCodeCompletion)) {
-                Label(tr("Gợi ý Code thông minh (Smart IntelliSense)", "Smart Code IntelliSense", nil, nil, nil, nil, nil), systemImage: "text.cursor")
-            }
-
-            Toggle(isOn: Binding(get: { enableLiveDiagnostics }, set: onSetLiveDiagnostics)) {
-                Label(tr("Báo lỗi trực tiếp trên Editor", "Inline Error Diagnostics", nil, nil, nil, nil, nil), systemImage: "exclamationmark.triangle")
-            }
-
-            Toggle(isOn: Binding(get: { formatOnSave }, set: onSetFormatOnSave)) {
-                Label(tr("Tự động Format khi Lưu / Chạy", "Auto-Format on Save / Run", nil, nil, nil, nil, nil), systemImage: "arrow.triangle.2.circlepath")
-            }
-
-            Button(action: onLanguagePicker) {
-                Label(tr("Chọn Ngôn ngữ Code", "Code Language Mode", nil, nil, nil, nil, nil) + " (\(activeLanguageBadge))", systemImage: "chevron.left.forwardslash.chevron.right")
-            }
-
-            Button(action: onFormatDocument) {
-                Label(tr("Format Document theo Ngôn ngữ", "Format Document by Language", nil, nil, nil, nil, nil), systemImage: "text.alignleft")
-            }
-
-            Divider()
-
-            Button(action: onOpenSafari) {
-                Label(tr("Mở localhost:\(liveServerPort) trên Safari", "Open localhost:\(liveServerPort) in Safari", nil, nil, nil, nil, nil), systemImage: "safari")
-            }
-
-            Button(action: onOpenLiveShare) {
-                Label(
-                    isShareLinkEnabled
-                        ? tr("Chia sẻ Live Preview (BẬT • \(sharedViewerCount))", "Share Live Preview (ON • \(sharedViewerCount))", nil, nil, nil, nil, nil)
-                        : tr("Chia sẻ Link Live Preview (:\(liveServerPort))...", "Share Live Preview Link (:\(liveServerPort))...", nil, nil, nil, nil, nil),
-                    systemImage: "dot.radiowaves.left.and.right"
-                )
-            }
-
-            Button(action: onOpenSplitPreview) {
-                Label(tr("Xem Split Preview & Web F12", "Open Split Preview & Web F12", nil, nil, nil, nil, nil), systemImage: "rectangle.split.1x2")
-            }
-
-            Button(action: onToggleTerminal) {
-                Label(
-                    sshConnected
-                        ? tr("Mở SSH PTY Terminal (SwiftTerm)", "Open SSH PTY Terminal (SwiftTerm)", nil, nil, nil, nil, nil)
-                        : tr("Mở Terminal (SwiftTerm)", "Open Terminal (SwiftTerm)", nil, nil, nil, nil, nil),
-                    systemImage: "terminal"
-                )
-            }
-
-            Button(action: onOpenFindBar) {
-                Label(tr("Tìm kiếm & Thay thế", "Find & Replace", nil, nil, nil, nil, nil), systemImage: "magnifyingglass")
-            }
-
-            Divider()
-
-            Button(action: onOpenPCSync) {
-                Label(
-                    pcSyncConnected
-                        ? tr("Đồng bộ PC <-> Mobile (\(pcSyncTransportLabel))", "PC <-> Mobile Sync (\(pcSyncTransportLabel))", nil, nil, nil, nil, nil)
-                        : tr("Đồng bộ 2 chiều PC <-> Mobile (Wi-Fi & 4G/5G)...", "2-Way PC <-> Mobile Sync (Wi-Fi & 4G/5G)...", nil, nil, nil, nil, nil),
-                    systemImage: "desktopcomputer"
-                )
-            }
-
-            Button(action: onOpenGitHub) {
-                Label(
-                    githubLogin.isEmpty
-                        ? tr("GitHub: Đăng nhập & Kho Repo (Private/Public)...", "GitHub: Sign In & Repositories...", nil, nil, nil, nil, nil)
-                        : tr("GitHub (@\(githubLogin)) • Kho Repo & PR...", "GitHub (@\(githubLogin)) • Repos & PR...", nil, nil, nil, nil, nil),
-                    systemImage: "arrow.triangle.branch"
-                )
-            }
-
-            Button(action: onOpenPowerTools) {
-                Label(tr("Bộ Công Cụ Developer (CP Judge / API / .env / Color)...", "Developer Power Tools (CP Judge / API / .env / Color)...", nil, nil, nil, nil, nil), systemImage: "wrench.and.screwdriver.fill")
-            }
-
+            // 1. Editor & Code Intelligence Submenu
             Menu {
-                Button { onScaffoldStarter(.modernWebLanding) } label: {
-                    Label("Web HTML/CSS/JS Live", systemImage: "globe")
+                Button(action: onOpenInlineAIEdit) {
+                    Label(tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)", nil, nil, nil, nil, nil), systemImage: "wand.and.stars")
                 }
-                Button { onScaffoldStarter(.cppCompetitive) } label: {
-                    Label("C++20 Competitive", systemImage: "cpu")
+                Button(action: onSaveSnapshot) {
+                    Label(tr("Lưu File & Tạo Mốc Lịch Sử", "Save & Record Snapshot", nil, nil, nil, nil, nil), systemImage: "externaldrive.badge.checkmark")
                 }
-                Button { onScaffoldStarter(.pythonAutomation) } label: {
-                    Label("Python 3.12 Automation", systemImage: "terminal")
+                Button(action: onOpenFindBar) {
+                    Label(tr("Tìm kiếm & Thay thế", "Find & Replace", nil, nil, nil, nil, nil), systemImage: "magnifyingglass")
                 }
-                Button { onScaffoldStarter(.markdownDocs) } label: {
-                    Label("Markdown + Mermaid Docs", systemImage: "doc.richtext")
+                Button(action: onFormatDocument) {
+                    Label(tr("Format Document", "Format Document", nil, nil, nil, nil, nil), systemImage: "text.alignleft")
+                }
+                Button(action: onSymbolOutline) {
+                    Label(tr("Danh sách Hàm / Class", "Symbol Outline", nil, nil, nil, nil, nil), systemImage: "list.bullet.indent")
+                }
+                Button(action: onTimeline) {
+                    Label(tr("Lịch sử Phiên bản (Timeline)", "File Version Timeline", nil, nil, nil, nil, nil), systemImage: "clock.arrow.circlepath")
+                }
+                Button(action: onLanguagePicker) {
+                    Label(tr("Ngôn ngữ Code", "Language Mode", nil, nil, nil, nil, nil) + " (\(activeLanguageBadge))", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                Divider()
+                Toggle(isOn: Binding(get: { enableCodeCompletion }, set: onSetCodeCompletion)) {
+                    Label(tr("Gợi ý Code (IntelliSense)", "Smart IntelliSense", nil, nil, nil, nil, nil), systemImage: "text.cursor")
+                }
+                Toggle(isOn: Binding(get: { enableLiveDiagnostics }, set: onSetLiveDiagnostics)) {
+                    Label(tr("Báo lỗi trực tiếp", "Inline Diagnostics", nil, nil, nil, nil, nil), systemImage: "exclamationmark.triangle")
+                }
+                Toggle(isOn: Binding(get: { formatOnSave }, set: onSetFormatOnSave)) {
+                    Label(tr("Tự Format khi Lưu/Chạy", "Auto-Format on Save", nil, nil, nil, nil, nil), systemImage: "arrow.triangle.2.circlepath")
                 }
             } label: {
-                Label(tr("Tạo Dự Án Mẫu (Starter Templates)", "Starter Templates", nil, nil, nil, nil, nil), systemImage: "rectangle.stack.badge.plus")
+                Label(tr("Soạn thảo & Mã nguồn", "Editor & Code", nil, nil, nil, nil, nil), systemImage: "chevron.left.forwardslash.chevron.right")
+            }
+
+            // 2. Live Preview, Terminal & Kiosk Server Submenu
+            Menu {
+                Button(action: onOpenSplitPreview) {
+                    Label(tr("Split Preview & Web F12 Pro", "Split Preview & Web F12 Pro", nil, nil, nil, nil, nil), systemImage: "rectangle.split.1x2")
+                }
+                Button(action: onOpenSafari) {
+                    Label(tr("Mở localhost:\(liveServerPort) trên Safari", "Open localhost:\(liveServerPort) in Safari", nil, nil, nil, nil, nil), systemImage: "safari")
+                }
+                Button(action: onOpenLiveShare) {
+                    Label(
+                        isShareLinkEnabled
+                            ? tr("Chia sẻ Live (BẬT • \(sharedViewerCount))", "Share Live (ON • \(sharedViewerCount))", nil, nil, nil, nil, nil)
+                            : tr("Chia sẻ Link Live (:\(liveServerPort))", "Share Live Link (:\(liveServerPort))", nil, nil, nil, nil, nil),
+                        systemImage: "dot.radiowaves.left.and.right"
+                    )
+                }
+                Button(action: onOpenServerKiosk) {
+                    Label(tr("iPhone Server Kiosk & Webhook Inspector", "iPhone Server Kiosk & Webhook Inspector", nil, nil, nil, nil, nil), systemImage: "server.rack")
+                }
+                Button(action: onToggleTerminal) {
+                    Label(
+                        sshConnected
+                            ? tr("Mở SSH PTY Terminal", "Open SSH PTY Terminal", nil, nil, nil, nil, nil)
+                            : tr("Mở Terminal (SwiftTerm)", "Open Terminal (SwiftTerm)", nil, nil, nil, nil, nil),
+                        systemImage: "terminal"
+                    )
+                }
+                Button(action: onOpenDaemonManager) {
+                    Label(
+                        tr(
+                            "Tác vụ JS Cục bộ & Bot Telegram",
+                            "Local JS Jobs & Telegram Bots",
+                            "本机 JS 任务与 Bot",
+                            "端末内 JS ジョブ＆Bot",
+                            "기기 내 JS 작업 & 봇",
+                            "Локальные JS-задачи и боты",
+                            "Tareas JS y Bots (Local)"
+                        ),
+                        systemImage: "waveform.path.ecg"
+                    )
+                }
+            } label: {
+                Label(tr("Chạy, Live & Server Kiosk", "Run, Live & Server Kiosk", nil, nil, nil, nil, nil), systemImage: "play.rectangle.on.rectangle")
+            }
+
+            // 3. GitHub, PC Sync & AI Pro Submenu
+            Menu {
+                Button(action: onOpenGitHub) {
+                    Label(
+                        githubLogin.isEmpty
+                            ? tr("GitHub: Đăng nhập & Kho Repo", "GitHub: Sign In & Repos", nil, nil, nil, nil, nil)
+                            : tr("GitHub (@\(githubLogin)) • Repos & CI", "GitHub (@\(githubLogin)) • Repos & CI", nil, nil, nil, nil, nil),
+                        systemImage: "arrow.triangle.branch"
+                    )
+                }
+                Button(action: onOpenGitHubPRs) {
+                    Label(tr("GitHub PR Review & Issues", "GitHub PR Review & Issues", nil, nil, nil, nil, nil), systemImage: "arrow.triangle.pull")
+                }
+                Button(action: onOpenPCSync) {
+                    Label(
+                        pcSyncConnected
+                            ? tr("Đồng bộ PC <-> Mobile (\(pcSyncTransportLabel))", "PC <-> Mobile Sync (\(pcSyncTransportLabel))", nil, nil, nil, nil, nil)
+                            : tr("Đồng bộ 2 chiều PC <-> Mobile", "2-Way PC <-> Mobile Sync", nil, nil, nil, nil, nil),
+                        systemImage: "desktopcomputer"
+                    )
+                }
+                Divider()
+                Button(action: onOpenAIArena) {
+                    Label(tr("AI Model Arena (So sánh 2 Model)", "AI Model Arena (Compare 2 Models)", nil, nil, nil, nil, nil), systemImage: "bolt.horizontal.circle")
+                }
+                Button(action: onOpenSkillHub) {
+                    Label(tr("Skill Hub (.3012/skills & Thư viện)", "Skill Hub (Catalog & Workspace)", nil, nil, nil, nil, nil), systemImage: "sparkles.rectangle.stack")
+                }
+                Button(action: onOpenPowerTools) {
+                    Label(tr("Bộ Công Cụ Dev (CP / API / .env)", "Developer Power Tools", nil, nil, nil, nil, nil), systemImage: "wrench.and.screwdriver.fill")
+                }
+            } label: {
+                Label(tr("GitHub, Đồng bộ & AI Pro", "GitHub, Sync & AI Pro", nil, nil, nil, nil, nil), systemImage: "sparkles")
+            }
+
+            // 4. Build, Workspace & Files Submenu
+            Menu {
+                Button(action: onPickFile) {
+                    Label(tr("Mở File lẻ (Files)...", "Open File...", nil, nil, nil, nil, nil), systemImage: "arrow.up.doc")
+                }
+                Button(action: onPickFolder) {
+                    Label(tr("Mở Thư mục (Folder)...", "Open Folder...", nil, nil, nil, nil, nil), systemImage: "folder.badge.plus")
+                }
+                Button(action: onPickZip) {
+                    Label(tr("Nhập & Giải nén .zip...", "Import .zip...", nil, nil, nil, nil, nil), systemImage: "doc.zipper")
+                }
+                Button(action: onExportZip) {
+                    Label(tr("Xuất Dự án .zip", "Export Workspace .zip", nil, nil, nil, nil, nil), systemImage: "square.and.arrow.up")
+                }
+                Divider()
+                Menu {
+                    Button { onScaffoldStarter(.modernWebLanding) } label: {
+                        Label("Web HTML/CSS/JS Live", systemImage: "globe")
+                    }
+                    Button { onScaffoldStarter(.cppCompetitive) } label: {
+                        Label("C++20 Competitive", systemImage: "cpu")
+                    }
+                    Button { onScaffoldStarter(.pythonAutomation) } label: {
+                        Label("Python 3.12 Automation", systemImage: "terminal")
+                    }
+                    Button { onScaffoldStarter(.markdownDocs) } label: {
+                        Label("Markdown + Mermaid Docs", systemImage: "doc.richtext")
+                    }
+                } label: {
+                    Label(tr("Tạo Dự Án Mẫu", "Starter Templates", nil, nil, nil, nil, nil), systemImage: "rectangle.stack.badge.plus")
+                }
+                Divider()
+                Button(action: onOpenTheos) {
+                    Label(tr("Theos Tweak (.deb / .dylib)", "Theos Tweak Builder", nil, nil, nil, nil, nil), systemImage: "hammer.fill")
+                }
+                Button(action: onOpenXtool) {
+                    Label(tr("xtool Studio (.ipa / .dylib)", "xtool Studio", nil, nil, nil, nil, nil), systemImage: "cube.transparent.fill")
+                }
+            } label: {
+                Label(tr("Tệp, Dự án & Build", "Files, Projects & Build", nil, nil, nil, nil, nil), systemImage: "folder.badge.gearshape")
             }
 
             Divider()
 
-            Button(action: onOpenDaemonManager) {
-                Label(
-                    tr(
-                        "Tác vụ JS Cục bộ & Bot Telegram (Trên Máy)",
-                        "Local JS Jobs & Telegram Bot Runner (On-Device)",
-                        "本机 JS 任务与 Bot 运行器",
-                        "端末内 JS ジョブ＆Bot",
-                        "기기 내 JS 작업 & 봇 실행",
-                        "Локальные JS-задачи и боты",
-                        "Tareas JS y Bots (Local)"
-                    ),
-                    systemImage: "waveform.path.ecg"
-                )
-            }
-
-            Button(action: onOpenTheos) {
-                Label(tr("Tạo & Build Theos Tweak / Mod Menu (.deb / .dylib)", "Build Theos Tweak / Mod Menu (.deb / .dylib)", nil, nil, nil, nil, nil), systemImage: "hammer.fill")
-            }
-
-            Button(action: onOpenXtool) {
-                Label(tr("xtool Studio (Build SwiftUI .ipa & Nhúng .dylib)", "xtool Studio (Build SwiftUI .ipa & Inject .dylib)", nil, nil, nil, nil, nil), systemImage: "cube.transparent.fill")
-            }
-
-            Button(action: onPickFile) {
-                Label(tr("Mở File lẻ trên máy (File)...", "Open File on Device (File)...", nil, nil, nil, nil, nil), systemImage: "arrow.up.doc")
-            }
-
-            Button(action: onPickFolder) {
-                Label(tr("Mở Thư mục trên máy (Folder)...", "Open Folder on Device (Folder)...", nil, nil, nil, nil, nil), systemImage: "folder.badge.plus")
-            }
-
-            Button(action: onPickZip) {
-                Label(tr("Nhập & Tự giải nén File .zip...", "Import & Auto-Extract .zip File...", nil, nil, nil, nil, nil), systemImage: "doc.zipper")
-            }
-
-            Button(action: onExportZip) {
-                Label(tr("Xuất Dự án ra File .zip", "Export Project Workspace as .zip", nil, nil, nil, nil, nil), systemImage: "square.and.arrow.up")
-            }
-
             Button(action: onOpenThemeStudio) {
-                Label(tr("Theme Studio (Tự chỉnh màu Code & App)", "Theme Studio (Customize Code & App Colors)", nil, nil, nil, nil, nil), systemImage: "paintpalette")
+                Label(tr("Theme Studio", "Theme Studio", nil, nil, nil, nil, nil), systemImage: "paintpalette")
             }
 
             Menu {

@@ -90,6 +90,23 @@ public struct GitHubAccountAndReposSheet: View {
     @State private var ciStatusMessage: String? = nil
     @State private var ciErrorMessage: String? = nil
 
+    // Pull Requests & Issues Pro Tab State
+    @State private var prSubMode: Int = 0 // 0 = PRs, 1 = Issues
+    @State private var prStateFilter: String = "open"
+    @State private var pullRequests: [GitHubPullRequestItem] = []
+    @State private var issues: [GitHubIssueItem] = []
+    @State private var isLoadingPRs: Bool = false
+    @State private var prStatusMessage: String? = nil
+    @State private var prErrorMessage: String? = nil
+    @State private var selectedPRForReview: GitHubPullRequestItem? = nil
+    @State private var selectedPRFiles: [GitHubPRFileChange] = []
+    @State private var isLoadingPRFiles: Bool = false
+    @State private var prReviewComment: String = ""
+    @State private var prMergeMethod: GitHubMergeMethod = .squash
+    @State private var newIssueTitle: String = ""
+    @State private var newIssueBody: String = ""
+    @State private var isSubmittingPROrIssue: Bool = false
+
     public init(
         githubAuth: GitHubAccountService,
         gitService: GitService,
@@ -103,7 +120,7 @@ public struct GitHubAccountAndReposSheet: View {
         self.workspace = workspace
         self.liveServer = liveServer
         self.preferences = preferences
-        _selectedTab = State(initialValue: min(max(0, initialTab), 3))
+        _selectedTab = State(initialValue: min(max(0, initialTab), 4))
     }
 
     public var body: some View {
@@ -115,13 +132,14 @@ public struct GitHubAccountAndReposSheet: View {
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
                         Picker("", selection: $selectedTab) {
-                            Text(preferences.tr("Tài khoản", "Accounts")).tag(0)
-                            Text(preferences.tr("Kho Repo", "Repos")).tag(1)
-                            Text("Publish/PR").tag(2)
-                            Text("Actions CI").tag(3)
+                            Text(preferences.tr("TK", "Acct")).tag(0)
+                            Text("Repos").tag(1)
+                            Text("Publish").tag(2)
+                            Text("CI").tag(3)
+                            Text("PR/Issue").tag(4)
                         }
                         .pickerStyle(.segmented)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         Divider()
                     }
@@ -133,8 +151,10 @@ public struct GitHubAccountAndReposSheet: View {
                         repositoriesTabView
                     } else if selectedTab == 2 {
                         publishAndPRTabView
-                    } else {
+                    } else if selectedTab == 3 {
                         actionsAndReleasesTabView
+                    } else {
+                        prAndIssuesTabView
                     }
                 }
             }
@@ -150,6 +170,9 @@ public struct GitHubAccountAndReposSheet: View {
             .sheet(item: $safariTarget) { item in
                 InAppSafariBrowserView(url: item.url)
                     .ignoresSafeArea()
+            }
+            .sheet(item: $selectedPRForReview) { pr in
+                prReviewDetailSheet(pr: pr)
             }
             .onAppear {
                 if publishRepoName.isEmpty {
@@ -170,6 +193,8 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                     if selectedTab == 3 && !ciRepoInput.isEmpty && ciRuns.isEmpty {
                         await loadActionsAndReleases()
+                    } else if selectedTab == 4 && !ciRepoInput.isEmpty && pullRequests.isEmpty && issues.isEmpty {
+                        await loadPRsAndIssues()
                     }
                 }
             }
@@ -180,6 +205,13 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                     if !ciRepoInput.isEmpty && ciRuns.isEmpty && !isLoadingCI {
                         Task { await loadActionsAndReleases() }
+                    }
+                } else if tab == 4 {
+                    if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
+                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                    }
+                    if !ciRepoInput.isEmpty && pullRequests.isEmpty && issues.isEmpty && !isLoadingPRs {
+                        Task { await loadPRsAndIssues() }
                     }
                 }
             }
@@ -1232,6 +1264,386 @@ public struct GitHubAccountAndReposSheet: View {
             await loadActionsAndReleases()
         } catch {
             ciErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Tab 4: Pull Requests & Issues Pro (Diff Review, Approve, Merge, Issues)
+    private var prAndIssuesTabView: some View {
+        List {
+            Section(preferences.tr("Kho GitHub", "Repository")) {
+                HStack(spacing: 8) {
+                    TextField("owner/repo", text: $ciRepoInput)
+                        .font(.system(size: 13, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        Task { await loadPRsAndIssues() }
+                    } label: {
+                        if isLoadingPRs {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Picker("", selection: $prSubMode) {
+                    Text("Pull Requests (\(pullRequests.count))").tag(0)
+                    Text("Issues (\(issues.count))").tag(1)
+                }
+                .pickerStyle(.segmented)
+
+                Picker(preferences.tr("Trạng thái", "State"), selection: $prStateFilter) {
+                    Text(preferences.tr("Đang mở", "Open")).tag("open")
+                    Text(preferences.tr("Đã đóng", "Closed")).tag("closed")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: prStateFilter) { _ in
+                    Task { await loadPRsAndIssues() }
+                }
+
+                if let prStatusMessage {
+                    Text(prStatusMessage)
+                        .font(.caption)
+                        .foregroundColor(.green)
+                }
+                if let prErrorMessage {
+                    Text(prErrorMessage)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+            }
+
+            if prSubMode == 0 {
+                Section(preferences.tr("Danh sách Pull Requests", "Pull Requests")) {
+                    if pullRequests.isEmpty && !isLoadingPRs {
+                        Text(preferences.tr("Không có PR nào. Bấm tải lại hoặc kiểm tra owner/repo.", "No pull requests found. Tap refresh or verify owner/repo."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(pullRequests) { pr in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "arrow.triangle.pull")
+                                    .foregroundColor(pr.state == "open" ? .green : .purple)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("#\(pr.number) \(pr.title)")
+                                        .font(.system(size: 13, weight: .bold))
+                                    Text("\(pr.headRef) → \(pr.baseRef) • @\(pr.authorLogin)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if pr.isDraft {
+                                    Text("Draft")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.2))
+                                        .cornerRadius(4)
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    selectedPRFiles = []
+                                    prReviewComment = ""
+                                    selectedPRForReview = pr
+                                    Task { await loadFilesForPR(pr) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "doc.text.magnifyingglass")
+                                        Text(preferences.tr("Xem Diff & Review", "Diff & Review"))
+                                    }
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                if let url = URL(string: pr.htmlURL) {
+                                    Button {
+                                        safariTarget = GitHubSafariURLItem(url: url)
+                                    } label: {
+                                        Text("Web ↗")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            } else {
+                Section(preferences.tr("Tạo Issue mới", "Create New Issue")) {
+                    TextField(preferences.tr("Tiêu đề Issue...", "Issue title..."), text: $newIssueTitle)
+                        .font(.system(size: 13))
+                    TextField(preferences.tr("Mô tả chi tiết...", "Details..."), text: $newIssueBody)
+                        .font(.system(size: 12.5))
+                    Button {
+                        Task { await submitNewIssue() }
+                    } label: {
+                        HStack {
+                            Image(systemName: "plus.circle.fill")
+                            Text(preferences.tr("Đăng Issue lên GitHub", "Create GitHub Issue"))
+                        }
+                        .font(.system(size: 12.5, weight: .bold))
+                    }
+                    .disabled(newIssueTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSubmittingPROrIssue)
+                }
+
+                Section(preferences.tr("Danh sách Issues", "Issues")) {
+                    if issues.isEmpty && !isLoadingPRs {
+                        Text(preferences.tr("Không có Issue nào.", "No issues found."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(issues) { issue in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .top) {
+                                Image(systemName: issue.state == "open" ? "smallcircle.filled.circle" : "checkmark.circle.fill")
+                                    .foregroundColor(issue.state == "open" ? .green : .purple)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("#\(issue.number) \(issue.title)")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("@\(issue.authorLogin) • \(issue.commentsCount) comments")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if let url = URL(string: issue.htmlURL) {
+                                    Button("Web ↗") {
+                                        safariTarget = GitHubSafariURLItem(url: url)
+                                    }
+                                    .font(.caption)
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            if !issue.labels.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 4) {
+                                        ForEach(issue.labels, id: \.self) { label in
+                                            Text(label)
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.16))
+                                                .foregroundColor(.accentColor)
+                                                .cornerRadius(4)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if pullRequests.isEmpty && issues.isEmpty && !ciRepoInput.isEmpty {
+                Task { await loadPRsAndIssues() }
+            }
+        }
+    }
+
+    private func prReviewDetailSheet(pr: GitHubPullRequestItem) -> some View {
+        CompatibleNavigationContainer {
+            List {
+                Section(preferences.tr("Thông tin PR #\(pr.number)", "PR #\(pr.number) Overview")) {
+                    Text(pr.title)
+                        .font(.system(size: 14, weight: .bold))
+                    Text("\(pr.headRef) → \(pr.baseRef) • @\(pr.authorLogin)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    if !pr.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(pr.body)
+                            .font(.caption)
+                            .foregroundColor(.primary)
+                            .lineLimit(8)
+                    }
+                }
+
+                if pr.state == "open" && githubAuth.isSignedIn {
+                    Section(preferences.tr("Duyệt & Merge PR trực tiếp", "Review & Merge on iPhone")) {
+                        TextField(preferences.tr("Ghi chú review (tùy chọn)...", "Review comment (optional)..."), text: $prReviewComment)
+                            .font(.system(size: 12.5))
+
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await sendPRReview(pr: pr, event: .approve) }
+                            } label: {
+                                Text("Approve")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .disabled(isSubmittingPROrIssue)
+
+                            Button {
+                                Task { await sendPRReview(pr: pr, event: .comment) }
+                            } label: {
+                                Text("Comment")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isSubmittingPROrIssue)
+                        }
+
+                        Picker(preferences.tr("Kiểu Merge", "Merge Method"), selection: $prMergeMethod) {
+                            ForEach(GitHubMergeMethod.allCases) { m in
+                                Text(m.title).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        Button {
+                            Task { await performPRMerge(pr: pr) }
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.triangle.merge")
+                                Text(preferences.tr("Merge Pull Request #\(pr.number)", "Merge Pull Request #\(pr.number)"))
+                            }
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .disabled(isSubmittingPROrIssue)
+                    }
+                }
+
+                Section(preferences.tr("Thay đổi File (\(selectedPRFiles.count))", "Changed Files (\(selectedPRFiles.count))")) {
+                    if isLoadingPRFiles {
+                        HStack {
+                            ProgressView()
+                            Text(preferences.tr("Đang tải diff...", "Loading diff..."))
+                                .font(.caption)
+                        }
+                    } else if selectedPRFiles.isEmpty {
+                        Text(preferences.tr("Không có diff văn bản.", "No text diff available."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(selectedPRFiles) { file in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(file.filename)
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("+\(file.additions) -\(file.deletions)")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.green)
+                                }
+                                if !file.patch.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            ForEach(Array(file.patch.components(separatedBy: "\n").prefix(80).enumerated()), id: \.offset) { _, line in
+                                                Text(line)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundColor(line.hasPrefix("+") ? .green : (line.hasPrefix("-") ? .red : (line.hasPrefix("@@") ? .cyan : .primary)))
+                                            }
+                                        }
+                                        .padding(6)
+                                    }
+                                    .background(Color(uiColor: .tertiarySystemGroupedBackground))
+                                    .cornerRadius(6)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("PR #\(pr.number)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(preferences.tr("Đóng", "Done")) {
+                        selectedPRForReview = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadPRsAndIssues() async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else {
+            prErrorMessage = preferences.tr("Nhập đúng dạng owner/repo.", "Enter a valid owner/repo.")
+            return
+        }
+        isLoadingPRs = true
+        prErrorMessage = nil
+        prStatusMessage = nil
+        defer { isLoadingPRs = false }
+        do {
+            async let fetchedPRs = githubAuth.fetchPullRequests(owner: owner, repo: repo, state: prStateFilter)
+            async let fetchedIssues = githubAuth.fetchIssues(owner: owner, repo: repo, state: prStateFilter)
+            pullRequests = try await fetchedPRs
+            issues = (try? await fetchedIssues) ?? []
+        } catch {
+            prErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadFilesForPR(_ pr: GitHubPullRequestItem) async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+        isLoadingPRFiles = true
+        defer { isLoadingPRFiles = false }
+        selectedPRFiles = (try? await githubAuth.fetchPullRequestFiles(owner: owner, repo: repo, number: pr.number)) ?? []
+    }
+
+    private func sendPRReview(pr: GitHubPullRequestItem, event: GitHubReviewEvent) async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+        isSubmittingPROrIssue = true
+        prErrorMessage = nil
+        defer { isSubmittingPROrIssue = false }
+        do {
+            try await githubAuth.submitPullRequestReview(owner: owner, repo: repo, number: pr.number, event: event, body: prReviewComment)
+            prStatusMessage = preferences.tr("Đã gửi \(event.rawValue) cho PR #\(pr.number).", "Submitted \(event.rawValue) on PR #\(pr.number).")
+            prReviewComment = ""
+            selectedPRForReview = nil
+        } catch {
+            prErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func performPRMerge(pr: GitHubPullRequestItem) async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+        isSubmittingPROrIssue = true
+        prErrorMessage = nil
+        defer { isSubmittingPROrIssue = false }
+        do {
+            let msg = try await githubAuth.mergePullRequest(owner: owner, repo: repo, number: pr.number, method: prMergeMethod)
+            prStatusMessage = msg
+            selectedPRForReview = nil
+            await loadPRsAndIssues()
+        } catch {
+            prErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func submitNewIssue() async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else {
+            prErrorMessage = preferences.tr("Nhập đúng dạng owner/repo trước.", "Enter owner/repo first.")
+            return
+        }
+        let title = newIssueTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        isSubmittingPROrIssue = true
+        prErrorMessage = nil
+        defer { isSubmittingPROrIssue = false }
+        do {
+            let created = try await githubAuth.createIssue(owner: owner, repo: repo, title: title, body: newIssueBody)
+            prStatusMessage = preferences.tr("Đã tạo Issue #\(created.number).", "Created Issue #\(created.number).")
+            newIssueTitle = ""
+            newIssueBody = ""
+            await loadPRsAndIssues()
+        } catch {
+            prErrorMessage = error.localizedDescription
         }
     }
 }

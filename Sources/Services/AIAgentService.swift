@@ -213,6 +213,7 @@ public final class AIAgentService: ObservableObject {
     private static let profilesKey = "3012.ai.profiles.v2"
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
+    private static let autoFallbackKey = "3012.ai.enableAutoFallback.v1"
     /// How often the model catalogue is re-fetched to pick up newly released models.
     private static let modelRefreshInterval: TimeInterval = 6 * 3600
 
@@ -224,6 +225,9 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var profiles: [AIProviderProfile] = []
     @Published public var activeProfileID: UUID? {
         didSet { UserDefaults.standard.set(activeProfileID?.uuidString, forKey: Self.activeProfileKey) }
+    }
+    @Published public var enableAutoFallback: Bool = true {
+        didSet { UserDefaults.standard.set(enableAutoFallback, forKey: Self.autoFallbackKey) }
     }
     @Published public private(set) var customSkills: [AgentSkill] = []
     @Published public private(set) var sessions: [AIChatSession] = []
@@ -251,6 +255,11 @@ public final class AIAgentService: ObservableObject {
     }
 
     public init() {
+        if UserDefaults.standard.object(forKey: Self.autoFallbackKey) != nil {
+            self.enableAutoFallback = UserDefaults.standard.bool(forKey: Self.autoFallbackKey)
+        } else {
+            self.enableAutoFallback = true
+        }
         loadProfiles()
         loadCustomSkills()
         loadSessions()
@@ -469,7 +478,121 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func apiKey(for profile: AIProviderProfile) -> String {
-        KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+        let stored = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+        if !stored.isEmpty { return stored }
+        if profile.presetID == "github_models" {
+            return GitHubAccountService.shared.activeToken
+        }
+        return ""
+    }
+
+    public func isProfileReadyForRequest(_ profile: AIProviderProfile) -> Bool {
+        if profile.format == .codexAccount { return false }
+        if profile.format == .appleOnDevice { return true }
+        let key = apiKey(for: profile)
+        if profile.presetID == "github_models" {
+            return !key.isEmpty
+        }
+        if profile.requiresAPIKey {
+            return !key.isEmpty
+        }
+        return !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Runs a single streaming request for a specific profile (used by AI Model Arena and Inline AI Edit).
+    public func streamDirectTurn(
+        profileID: UUID,
+        systemPrompt: String,
+        history: [AIChatTurn]
+    ) async -> Result<(stream: AsyncThrowingStream<String, Error>, modelLabel: String, profileName: String), AIProviderError> {
+        guard let raw = self.profile(id: profileID) else {
+            return .failure(.unavailable(L10n.tr("Không tìm thấy cấu hình AI.", "AI profile not found.")))
+        }
+        var hydrated = hydratedProfile(raw)
+        let key = apiKey(for: hydrated)
+        if hydrated.requiresAPIKey && key.isEmpty {
+            return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
+        }
+        if hydrated.presetID == "github_models" && key.isEmpty {
+            return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
+        }
+        var model = hydrated.resolvedModelID
+        if model.isEmpty && hydrated.format != .customPost {
+            _ = await refreshModels(for: profileID, announceChanges: false)
+            if let refreshed = self.profile(id: profileID) {
+                hydrated = hydratedProfile(refreshed)
+                model = hydrated.resolvedModelID
+            }
+        }
+        let allowsEmptyModel = (hydrated.format == .customPost) && (hydrated.customPostConfig?.allowEmptyModel ?? true)
+        guard !model.isEmpty || allowsEmptyModel else {
+            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for \(hydrated.name).")))
+        }
+        let stream: AsyncThrowingStream<String, Error>
+        if hydrated.format == .codexAccount {
+            stream = codexAccount.stream(profile: hydrated, system: systemPrompt, history: history, operation: UUID())
+        } else {
+            stream = AIProviderClient.streamChat(
+                format: hydrated.format,
+                baseURL: hydrated.baseURL,
+                apiKey: key,
+                model: model,
+                systemPrompt: systemPrompt,
+                history: history,
+                temperature: hydrated.useCustomTemperature ? hydrated.temperature : nil,
+                maxOutputTokens: hydrated.maxOutputTokens,
+                customConfig: hydrated.customPostConfig
+            )
+        }
+        return .success((stream, model.isEmpty ? "custom-post" : model, hydrated.name))
+    }
+
+    /// Collects a full completion using the active profile, automatically failing over to backup profiles on 429/503 if enabled.
+    public func collectSingleCompletionWithFallback(
+        systemPrompt: String,
+        history: [AIChatTurn]
+    ) async -> Result<(text: String, modelLabel: String, switchedFrom: String?), AIProviderError> {
+        guard let primary = activeProfile else {
+            return .failure(.unavailable(L10n.tr("Chưa cấu hình AI nào. Mở Cấu hình AI để thêm provider miễn phí hoặc API key.", "No AI provider configured. Open AI Settings to add a free provider or API key.")))
+        }
+        var candidateIDs: [UUID] = [primary.id]
+        if enableAutoFallback {
+            let backups = AIFallbackPolicy.fallbackCandidates(
+                excluding: primary.id,
+                available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0)) }
+            )
+            candidateIDs.append(contentsOf: backups.prefix(2))
+        }
+
+        var lastError: Error = AIProviderError.emptyResponse
+        for (idx, candidateID) in candidateIDs.enumerated() {
+            if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
+            let prepared = await streamDirectTurn(profileID: candidateID, systemPrompt: systemPrompt, history: history)
+            switch prepared {
+            case .failure(let err):
+                lastError = err
+                if idx == 0 && !enableAutoFallback { return .failure(err) }
+                continue
+            case .success(let req):
+                do {
+                    var acc = ""
+                    for try await chunk in req.stream {
+                        if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
+                        acc += chunk
+                    }
+                    let switched = idx > 0 ? primary.name : nil
+                    return .success((acc, "\(req.profileName) • \(req.modelLabel)", switched))
+                } catch {
+                    lastError = error
+                    let code = (error as? AIProviderError)?.statusCode
+                    if enableAutoFallback && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription) && idx + 1 < candidateIDs.count {
+                        continue
+                    }
+                    return .failure(.unavailable(error.localizedDescription))
+                }
+            }
+        }
+        return .failure(.unavailable(lastError.localizedDescription))
     }
 
     public func setAPIKey(_ key: String, for profileID: UUID) {
@@ -819,11 +942,11 @@ public final class AIAgentService: ObservableObject {
             return
         }
         let key = apiKey(for: profile)
-        if profile.requiresAPIKey && key.isEmpty {
-            messages.append(AIChatMessage(
-                role: .assistant,
-                text: "Cấu hình **\(profile.name)** chưa có API Key. Mở **Cấu hình AI** để nhập key (được lưu an toàn trong iOS Keychain)."
-            ))
+        if (profile.requiresAPIKey || profile.presetID == "github_models") && key.isEmpty {
+            let msg = profile.presetID == "github_models"
+                ? "Cấu hình **GitHub Models (Free)** cần bạn đăng nhập GitHub trong 3012 (menu GitHub) hoặc nhập GitHub PAT vào **Cấu hình AI**."
+                : "Cấu hình **\(profile.name)** chưa có API Key. Mở **Cấu hình AI** để nhập key (được lưu an toàn trong iOS Keychain)."
+            messages.append(AIChatMessage(role: .assistant, text: msg))
             return
         }
 
@@ -1391,6 +1514,71 @@ public final class AIAgentService: ObservableObject {
             guard self.activeGenerationID == generationID else { return }
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 finishStopped(messageID, accumulated: accumulated)
+            } else if enableAutoFallback && accumulated.isEmpty && profile.format != .codexAccount &&
+                        AIFallbackPolicy.shouldFallback(
+                            statusCode: (error as? AIProviderError)?.statusCode,
+                            errorMessage: error.localizedDescription
+                        ) {
+                let backups = AIFallbackPolicy.fallbackCandidates(
+                    excluding: profile.id,
+                    available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0)) }
+                )
+                if let backupID = backups.first,
+                   case .success(let backupReq) = await streamDirectTurn(profileID: backupID, systemPrompt: systemPrompt, history: history) {
+                    updateMessage(messageID) {
+                        $0.modelLabel = backupReq.modelLabel
+                        $0.providerLabel = "\(backupReq.profileName) (Fallback)"
+                        $0.text = "_⚡ \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
+                    }
+                    var fallbackAccumulated = ""
+                    var fbFlush = Date.distantPast
+                    do {
+                        for try await chunk in backupReq.stream {
+                            guard self.activeGenerationID == generationID else { return }
+                            fallbackAccumulated += chunk
+                            let now = Date()
+                            if now.timeIntervalSince(fbFlush) > 0.05 {
+                                updateMessage(messageID) {
+                                    $0.text = "_⚡ Auto-Fallback → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n" + fallbackAccumulated
+                                }
+                                streamRevision &+= 1
+                                fbFlush = now
+                            }
+                        }
+                        guard self.activeGenerationID == generationID else { return }
+                        let (cleaned, parsedEdits) = Self.extractFileEdits(from: fallbackAccumulated, existingFileReader: existingFileReader)
+                        let edits = parsedEdits.map { parsed -> AgentProposedEdit in
+                            var edit = parsed
+                            edit.workspacePath = workspaceRootPath
+                            return edit
+                        }
+                        let testProposal = AgentTestProposal.extract(from: cleaned)
+                        let banner = "_⚡ Auto-Fallback: \(profile.name) → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
+                        updateMessage(messageID) {
+                            $0.text = banner + (testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text)
+                            $0.proposedTestCommand = testProposal.command
+                            $0.proposedEdits = edits
+                            $0.isStreaming = false
+                        }
+                    } catch {
+                        guard self.activeGenerationID == generationID else { return }
+                        if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                            finishStopped(messageID, accumulated: fallbackAccumulated)
+                        } else {
+                            let errorText = friendlyErrorText(error, profile: profile, model: model)
+                            updateMessage(messageID) {
+                                $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
+                                $0.isStreaming = false
+                            }
+                        }
+                    }
+                } else {
+                    let errorText = friendlyErrorText(error, profile: profile, model: model)
+                    updateMessage(messageID) {
+                        $0.text = errorText
+                        $0.isStreaming = false
+                    }
+                }
             } else {
                 let errorText = friendlyErrorText(error, profile: profile, model: model)
                 updateMessage(messageID) {
