@@ -110,6 +110,7 @@ targets:
         NSCameraUsageDescription: "3012 cho phép chụp ảnh sơ đồ hoặc màn hình lỗi để gửi trực tiếp cho AI Coding Agent."
         NSSpeechRecognitionUsageDescription: "3012 dùng nhận diện giọng nói để chuyển lời nói thành prompt cho AI Coding Agent."
         NSMicrophoneUsageDescription: "3012 dùng micro khi bạn bật nhập prompt bằng giọng nói trong khung AI Coding Agent."
+        NSFaceIDUsageDescription: "3012 sử dụng Face ID để bảo vệ không gian làm việc, khóa ứng dụng và kho bí mật Keychain."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UISupportsDocumentBrowser: false

@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import ZIPFoundation
 
@@ -16,6 +17,151 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(sanitized)
+    }
+}
+
+private enum GitSecretScanHelper {
+    static let ignoredEntries: Set<String> = [
+        ".git", ".3012", ".3012meta", ".ExternalMirror",
+        ".3012git.json", ".3012baseline.json", ".3012deleted.json",
+        ".DS_Store", "__MACOSX", "node_modules", ".build", "DerivedData",
+        "packages", "Pods", ".venv", "venv", "target", ".next", ".nuxt",
+        ".cache", ".gradle", ".theos"
+    ]
+
+    static let binaryExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf",
+        "zip", "rar", "7z", "tar", "gz", "mp3", "mp4", "mov",
+        "woff", "woff2", "ttf", "otf", "o", "a", "dylib", "so", "ipa", "deb",
+        "sqlite", "db", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
+    ]
+
+    static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in components {
+            current = current.appendingPathComponent(String(part))
+            if isSymbolicLinkViaLstat(current.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func scan(
+        in workspaceRoot: URL,
+        maxFiles: Int,
+        selectedPaths: Set<String>?
+    ) -> [SecretFinding] {
+        let limit = max(1, min(maxFiles, 1000))
+        let maxFileBytes = 512 * 1024
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+
+        let candidatePaths: [String]
+        if let selectedPaths, !selectedPaths.isEmpty {
+            candidatePaths = Array(selectedPaths).sorted()
+        } else {
+            // Always scan fresh live workspace state when no explicit path filter is provided
+            candidatePaths = enumerateLiveSafePaths(
+                at: workspaceRoot,
+                rootPrefix: rootPrefix,
+                maxFiles: limit
+            )
+        }
+
+        var collected: [(relativePath: String, content: String)] = []
+        for rel in candidatePaths {
+            if Task.isCancelled || collected.count >= limit { break }
+            guard AgentFilePatchEngine.isSafeRelativePath(rel),
+                  !hasSymlinkInRelativeChain(rel, under: workspaceRoot) else {
+                continue
+            }
+            let fileURL = workspaceRoot.appendingPathComponent(rel)
+            let isSensitive = AgentContextSecretGuard.isSensitivePath(rel)
+            let ext = fileURL.pathExtension.lowercased()
+            if !isSensitive && binaryExtensions.contains(ext) {
+                continue
+            }
+
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                continue
+            }
+            let fileCanon = WorkspaceManager.canonicalPath(fileURL)
+            guard fileCanon.hasPrefix(rootPrefix) else { continue }
+
+            if st.st_size <= Int64(maxFileBytes),
+               let handle = try? FileHandle(forReadingFrom: fileURL) {
+                defer { try? handle.close() }
+                if let data = try? (handle.read(upToCount: maxFileBytes + 1) ?? Data()),
+                   data.count <= maxFileBytes,
+                   let text = String(data: data, encoding: .utf8) {
+                    collected.append((relativePath: rel, content: text))
+                    continue
+                }
+            }
+            if isSensitive {
+                collected.append((relativePath: rel, content: ""))
+            }
+        }
+
+        return PreCommitSecretScanner.scanFiles(collected, maxFindings: 100)
+    }
+
+    private static func enumerateLiveSafePaths(
+        at root: URL,
+        rootPrefix: String,
+        maxFiles: Int
+    ) -> [String] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return []
+        }
+        var paths: [String] = []
+        for case let url as URL in enumerator {
+            if Task.isCancelled || paths.count >= maxFiles { break }
+            if isSymbolicLinkViaLstat(url.path) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let isDir = vals?.isDirectory ?? false
+            let name = url.lastPathComponent
+            if ignoredEntries.contains(name) {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+            if vals?.isSymbolicLink == true {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+            if isDir { continue }
+
+            let canon = WorkspaceManager.canonicalPath(url)
+            guard canon.hasPrefix(rootPrefix) else { continue }
+            let rel = String(canon.dropFirst(rootPrefix.count))
+            guard AgentFilePatchEngine.isSafeRelativePath(rel) else { continue }
+
+            // Skip non-sensitive binary files BEFORE counting against `maxFiles` quota
+            let isSensitive = AgentContextSecretGuard.isSensitivePath(rel)
+            let ext = url.pathExtension.lowercased()
+            if !isSensitive && binaryExtensions.contains(ext) {
+                continue
+            }
+            paths.append(rel)
+        }
+        return paths.sorted()
     }
 }
 
@@ -75,6 +221,7 @@ public final class GitService: ObservableObject {
     @Published public var behindCount: Int = 0
     @Published public var lastPushRejectedNonFastForward: Bool = false
     @Published public var lastSyncedRemoteCommitSHA: String = ""
+    @Published public private(set) var lastSecretGuardFindings: [SecretFinding] = []
 
     private var pendingPushDeletePaths: [String] = []
     private var lastLoadedMetaWorkspacePath: String = ""
@@ -268,11 +415,61 @@ public final class GitService: ObservableObject {
         changedFiles = diffs
     }
 
+    public func scanChangedFilesForSecrets(
+        in workspaceRoot: URL,
+        maxFiles: Int = 200,
+        selectedPaths: Set<String>? = nil
+    ) -> [SecretFinding] {
+        GitSecretScanHelper.scan(
+            in: workspaceRoot,
+            maxFiles: maxFiles,
+            selectedPaths: selectedPaths
+        )
+    }
+
+    public func scanChangedFilesForSecretsAsync(
+        in workspaceRoot: URL,
+        maxFiles: Int = 200,
+        selectedPaths: Set<String>? = nil
+    ) async -> [SecretFinding] {
+        let detached = Task.detached(priority: .userInitiated) {
+            GitSecretScanHelper.scan(
+                in: workspaceRoot,
+                maxFiles: maxFiles,
+                selectedPaths: selectedPaths
+            )
+        }
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
+    private func formatBlockedSecretBanner(
+        actionVi: String,
+        actionEn: String,
+        findings: [SecretFinding]
+    ) -> String {
+        let preview = findings.prefix(5).map { finding -> String in
+            let location = finding.lineNumber > 0
+                ? "\(finding.relativePath):\(finding.lineNumber)"
+                : finding.relativePath
+            return "[\(finding.severity.badgeTitle)] \(location) (\(finding.ruleTitle))"
+        }.joined(separator: "; ")
+        let overflow = findings.count > 5 ? " (+\(findings.count - 5))" : ""
+        return L10n.tr(
+            "Đã chặn \(actionVi) vì phát hiện \(findings.count) secret tiềm ẩn: \(preview)\(overflow)",
+            "\(actionEn) blocked — detected \(findings.count) potential secret(s): \(preview)\(overflow)"
+        )
+    }
+
     public func commitAll(
         message: String,
         workspaceRoot: URL,
         sshService: SSHWorkspaceService?,
-        selectedPaths: Set<String>? = nil
+        selectedPaths: Set<String>? = nil,
+        bypassSecretGuard: Bool = false
     ) async {
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else {
@@ -283,6 +480,25 @@ public final class GitService: ObservableObject {
         defer { isBusy = false }
 
         let activeFilter = (selectedPaths?.isEmpty == false) ? selectedPaths : nil
+
+        if !bypassSecretGuard && BiometricVaultService.preCommitSecretGuardDefaultEnabled() {
+            let secretFindings = await scanChangedFilesForSecretsAsync(
+                in: workspaceRoot,
+                maxFiles: 200,
+                selectedPaths: activeFilter
+            )
+            lastSecretGuardFindings = secretFindings
+            if !secretFindings.isEmpty {
+                statusBanner = formatBlockedSecretBanner(
+                    actionVi: "commit",
+                    actionEn: "Commit",
+                    findings: secretFindings
+                )
+                return
+            }
+        } else {
+            lastSecretGuardFindings = []
+        }
 
         if let ssh = sshService, ssh.isConnected,
            let boundRemote = ssh.remoteDirectoryBound(to: workspaceRoot) {
@@ -686,7 +902,8 @@ public final class GitService: ObservableObject {
         workspaceRoot: URL,
         commitMessage: String,
         force: Bool = false,
-        pushAllWorkspaceFiles: Bool = false
+        pushAllWorkspaceFiles: Bool = false,
+        bypassSecretGuard: Bool = false
     ) async -> Bool {
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         lastPushRejectedNonFastForward = false
@@ -731,6 +948,25 @@ public final class GitService: ObservableObject {
         guard !upsertPaths.isEmpty || !deletePaths.isEmpty else {
             statusBanner = L10n.tr("Không có thay đổi nào cần Push.", "Working tree is clean — nothing to push.")
             return false
+        }
+
+        if !bypassSecretGuard && BiometricVaultService.preCommitSecretGuardDefaultEnabled() && !upsertPaths.isEmpty {
+            let pushFindings = await scanChangedFilesForSecretsAsync(
+                in: workspaceRoot,
+                maxFiles: max(200, upsertPaths.count),
+                selectedPaths: Set(upsertPaths)
+            )
+            lastSecretGuardFindings = pushFindings
+            if !pushFindings.isEmpty {
+                statusBanner = formatBlockedSecretBanner(
+                    actionVi: "Git Push",
+                    actionEn: "Git Push",
+                    findings: pushFindings
+                )
+                return false
+            }
+        } else {
+            lastSecretGuardFindings = []
         }
 
         do {
