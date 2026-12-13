@@ -16,92 +16,118 @@ struct FileProviderSyncSheet: View {
         CompatibleNavigationContainer {
             List {
                 Section {
-                    Text("Lưu code chỉ đổi bản local. Chọn file, lấy preview mới rồi duyệt chiều nhận/gửi. Không tự gộp hoặc ghi đè nguồn ngoài.")
+                    Text(L10n.tr(
+                        "Lưu code chỉ đổi bản local. Chọn file, lấy preview mới rồi duyệt chiều nhận/gửi. Không tự gộp hoặc ghi đè nguồn ngoài.",
+                        "Saving edits only updates the local copy. Select a file, refresh preview, then confirm receive or send. External files are never silently overwritten."
+                    ))
                         .font(.footnote)
                     if let message = workspace.fileProviderMessage { Text(message).font(.footnote).foregroundColor(.secondary) }
-                    if workspace.fileProviderBusy { ProgressView("Đang làm việc với Files…") }
-                    Button("Chọn nguồn gốc cho tab đang mở…") { workspace.selectFileProviderSource() }
+                    if workspace.fileProviderBusy { ProgressView(L10n.tr("Đang làm việc với Files…", "Working with Files…")) }
+                    Button(L10n.tr("Chọn nguồn gốc cho tab đang mở…", "Link External Source for Active Tab…")) { workspace.selectFileProviderSource() }
                         .disabled(workspace.fileProviderBusy)
-                    Text("Chọn đúng file gốc, không phải bản sao tạm. Chọn lại nguồn chỉ nối liên kết; vẫn phải xem trước trước khi ghi.")
+                    Text(L10n.tr(
+                        "Chọn đúng file gốc, không phải bản sao tạm. Chọn lại nguồn chỉ nối liên kết; vẫn phải xem trước trước khi ghi.",
+                        "Choose the original file, not a temp copy. Relinking requires preview confirmation before writing."
+                    ))
                         .font(.caption).foregroundColor(.secondary)
                 }
-                Section("Liên kết theo project (\(workspace.fileProviderLinks.count))") {
+                Section(L10n.tr("Liên kết theo project (\(workspace.fileProviderLinks.count))", "Project Links (\(workspace.fileProviderLinks.count))")) {
                     ForEach(workspace.fileProviderLinks) { link in
                         Button { selectedID = link.id } label: {
                             Label(link.relativePath ?? link.name, systemImage: link.isFolder ? "folder" : "doc.text")
                                 .font(.system(.body, design: .monospaced))
                         }.disabled(workspace.fileProviderBusy)
                     }
-                    if workspace.fileProviderLinks.isEmpty { Text("Mở file/thư mục từ Files hoặc chọn nguồn cho tab local ở trên.") }
+                    if workspace.fileProviderLinks.isEmpty {
+                        Text(L10n.tr("Mở file/thư mục từ Files hoặc chọn nguồn cho tab local ở trên.", "Open a file/folder from Files or link a source above."))
+                    }
                 }
                 if let link = selected { linkActions(link) }
                 if let preview { previewDetails(preview) }
             }
-            .navigationTitle("Đồng bộ Files/iCloud")
+            .navigationTitle(L10n.tr("Đồng bộ Files/iCloud", "Files / iCloud Sync"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() }.disabled(workspace.fileProviderBusy) } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.tr("Xong", "Done")) { dismiss() }.disabled(workspace.fileProviderBusy) } }
             .interactiveDismissDisabled(workspace.fileProviderBusy)
             .task(id: selected?.id) {
                 if let link = selected, !link.isFolder { await workspace.previewFileProvider(link.id) }
             }
-            .alert("Xác nhận chiều đồng bộ", isPresented: Binding(get: { confirmDirection != nil }, set: { if !$0 { confirmDirection = nil } })) {
-                Button(confirmDirection == .send ? "Ghi bản local về file gốc" : "Nhận bản ngoài về local", role: .destructive) {
+            .alert(L10n.tr("Xác nhận chiều đồng bộ", "Confirm Sync Direction"), isPresented: Binding(get: { confirmDirection != nil }, set: { if !$0 { confirmDirection = nil } })) {
+                Button(confirmDirection == .send
+                       ? L10n.tr("Ghi bản local về file gốc", "Write Local Copy to External File")
+                       : L10n.tr("Nhận bản ngoài về local", "Receive External Copy to Local"), role: .destructive) {
                     if let direction = confirmDirection { Task { await workspace.applyFileProvider(direction) } }
                     confirmDirection = nil
                 }
-                Button("Hủy", role: .cancel) { confirmDirection = nil }
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { confirmDirection = nil }
             } message: {
-                Text("Sẽ thay thế toàn bộ file ở phía được chọn; nếu bản nguồn không tồn tại thì xóa file đích. App kiểm tra lại hai phía và lưu bản sao trước thay đổi. iCloud upload do hệ thống thực hiện sau khi ghi file, không phải xác nhận đã đồng bộ lên cloud.")
+                Text(L10n.tr(
+                    "Sẽ thay thế toàn bộ file ở phía được chọn; nếu bản nguồn không tồn tại thì xóa file đích. App kiểm tra lại hai phía và lưu bản sao trước thay đổi. iCloud upload do hệ thống thực hiện sau khi ghi file.",
+                    "Replaces the target side with the chosen copy (or deletes if missing) after verifying both sides and saving a backup. iCloud upload is handled asynchronously by iOS."
+                ))
             }
-            .alert("Ngắt liên kết?", isPresented: Binding(get: { unlinkID != nil }, set: { if !$0 { unlinkID = nil } })) {
-                Button("Ngắt liên kết", role: .destructive) { if let id = unlinkID { workspace.unlinkFileProvider(id) }; unlinkID = nil }
-                Button("Hủy", role: .cancel) { unlinkID = nil }
-            } message: { Text("Giữ nguyên file hai bên. Với folder, ngắt cả các liên kết con.") }
+            .alert(L10n.tr("Ngắt liên kết?", "Unlink source?"), isPresented: Binding(get: { unlinkID != nil }, set: { if !$0 { unlinkID = nil } })) {
+                Button(L10n.tr("Ngắt liên kết", "Unlink"), role: .destructive) { if let id = unlinkID { workspace.unlinkFileProvider(id) }; unlinkID = nil }
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { unlinkID = nil }
+            } message: { Text(L10n.tr("Giữ nguyên file hai bên. Với folder, ngắt cả các liên kết con.", "Keeps files on both sides untouched. For folders, child links are also removed.")) }
         }
     }
 
     @ViewBuilder
     private func linkActions(_ link: FileProviderLink) -> some View {
-        Section("Nguồn: \(link.name)") {
-            Text(link.source.externalURL ?? link.source.documentsPath ?? "Bookmark Files")
+        Section(L10n.tr("Nguồn: \(link.name)", "Source: \(link.name)")) {
+            Text(link.source.externalURL ?? link.source.documentsPath ?? "Files Bookmark")
                 .font(.caption).textSelection(.enabled)
-            if let path = link.relativePath { Text("Đường dẫn trong nguồn: " + path).font(.caption) }
+            if let path = link.relativePath { Text(L10n.tr("Đường dẫn trong nguồn: ", "Path in source: ") + path).font(.caption) }
             if link.isFolder {
-                Button("Quét file văn bản hai bên để đối chiếu") { Task { await workspace.scanFileProviderFolder(link.id) } }
-                Text("Quét tối đa 400 đường dẫn, bỏ qua binary/file >1 MiB và thư mục build. Từng file cần duyệt riêng. Đổi tên local không tự đổi tên nguồn; file thiếu có thể xóa sau xác nhận.")
+                Button(L10n.tr("Quét file văn bản hai bên để đối chiếu", "Scan Text Files on Both Sides")) { Task { await workspace.scanFileProviderFolder(link.id) } }
+                Text(L10n.tr(
+                    "Quét tối đa 400 đường dẫn, bỏ qua binary/file >1 MiB và thư mục build. Từng file cần duyệt riêng.",
+                    "Scans up to 400 paths, skipping binaries, >1 MiB files, and build folders. Each file is reviewed individually."
+                ))
                     .font(.caption).foregroundColor(.secondary)
             } else {
-                Button("Lấy lại preview hai bên") { Task { await workspace.previewFileProvider(link.id) } }
+                Button(L10n.tr("Lấy lại preview hai bên", "Refresh Diff Preview")) { Task { await workspace.previewFileProvider(link.id) } }
             }
-            Button("Chọn lại nguồn / cấp lại quyền…") { workspace.selectFileProviderSource(for: link.id) }
-            Button("Ngắt liên kết…", role: .destructive) { unlinkID = link.id }
+            Button(L10n.tr("Chọn lại nguồn / cấp lại quyền…", "Relink Source / Re-authorize…")) { workspace.selectFileProviderSource(for: link.id) }
+            Button(L10n.tr("Ngắt liên kết…", "Unlink…"), role: .destructive) { unlinkID = link.id }
         }.disabled(workspace.fileProviderBusy)
     }
 
     @ViewBuilder
     private func previewDetails(_ preview: FileProviderPreview) -> some View {
         Section("Local → Files/iCloud") {
-            Text("Local: " + preview.localURL.lastPathComponent + (preview.local.missing ? " — không tồn tại" : ""))
+            Text("Local: " + preview.localURL.lastPathComponent + (preview.local.missing ? L10n.tr(" — không tồn tại", " — missing") : ""))
                 .font(.caption)
-            Text("Nguồn: " + preview.externalURL.path + (preview.external.missing ? " — không tồn tại" : ""))
+            Text(L10n.tr("Nguồn: ", "Source: ") + preview.externalURL.path + (preview.external.missing ? L10n.tr(" — không tồn tại", " — missing") : ""))
                 .font(.caption).textSelection(.enabled)
             let diff = BoundedLineDiff.preview(oldText: preview.localText ?? "", newText: preview.external.text ?? "")
             ForEach(Array(diff.0.enumerated()), id: \.offset) { _, line in
                 Text(String(line.prefix(2000))).font(.system(.caption, design: .monospaced))
                     .foregroundColor(line.hasPrefix("+") ? .green : .red).textSelection(.enabled)
             }
-            Text("Preview tối đa 55 dòng; thao tác dùng toàn bộ nội dung. Bản sao Local và Files-iCloud nằm trong lịch sử Bản nháp & Đồng bộ.")
+            Text(L10n.tr(
+                "Preview tối đa 55 dòng; thao tác dùng toàn bộ nội dung. Bản sao được lưu trong lịch sử Bản nháp & Đồng bộ.",
+                "Preview capped at 55 lines; applying uses full contents. Backups are saved in Drafts & Sync."
+            ))
                 .font(.caption).foregroundColor(.secondary)
             if preview.hasUnsavedBuffer {
-                Text("Có bản nháp chưa lưu. Lưu local rồi lấy preview mới trước khi gửi; nhận bản ngoài sẽ thay cả bản nháp sau khi sao lưu.")
+                Text(L10n.tr(
+                    "Có bản nháp chưa lưu. Lưu local rồi lấy preview mới trước khi gửi.",
+                    "Unsaved buffer detected. Save locally and refresh preview before sending."
+                ))
                     .font(.footnote).foregroundColor(.orange)
-                Button("Lưu local và lấy lại preview") {
+                Button(L10n.tr("Lưu local và lấy lại preview", "Save Local & Refresh Preview")) {
                     if workspace.saveAllTabs() { Task { await workspace.previewFileProvider(preview.linkID) } }
                 }
             }
-            Button(preview.external.missing ? "Xóa local theo bản ngoài…" : "Nhận Files/iCloud về local…", role: .destructive) { confirmDirection = .receive }
+            Button(preview.external.missing
+                   ? L10n.tr("Xóa local theo bản ngoài…", "Delete Local Copy…")
+                   : L10n.tr("Nhận Files/iCloud về local…", "Receive From Files/iCloud…"), role: .destructive) { confirmDirection = .receive }
                 .disabled(workspace.fileProviderBusy || preview.identical)
-            Button(preview.local.missing ? "Xóa file gốc theo local…" : "Ghi local về file gốc…", role: .destructive) { confirmDirection = .send }
+            Button(preview.local.missing
+                   ? L10n.tr("Xóa file gốc theo local…", "Delete External File…")
+                   : L10n.tr("Ghi local về file gốc…", "Write Local to Files/iCloud…"), role: .destructive) { confirmDirection = .send }
                 .disabled(workspace.fileProviderBusy || preview.identical || preview.hasUnsavedBuffer)
         }
     }

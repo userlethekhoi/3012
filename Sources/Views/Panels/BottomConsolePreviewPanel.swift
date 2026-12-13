@@ -341,8 +341,8 @@ public struct BottomConsolePreviewPanel: View {
                                 .fill(daemonService.isKeepAliveActive ? Color.green : Color.gray)
                                 .frame(width: 6, height: 6)
                             Text(daemonService.keepTerminalAliveInBackground
-                                 ? preferences.tr("24/7 Ngầm: ON", "24/7 BG: ON")
-                                 : preferences.tr("24/7 Ngầm: OFF", "24/7 BG: OFF"))
+                                 ? preferences.tr("Keep-Alive: ON", "Keep-Alive: ON")
+                                 : preferences.tr("Keep-Alive: OFF", "Keep-Alive: OFF"))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                         }
                         .padding(.horizontal, 7)

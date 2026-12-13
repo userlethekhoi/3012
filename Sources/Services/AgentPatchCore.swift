@@ -1,0 +1,328 @@
+import Foundation
+
+/// Protects local secrets (`.env`, private keys, certificates, credentials) from being
+/// silently injected into cloud AI prompts via `@mentions`, active-file readers, or CLI directory scans.
+public enum AgentContextSecretGuard {
+    private static let safeEnvSuffixes: Set<String> = [
+        ".env.example", ".env.sample", ".env.template", ".env.dist"
+    ]
+
+    private static let exactSensitiveNames: Set<String> = [
+        ".env", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml",
+        ".npmrc", ".pypirc", ".netrc", "service-account.json", "serviceaccount.json",
+        "google-services.json", "googleservice-info.plist", "auth.json", ".htpasswd"
+    ]
+
+    private static let sensitiveExtensions: Set<String> = [
+        "pem", "key", "p12", "pfx", "p8", "jks", "keystore",
+        "mobileprovision", "provisionprofile", "kdbx", "ovpn"
+    ]
+
+    private static let sensitiveKeyPrefixes: [String] = [
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"
+    ]
+
+    public static func isSensitivePath(_ rawPath: String) -> Bool {
+        let normalized = rawPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !normalized.isEmpty else { return false }
+
+        let components = normalized
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.lowercased() }
+        guard let fileName = components.last else { return false }
+
+        if safeEnvSuffixes.contains(fileName) {
+            return false
+        }
+        if components.contains(".ssh") || components.contains(".aws") {
+            return !fileName.hasSuffix(".pub")
+        }
+        if exactSensitiveNames.contains(fileName) {
+            return true
+        }
+        if fileName.hasPrefix(".env.") {
+            return true
+        }
+        if !fileName.hasSuffix(".pub") {
+            for prefix in sensitiveKeyPrefixes {
+                if fileName == prefix || fileName.hasPrefix(prefix + ".") {
+                    return true
+                }
+            }
+        }
+        if let dotIdx = fileName.lastIndex(of: ".") {
+            let ext = String(fileName[fileName.index(after: dotIdx)...])
+            if sensitiveExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Pure-Swift `<file_patch path="...">` SEARCH/REPLACE parser and applicator.
+/// Safe by design: refuses ambiguous (>1 match) or missing (0 match) hunks instead of corrupting files.
+public enum AgentFilePatchEngine {
+    public struct SearchReplaceHunk: Equatable, Sendable {
+        public let search: String
+        public let replace: String
+
+        public init(search: String, replace: String) {
+            self.search = search
+            self.replace = replace
+        }
+    }
+
+    public enum PatchApplyResult: Equatable, Sendable {
+        case applied(String)
+        case failed(String)
+    }
+
+    public struct ExtractedPatch: Equatable, Sendable {
+        public let path: String
+        public let oldContent: String
+        public let newContent: String
+
+        public init(path: String, oldContent: String, newContent: String) {
+            self.path = path
+            self.oldContent = oldContent
+            self.newContent = newContent
+        }
+    }
+
+    public struct PatchFailure: Equatable, Sendable {
+        public let path: String
+        public let reason: String
+
+        public init(path: String, reason: String) {
+            self.path = path
+            self.reason = reason
+        }
+    }
+
+    public static func isSafeRelativePath(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            return false
+        }
+        let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+        let parts = cleaned.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return false }
+        for part in parts {
+            if part.isEmpty || part == "." || part == ".." {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func parseHunks(from rawBody: String) -> [SearchReplaceHunk] {
+        var normalized = rawBody.replacingOccurrences(of: "\r\n", with: "\n")
+        // Unwrap accidental markdown code fence wrapping the patch block
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") {
+            var fenceLines = trimmed.components(separatedBy: "\n")
+            if fenceLines.first?.hasPrefix("```") == true { fenceLines.removeFirst() }
+            if fenceLines.last?.trimmingCharacters(in: .whitespaces) == "```" { fenceLines.removeLast() }
+            normalized = fenceLines.joined(separator: "\n")
+        }
+
+        let lines = normalized.components(separatedBy: "\n")
+        var hunks: [SearchReplaceHunk] = []
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx].trimmingCharacters(in: .whitespaces)
+            if line == "<<<<<<< SEARCH" || line == "<<<<<<<" {
+                idx += 1
+                var searchLines: [String] = []
+                var foundSep = false
+                while idx < lines.count {
+                    if lines[idx].trimmingCharacters(in: .whitespaces) == "=======" {
+                        foundSep = true
+                        idx += 1
+                        break
+                    }
+                    searchLines.append(lines[idx])
+                    idx += 1
+                }
+                guard foundSep else { break }
+
+                var replaceLines: [String] = []
+                var foundEnd = false
+                while idx < lines.count {
+                    let marker = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if marker == ">>>>>>> REPLACE" || marker == ">>>>>>>" {
+                        foundEnd = true
+                        idx += 1
+                        break
+                    }
+                    replaceLines.append(lines[idx])
+                    idx += 1
+                }
+                guard foundEnd else { break }
+                hunks.append(SearchReplaceHunk(
+                    search: searchLines.joined(separator: "\n"),
+                    replace: replaceLines.joined(separator: "\n")
+                ))
+            } else {
+                idx += 1
+            }
+        }
+        return hunks
+    }
+
+    public static func apply(hunks: [SearchReplaceHunk], to original: String) -> PatchApplyResult {
+        guard !hunks.isEmpty else {
+            return .failed("No valid SEARCH/REPLACE hunks found.")
+        }
+        let usesCRLF = original.contains("\r\n") && !original.replacingOccurrences(of: "\r\n", with: "").contains("\n")
+        var current = original.replacingOccurrences(of: "\r\n", with: "\n")
+
+        for (index, hunk) in hunks.enumerated() {
+            let search = hunk.search.replacingOccurrences(of: "\r\n", with: "\n")
+            let replace = hunk.replace.replacingOccurrences(of: "\r\n", with: "\n")
+            guard !search.isEmpty else {
+                return .failed("Hunk #\(index + 1) has an empty SEARCH block.")
+            }
+
+            // 1. Exact substring match (must be unique)
+            let exactRanges = allRanges(of: search, in: current)
+            if exactRanges.count == 1 {
+                current.replaceSubrange(exactRanges[0], with: replace)
+                continue
+            }
+            if exactRanges.count > 1 {
+                return .failed("Hunk #\(index + 1) matched \(exactRanges.count) locations; add more context lines.")
+            }
+
+            // 2. Whitespace-trimmed line match fallback (still requires strict uniqueness)
+            let curLines = current.components(separatedBy: "\n")
+            let searchLines = search.components(separatedBy: "\n")
+            let trimmedSearch = searchLines.map { $0.trimmingCharacters(in: .whitespaces) }
+            guard searchLines.count <= curLines.count else {
+                return .failed("Hunk #\(index + 1) SEARCH block not found in file.")
+            }
+
+            var matchStarts: [Int] = []
+            for start in 0...(curLines.count - searchLines.count) {
+                var allEqual = true
+                for offset in 0..<searchLines.count {
+                    if curLines[start + offset].trimmingCharacters(in: .whitespaces) != trimmedSearch[offset] {
+                        allEqual = false
+                        break
+                    }
+                }
+                if allEqual {
+                    matchStarts.append(start)
+                }
+            }
+
+            if matchStarts.count == 1 {
+                let start = matchStarts[0]
+                let replacementLines = replace.components(separatedBy: "\n")
+                var updated = curLines
+                updated.replaceSubrange(start..<(start + searchLines.count), with: replacementLines)
+                current = updated.joined(separator: "\n")
+            } else if matchStarts.count > 1 {
+                return .failed("Hunk #\(index + 1) matched \(matchStarts.count) locations (trimmed); add more context lines.")
+            } else {
+                return .failed("Hunk #\(index + 1) SEARCH block not found in file.")
+            }
+        }
+
+        let finalOutput = usesCRLF ? current.replacingOccurrences(of: "\n", with: "\r\n") : current
+        return .applied(finalOutput)
+    }
+
+    public static func extractAndApplyPatches(
+        in rawText: String,
+        existingFileReader: (String) -> String?
+    ) -> (text: String, patches: [ExtractedPatch], failures: [PatchFailure]) {
+        let pattern = #"<file_patch\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n[ \t]*)?</file_patch>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return (rawText, [], [])
+        }
+        let nsText = rawText as NSString
+        let matches = regex.matches(in: rawText, options: [], range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else {
+            return (rawText, [], [])
+        }
+
+        // Process forward so sequential patches targeting the same file compose cleanly.
+        var workingContents: [String: String] = [:]
+        var originalContents: [String: String] = [:]
+        var orderedPaths: [String] = []
+        var failures: [PatchFailure] = []
+        var replacementNotes: [(NSRange, String)] = []
+
+        for match in matches {
+            let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
+            guard isSafeRelativePath(normalizedPath) else {
+                failures.append(PatchFailure(path: rawPath, reason: "Unsafe relative path rejected."))
+                replacementNotes.append((match.range, "\n*Bỏ qua patch không hợp lệ cho `\(rawPath)`*\n"))
+                continue
+            }
+            let body = nsText.substring(with: match.range(at: 2))
+            let hunks = parseHunks(from: body)
+            guard !hunks.isEmpty else {
+                failures.append(PatchFailure(path: normalizedPath, reason: "No SEARCH/REPLACE hunks found."))
+                replacementNotes.append((match.range, "\n*Patch cho `\(normalizedPath)` không đúng định dạng SEARCH/REPLACE*\n"))
+                continue
+            }
+
+            let baseContent: String
+            if let existingWorking = workingContents[normalizedPath] {
+                baseContent = existingWorking
+            } else if let disk = existingFileReader(normalizedPath) {
+                originalContents[normalizedPath] = disk
+                baseContent = disk
+            } else {
+                failures.append(PatchFailure(path: normalizedPath, reason: "Target file does not exist for <file_patch>; use <file_edit> to create new files."))
+                replacementNotes.append((match.range, "\n*Không thể patch file mới `\(normalizedPath)` (cần `<file_edit>`)*\n"))
+                continue
+            }
+
+            switch apply(hunks: hunks, to: baseContent) {
+            case .applied(let updated):
+                workingContents[normalizedPath] = updated
+                if !orderedPaths.contains(normalizedPath) {
+                    orderedPaths.append(normalizedPath)
+                }
+                replacementNotes.append((match.range, "\n*Đề xuất patch file `\(normalizedPath)` (\(hunks.count) khối thay đổi — xem bảng Diff bên dưới)*\n"))
+            case .failed(let reason):
+                failures.append(PatchFailure(path: normalizedPath, reason: reason))
+                replacementNotes.append((match.range, "\n*Patch cho `\(normalizedPath)` chưa khớp: \(reason)*\n"))
+            }
+        }
+
+        var stripped = rawText
+        for (nsRange, note) in replacementNotes.reversed() {
+            if let swiftRange = Range(nsRange, in: stripped) {
+                stripped.replaceSubrange(swiftRange, with: note)
+            }
+        }
+
+        let patches: [ExtractedPatch] = orderedPaths.compactMap { path in
+            guard let old = originalContents[path], let updated = workingContents[path] else { return nil }
+            return ExtractedPatch(path: path, oldContent: old, newContent: updated)
+        }
+        return (stripped, patches, failures)
+    }
+
+    private static func allRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            ranges.append(range)
+            searchStart = range.upperBound
+        }
+        return ranges
+    }
+}

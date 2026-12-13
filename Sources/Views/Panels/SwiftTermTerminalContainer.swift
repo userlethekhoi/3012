@@ -178,7 +178,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 tv.feed(text: "\u{001B}[1;36m3012 Xterm-256Color Terminal — Remote SSH PTY Active\u{001B}[0m\r\n")
             } else {
                 let keepTag = parent.daemonService.isKeepAliveActive
-                    ? "\u{001B}[1;32m24/7 Keep-Alive ON\u{001B}[0m"
+                    ? "\u{001B}[1;32mKeep-Alive ON\u{001B}[0m"
                     : "\u{001B}[33mKeep-Alive OFF\u{001B}[0m"
                 tv.feed(text: "\u{001B}[1;36m3012 Workstation Terminal v3.7\u{001B}[0m (\(keepTag) • Full Sandbox R/W)\r\n")
                 tv.feed(text: "Supports Windows + Linux CLI, \u{001B}[1;35mclaude\u{001B}[0m / \u{001B}[1;35mopencode\u{001B}[0m, \u{001B}[36mcode <file>\u{001B}[0m, \u{001B}[36mgit\u{001B}[0m, \u{001B}[36mg++/py/node\u{001B}[0m, \u{001B}[36mzip\u{001B}[0m. Type \u{001B}[1;33mhelp\u{001B}[0m.\r\n")
@@ -629,7 +629,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                   del / rm [-rf] <path>   Delete item     | cls / clear       Clear terminal
                   findstr / grep <query>  Search in files | where / find <q>  Locate files
 
-                \u{001B}[1;36mCompilers, xtool, Git, Archive, Network & 24/7 Bot Daemons:\u{001B}[0m
+                \u{001B}[1;36mCompilers, xtool, Git, Archive, Network & Local JS Daemons:\u{001B}[0m
                   gcc / g++ / clang / swift / python / node / run <file>
                   xtool [new|sync|inject|build|dev|help]  iOS SwiftPM builder & .dylib injector
                   npm [init|start|run]    Manage package.json & run scripts locally
@@ -945,7 +945,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     .replacingOccurrences(of: "%CD%", with: cwd.path)
                 emit(stripQuotes(expanded) + "\n")
 
-            // MARK: Compilers & Runtimes (Foreground + 24/7 Background)
+            // MARK: Compilers & Runtimes (Foreground + Local Background Jobs)
             case "bg", "node", "js":
                 let targetName = args.first ?? ""
                 guard !targetName.isEmpty else { emit("usage: \(cmd) <file.js> [&]\n"); return }
@@ -1107,7 +1107,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     let token = args.count > 1 ? args[1] : ""
                     parent.daemonService.keepTerminalAliveInBackground = true
                     let botURL = parent.daemonService.scaffoldTelegramBot(botToken: token, in: parent.workspace, startImmediately: true)
-                    emit("\u{001B}[1;32m[BOT]\u{001B}[0m Created & launched \(botURL.lastPathComponent) on-device (24/7 Keep-Alive ON).\n")
+                    emit("\u{001B}[1;32m[BOT]\u{001B}[0m Created & launched \(botURL.lastPathComponent) on-device (best-effort Keep-Alive ON).\n")
                 } else {
                     emit("usage: bot new [TELEGRAM_BOT_TOKEN]\n")
                 }
@@ -1156,7 +1156,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 case "off", "0", "false": parent.daemonService.keepTerminalAliveInBackground = false
                 default: break
                 }
-                let st = parent.daemonService.isKeepAliveActive ? "ACTIVE (24/7 screen-off ready)" : "OFF"
+                let st = parent.daemonService.isKeepAliveActive ? "ACTIVE (best-effort iOS audio session)" : "OFF"
                 emit("On-Device Keep-Alive: \(st) | Battery: \(parent.daemonService.batteryPercentage)%\n")
 
             // MARK: Network & System Info
@@ -1216,7 +1216,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                   Internet / Wi-Fi / 5G : \(net)
                   Local Live Server     : http://127.0.0.1:5500 (loopback)
                   Remote SSH PTY        : \(ssh)
-                  24/7 Keep-Alive       : \(parent.daemonService.isKeepAliveActive ? "ACTIVE" : "OFF")
+                  Background Keep-Alive : \(parent.daemonService.isKeepAliveActive ? "ACTIVE (best-effort)" : "OFF")
                 \n
                 """)
 

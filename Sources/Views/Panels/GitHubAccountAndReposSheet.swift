@@ -82,6 +82,14 @@ public struct GitHubAccountAndReposSheet: View {
     @State private var prBaseBranch: String = "main"
     @State private var createdPRURLString: String? = nil
 
+    // Actions CI & Releases Tab State
+    @State private var ciRepoInput: String = ""
+    @State private var ciRuns: [GitHubWorkflowRun] = []
+    @State private var ciReleases: [GitHubReleaseItem] = []
+    @State private var isLoadingCI: Bool = false
+    @State private var ciStatusMessage: String? = nil
+    @State private var ciErrorMessage: String? = nil
+
     public init(
         githubAuth: GitHubAccountService,
         gitService: GitService,
@@ -95,7 +103,7 @@ public struct GitHubAccountAndReposSheet: View {
         self.workspace = workspace
         self.liveServer = liveServer
         self.preferences = preferences
-        _selectedTab = State(initialValue: min(max(0, initialTab), 2))
+        _selectedTab = State(initialValue: min(max(0, initialTab), 3))
     }
 
     public var body: some View {
@@ -108,8 +116,9 @@ public struct GitHubAccountAndReposSheet: View {
                     VStack(spacing: 0) {
                         Picker("", selection: $selectedTab) {
                             Text(preferences.tr("Tài khoản", "Accounts")).tag(0)
-                            Text(preferences.tr("Kho Repo", "Repositories")).tag(1)
-                            Text("Publish & PR").tag(2)
+                            Text(preferences.tr("Kho Repo", "Repos")).tag(1)
+                            Text("Publish/PR").tag(2)
+                            Text("Actions CI").tag(3)
                         }
                         .pickerStyle(.segmented)
                         .padding(.horizontal, 16)
@@ -122,8 +131,10 @@ public struct GitHubAccountAndReposSheet: View {
                         accountsTabView
                     } else if selectedTab == 1 {
                         repositoriesTabView
-                    } else {
+                    } else if selectedTab == 2 {
                         publishAndPRTabView
+                    } else {
+                        actionsAndReleasesTabView
                     }
                 }
             }
@@ -154,6 +165,22 @@ public struct GitHubAccountAndReposSheet: View {
                 }
                 Task { @MainActor () -> Void in
                     await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: nil)
+                    if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
+                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                    }
+                    if selectedTab == 3 && !ciRepoInput.isEmpty && ciRuns.isEmpty {
+                        await loadActionsAndReleases()
+                    }
+                }
+            }
+            .onChange(of: selectedTab) { tab in
+                if tab == 3 {
+                    if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
+                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                    }
+                    if !ciRepoInput.isEmpty && ciRuns.isEmpty && !isLoadingCI {
+                        Task { await loadActionsAndReleases() }
+                    }
                 }
             }
         }
@@ -956,6 +983,255 @@ public struct GitHubAccountAndReposSheet: View {
                         .foregroundColor(.secondary)
                 }
             }
+        }
+    }
+
+    // MARK: - Tab 3: GitHub Actions CI & Releases
+    private var actionsAndReleasesTabView: some View {
+        Form {
+            Section(preferences.tr("Kho lưu trữ mục tiêu (owner/repo)", "Target Repository (owner/repo)")) {
+                HStack(spacing: 8) {
+                    TextField("owner/repo", text: $ciRepoInput)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+
+                    Button {
+                        Task { await loadActionsAndReleases() }
+                    } label: {
+                        if isLoadingCI {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Label(preferences.tr("Tải", "Fetch"), systemImage: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isLoadingCI || parseOwnerRepo(ciRepoInput) == nil)
+                }
+
+                if !githubAuth.repositories.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(githubAuth.repositories.prefix(8)) { repo in
+                                Button {
+                                    ciRepoInput = repo.fullName
+                                    Task { await loadActionsAndReleases() }
+                                } label: {
+                                    Text(repo.name)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(ciRepoInput == repo.fullName ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                if let ciStatusMessage {
+                    Text(ciStatusMessage)
+                        .font(.caption)
+                        .foregroundColor(.green)
+                }
+                if let ciErrorMessage {
+                    Text(ciErrorMessage)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            Section(preferences.tr("Lượt chạy GitHub Actions (\(ciRuns.count))", "GitHub Actions Runs (\(ciRuns.count))")) {
+                if ciRuns.isEmpty && !isLoadingCI {
+                    Text(preferences.tr(
+                        "Nhập owner/repo rồi bấm Tải để theo dõi CI, xem log và chạy lại job lỗi.",
+                        "Enter owner/repo and tap Fetch to track CI runs, open logs, and re-run failed jobs."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
+                ForEach(ciRuns) { run in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: ciStatusIcon(run))
+                                .foregroundColor(ciStatusColor(run))
+                                .font(.system(size: 15, weight: .bold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(run.name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                Text("#\(run.runNumber) • \(run.headBranch) • \(run.headSHA) • \(run.displayTitle)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                        }
+
+                        HStack(spacing: 8) {
+                            Text(run.status == "completed" ? (run.conclusion.isEmpty ? "completed" : run.conclusion) : run.status)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(ciStatusColor(run).opacity(0.18))
+                                .foregroundColor(ciStatusColor(run))
+                                .cornerRadius(4)
+
+                            Text(run.updatedAt, style: .relative)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+
+                            Spacer()
+
+                            if let url = URL(string: run.htmlURL) {
+                                Button {
+                                    safariTarget = GitHubSafariURLItem(url: url)
+                                } label: {
+                                    Label("Logs ↗", systemImage: "safari")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            if run.status == "completed" && run.conclusion != "success" && githubAuth.isSignedIn {
+                                Button {
+                                    Task { await rerunFailedRun(run) }
+                                } label: {
+                                    Label(preferences.tr("Chạy lại", "Re-run"), systemImage: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Section(preferences.tr("Bản phát hành (Releases & IPA/VSIX)", "Releases & Artifacts")) {
+                if ciReleases.isEmpty && !isLoadingCI {
+                    Text(preferences.tr("Chưa có bản Release nào cho kho này.", "No releases found for this repository."))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                ForEach(ciReleases) { rel in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(rel.tagName)
+                                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.accentColor)
+                            if rel.isPrerelease {
+                                Text("pre")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.2))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
+                            Spacer()
+                            Text(rel.publishedAt, style: .date)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        if rel.name != rel.tagName {
+                            Text(rel.name)
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .lineLimit(2)
+                        }
+                        ForEach(rel.assets) { asset in
+                            if let url = URL(string: asset.downloadURL) {
+                                Button {
+                                    safariTarget = GitHubSafariURLItem(url: url)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .foregroundColor(.blue)
+                                        Text(asset.name)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(asset.sizeBytes), countStyle: .file))
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func parseOwnerRepo(_ raw: String) -> (String, String)? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasSuffix(".git") { cleaned = String(cleaned.dropLast(4)) }
+        if let range = cleaned.range(of: "github.com/") {
+            cleaned = String(cleaned[range.upperBound...])
+        } else if let range = cleaned.range(of: "github.com:") {
+            cleaned = String(cleaned[range.upperBound...])
+        }
+        let comps = cleaned.split(separator: "/").map(String.init)
+        guard comps.count >= 2, !comps[0].isEmpty, !comps[1].isEmpty else { return nil }
+        return (comps[0], comps[1])
+    }
+
+    private func ciStatusIcon(_ run: GitHubWorkflowRun) -> String {
+        if run.status != "completed" { return "clock.arrow.circlepath" }
+        switch run.conclusion {
+        case "success": return "checkmark.circle.fill"
+        case "failure", "timed_out": return "xmark.circle.fill"
+        case "cancelled", "skipped": return "minus.circle.fill"
+        default: return "questionmark.circle.fill"
+        }
+    }
+
+    private func ciStatusColor(_ run: GitHubWorkflowRun) -> Color {
+        if run.status != "completed" { return .orange }
+        switch run.conclusion {
+        case "success": return .green
+        case "failure", "timed_out": return .red
+        default: return .secondary
+        }
+    }
+
+    private func loadActionsAndReleases() async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else {
+            ciErrorMessage = preferences.tr("Nhập đúng dạng owner/repo.", "Enter a valid owner/repo.")
+            return
+        }
+        isLoadingCI = true
+        ciErrorMessage = nil
+        ciStatusMessage = nil
+        defer { isLoadingCI = false }
+        do {
+            async let fetchedRuns = githubAuth.fetchWorkflowRuns(owner: owner, repo: repo)
+            async let fetchedReleases = githubAuth.fetchReleases(owner: owner, repo: repo)
+            ciRuns = try await fetchedRuns
+            ciReleases = (try? await fetchedReleases) ?? []
+        } catch {
+            ciErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func rerunFailedRun(_ run: GitHubWorkflowRun) async {
+        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+        ciErrorMessage = nil
+        ciStatusMessage = nil
+        do {
+            try await githubAuth.rerunFailedJobs(owner: owner, repo: repo, runID: run.id)
+            ciStatusMessage = preferences.tr("Đã gửi yêu cầu chạy lại #\(run.runNumber).", "Requested re-run for #\(run.runNumber).")
+            await loadActionsAndReleases()
+        } catch {
+            ciErrorMessage = error.localizedDescription
         }
     }
 }

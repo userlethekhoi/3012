@@ -163,6 +163,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var modelLabel: String?
     public var providerBrandID: String? = nil
     public var providerLabel: String? = nil
+    public var pendingCodexOperationID: UUID? = nil
+    public var pendingCodexProfileID: UUID? = nil
     public let timestamp: Date
 
     public init(
@@ -358,9 +360,28 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    private static func pruneSessions(_ raw: [AIChatSession], keepingActiveID: UUID?) -> [AIChatSession] {
+        let sorted = raw.sorted { $0.updatedAt > $1.updatedAt }
+        var perProjectCounts: [String: Int] = [:]
+        var kept: [AIChatSession] = []
+        for session in sorted {
+            let bucket = session.workspacePath ?? "__global__"
+            let count = perProjectCounts[bucket, default: 0]
+            let isActive = (session.id == keepingActiveID)
+            if isActive || (count < 15 && kept.count < 60) {
+                kept.append(session)
+                perProjectCounts[bucket] = count + 1
+            }
+        }
+        return kept
+    }
+
     private func persistSessions() {
         guard !isLoadingSession else { return }
-        let snapshot = Array(sessions.prefix(15))
+        let snapshot = Self.pruneSessions(sessions, keepingActiveID: activeSessionID)
+        if snapshot.count != sessions.count {
+            sessions = snapshot
+        }
         let fileURL = sessionsFileURL
         // A serial queue preserves snapshot order; JSON encoding and atomic
         // disk writes must not stall typing or streaming on the main actor.
@@ -381,7 +402,10 @@ public final class AIAgentService: ObservableObject {
         stopGenerating()
         flushHistoryToDisk()
         currentProjectPath = path
-        if let session = sessions.first(where: { $0.workspacePath == path }) {
+        if let session = sessions
+            .filter({ $0.workspacePath == path })
+            .sorted(by: { $0.updatedAt > $1.updatedAt })
+            .first {
             activeSessionID = session.id
             messages = session.messages
         } else { createNewSession() }
@@ -392,9 +416,7 @@ public final class AIAgentService: ObservableObject {
         var fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
         fresh.workspacePath = currentProjectPath
         sessions.insert(fresh, at: 0)
-        if sessions.count > 15 {
-            sessions = Array(sessions.prefix(15))
-        }
+        sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
         activeSessionID = fresh.id
         messages = fresh.messages
         persistSessions()
@@ -887,6 +909,11 @@ public final class AIAgentService: ObservableObject {
             let low = token.lowercased()
             if reserved.contains(low) || seen.contains(token) { continue }
             guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
+            if AgentContextSecretGuard.isSensitivePath(token) {
+                seen.insert(token)
+                sections.append("=== @\(token) ===\n[Skipped automatically by 3012 Secret Guard — do not send secret/key/env files to AI models]")
+                continue
+            }
             if token == activeFilePath { continue }
             seen.insert(token)
             if let body = existingFileReader(token) {
@@ -997,6 +1024,10 @@ public final class AIAgentService: ObservableObject {
 
         let promptText = stripSurroundingQuotes(trimmed)
         guard !promptText.isEmpty else { return }
+        guard !isThinking else {
+            onPrint("\u{001B}[33m[\(cliName.uppercased())]\u{001B}[0m Agent is already generating a response. Stop it first before starting another CLI request.\n")
+            return
+        }
         if activeProfile?.format == .codexAccount {
             onPrint("ChatGPT/Codex account: mở AI Chat để gửi yêu cầu và duyệt diff. Terminal Agent dùng cấu hình API riêng.\n")
             return
@@ -1049,73 +1080,90 @@ public final class AIAgentService: ObservableObject {
             ? buildCompactSystemPrompt(cliContext)
             : buildSystemPrompt(cliContext)
 
+        let generationID = UUID()
+        activeGenerationID = generationID
         isThinking = true
-        defer { isThinking = false }
 
-        let stream = AIProviderClient.streamChat(
-            format: hydratedActive.format,
-            baseURL: hydratedActive.baseURL,
-            apiKey: key,
-            model: model,
-            systemPrompt: systemPrompt,
-            history: [AIChatTurn(role: .user, text: promptText)],
-            temperature: hydratedActive.useCustomTemperature ? hydratedActive.temperature : nil,
-            maxOutputTokens: hydratedActive.maxOutputTokens,
-            customConfig: hydratedActive.customPostConfig
-        )
+        let cliTask = Task { [weak self] () -> Void in
+            guard let self else { return }
+            let stream = AIProviderClient.streamChat(
+                format: hydratedActive.format,
+                baseURL: hydratedActive.baseURL,
+                apiKey: key,
+                model: model,
+                systemPrompt: systemPrompt,
+                history: [AIChatTurn(role: .user, text: promptText)],
+                temperature: hydratedActive.useCustomTemperature ? hydratedActive.temperature : nil,
+                maxOutputTokens: hydratedActive.maxOutputTokens,
+                customConfig: hydratedActive.customPostConfig
+            )
 
-        var accumulated = ""
-        do {
-            for try await chunk in stream {
-                accumulated += chunk
-                onPrint(chunk)
-            }
-            guard workspace.rootURL == generationRoot else {
-                onPrint("\n[3012] Workspace changed; skipped applying the response.\n")
-                return
-            }
-            let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
-            let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-            let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
-                let resolvedRel = resolveWorkspaceRelativePath(rel, cwd: cwd, workspace: workspace)
-                guard WorkspaceManager.isSafeRelativeSyncPath(resolvedRel) else { return nil }
-                let targetURL = workspace.rootURL.appendingPathComponent(resolvedRel)
-                guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return nil }
-                return try? String(contentsOf: targetURL, encoding: .utf8)
-            }
-
-            var finalEdits = rawEdits
-            if !finalEdits.isEmpty {
-                onPrint("\n")
-                for idx in finalEdits.indices {
-                    let finalRel = resolveWorkspaceRelativePath(finalEdits[idx].relativePath, cwd: cwd, workspace: workspace)
-                    let targetURL = workspace.rootURL.appendingPathComponent(finalRel)
-                    guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
-                          WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else {
-                        finalEdits[idx].state = .rejected
-                        onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe path rejected: \(finalEdits[idx].relativePath)\n")
-                        continue
-                    }
-                    var resolvedEdit = AgentProposedEdit(relativePath: finalRel,
-                                                         oldContent: finalEdits[idx].previousContent,
-                                                         newContent: finalEdits[idx].newContent)
-                    resolvedEdit.workspacePath = rootCanon
-                    guard workspace.applyProposedAgentEdit(resolvedEdit) else {
-                        onPrint("[3012] Could not save \(finalRel); kept the proposal pending.\n")
-                        continue
-                    }
-                    resolvedEdit.state = .applied
-                    finalEdits[idx] = resolvedEdit
-                    let lines = finalEdits[idx].newContent.components(separatedBy: "\n").count
-                    onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m \(finalRel) (\(lines) lines) -> opened in Editor.\n")
+            var accumulated = ""
+            do {
+                for try await chunk in stream {
+                    guard self.activeGenerationID == generationID else { return }
+                    accumulated += chunk
+                    onPrint(chunk)
                 }
-            } else {
-                onPrint("\n")
+                guard self.activeGenerationID == generationID else { return }
+                guard workspace.rootURL == generationRoot else {
+                    onPrint("\n[3012] Workspace changed; skipped applying the response.\n")
+                    return
+                }
+                let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+                let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+                let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
+                    let resolvedRel = self.resolveWorkspaceRelativePath(rel, cwd: cwd, workspace: workspace)
+                    guard WorkspaceManager.isSafeRelativeSyncPath(resolvedRel),
+                          !AgentContextSecretGuard.isSensitivePath(resolvedRel) else { return nil }
+                    let targetURL = workspace.rootURL.appendingPathComponent(resolvedRel)
+                    guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return nil }
+                    return TextFileTransaction.readSnapshot(at: targetURL, maxBytes: 256 * 1024)
+                }
+
+                var finalEdits = rawEdits
+                if !finalEdits.isEmpty {
+                    onPrint("\n")
+                    for idx in finalEdits.indices {
+                        let finalRel = self.resolveWorkspaceRelativePath(finalEdits[idx].relativePath, cwd: cwd, workspace: workspace)
+                        let targetURL = workspace.rootURL.appendingPathComponent(finalRel)
+                        guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
+                              WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else {
+                            finalEdits[idx].state = .rejected
+                            onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe path rejected: \(finalEdits[idx].relativePath)\n")
+                            continue
+                        }
+                        var resolvedEdit = AgentProposedEdit(relativePath: finalRel,
+                                                             oldContent: finalEdits[idx].previousContent,
+                                                             newContent: finalEdits[idx].newContent)
+                        resolvedEdit.workspacePath = rootCanon
+                        guard workspace.applyProposedAgentEdit(resolvedEdit) else {
+                            onPrint("[3012] Could not save \(finalRel); kept the proposal pending.\n")
+                            continue
+                        }
+                        resolvedEdit.state = .applied
+                        finalEdits[idx] = resolvedEdit
+                        let lines = finalEdits[idx].newContent.components(separatedBy: "\n").count
+                        onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m \(finalRel) (\(lines) lines) -> opened in Editor.\n")
+                    }
+                } else {
+                    onPrint("\n")
+                }
+                self.messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: model))
+                self.persistSessions()
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    onPrint("\n\u{001B}[33m[\(cliName.uppercased())]\u{001B}[0m Stopped.\n")
+                } else {
+                    onPrint("\n\u{001B}[31m[\(cliName.uppercased()) ERROR]\u{001B}[0m \(error.localizedDescription)\n")
+                }
             }
-            messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: model))
-            persistSessions()
-        } catch {
-            onPrint("\n\u{001B}[31m[\(cliName.uppercased()) ERROR]\u{001B}[0m \(error.localizedDescription)\n")
+        }
+        generationTask = cliTask
+        await cliTask.value
+        if activeGenerationID == generationID {
+            generationTask = nil
+            isThinking = false
         }
     }
 
@@ -1140,10 +1188,11 @@ public final class AIAgentService: ObservableObject {
         var budget = 22_000
         var blocks: [String] = []
         for url in urls.prefix(12) {
-            guard budget > 0,
-                  let text = try? String(contentsOf: url, encoding: .utf8),
-                  !text.isEmpty else { continue }
             let rel = workspace.relativePath(for: url)
+            if AgentContextSecretGuard.isSensitivePath(rel) { continue }
+            guard budget > 0,
+                  let text = TextFileTransaction.readSnapshot(at: url, maxBytes: 64 * 1024),
+                  !text.isEmpty else { continue }
             let clipped = String(text.prefix(min(budget, 4_000)))
             budget -= clipped.count
             blocks.append("=== FILE: \(rel) ===\n\(clipped)")
@@ -1281,6 +1330,10 @@ public final class AIAgentService: ObservableObject {
         placeholder.providerBrandID = profile.chatBrand?.rawValue
         placeholder.providerLabel = profile.name
         placeholder.workspacePath = workspaceRootPath
+        if profile.format == .codexAccount {
+            placeholder.pendingCodexOperationID = placeholder.id
+            placeholder.pendingCodexProfileID = profile.id
+        }
         messages.append(placeholder)
         let messageID = placeholder.id
 
@@ -1330,6 +1383,8 @@ public final class AIAgentService: ObservableObject {
                     $0.proposedTestCommand = testProposal.command
                     $0.proposedEdits = edits
                     $0.isStreaming = false
+                    $0.pendingCodexOperationID = nil
+                    $0.pendingCodexProfileID = nil
                 }
             }
         } catch {
@@ -1349,10 +1404,102 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    /// Re-attaches to an interrupted Codex VPS operation (`recoverOnly: true`) after app suspension or transient SSH loss.
+    public func resumeCodexStream(
+        messageID: UUID,
+        existingFileReader: @escaping (String) -> String?
+    ) async {
+        guard !isThinking,
+              let msg = messages.first(where: { $0.id == messageID }),
+              let operationID = msg.pendingCodexOperationID else { return }
+        let matchedProfile = msg.pendingCodexProfileID.flatMap { self.profile(id: $0) }
+            ?? profiles.first(where: { $0.format == .codexAccount })
+        guard let profile = matchedProfile else {
+            updateMessage(messageID) {
+                $0.text += "\n\n_(Không tìm thấy hồ sơ Codex đang gắn với VPS để khôi phục.)_"
+                $0.pendingCodexOperationID = nil
+                $0.pendingCodexProfileID = nil
+            }
+            return
+        }
+
+        let workspaceRootPath = msg.workspacePath ?? currentProjectPath
+        isThinking = true
+        let generationID = UUID()
+        activeGenerationID = generationID
+        updateMessage(messageID) {
+            $0.isStreaming = true
+        }
+
+        let task = Task { [weak self] () -> Void in
+            guard let self else { return }
+            let stream = self.codexAccount.stream(
+                profile: profile,
+                system: "",
+                history: [],
+                operation: operationID,
+                recoverOnly: true
+            )
+            var accumulated = ""
+            var lastFlush = Date.distantPast
+            do {
+                for try await chunk in stream {
+                    guard self.activeGenerationID == generationID else { return }
+                    accumulated += chunk
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                        self.updateMessage(messageID) { $0.text = accumulated }
+                        self.streamRevision &+= 1
+                        lastFlush = now
+                    }
+                }
+                guard self.activeGenerationID == generationID else { return }
+                let (cleaned, parsedEdits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
+                let edits = parsedEdits.map { parsed -> AgentProposedEdit in
+                    var edit = parsed
+                    edit.workspacePath = workspaceRootPath
+                    return edit
+                }
+                let testProposal = AgentTestProposal.extract(from: cleaned)
+                self.updateMessage(messageID) {
+                    $0.text = testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text
+                    $0.proposedTestCommand = testProposal.command
+                    $0.proposedEdits = edits
+                    $0.isStreaming = false
+                    $0.pendingCodexOperationID = nil
+                    $0.pendingCodexProfileID = nil
+                }
+            } catch {
+                guard self.activeGenerationID == generationID else { return }
+                if Task.isCancelled || error is CancellationError {
+                    self.finishStopped(messageID, accumulated: accumulated)
+                } else {
+                    let errMsg = error.localizedDescription
+                    self.updateMessage(messageID) {
+                        if !accumulated.isEmpty { $0.text = accumulated }
+                        $0.text += "\n\n_(Khôi phục Codex thất bại: \(errMsg))_"
+                        $0.isStreaming = false
+                    }
+                }
+            }
+            if self.activeGenerationID == generationID {
+                self.streamRevision &+= 1
+            }
+        }
+        generationTask = task
+        await task.value
+        if activeGenerationID == generationID {
+            generationTask = nil
+            isThinking = false
+        }
+    }
+
     private func finishStopped(_ id: UUID, accumulated: String) {
         updateMessage(id) {
             $0.text = (accumulated.isEmpty ? "" : accumulated + "\n\n") + "_(Đã dừng)_"
             $0.isStreaming = false
+            $0.pendingCodexOperationID = nil
+            $0.pendingCodexProfileID = nil
         }
     }
 
@@ -1413,18 +1560,19 @@ public final class AIAgentService: ObservableObject {
     }
 
     private static func compactFileEditBlocks(in text: String) -> String {
-        guard text.contains("<file_edit"),
-              let regex = try? NSRegularExpression(pattern: #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[\s\S]*?</file_edit>"#, options: []) else {
-            return text
-        }
-        let ns = text as NSString
-        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return text }
         var output = text
-        for match in matches.reversed() {
-            let path = ns.substring(with: match.range(at: 1))
-            if let swiftRange = Range(match.range, in: output) {
-                output.replaceSubrange(swiftRange, with: "[file_edit: \(path)]")
+        for tag in ["file_edit", "file_patch"] {
+            guard output.contains("<\(tag)"),
+                  let regex = try? NSRegularExpression(pattern: "<\(tag)\\b[^>]*path\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>[\\s\\S]*?</\(tag)>", options: []) else {
+                continue
+            }
+            let ns = output as NSString
+            let matches = regex.matches(in: output, options: [], range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let path = ns.substring(with: match.range(at: 1))
+                if let swiftRange = Range(match.range, in: output) {
+                    output.replaceSubrange(swiftRange, with: "[\(tag): \(path)]")
+                }
             }
         }
         return output
@@ -1435,11 +1583,19 @@ public final class AIAgentService: ObservableObject {
             """
             You are the built-in Coding Agent inside '3012', a native iOS / iPadOS code editor (similar to Cursor, VS Code Copilot and Antigravity).
             Reply in the user's language. Keep explanations concise and mobile-friendly.
-            Whenever you create a new file or modify an existing file in the user's project, you MUST output the COMPLETE updated file content wrapped in this exact XML block:
+            To modify an existing file cleanly (especially larger files), prefer surgical SEARCH/REPLACE patches:
+            <file_patch path="relative/path/to/file.ext">
+            <<<<<<< SEARCH
+            exact existing lines with enough surrounding context to match uniquely
+            =======
+            replacement lines
+            >>>>>>> REPLACE
+            </file_patch>
+            To create a new file or replace a short file completely, output the COMPLETE file content inside:
             <file_edit path="relative/path/to/file.ext">
             ...full file content...
             </file_edit>
-            Do NOT wrap <file_edit> inside markdown code fences. You may output multiple <file_edit> blocks in one reply.
+            Do NOT wrap <file_patch> or <file_edit> inside markdown code fences. You may output multiple blocks in one reply.
             To propose a Linux SSH test, emit one <test_command>shell command</test_command> outside file edits.
             This command is a proposal: the user must approve it. It runs on a temporary source copy on the connected VPS, not on the live project. Include dependency installation only when needed and explain it. Never claim tests passed without actual exit-code/log evidence.
             Source upload excludes caches, .env files and key files; tests needing those fixtures must say so.
@@ -1562,19 +1718,25 @@ public final class AIAgentService: ObservableObject {
         from rawText: String,
         existingFileReader: (String) -> String?
     ) -> (String, [AgentProposedEdit]) {
+        // 1. Parse and apply surgical <file_patch> SEARCH/REPLACE blocks first.
+        let patchResult = AgentFilePatchEngine.extractAndApplyPatches(in: rawText, existingFileReader: existingFileReader)
+        var stripped = patchResult.text
+        var edits: [AgentProposedEdit] = patchResult.patches.map { patch in
+            AgentProposedEdit(relativePath: patch.path, oldContent: patch.oldContent, newContent: patch.newContent)
+        }
+
+        // 2. Parse full-file <file_edit> blocks.
         let pattern = #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n[ \t]*)?</file_edit>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return (rawText, [])
+            return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
         }
-        let nsText = rawText as NSString
-        let matches = regex.matches(in: rawText, options: [], range: NSRange(location: 0, length: nsText.length))
+        let nsText = stripped as NSString
+        let matches = regex.matches(in: stripped, options: [], range: NSRange(location: 0, length: nsText.length))
         guard !matches.isEmpty else {
-            return (rawText, [])
+            return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
         }
 
-        var edits: [AgentProposedEdit] = []
-        var stripped = rawText
-
+        var fullEdits: [AgentProposedEdit] = []
         for match in matches.reversed() {
             let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
@@ -1590,11 +1752,12 @@ public final class AIAgentService: ObservableObject {
                 code = lines.joined(separator: "\n")
             }
             let existing = existingFileReader(normalizedPath)
-            edits.insert(AgentProposedEdit(relativePath: normalizedPath, oldContent: existing, newContent: code), at: 0)
+            fullEdits.insert(AgentProposedEdit(relativePath: normalizedPath, oldContent: existing, newContent: code), at: 0)
             if let swiftRange = Range(match.range, in: stripped) {
                 stripped.replaceSubrange(swiftRange, with: "\n*Đề xuất cập nhật file `\(normalizedPath)` (xem bảng Diff bên dưới)*\n")
             }
         }
+        edits.append(contentsOf: fullEdits)
 
         return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
     }

@@ -21,6 +21,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Check installer syntax and resource regression tests
+        run: |
+          bash -n BuildServer/install.sh
+          bash -n BuildServer/image/entrypoint.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s BuildServer/tests -v
+
       - name: Build Theos builder image
         run: docker build -t 3012-theos-builder:latest BuildServer/image
 
@@ -286,6 +292,7 @@ jobs:
           set -euo pipefail
           curl -fsS "http://127.0.0.1:8787/sync.mjs" -o "$RUNNER_TEMP/sync.mjs"
           node --check "$RUNNER_TEMP/sync.mjs"
+          node Tests/sync_review.test.cjs "$RUNNER_TEMP/sync.mjs"
           python3 - <<'PY'
           import base64, hashlib, json, os, socket, struct
 

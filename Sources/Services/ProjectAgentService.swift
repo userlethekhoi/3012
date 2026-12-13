@@ -199,22 +199,41 @@ public final class ProjectAgentService: ObservableObject {
                 throw ProjectAgentFailure.recovery("Could not create a private test directory on VPS")
             }
             remote = directory
-            for (index, path) in files.enumerated() {
-                testStatus = "Uploading \(index + 1)/\(files.count): \(path)"
-                guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                let parent = (path as NSString).deletingLastPathComponent
-                if !parent.isEmpty {
-                    let made = try await ssh.executeAgentCommand("mkdir -p -- " + AgentTestScript.quote(directory + "/" + parent))
-                    guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
+            var uploadedViaTar = false
+            if files.count > 3 {
+                testStatus = "Packing & uploading \(files.count) files (tar)…"
+                if let tarData = try? await Task.detached(priority: .utility, operation: {
+                    try SnapshotTarArchive.build(root: snapshot, files: files)
+                }).value {
+                    guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    let remoteTar = directory + "/.3012-snapshot.tar"
+                    try await ssh.uploadDataViaSFTP(data: tarData, remotePath: remoteTar)
+                    let extracted = try await ssh.executeAgentCommand(SnapshotTarArchive.remoteExtractCommand(tarPath: remoteTar, destDir: directory))
+                    if extracted.exitCode == 0 {
+                        uploadedViaTar = true
+                    } else {
+                        _ = try? await ssh.executeAgentCommand("rm -f -- " + AgentTestScript.quote(remoteTar))
+                    }
                 }
-                let source = try ProjectFileAccess.target(path, root: snapshot)
-                let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
-                guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                try await ssh.uploadDataViaSFTP(data: data, remotePath: directory + "/" + path)
-                let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
-                if let permissions = attributes[.posixPermissions] as? NSNumber, permissions.intValue & 0o100 != 0 {
-                    let changed = try await ssh.executeAgentCommand("chmod u+x -- " + AgentTestScript.quote(directory + "/" + path))
-                    guard changed.exitCode == 0 else { throw ProjectAgentFailure.recovery(changed.output) }
+            }
+            if !uploadedViaTar {
+                for (index, path) in files.enumerated() {
+                    testStatus = "Uploading \(index + 1)/\(files.count): \(path)"
+                    guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    let parent = (path as NSString).deletingLastPathComponent
+                    if !parent.isEmpty {
+                        let made = try await ssh.executeAgentCommand("mkdir -p -- " + AgentTestScript.quote(directory + "/" + parent))
+                        guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
+                    }
+                    let source = try ProjectFileAccess.target(path, root: snapshot)
+                    let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
+                    guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    try await ssh.uploadDataViaSFTP(data: data, remotePath: directory + "/" + path)
+                    let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
+                    if let permissions = attributes[.posixPermissions] as? NSNumber, permissions.intValue & 0o100 != 0 {
+                        let changed = try await ssh.executeAgentCommand("chmod u+x -- " + AgentTestScript.quote(directory + "/" + path))
+                        guard changed.exitCode == 0 else { throw ProjectAgentFailure.recovery(changed.output) }
+                    }
                 }
             }
             guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }

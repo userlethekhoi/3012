@@ -94,6 +94,9 @@ public struct MainIDEWorkspaceView: View {
     @State private var showOpenFolderHubSheet: Bool = false
     @State private var showGitHubSheet: Bool = false
     @State private var githubSheetInitialTab: Int = 0
+    @State private var showConnectionsHubSheet: Bool = false
+    @State private var showProjectAgentToolsSheet: Bool = false
+    @State private var showAIConfigSheet: Bool = false
 
     @State private var isFullScreenZenMode: Bool = false
     @State private var isEditorKeyboardActive: Bool = false
@@ -646,6 +649,53 @@ public struct MainIDEWorkspaceView: View {
                 withAnimation { showBottomPanel = true }
             }
         }
+        .sheet(isPresented: $showConnectionsHubSheet) {
+            ConnectionsHubSheet(
+                workspace: workspace,
+                preferences: preferences,
+                sshService: sshService,
+                pcSyncService: pcSyncService,
+                liveServer: liveServer,
+                aiService: aiService,
+                codexAccount: aiService.codexAccount,
+                projectAgent: projectAgent,
+                vpsAgent: projectAgent.vpsAgent,
+                daemonService: daemonService,
+                theosService: theosService,
+                xtoolService: xtoolService,
+                onOpenSSH: { showSSHQuickSheet = true },
+                onOpenGitHub: { tab in
+                    githubSheetInitialTab = tab
+                    showGitHubSheet = true
+                },
+                onOpenPCSync: { showPCSyncSheet = true },
+                onOpenSyncReview: { showSyncReviewSheet = true },
+                onOpenFilesSync: { showFilesSyncSheet = true },
+                onOpenLiveShare: { showLiveShareSheet = true },
+                onOpenAIConfig: { showAIConfigSheet = true },
+                onOpenProjectAgentTools: { showProjectAgentToolsSheet = true },
+                onOpenDaemonManager: { showDaemonManagerSheet = true },
+                onOpenTheos: { showTheosBuilderSheet = true },
+                onOpenXtool: { showXtoolBuilderSheet = true }
+            )
+        }
+        .sheet(isPresented: $showProjectAgentToolsSheet) {
+            ProjectAgentToolsSheet(
+                projectAgent: projectAgent,
+                workspace: workspace,
+                ai: aiService,
+                ssh: sshService,
+                initialCommand: nil
+            ) { result in
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    showRightAIPanel = true
+                }
+                fixRawErrorWithAgent("SSH Test Exit \(result.exitCode):\n" + result.evidence)
+            }
+        }
+        .sheet(isPresented: $showAIConfigSheet) {
+            AIProviderSettingsSheet(aiService: aiService)
+        }
         .compatibleTextInputAlert(
             preferences.tr("Tạo File Mới", "New File"),
             isPresented: $showQuickNewFileAlert,
@@ -686,15 +736,21 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private var continuityStatusBar: some View {
         Group {
-            if !workspace.fileProviderLinks.isEmpty || !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
+            if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
                 HStack(spacing: 8) {
                     Button {
                         if workspace.syncReviews.isEmpty && pcSyncService.pendingOutboxCount > 0 { showPCSyncSheet = true }
                         else { showSyncReviewSheet = true }
                     } label: {
-                        Label(workspace.syncReviews.isEmpty ? (pcSyncService.pendingOutboxCount > 0 ? "Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))" : "Bản nháp & Đồng bộ") : "Duyệt đồng bộ (\(workspace.syncReviews.count))",
-                              systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 12, weight: .semibold))
+                        Label(
+                            workspace.syncReviews.isEmpty
+                                ? (pcSyncService.pendingOutboxCount > 0
+                                    ? preferences.tr("Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))", "Pending Outbox (\(pcSyncService.pendingOutboxCount))")
+                                    : preferences.tr("Bản nháp & Đồng bộ", "Drafts & Sync"))
+                                : preferences.tr("Duyệt đồng bộ (\(workspace.syncReviews.count))", "Review Sync (\(workspace.syncReviews.count))"),
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                        .font(.system(size: 12, weight: .semibold))
                     }
                     Spacer(minLength: 0)
                     if !workspace.fileProviderLinks.isEmpty {
@@ -942,7 +998,8 @@ public struct MainIDEWorkspaceView: View {
                 text: activeTab.content,
                 language: activeTab.language,
                 preferences: preferences,
-                isEditable: !workspace.isApplyingAgentCheckpoint,
+                isEditable: !workspace.isApplyingAgentCheckpoint && !activeTab.isReadOnlyLargeFile,
+                initialSelection: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
                 highlightedRanges: mergedHighlightedRanges(for: activeTab),
                 ghostSuggestion: preferences.enableCodeCompletion ? intelligence.completions.first : nil,
                 completionRequest: completionRequest,
@@ -1142,8 +1199,65 @@ public struct MainIDEWorkspaceView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 Button { showFilesSyncSheet = true } label: {
-                    Image(systemName: "icloud.and.arrow.up").font(.system(size: 13)).frame(width: 36, height: 32)
-                }.accessibilityLabel("Đồng bộ Files/iCloud")
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "icloud.and.arrow.up").font(.system(size: 13)).frame(width: 30, height: 26)
+                        if !workspace.fileProviderLinks.isEmpty {
+                            Circle()
+                                .fill(Color(hex: palette.accent))
+                                .frame(width: 6, height: 6)
+                                .offset(x: -2, y: 3)
+                        }
+                    }
+                }.accessibilityLabel(preferences.tr("Đồng bộ Files/iCloud", "Files/iCloud Sync"))
+
+                // Connections & Live Task Pill
+                Button {
+                    showConnectionsHubSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        let anyConnected = sshService.isConnected || pcSyncService.isConnected || liveServer.isRunning
+                        Circle()
+                            .fill(sshService.hasPendingUnconfirmedRun ? Color.red : (anyConnected ? Color.green : Color.gray))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(preferences.tr("Kết nối", "Hub"))
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(hex: palette.currentLineBackground))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .cornerRadius(4)
+                }
+                .buttonStyle(.plain)
+
+                if let vpsState = projectAgent.vpsAgent.status?.state,
+                   ["queued", "running", "uploading"].contains(vpsState) {
+                    Button {
+                        showProjectAgentToolsSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            ProgressView().scaleEffect(0.55)
+                            Text("VPS Agent")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.22))
+                        .foregroundColor(.orange)
+                        .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if activeTab.isReadOnlyLargeFile {
+                    Text(preferences.tr("Chỉ đọc >2 MiB", "Read-Only >2 MiB"))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.20))
+                        .foregroundColor(.orange)
+                        .cornerRadius(4)
+                }
                 // 1. Breadcrumb & Symbol Outline Trigger
                 if preferences.showBreadcrumbs {
                     Button {
@@ -1814,8 +1928,8 @@ public struct MainIDEWorkspaceView: View {
                 }
                 .padding(.horizontal, isCompactPhone ? 7 : 8)
                 .padding(.vertical, 5)
-                .background(Color.green.opacity(0.88))
-                .foregroundColor(.black)
+                .background((runner.canStopExecution || runner.isStopping) ? Color.red.opacity(0.88) : Color.green.opacity(0.88))
+                .foregroundColor((runner.canStopExecution || runner.isStopping) ? .white : .black)
                 .cornerRadius(6)
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -1838,6 +1952,7 @@ public struct MainIDEWorkspaceView: View {
                 isFullScreenZen: isFullScreenZenMode,
                 foregroundHex: palette.foreground,
                 accentHex: palette.accent,
+                onOpenConnectionsHub: { showConnectionsHubSheet = true },
                 onCommandPalette: { showCommandPalette = true },
                 onSaveSnapshot: { saveActiveTabWithCheckpoint() },
                 onSymbolOutline: {
@@ -2676,7 +2791,7 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func applyFormatOnSaveIfEnabled() {
-        guard preferences.formatOnSave, let active = workspace.activeTab else { return }
+        guard preferences.formatOnSave, let active = workspace.activeTab, !active.isReadOnlyLargeFile else { return }
         let tabID = active.id
         let original = active.content
         let formatted = CodeFormatterService.formatOfflineSynchronously(
@@ -2787,16 +2902,17 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func agentExistingFileReader(_ relPath: String) -> String? {
-        guard WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
+        guard WorkspaceManager.isSafeRelativeSyncPath(relPath),
+              !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
         let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let url = workspace.rootURL.appendingPathComponent(clean)
         let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         let targetCanon = WorkspaceManager.canonicalPath(url)
         guard targetCanon.hasPrefix(rootCanon + "/") else { return nil }
         if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
-            return tab.content
+            return tab.isReadOnlyLargeFile ? nil : tab.content
         }
-        return try? String(contentsOf: url, encoding: .utf8)
+        return TextFileTransaction.readSnapshot(at: url, maxBytes: 256 * 1024)
     }
 
     private func fixDiagnosticWithAgent(_ diag: EditorDiagnostic) {
@@ -2805,19 +2921,24 @@ public struct MainIDEWorkspaceView: View {
             showRightAIPanel = true
         }
         let relPath = workspace.relativePath(for: active.fileURL)
-        let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa hoàn chỉnh bằng <file_edit>."
+        let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa bằng <file_patch> hoặc <file_edit>."
         let diags = currentDiagnosticsSummary()
         let gitDiff = currentGitDiffSummary()
+        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
+        let safeActiveContent = AgentContextSecretGuard.isSensitivePath(relPath) ? nil : active.content
         Task {
             await aiService.sendPrompt(
                 userPrompt: prompt,
                 workspaceTree: workspace.workspaceSummaryTree(),
                 activeFilePath: relPath,
-                activeFileContent: active.content,
+                activeFileContent: safeActiveContent,
                 selectedSnippet: workspace.selectedSnippetInActiveTab(),
                 lastConsoleOutput: runner.consoleOutput,
                 diagnosticsSummary: diags,
                 gitDiffSummary: gitDiff,
+                workspaceRootPath: rootPath,
+                projectMemoryContext: memoryCtx,
                 existingFileReader: { rel in
                     agentExistingFileReader(rel)
                 }
@@ -2832,19 +2953,27 @@ public struct MainIDEWorkspaceView: View {
             showRightAIPanel = true
         }
         let targetNote = relPath.map { "File hiện tại: \($0)\n" } ?? ""
-        let prompt = "/fix \(targetNote)Hãy phân tích lỗi bên dưới, tìm nguyên nhân gốc rễ và sửa hoàn chỉnh bằng <file_edit>:\n```\n\(rawError)\n```"
+        let prompt = "/fix \(targetNote)Hãy phân tích lỗi bên dưới, tìm nguyên nhân gốc rễ và sửa hoàn chỉnh bằng <file_patch> hoặc <file_edit>:\n```\n\(rawError)\n```"
         let diags = currentDiagnosticsSummary()
         let gitDiff = currentGitDiffSummary()
+        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
+        let safeActiveContent: String? = {
+            guard let relPath, !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
+            return active?.content
+        }()
         Task {
             await aiService.sendPrompt(
                 userPrompt: prompt,
                 workspaceTree: workspace.workspaceSummaryTree(),
                 activeFilePath: relPath,
-                activeFileContent: active?.content,
+                activeFileContent: safeActiveContent,
                 selectedSnippet: workspace.selectedSnippetInActiveTab(),
                 lastConsoleOutput: runner.consoleOutput,
                 diagnosticsSummary: diags,
                 gitDiffSummary: gitDiff,
+                workspaceRootPath: rootPath,
+                projectMemoryContext: memoryCtx,
                 existingFileReader: { rel in
                     agentExistingFileReader(rel)
                 }
@@ -2862,16 +2991,21 @@ public struct MainIDEWorkspaceView: View {
         let prompt = "\(slashCommand) @selection (trong \(relPath))\n\(instruction)"
         let diags = currentDiagnosticsSummary()
         let gitDiff = currentGitDiffSummary()
+        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
+        let safeActiveContent = AgentContextSecretGuard.isSensitivePath(relPath) ? nil : active.content
         Task {
             await aiService.sendPrompt(
                 userPrompt: prompt,
                 workspaceTree: workspace.workspaceSummaryTree(),
                 activeFilePath: relPath,
-                activeFileContent: active.content,
+                activeFileContent: safeActiveContent,
                 selectedSnippet: snippet,
                 lastConsoleOutput: runner.consoleOutput,
                 diagnosticsSummary: diags,
                 gitDiffSummary: gitDiff,
+                workspaceRootPath: rootPath,
+                projectMemoryContext: memoryCtx,
                 existingFileReader: { rel in
                     agentExistingFileReader(rel)
                 }
@@ -3098,7 +3232,14 @@ public struct MainIDEWorkspaceView: View {
                 preferences.formatOnSave.toggle()
             }),
             (preferences.tr("Xem Problems & Báo lỗi trực tiếp", "Show Problems & Inline Diagnostics"), "checklist", { checkSyntaxAndLSPDiagnostics() }),
-            (preferences.tr("Treo Bot Telegram & Chạy Ngầm Terminal 24/7 (Trên Máy)", "24/7 Background Terminal & Telegram Bot Runner (On-Device)"), "waveform.path.ecg", { showDaemonManagerSheet = true }),
+            (preferences.tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI / Live)", "Connections Hub (VPS / GitHub / PC Sync / AI / Live)"), "dot.radiowaves.left.and.right", { showConnectionsHubSheet = true }),
+            (preferences.tr("GitHub Actions & Releases (CI)", "GitHub Actions & Releases (CI)"), "bolt.shield", {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    githubSheetInitialTab = 3
+                    showGitHubSheet = true
+                }
+            }),
+            (preferences.tr("Chạy Bot Telegram & Tác vụ JS Cục bộ (Trên Máy)", "Local On-Device JS Jobs & Telegram Bot Runner"), "waveform.path.ecg", { showDaemonManagerSheet = true }),
             (preferences.tr("Tạo & Build Theos Tweak / Mod Menu (.deb / .dylib)", "Build Theos Tweak / Mod Menu (.deb / .dylib)"), "hammer.fill", { showTheosBuilderSheet = true }),
             (preferences.tr("xtool Studio — Build SwiftUI .ipa & Nhúng .dylib", "xtool Studio — Build SwiftUI .ipa & Inject .dylib"), "cube.transparent.fill", { showXtoolBuilderSheet = true }),
             (preferences.tr("Mở File lẻ trên máy (File)... (Cmd+O)", "Open File on Device (File)... (Cmd+O)"), "arrow.up.doc", {
@@ -3211,6 +3352,7 @@ private struct HeaderToolsMenuView: View, Equatable {
     let foregroundHex: String
     let accentHex: String
 
+    let onOpenConnectionsHub: () -> Void
     let onCommandPalette: () -> Void
     let onSaveSnapshot: () -> Void
     let onSymbolOutline: () -> Void
@@ -3264,6 +3406,10 @@ private struct HeaderToolsMenuView: View, Equatable {
 
     var body: some View {
         Menu {
+            Button(action: onOpenConnectionsHub) {
+                Label(tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI)", "Connections Hub (VPS / GitHub / PC Sync / AI)", nil, nil, nil, nil, nil), systemImage: "network")
+            }
+
             Button(action: onCommandPalette) {
                 Label(tr("Command Palette & Mở nhanh", "Command Palette & Quick Open", nil, nil, nil, nil, nil), systemImage: "command")
             }
@@ -3389,13 +3535,13 @@ private struct HeaderToolsMenuView: View, Equatable {
             Button(action: onOpenDaemonManager) {
                 Label(
                     tr(
-                        "Treo Bot & Chạy Ngầm Terminal (24/7 Trên Máy)",
-                        "24/7 Background Terminal & Bot Runner (On-Device)",
-                        "24/7 本机后台终端与 Bot 运行器",
-                        "24/7 端末内バックグラウンド＆Bot",
-                        "24/7 기기 내 백그라운드 & 봇 실행",
-                        "Локальный 24/7 терминал и боты",
-                        "Terminal y Bots 24/7 (Local)"
+                        "Tác vụ JS Cục bộ & Bot Telegram (Trên Máy)",
+                        "Local JS Jobs & Telegram Bot Runner (On-Device)",
+                        "本机 JS 任务与 Bot 运行器",
+                        "端末内 JS ジョブ＆Bot",
+                        "기기 내 JS 작업 & 봇 실행",
+                        "Локальные JS-задачи и боты",
+                        "Tareas JS y Bots (Local)"
                     ),
                     systemImage: "waveform.path.ecg"
                 )

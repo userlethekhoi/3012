@@ -466,6 +466,7 @@ public enum AIProviderClient {
         let lower = model.lowercased()
         let lastSeg = lower.split(separator: "/").last.map(String.init) ?? lower
         return lastSeg.hasPrefix("o1") || lastSeg.hasPrefix("o3") || lastSeg.hasPrefix("o4")
+            || lastSeg.hasPrefix("gpt-5")
             || lastSeg.hasSuffix("-pro") || lastSeg.contains("-pro-")
     }
 
@@ -475,9 +476,12 @@ public enum AIProviderClient {
     ) async throws {
         guard let url = AIURLBuilder.chatCompletionsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
+        let reasoning = isReasoningModel(model)
         var payload: [String: Any] = ["model": model, "messages": messages, "stream": true]
-        if let temperature, !isReasoningModel(model) { payload["temperature"] = temperature }
-        if maxTokens > 0 { payload["max_tokens"] = maxTokens }
+        if let temperature, !reasoning { payload["temperature"] = temperature }
+        if maxTokens > 0 {
+            payload[reasoning ? "max_completion_tokens" : "max_tokens"] = maxTokens
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

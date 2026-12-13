@@ -88,6 +88,38 @@ public struct GitHubRepoItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct GitHubWorkflowRun: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let name: String
+    public let displayTitle: String
+    public let headBranch: String
+    public let headSHA: String
+    public let status: String
+    public let conclusion: String
+    public let event: String
+    public let runNumber: Int
+    public let htmlURL: String
+    public let updatedAt: Date
+}
+
+public struct GitHubReleaseAsset: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let name: String
+    public let sizeBytes: Int
+    public let downloadURL: String
+    public let downloadCount: Int
+}
+
+public struct GitHubReleaseItem: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let tagName: String
+    public let name: String
+    public let htmlURL: String
+    public let publishedAt: Date
+    public let isPrerelease: Bool
+    public let assets: [GitHubReleaseAsset]
+}
+
 public enum GitHubDeviceFlowState: Equatable, Sendable {
     case idle
     case requestingCode
@@ -791,6 +823,122 @@ public final class GitHubAccountService: ObservableObject {
         repositories.removeAll { $0.id == createdItem.id }
         repositories.insert(createdItem, at: 0)
         return createdItem
+    }
+
+    // MARK: - GitHub Actions CI & Releases
+    public func fetchWorkflowRuns(owner: String, repo: String, limit: Int = 15) async throws -> [GitHubWorkflowRun] {
+        guard let url = githubAPIURL(
+            pathSegments: ["repos", owner, repo, "actions", "runs"],
+            queryItems: [URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 30)))")]
+        ) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid repository URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, token: activeToken)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = json["workflow_runs"] as? [[String: Any]] else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được GitHub Actions (HTTP \(status)).", "Could not load GitHub Actions (HTTP \(status)).")
+            ])
+        }
+        return arr.compactMap { item in
+            guard let id = item["id"] as? Int else { return nil }
+            let name = (item["name"] as? String) ?? "Workflow"
+            let title = (item["display_title"] as? String) ?? name
+            let branch = (item["head_branch"] as? String) ?? ""
+            let sha = String(((item["head_sha"] as? String) ?? "").prefix(7))
+            let runStatus = (item["status"] as? String) ?? "unknown"
+            let conclusion = (item["conclusion"] as? String) ?? ""
+            let event = (item["event"] as? String) ?? ""
+            let runNumber = (item["run_number"] as? Int) ?? 0
+            let htmlURL = (item["html_url"] as? String) ?? "https://github.com/\(owner)/\(repo)/actions/runs/\(id)"
+            let updatedStr = (item["updated_at"] as? String) ?? (item["created_at"] as? String)
+            let updatedAt = updatedStr.flatMap { isoFormatter.date(from: $0) } ?? Date()
+            return GitHubWorkflowRun(
+                id: id,
+                name: name,
+                displayTitle: title,
+                headBranch: branch,
+                headSHA: sha,
+                status: runStatus,
+                conclusion: conclusion,
+                event: event,
+                runNumber: runNumber,
+                htmlURL: htmlURL,
+                updatedAt: updatedAt
+            )
+        }
+    }
+
+    public func rerunFailedJobs(owner: String, repo: String, runID: Int) async throws {
+        let token = activeToken
+        guard !token.isEmpty else {
+            throw NSError(domain: "GitHubAccountService", code: 401, userInfo: [
+                NSLocalizedDescriptionKey: L10n.tr("Cần đăng nhập GitHub (quyền workflow) để chạy lại Actions.", "Sign in to GitHub (with workflow scope) to re-run jobs.")
+            ])
+        }
+        guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "actions", "runs", "\(runID)", "rerun-failed-jobs"]) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid run URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, method: "POST", token: token)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
+            throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Chạy lại thất bại (HTTP \(status)).", "Re-run failed (HTTP \(status)).")
+            ])
+        }
+    }
+
+    public func fetchReleases(owner: String, repo: String, limit: Int = 8) async throws -> [GitHubReleaseItem] {
+        guard let url = githubAPIURL(
+            pathSegments: ["repos", owner, repo, "releases"],
+            queryItems: [URLQueryItem(name: "per_page", value: "\(max(1, min(limit, 20)))")]
+        ) else {
+            throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid releases URL"])
+        }
+        let req = makeGitHubAPIRequest(url: url, token: activeToken)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { item in
+            guard let id = item["id"] as? Int,
+                  let tag = item["tag_name"] as? String else { return nil }
+            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tag
+            let htmlURL = (item["html_url"] as? String) ?? "https://github.com/\(owner)/\(repo)/releases/tag/\(tag)"
+            let pubStr = (item["published_at"] as? String) ?? (item["created_at"] as? String)
+            let publishedAt = pubStr.flatMap { isoFormatter.date(from: $0) } ?? Date()
+            let prerelease = (item["prerelease"] as? Bool) ?? false
+            let rawAssets = (item["assets"] as? [[String: Any]]) ?? []
+            let assets: [GitHubReleaseAsset] = rawAssets.compactMap { asset in
+                guard let aid = asset["id"] as? Int,
+                      let aname = asset["name"] as? String,
+                      let dl = asset["browser_download_url"] as? String else { return nil }
+                return GitHubReleaseAsset(
+                    id: aid,
+                    name: aname,
+                    sizeBytes: (asset["size"] as? Int) ?? 0,
+                    downloadURL: dl,
+                    downloadCount: (asset["download_count"] as? Int) ?? 0
+                )
+            }
+            return GitHubReleaseItem(
+                id: id,
+                tagName: tag,
+                name: name,
+                htmlURL: htmlURL,
+                publishedAt: publishedAt,
+                isPrerelease: prerelease,
+                assets: assets
+            )
+        }
     }
 
     private func parseRepoJSON(_ dict: [String: Any], activeLoginOverride: String? = nil, forcedStarred: Bool = false) -> GitHubRepoItem? {

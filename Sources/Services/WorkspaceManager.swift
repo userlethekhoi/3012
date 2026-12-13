@@ -229,6 +229,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func persistTabContentIfTextFile(_ tab: OpenTab, emitSync: Bool = true) -> Bool {
+        guard !tab.isReadOnlyLargeFile else { return true }
         let ext = tab.fileURL.pathExtension.lowercased()
         guard !isArchiveOrBinaryExtension(ext) else { return !tab.isDirty }
         do {
@@ -398,11 +399,13 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func reloadTree() {
-        fileTree = buildNodes(at: rootURL)
+        var remainingBudget = 2500
+        fileTree = buildNodes(at: rootURL, depth: 0, remainingBudget: &remainingBudget)
         recomputeAllFileStatuses()
     }
 
-    private func buildNodes(at directory: URL) -> [FileNode] {
+    private func buildNodes(at directory: URL, depth: Int, remainingBudget: inout Int) -> [FileNode] {
+        guard depth <= 10, remainingBudget > 0 else { return [] }
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(
             at: directory,
@@ -412,7 +415,9 @@ public final class WorkspaceManager: ObservableObject {
 
         let ignoredNames: Set<String> = [
             ".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror",
-            ".3012baseline.json", ".3012deleted.json"
+            ".3012baseline.json", ".3012deleted.json",
+            "node_modules", ".theos", ".build", "DerivedData", "__pycache__",
+            ".venv", "venv", "target", "Pods", ".next", ".nuxt", ".cache", ".gradle"
         ]
 
         var dirs: [FileNode] = []
@@ -420,14 +425,16 @@ public final class WorkspaceManager: ObservableObject {
         var existingNamesLower = Set<String>()
 
         for url in items {
+            if remainingBudget <= 0 { break }
             let name = url.lastPathComponent
             if ignoredNames.contains(name) { continue }
+            remainingBudget -= 1
             existingNamesLower.insert(name.lowercased())
             let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             let isDir = vals?.isDirectory ?? false
             let isSym = vals?.isSymbolicLink ?? false
             if isDir && !isSym {
-                let children = buildNodes(at: url)
+                let children = depth < 10 ? buildNodes(at: url, depth: depth + 1, remainingBudget: &remainingBudget) : []
                 dirs.append(FileNode(url: url, isDirectory: true, children: children))
             } else if !isDir {
                 files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
@@ -500,7 +507,12 @@ public final class WorkspaceManager: ObservableObject {
     public func workspaceSummaryTree() -> String {
         let urls = flattenFiles(in: fileTree)
         if urls.isEmpty { return "(Empty workspace)" }
-        return urls.map { "- \(relativePath(for: $0))" }.joined(separator: "\n")
+        let limit = 300
+        var lines = urls.prefix(limit).map { "- \(relativePath(for: $0))" }
+        if urls.count > limit {
+            lines.append("- ... (+\(urls.count - limit) more files)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     public func openFile(at url: URL) {
@@ -509,7 +521,8 @@ public final class WorkspaceManager: ObservableObject {
             extractZipAtURL(url)
             return
         }
-        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let isDir = resourceValues?.isDirectory ?? false
         if isDir {
             switchWorkspaceFolder(to: url)
             return
@@ -518,17 +531,47 @@ public final class WorkspaceManager: ObservableObject {
             activeTabID = existing.id
             return
         }
+        let maxEditableBytes = 2 * 1024 * 1024
+        let fileSize = resourceValues?.fileSize ?? 0
         let text: String
+        var isReadOnlyLarge = false
         if isArchiveOrBinaryExtension(ext) {
             text = "// [Binary / Archive File: \(url.lastPathComponent)]\n// Không thể hiển thị trực tiếp dưới dạng văn bản."
+        } else if fileSize > maxEditableBytes {
+            isReadOnlyLarge = true
+            text = readLargeFilePreview(from: url, byteLimit: 256 * 1024, totalBytes: fileSize)
+            statusBannerMessage = L10n.tr(
+                "Đã mở \(url.lastPathComponent) ở chế độ chỉ đọc (file lớn > 2 MiB)",
+                "Opened \(url.lastPathComponent) in read-only preview (> 2 MiB)"
+            )
         } else {
             text = readTextWithEncodingFallback(from: url) ?? ""
         }
         recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == url.standardizedFileURL }
-        let tab = OpenTab(fileURL: url, content: text)
+        var tab = OpenTab(fileURL: url, content: text)
+        tab.isReadOnlyLargeFile = isReadOnlyLarge
         let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
         openTabs.insert(tab, at: insertIdx)
         activeTabID = tab.id
+    }
+
+    private func readLargeFilePreview(from url: URL, byteLimit: Int, totalBytes: Int) -> String {
+        let mb = String(format: "%.2f", Double(totalBytes) / (1024.0 * 1024.0))
+        let header = "// [Read-Only Preview: \(url.lastPathComponent) — \(mb) MiB]\n"
+            + "// " + L10n.tr(
+                "File lớn hơn 2 MiB nên mở chỉ đọc (hiển thị \(byteLimit / 1024) KiB đầu) để bảo vệ RAM.",
+                "File exceeds 2 MiB and opened in read-only preview (first \(byteLimit / 1024) KiB) to protect memory."
+            ) + "\n\n"
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return header + "// (Could not open file)"
+        }
+        defer { try? handle.close() }
+        let data = (try? handle.read(upToCount: byteLimit)) ?? Data()
+        let decoded = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .utf16)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? ""
+        return header + decoded
     }
 
     private func readTextWithEncodingFallback(from url: URL) -> String? {
@@ -547,7 +590,8 @@ public final class WorkspaceManager: ObservableObject {
     public func updateActiveContent(_ newText: String, selectedRange: NSRange? = nil, autoSave: Bool = true) {
         guard !isApplyingAgentCheckpoint else { return }
         guard let activeTabID,
-              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }),
+              !openTabs[idx].isReadOnlyLargeFile else { return }
         openTabs[idx].content = newText
         if let selectedRange {
             openTabs[idx].selectedRangeLocation = selectedRange.location
@@ -569,6 +613,9 @@ public final class WorkspaceManager: ObservableObject {
     public func updateSelectionOnly(_ range: NSRange) {
         guard let activeTabID,
               let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        if openTabs[idx].selectedRangeLocation == range.location && openTabs[idx].selectedRangeLength == range.length {
+            return
+        }
         openTabs[idx].selectedRangeLocation = range.location
         openTabs[idx].selectedRangeLength = range.length
     }
@@ -2414,7 +2461,7 @@ extension WorkspaceManager {
     }
 
     private func editorSnapshot() throws -> EditorSessionSnapshot {
-        let textTabs = openTabs.filter { !isArchiveOrBinaryExtension($0.fileURL.pathExtension.lowercased()) }
+        let textTabs = openTabs.filter { !$0.isReadOnlyLargeFile && !isArchiveOrBinaryExtension($0.fileURL.pathExtension.lowercased()) }
         let tabs = textTabs.map { tab in
             EditorDraftTab(resource: editorResource(tab.fileURL), text: tab.content,
                 baseline: tab.isRecoveredDraft ? tab.recoveryDiskBaseline : tab.savedContent,

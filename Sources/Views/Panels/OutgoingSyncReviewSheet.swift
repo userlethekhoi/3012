@@ -14,18 +14,24 @@ struct OutgoingSyncReviewSheet: View {
         CompatibleNavigationContainer {
             List {
                 Section {
-                    Text("Outbox được giữ riêng từng project và không tự gửi khi nối lại. Xem bản PC trước; PC kiểm tra lại phiên bản và xác nhận ghi thành công mới xóa mục khỏi hàng đợi.")
+                    Text(L10n.tr(
+                        "Outbox được giữ riêng từng project và không tự gửi khi nối lại. Xem bản PC trước; PC kiểm tra lại phiên bản và xác nhận ghi thành công mới xóa mục khỏi hàng đợi.",
+                        "Outbox is scoped per project and never auto-sends on reconnect. Preview PC files first; the PC verifies versions before writing and clearing queued items."
+                    ))
                         .font(.footnote)
                     Text(service.statusMessage).font(.footnote).foregroundColor(.secondary)
                     if !service.reviewProtocolAvailable {
-                        Text("Cần VSIX 5.9.0 từ Release hoặc script companion mới do 3012 tạo. Không gửi qua companion cũ.")
+                        Text(L10n.tr(
+                            "Cần VSIX 5.9.0+ từ Release hoặc script companion mới do 3012 tạo. Không gửi qua companion cũ.",
+                            "Requires VSIX 5.9.0+ from Releases or the updated companion script. Older companions are blocked."
+                        ))
                             .font(.footnote).foregroundColor(.orange)
                     }
                     if service.hasLegacyOutbox {
-                        Button("Nhập hàng đợi cũ vào project này…") { confirmLegacy = true }
+                        Button(L10n.tr("Nhập hàng đợi cũ vào project này…", "Import Legacy Outbox to This Project…")) { confirmLegacy = true }
                     }
                 }
-                Section("Chờ gửi (\(service.outgoingReviewItems.count))") {
+                Section(L10n.tr("Chờ gửi (\(service.outgoingReviewItems.count))", "Queued to Send (\(service.outgoingReviewItems.count))")) {
                     ForEach(service.outgoingReviewItems) { item in
                         Button { selectedID = item.id } label: {
                             VStack(alignment: .leading) {
@@ -37,35 +43,47 @@ struct OutgoingSyncReviewSheet: View {
                 }
                 if let item = selected { details(item) }
             }
-            .navigationTitle("Xem trước Outbox")
+            .navigationTitle(L10n.tr("Xem trước Outbox", "Outbox Preview"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.tr("Xong", "Done")) { dismiss() } } }
             .task(id: selected?.id) {
                 if let id = selected?.id { await service.previewOutgoing(id) }
             }
-            .alert("Ghi thay đổi lên PC?", isPresented: Binding(get: { confirmSend != nil }, set: { if !$0 { confirmSend = nil } })) {
-                Button("Gửi thay đổi", role: .destructive) {
+            .alert(L10n.tr("Ghi thay đổi lên PC?", "Write change to PC?"), isPresented: Binding(get: { confirmSend != nil }, set: { if !$0 { confirmSend = nil } })) {
+                Button(L10n.tr("Gửi thay đổi", "Send Change"), role: .destructive) {
                     if let id = confirmSend { Task { await service.sendReviewedOutgoing(id) } }
                     confirmSend = nil
                 }
-                Button("Hủy", role: .cancel) { confirmSend = nil }
-            } message: { Text("PC sẽ kiểm tra phiên bản file và từ chối nếu nội dung đã thay đổi hoặc VS Code có buffer chưa lưu. Bản sao trước ghi được giữ trong .3012/sync-backups trên PC.") }
-            .alert("Bỏ mục khỏi Outbox?", isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } })) {
-                Button("Bỏ mục", role: .destructive) {
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { confirmSend = nil }
+            } message: {
+                Text(L10n.tr(
+                    "PC sẽ kiểm tra phiên bản file và từ chối nếu nội dung đã thay đổi hoặc VS Code có buffer chưa lưu. Bản sao trước ghi được giữ trong .3012/sync-backups trên PC.",
+                    "PC verifies file versions and rejects stale writes or dirty VS Code buffers. Pre-write backups are stored in .3012/sync-backups on PC."
+                ))
+            }
+            .alert(L10n.tr("Bỏ mục khỏi Outbox?", "Discard outbox item?"), isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } })) {
+                Button(L10n.tr("Bỏ mục", "Discard"), role: .destructive) {
                     if let id = confirmDiscard { service.discardOutgoing(id) }
                     confirmDiscard = nil
                 }
-                Button("Hủy", role: .cancel) { confirmDiscard = nil }
-            } message: { Text("Không xóa file local hoặc PC; chỉ bỏ yêu cầu gửi này.") }
-            .alert("Hàng đợi cũ thuộc project hiện tại?", isPresented: $confirmLegacy) {
-                Button("Đúng, nhập để xem trước") { service.importLegacyOutbox() }
-                Button("Hủy", role: .cancel) {}
-            } message: { Text("Phiên bản cũ chưa lưu danh tính project trong Outbox. Chỉ nhập khi bạn xác nhận đúng project. App không tự gửi các mục này.") }
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { confirmDiscard = nil }
+            } message: {
+                Text(L10n.tr("Không xóa file local hoặc PC; chỉ bỏ yêu cầu gửi này.", "Does not delete files on iPhone or PC; only removes this queued send."))
+            }
+            .alert(L10n.tr("Hàng đợi cũ thuộc project hiện tại?", "Does legacy outbox belong to this project?"), isPresented: $confirmLegacy) {
+                Button(L10n.tr("Đúng, nhập để xem trước", "Yes, Import for Preview")) { service.importLegacyOutbox() }
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(L10n.tr(
+                    "Phiên bản cũ chưa lưu danh tính project trong Outbox. Chỉ nhập khi bạn xác nhận đúng project. App không tự gửi các mục này.",
+                    "Older versions did not tag outbox entries with project IDs. Import only if they match this project."
+                ))
+            }
         }
     }
     @ViewBuilder
     private func details(_ item: SyncOutboxItem) -> some View {
-        Section("PC → nội dung muốn gửi") {
+        Section(L10n.tr("PC → nội dung muốn gửi", "PC → Proposed Update")) {
             if let old = item.oldPath { Text(old + " → " + item.path).font(.caption) }
             if service.reviewBusy { ProgressView() }
             ForEach(service.outboxPreview, id: \.path) { entry in
@@ -78,13 +96,16 @@ struct OutgoingSyncReviewSheet: View {
                     }
                 }
             }
-            Text("Preview tối đa 55 dòng. Đổi tên/xóa thư mục ảnh hưởng toàn bộ cây; phiên bản được kiểm tra trên PC trước khi thực thi.")
+            Text(L10n.tr(
+                "Preview tối đa 55 dòng. Đổi tên/xóa thư mục ảnh hưởng toàn bộ cây; phiên bản được kiểm tra trên PC trước khi thực thi.",
+                "Preview capped at 55 lines. Directory renames/deletes verify versions on PC before applying."
+            ))
                 .font(.caption).foregroundColor(.secondary)
-            Button("Lấy lại phiên bản PC") { Task { await service.previewOutgoing(item.id) } }
+            Button(L10n.tr("Lấy lại phiên bản PC", "Refresh PC Version")) { Task { await service.previewOutgoing(item.id) } }
                 .disabled(service.reviewBusy || !service.isConnected)
-            Button("Gửi sau khi xem trước", role: .destructive) { confirmSend = item.id }
+            Button(L10n.tr("Gửi sau khi xem trước", "Send After Preview"), role: .destructive) { confirmSend = item.id }
                 .disabled(service.reviewBusy || !service.isOutgoingPreviewReady(item.id) || !service.reviewProtocolAvailable)
-            Button("Bỏ mục này khỏi hàng đợi", role: .destructive) { confirmDiscard = item.id }
+            Button(L10n.tr("Bỏ mục này khỏi hàng đợi", "Discard From Queue"), role: .destructive) { confirmDiscard = item.id }
         }
     }
 }

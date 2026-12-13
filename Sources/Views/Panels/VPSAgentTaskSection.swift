@@ -12,7 +12,9 @@ struct VPSAgentTaskSection: View {
     @State private var confirmStart = false
     @State private var confirmApply = false
     @State private var confirmRemove = false
+    @State private var confirmForceClear = false
     @State private var previewChanges = false
+    @State private var commandPresets: [ProjectTestPreset] = []
 
     var body: some View {
         Section(header: Text("Agent tự động • VPS")) {
@@ -44,11 +46,35 @@ struct VPSAgentTaskSection: View {
                         .disabled(job.applied || result.changes.isEmpty || projectAgent.isApplying || projectAgent.isRunningTest)
                 }
                 if let state = agent.status?.state, ["completed", "needsReview", "cancelled", "failed", "interrupted"].contains(state) {
-                    Button("Xóa tác vụ và bản sao VPS / Remove task", role: .destructive) { confirmRemove = true }
+                    Button(L10n.tr("Xóa tác vụ và bản sao VPS", "Remove task & remote copy"), role: .destructive) { confirmRemove = true }
                 }
+                Button(L10n.tr("Xóa bản ghi trên máy (khi VPS mất/khởi động lại)", "Discard local task record (if VPS was reset)"), role: .destructive) {
+                    confirmForceClear = true
+                }
+                .font(.caption)
             } else {
                 Text("Provider: \(ai.activeProfile?.name ?? "—") • \(ai.activeProfile?.resolvedModelID ?? "—")").font(.caption)
-                TextField("Mục tiêu / What should the Agent do?", text: $goal)
+                TextField(L10n.tr("Mục tiêu (Agent cần làm gì?)", "Goal (What should the Agent do?)"), text: $goal)
+                if !commandPresets.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(commandPresets) { preset in
+                                Button {
+                                    testCommand = preset.command
+                                } label: {
+                                    Label(preset.title, systemImage: preset.icon)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(testCommand == preset.command ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
                 TextEditor(text: $testCommand).font(.system(.caption, design: .monospaced)).frame(minHeight: 65)
                 Stepper("Tối đa \(steps) lượt / turns", value: $steps, in: 4...24, step: 4)
                 Text("Bản đầu hỗ trợ provider OpenAI-compatible HTTPS. API key được chuyển qua SSH đến VPS bạn chọn, lưu riêng cho tác vụ và xóa khi worker kết thúc. Lệnh chạy bằng quyền SSH, không phải sandbox hệ điều hành. Phí API theo tài khoản của bạn; tối đa 20 phút, 180 giây mỗi lần test.")
@@ -61,10 +87,33 @@ struct VPSAgentTaskSection: View {
         .disabled(agent.busy)
         .task(id: workspace.rootURL) {
             agent.activate(workspace.rootURL)
-            testCommand = AgentTestSnapshot.suggestedCommand(root: workspace.rootURL)
+            commandPresets = ProjectTestPresets.detect(in: workspace.rootURL)
+            testCommand = commandPresets.first?.command ?? AgentTestSnapshot.suggestedCommand(root: workspace.rootURL)
+        }
+        .task(id: "\(agent.job?.id.uuidString ?? "none")|\(ssh.isConnected)") {
+            guard agent.job != nil, ssh.isConnected else { return }
+            while !Task.isCancelled {
+                let state = agent.status?.state
+                let active = (state == nil || state == "queued" || state == "running" || state == "uploading")
+                guard agent.job != nil, ssh.isConnected, active else { break }
+                if !agent.busy {
+                    await agent.refresh(ssh: ssh)
+                    if agent.errorMessage != nil { break }
+                }
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+            }
         }
         .onChange(of: agent.busy) { busy in
             if !busy { agent.activate(workspace.rootURL) }
+        }
+        .alert(L10n.tr("Xóa bản ghi tác vụ trên máy?", "Discard local task record?"), isPresented: $confirmForceClear) {
+            Button(L10n.tr("Xóa bản ghi", "Discard record"), role: .destructive) { agent.forceClearLocalJob() }
+            Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(L10n.tr(
+                "Chỉ xóa nhật ký trên iPhone để bạn có thể giao việc mới nếu VPS đã khởi động lại hoặc mất thư mục tạm. Không xóa file trên VPS.",
+                "Only clears the local iOS job record so you can start a new task if the VPS rebooted or lost its temp directory."
+            ))
         }
         .alert("Giao việc cho VPS? / Start VPS Agent?", isPresented: $confirmStart) {
             Button("Giao việc / Start") {

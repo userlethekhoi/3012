@@ -72,6 +72,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
     public let text: String
     public let language: CodeLanguage
     @ObservedObject public var preferences: EditorPreferences
+    public var initialSelection: NSRange?
     public var highlightedRanges: [HighlightedRange]
     public var ghostSuggestion: CompletionCandidate?
     public var completionRequest: CompletionReplacementRequest?
@@ -93,6 +94,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         language: CodeLanguage,
         preferences: EditorPreferences,
         isEditable: Bool = true,
+        initialSelection: NSRange? = nil,
         highlightedRanges: [HighlightedRange] = [],
         ghostSuggestion: CompletionCandidate? = nil,
         completionRequest: CompletionReplacementRequest? = nil,
@@ -113,6 +115,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         self.text = text
         self.language = language
         self.preferences = preferences
+        self.initialSelection = initialSelection
         self.highlightedRanges = highlightedRanges
         self.ghostSuggestion = ghostSuggestion
         self.completionRequest = completionRequest
@@ -211,14 +214,25 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         applyAppearance(to: textView)
         context.coordinator.loadedAppearanceSignature = "\(preferences.themeSignature)|\(preferences.fontName)|\(Int(preferences.fontSize * 2))"
-        context.coordinator.loadState(into: textView, fileURL: fileURL, code: text, language: language, theme: preferences.makeRunestoneTheme())
+        context.coordinator.loadedUIOptionsSignature = uiOptionsSignature
+        context.coordinator.loadState(into: textView, fileURL: fileURL, code: text, language: language, theme: preferences.makeRunestoneTheme(), restoreSelection: initialSelection)
         return textView
+    }
+
+    private var uiOptionsSignature: String {
+        "\(preferences.themeSignature)|\(preferences.showLineNumbers)|\(preferences.wordWrap)|\(preferences.enableCodeFolding)|\(preferences.showInvisibleCharacters)|\(Int(preferences.lineHeightMultiplier * 100))|\(preferences.tabWidth)|\(language.rawValue)"
     }
 
     public func updateUIView(_ textView: TextView, context: Context) {
         context.coordinator.parent = self
-        textView.isEditable = isEditable && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
-        applyAppearance(to: textView)
+        let gateAccepts = context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
+        textView.isEditable = isEditable && gateAccepts
+
+        let uiSig = uiOptionsSignature
+        if context.coordinator.loadedUIOptionsSignature != uiSig {
+            applyAppearance(to: textView)
+            context.coordinator.loadedUIOptionsSignature = uiSig
+        }
 
         let signature = "\(preferences.themeSignature)|\(preferences.fontName)|\(Int(preferences.fontSize * 2))"
         let fileChanged = context.coordinator.loadedFileURL != fileURL
@@ -226,16 +240,16 @@ public struct RunestoneEditorView: UIViewRepresentable {
         let themeChanged = context.coordinator.loadedAppearanceSignature != signature
         // Capture incoming source changes before executing any pending editor action.
         // Checking afterwards can mistake the action's own edit for stale external text.
-        let incomingTextChanged = text != context.coordinator.lastKnownText && textView.text != text
-        let stateReady = isEditable && !incomingTextChanged && context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
-        if fileChanged || incomingTextChanged {
-            context.coordinator.lastCompletionToken = completionRequest?.token ?? 0
-            context.coordinator.lastQuickActionToken = quickActionRequest?.token ?? 0
-            context.coordinator.lastToggleCommentToken = toggleCommentToken
-        }
+        var incomingTextChanged = text != context.coordinator.lastKnownText && textView.text != text
 
-        // 1. Apply Autocomplete Replacement cleanly via Runestone's Undo-safe replace(_:withText:)
-        if stateReady, let comp = completionRequest, comp.token != context.coordinator.lastCompletionToken {
+        // 1. Apply Autocomplete / Format-on-Save Replacement cleanly via Runestone's Undo-safe replace(_:withText:)
+        // If a completionRequest matches the incoming text (e.g. Format-on-Save), apply it via replace()
+        // so Undo history is preserved instead of rebuilding TextViewState from scratch.
+        var appliedMatchingCompletion = false
+        if isEditable && !fileChanged && gateAccepts,
+           let comp = completionRequest,
+           comp.token != context.coordinator.lastCompletionToken,
+           (!incomingTextChanged || comp.replacement == text) {
             context.coordinator.lastCompletionToken = comp.token
             let totalLen = (textView.text as NSString).length
             let safeLoc = min(max(0, comp.range.location), totalLen)
@@ -249,10 +263,22 @@ public struct RunestoneEditorView: UIViewRepresentable {
             }
             context.coordinator.ghostView?.isHidden = true
             context.coordinator.lastKnownText = textView.text
-            onTextChange(textView.text, textView.selectedRange)
+            if !incomingTextChanged {
+                onTextChange(textView.text, textView.selectedRange)
+            } else {
+                appliedMatchingCompletion = true
+                incomingTextChanged = (text != context.coordinator.lastKnownText && textView.text != text)
+            }
             DispatchQueue.main.async {
                 context.coordinator.isInternalEdit = false
             }
+        }
+
+        let stateReady = isEditable && !incomingTextChanged && gateAccepts
+        if fileChanged || (incomingTextChanged && !appliedMatchingCompletion) {
+            context.coordinator.lastCompletionToken = completionRequest?.token ?? 0
+            context.coordinator.lastQuickActionToken = quickActionRequest?.token ?? 0
+            context.coordinator.lastToggleCommentToken = toggleCommentToken
         }
 
         // 2. Toggle Line Comment (Cmd+/ or Command Palette)
@@ -285,16 +311,21 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         let externalTextChanged = incomingTextChanged
+        let willReloadState = fileChanged || languageChanged || externalTextChanged
 
-        if fileChanged || languageChanged || externalTextChanged {
+        if willReloadState {
             let preservedRange = textView.selectedRange
+            if fileChanged {
+                context.coordinator.pendingJumpLine = nil
+                context.coordinator.pendingSelectRange = nil
+            }
             context.coordinator.loadState(
                 into: textView,
                 fileURL: fileURL,
                 code: text,
                 language: language,
                 theme: preferences.makeRunestoneTheme(),
-                restoreSelection: fileChanged ? nil : preservedRange
+                restoreSelection: fileChanged ? initialSelection : preservedRange
             )
             context.coordinator.loadedAppearanceSignature = signature
         } else if themeChanged {
@@ -319,22 +350,32 @@ public struct RunestoneEditorView: UIViewRepresentable {
         // 4. Jump to Line (Outline / Problems / Breadcrumb / Go to Line)
         if let jump = jumpRequest, jump.token != context.coordinator.lastJumpToken {
             context.coordinator.lastJumpToken = jump.token
-            let zeroBased = max(0, jump.line - 1)
-            _ = textView.goToLine(zeroBased, select: .line)
-            if !textView.isFirstResponder {
-                textView.becomeFirstResponder()
+            if willReloadState || !gateAccepts {
+                context.coordinator.pendingJumpLine = jump.line
+                context.coordinator.pendingSelectRange = nil
+            } else {
+                let zeroBased = max(0, jump.line - 1)
+                _ = textView.goToLine(zeroBased, select: .line)
+                if !textView.isFirstResponder {
+                    textView.becomeFirstResponder()
+                }
             }
         }
 
         // 4.5 Select & Scroll to Find Match Range
         if let selReq = selectRangeRequest, selReq.token != context.coordinator.lastSelectRangeToken {
             context.coordinator.lastSelectRangeToken = selReq.token
-            let docLen = (textView.text as NSString).length
-            let safeLoc = min(max(0, selReq.range.location), docLen)
-            let safeLen = min(max(0, selReq.range.length), docLen - safeLoc)
-            let safeRange = NSRange(location: safeLoc, length: safeLen)
-            textView.selectedRange = safeRange
-            textView.scrollRangeToVisible(safeRange)
+            if willReloadState || !gateAccepts {
+                context.coordinator.pendingSelectRange = selReq.range
+                context.coordinator.pendingJumpLine = nil
+            } else {
+                let docLen = (textView.text as NSString).length
+                let safeLoc = min(max(0, selReq.range.location), docLen)
+                let safeLen = min(max(0, selReq.range.length), docLen - safeLoc)
+                let safeRange = NSRange(location: safeLoc, length: safeLen)
+                textView.selectedRange = safeRange
+                textView.scrollRangeToVisible(safeRange)
+            }
         }
 
         // 5. VS Code Dimmed Inline Ghost Text Overlay + Tab Button Glow
@@ -368,6 +409,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var loadedFileURL: URL?
         var loadedLanguage: CodeLanguage?
         var loadedAppearanceSignature: String = ""
+        var loadedUIOptionsSignature: String = ""
         var lastKnownText: String = ""
         var documentGate = EditorDocumentGate()
         var isInternalEdit: Bool = false
@@ -376,6 +418,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var lastSelectRangeToken: Int = 0
         var lastToggleCommentToken: Int = 0
         var lastQuickActionToken: Int = 0
+        var pendingJumpLine: Int? = nil
+        var pendingSelectRange: NSRange? = nil
         private var pinchStartFontSize: CGFloat = 14.0
 
         init(parent: RunestoneEditorView) {
@@ -483,13 +527,32 @@ public struct RunestoneEditorView: UIViewRepresentable {
                           self.lastKnownText == code else { return }
                     self.isInternalEdit = true
                     textView.setState(state)
-                    if let sel = restoreSelection, sel.location + sel.length <= (code as NSString).length {
-                        textView.selectedRange = sel
+                    let docLen = (textView.text as NSString).length
+                    if let jumpLine = self.pendingJumpLine {
+                        self.pendingJumpLine = nil
+                        _ = textView.goToLine(max(0, jumpLine - 1), select: .line)
+                        if !textView.isFirstResponder {
+                            textView.becomeFirstResponder()
+                        }
+                    } else if let pendingSel = self.pendingSelectRange {
+                        self.pendingSelectRange = nil
+                        let safeLoc = min(max(0, pendingSel.location), docLen)
+                        let safeLen = min(max(0, pendingSel.length), docLen - safeLoc)
+                        let safeRange = NSRange(location: safeLoc, length: safeLen)
+                        textView.selectedRange = safeRange
+                        textView.scrollRangeToVisible(safeRange)
+                    } else if let sel = restoreSelection {
+                        let safeLoc = min(max(0, sel.location), docLen)
+                        let safeLen = min(max(0, sel.length), docLen - safeLoc)
+                        let safeRange = NSRange(location: safeLoc, length: safeLen)
+                        textView.selectedRange = safeRange
+                        if safeRange.location > 0 {
+                            textView.scrollRangeToVisible(safeRange)
+                        }
                     }
                     _ = self.documentGate.commit(generation, path: fileURL.standardizedFileURL.path)
                     self.isInternalEdit = false
                     textView.isEditable = self.parent.isEditable
-                    let docLen = (textView.text as NSString).length
                     textView.highlightedRanges = self.parent.highlightedRanges.filter {
                         $0.range.location >= 0 && $0.range.location + $0.range.length <= docLen && $0.range.length > 0
                     }

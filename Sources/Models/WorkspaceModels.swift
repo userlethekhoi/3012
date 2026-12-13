@@ -820,9 +820,10 @@ public struct OpenTab: Identifiable, Equatable {
     public var isRecoveredDraft = false
     public var recoveryDiskBaseline: String? = nil
     public var requiresDiskReview = false
+    public var isReadOnlyLargeFile = false
 
     public var title: String { fileURL.lastPathComponent }
-    public var isDirty: Bool { isRecoveredDraft || content != savedContent }
+    public var isDirty: Bool { !isReadOnlyLargeFile && (isRecoveredDraft || content != savedContent) }
     public var language: CodeLanguage {
         if let languageOverride {
             return languageOverride

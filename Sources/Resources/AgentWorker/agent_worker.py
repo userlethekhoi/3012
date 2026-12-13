@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +38,33 @@ def allowed(relative):
     parts = relative.split('/')
     return bool(relative) and not relative.startswith('/') and '\\' not in relative and '\x00' not in relative and all(
         p not in {'', '.', '..'} | SKIP and not p.startswith('.env') and not p.lower().endswith(('.pem', '.key', '.p12', '.pfx')) for p in parts)
+
+
+def is_reasoning_model(model):
+    last = str(model or '').strip().lower().rsplit('/', 1)[-1]
+    return (
+        last.startswith(('o1', 'o3', 'o4', 'gpt-5'))
+        or last.endswith('-pro')
+        or '-pro-' in last
+    )
+
+
+def parse_action_json(raw):
+    text = str(raw or '').strip()
+    text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE).strip()
+    fence = re.match(r'^```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)\r?\n```\s*$', text)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start = text.find('{')
+        if start < 0:
+            raise
+        parsed, _ = json.JSONDecoder().raw_decode(text, start)
+    if not isinstance(parsed, dict):
+        raise ValueError('Action must be an object')
+    return parsed
 
 
 class Worker:
@@ -228,7 +256,8 @@ class Worker:
 
     def model(self, messages):
         self.check()
-        body = dict(model=self.config['model'], messages=messages, max_tokens=8192, stream=False)
+        token_key = 'max_completion_tokens' if is_reasoning_model(self.config['model']) else 'max_tokens'
+        body = {'model': self.config['model'], 'messages': messages, token_key: 8192, 'stream': False}
         request = urllib.request.Request(self.config['endpoint'], data=json.dumps(body).encode(),
                     headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.config['apiKey']})
         # Prevent credentials being forwarded to redirect destinations.
@@ -256,9 +285,7 @@ You cannot choose arbitrary shell commands: run_test runs only the user's approv
             raw = self.model(messages)
             messages.append(dict(role='assistant', content=raw))
             try:
-                action = json.loads(raw)
-                if not isinstance(action, dict):
-                    raise ValueError('Action must be an object')
+                action = parse_action_json(raw)
                 if action.get('tool') == 'finish':
                     summary = str(action.get('summary', 'Completed'))[:6000]
                     break

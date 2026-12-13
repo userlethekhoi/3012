@@ -33,7 +33,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.0"
+VERSION = "2.0.2"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -60,6 +60,7 @@ CFG = {
     "timeout": _env_int("BUILD_TIMEOUT_SEC", 180),
     "memory": os.environ.get("BUILD_MEMORY", "1g"),
     "cpus": os.environ.get("BUILD_CPUS", "1.5"),
+    "make_jobs": max(1, _env_int("BUILD_MAKE_JOBS", 2)),
     "burst_device": _env_int("BUILD_BURST_PER_DEVICE_MIN", 15),
     "burst_ip": _env_int("BUILD_BURST_PER_IP_MIN", 45),
     "rate_device": _env_int("BUILD_RATE_PER_DEVICE_HOUR", 0),
@@ -490,8 +491,16 @@ class BuildQueue:
 
     def next_job(self) -> Job:
         with self.cond:
-            while not self.pending:
-                self.cond.wait()
+            while True:
+                if not self.pending or len(self.running) >= CFG["concurrency"]:
+                    self.cond.wait()
+                    continue
+                # Leave jobs queued while the host is under memory pressure,
+                # including the first build. Never bypass this guard on a timer.
+                if CFG["min_free_ram_mb"] > 0 and host_available_ram_mb() < CFG["min_free_ram_mb"]:
+                    self.cond.wait(timeout=2)
+                    continue
+                break
             running_devices = {
                 self.jobs[jid].device for jid in self.running if jid in self.jobs
             }
@@ -524,6 +533,7 @@ class BuildQueue:
                 )
                 if not still_queued and not still_running:
                     self.active_ws_keys.discard(job.workspace_key)
+            self.cond.notify_all()
 
     def running_count(self) -> int:
         with self.cond:
@@ -1069,20 +1079,6 @@ def run_job(job: Job) -> None:
     job.state = "running"
     job.started = time.time()
 
-    # Host RAM admission guard to prevent OOM when running concurrent builds
-    waited = 0
-    while (
-        not job.cancel_requested
-        and waited < 20
-        and CFG["min_free_ram_mb"] > 0
-        and QUEUE.running_count() > 1
-        and host_available_ram_mb() < CFG["min_free_ram_mb"]
-    ):
-        if waited == 0:
-            job.append_log(b"[3012] May chu dang ban - cho RAM trong de chong qua tai...\n")
-        time.sleep(2)
-        waited += 1
-
     if job.cancel_requested:
         job.state = "cancelled"
         job.finished = time.time()
@@ -1090,7 +1086,7 @@ def run_job(job: Job) -> None:
         return
 
     avail_ram = host_available_ram_mb()
-    make_jobs = 1 if avail_ram < 450 else 2
+    make_jobs = 1 if avail_ram < 450 else CFG["make_jobs"]
 
     is_cas = job.manifest is not None
     ws_lock = QUEUE.workspace_lock(job.workspace_key) if is_cas else None
@@ -1249,7 +1245,7 @@ def janitor_loop() -> None:
 # --------------------------------------------------------------------------- Companion /sync.mjs Script Template
 
 SYNC_MJS_TEMPLATE = r"""#!/usr/bin/env node
-// 3012 PC Sync Companion v5.1 (Zero npm dependencies! Requires Node.js 18+)
+// 3012 PC Sync Companion v5.13 (Zero npm dependencies! Requires Node.js 18+; supports v5.9+ guarded review protocol)
 // Chay trong thu muc code tren PC: node sync.mjs [--key=<KEY>] [--pin=<6SO>] [--dir=<PATH>]
 import http from "node:http";
 import net from "node:net";
@@ -1259,6 +1255,120 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+
+function makeSyncReview(fsMod, pathMod, cryptoMod, root, canWrite = () => true) {
+  const base = fsMod.realpathSync(root);
+  const LIMIT = 8 * 1024 * 1024;
+  function resolve(rel) {
+    if (typeof rel !== "string" || !rel || rel.includes("\\") || rel.includes("\0") ||
+        rel.startsWith("/") || rel.split("/").some(x => !x || x === "." || x === ".." ||
+          [".git", ".3012", ".3012meta"].includes(x))) throw new Error("Unsafe sync path");
+    const target = pathMod.resolve(base, rel);
+    if (!target.startsWith(base + pathMod.sep)) throw new Error("Outside workspace");
+    let current = base;
+    for (const part of rel.split("/")) {
+      current = pathMod.join(current, part);
+      try { if (fsMod.lstatSync(current).isSymbolicLink()) throw new Error("Symlinks require manual review"); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+    return target;
+  }
+  function capture(rel) {
+    const target = resolve(rel);
+    let bytes = 0, count = 0, text = null, type = "missing";
+    const hash = cryptoMod.createHash("sha256");
+    function visit(file, name) {
+      if (++count > 1000) throw new Error("Review exceeds 1000 entries");
+      let stat;
+      try { stat = fsMod.lstatSync(file); }
+      catch (error) {
+        if (error.code === "ENOENT" && name === "") { hash.update("missing"); return; }
+        throw error;
+      }
+      if (stat.isSymbolicLink()) throw new Error("Symlinks require manual review");
+      if (stat.isDirectory()) {
+        if (name === "") type = "directory";
+        hash.update(JSON.stringify(["directory", name]));
+        for (const child of fsMod.readdirSync(file).sort()) visit(pathMod.join(file, child), name ? name + "/" + child : child);
+      } else if (stat.isFile()) {
+        if (stat.size > 1048576) throw new Error("File exceeds 1 MiB review limit");
+        const fd = fsMod.openSync(file, "r");
+        let body;
+        try {
+          const buffer = Buffer.alloc(1048577);
+          let used = 0, n;
+          while (used < buffer.length && (n = fsMod.readSync(fd, buffer, used, buffer.length - used, null)) > 0) used += n;
+          body = buffer.subarray(0, used);
+        } finally { fsMod.closeSync(fd); }
+        bytes += body.length;
+        if (body.length > 1048576 || bytes > LIMIT) throw new Error("Review exceeds 8 MiB");
+        hash.update(JSON.stringify(["file", name, body.length]));
+        hash.update(body);
+        if (name === "") {
+          type = "file";
+          const decoded = body.toString("utf8");
+          if (!body.includes(0) && Buffer.from(decoded, "utf8").equals(body)) text = decoded;
+        }
+      } else throw new Error("Unsupported filesystem entry");
+    }
+    visit(target, "");
+    return { path: rel, type, content: text, bytes, revision: hash.digest("hex") };
+  }
+  function read(paths) {
+    if (!Array.isArray(paths) || paths.length < 1 || paths.length > 2) throw new Error("Review one change at a time");
+    return paths.map(capture);
+  }
+  function backup(paths, id) {
+    const meta = pathMod.join(base, ".3012");
+    if (fsMod.existsSync(meta) && (!fsMod.lstatSync(meta).isDirectory() || fsMod.lstatSync(meta).isSymbolicLink())) throw new Error("Unsafe backup directory");
+    const parent = pathMod.join(meta, "sync-backups");
+    if (fsMod.existsSync(parent) && fsMod.lstatSync(parent).isSymbolicLink()) throw new Error("Unsafe backup directory");
+    fsMod.mkdirSync(parent, { recursive: true });
+    const folder = pathMod.join(parent, id);
+    fsMod.mkdirSync(folder);
+    for (let i = 0; i < paths.length; i++) {
+      const source = resolve(paths[i]);
+      if (fsMod.existsSync(source)) fsMod.cpSync(source, pathMod.join(folder, String(i)), { recursive: true, errorOnExist: true, force: false });
+    }
+    fsMod.writeFileSync(pathMod.join(folder, "manifest.json"), JSON.stringify({ paths }), { flag: "wx" });
+    const histories = fsMod.readdirSync(parent).filter(name => /^[a-f0-9-]{36}$/i.test(name))
+      .map(name => ({ name, time: fsMod.lstatSync(pathMod.join(parent, name)).mtimeMs }))
+      .sort((a, b) => b.time - a.time);
+    for (const old of histories.slice(20)) {
+      try { fsMod.rmSync(pathMod.join(parent, old.name), { recursive: true, force: true }); } catch {}
+    }
+  }
+  function apply(message) {
+    if (message.root !== base) throw new Error("PC workspace changed; preview again");
+    const change = message.change || {};
+    const paths = change.kind === "rename" ? [change.oldPath, change.path] : [change.path];
+    const states = read(paths);
+    if (!message.expected || states.some(s => message.expected[s.path] !== s.revision)) throw new Error("PC file changed since preview; refresh and review again");
+    const targets = paths.map(resolve);
+    if (!canWrite(targets)) throw new Error("Unsaved VS Code buffer; save or resolve it on PC first");
+    if (!["upsert", "delete", "rename", "mkdir"].includes(change.kind)) throw new Error("Unsupported change");
+    if (change.kind === "upsert" && (typeof change.content !== "string" || Buffer.byteLength(change.content) > 1048576)) throw new Error("Invalid content");
+    if (change.kind === "upsert" && states[0].type === "directory") throw new Error("Cannot replace a folder with text");
+    if (change.kind === "rename" && (states[0].type === "missing" || states[1].type !== "missing")) throw new Error("Rename source missing or destination exists");
+    if (change.kind === "mkdir" && !["missing", "directory"].includes(states[0].type)) throw new Error("Destination is not a directory");
+    backup(paths, cryptoMod.randomUUID());
+    if (change.kind === "upsert") {
+      fsMod.mkdirSync(pathMod.dirname(targets[0]), { recursive: true });
+      const temporary = pathMod.join(pathMod.dirname(targets[0]), ".3012-write-" + cryptoMod.randomUUID());
+      try {
+        fsMod.writeFileSync(temporary, change.content, { flag: "wx", encoding: "utf8" });
+        fsMod.renameSync(temporary, targets[0]);
+      } finally { if (fsMod.existsSync(temporary)) fsMod.unlinkSync(temporary); }
+    } else if (change.kind === "delete") {
+      if (states[0].type !== "missing") fsMod.rmSync(targets[0], { recursive: true });
+    } else if (change.kind === "rename") {
+      fsMod.mkdirSync(pathMod.dirname(targets[1]), { recursive: true });
+      fsMod.renameSync(targets[0], targets[1]);
+    } else fsMod.mkdirSync(targets[0], { recursive: true });
+    return { success: true };
+  }
+  return { read, apply, root: base };
+}
 
 const args = process.argv.slice(2);
 function getArg(name) {
@@ -1274,6 +1384,7 @@ const RELAY_URL = (getArg("relay") || process.env.SYNC_RELAY || DEFAULT_RELAY).t
 const PORT = Number(getArg("port") || args.find((a) => /^\d+$/.test(a)) || process.env.SYNC_PORT || 30120);
 const LAN_ONLY = args.includes("--lan-only");
 const ROOT = path.resolve(getArg("dir") || process.cwd());
+const syncReview = makeSyncReview(fs, path, crypto, ROOT);
 const CONFIG_FILE = path.join(os.homedir(), ".3012-sync.json");
 const CLIENT_ID = "pc-" + crypto.randomBytes(6).toString("hex");
 const IGNORED = new Set([".git", "node_modules", ".next", "dist", "build", ".DS_Store", "__pycache__", ".venv", ".build"]);
@@ -1504,6 +1615,18 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
     replyFn({ type: "pong", ts: msg.ts });
   } else if (msg.type === "request_snapshot") {
     replyFn({ type: "snapshot", files: collectSnapshot() });
+  } else if (msg.type === "review_read" || msg.type === "review_apply") {
+    try {
+      if (msg.peerID !== CLIENT_ID) throw new Error("PC instance changed; reconnect and preview again");
+      if (msg.type === "review_read") {
+        replyFn({ type: "review_state", id: msg.id, peerID: CLIENT_ID, root: syncReview.root, entries: syncReview.read(msg.paths) });
+      } else {
+        for (const rel of [msg.change?.path, msg.change?.oldPath].filter(Boolean)) suppressEcho(rel);
+        replyFn({ type: "review_result", id: msg.id, peerID: CLIENT_ID, root: syncReview.root, ...syncReview.apply(msg) });
+      }
+    } catch (error) {
+      replyFn({ type: msg.type === "review_read" ? "review_state" : "review_result", id: msg.id, success: false, error: String(error.message || error) });
+    }
   } else if (msg.type === "push_snapshot" && msg.files && typeof msg.files === "object") {
     for (const [rel, body] of Object.entries(msg.files)) {
       const abs = safeResolve(rel);
@@ -1605,9 +1728,12 @@ lanServer.on("upgrade", (req, socket) => {
         client.authenticated = true;
         replyFn({
           type: "welcome",
+          reviewProtocol: 1,
+          reviewPeerID: CLIENT_ID,
           projectName: path.basename(ROOT),
-          rootDir: ROOT,
+          rootDir: syncReview.root,
           lanUrl: `ws://${getLanIP()}:${PORT}`,
+          lanToken: PERMANENT_KEY,
           issuedPermanentKey: issuedKeyOnPair ? PERMANENT_KEY : undefined
         });
       } else {
@@ -1665,7 +1791,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${wsKey}`,
         "Sec-WebSocket-Version: 13",
-        "User-Agent: 3012-Sync-Companion/5.1",
+        "User-Agent: 3012-Sync-Companion/5.13",
         "\r\n"
       ].join("\r\n");
       sock.write(req);
@@ -1697,8 +1823,10 @@ function connectRelayRoom(secret, isPinRoom = false) {
           if (msg.type === "hello") {
             rc.sendApp({
               type: "welcome",
+              reviewProtocol: 1,
+              reviewPeerID: CLIENT_ID,
               projectName: path.basename(ROOT),
-              rootDir: ROOT,
+              rootDir: syncReview.root,
               lanUrl: `ws://${getLanIP()}:${PORT}`,
               lanToken: PERMANENT_KEY,
               issuedPermanentKey: issuedKeyOnPair ? PERMANENT_KEY : undefined
@@ -2022,6 +2150,12 @@ class Handler(BaseHTTPRequestHandler):
                     "timeoutSec": CFG["timeout"],
                     "perDeviceBurstMin": CFG["burst_device"],
                     "perDeviceHour": CFG["rate_device"],
+                    "memoryPerBuild": CFG["memory"],
+                    "cpusPerBuild": CFG["cpus"],
+                    "makeJobs": CFG["make_jobs"],
+                    "minFreeRAMMB": CFG["min_free_ram_mb"],
+                    "casCacheMB": CFG["cas_max_bytes"] // (1024 * 1024),
+                    "workspaceCacheMB": CFG["workspaces_max_bytes"] // (1024 * 1024),
                 },
             }
             return self.send_json(200, body)
@@ -2040,6 +2174,12 @@ class Handler(BaseHTTPRequestHandler):
                     "timeoutSec": CFG["timeout"],
                     "perDeviceBurstMin": CFG["burst_device"],
                     "perDeviceHour": CFG["rate_device"],
+                    "memoryPerBuild": CFG["memory"],
+                    "cpusPerBuild": CFG["cpus"],
+                    "makeJobs": CFG["make_jobs"],
+                    "minFreeRAMMB": CFG["min_free_ram_mb"],
+                    "casCacheMB": CFG["cas_max_bytes"] // (1024 * 1024),
+                    "workspaceCacheMB": CFG["workspaces_max_bytes"] // (1024 * 1024),
                 },
             }
             return self.send_json(200, body)

@@ -411,20 +411,20 @@ public struct SettingsAndThemesSheet: View {
                     .foregroundColor(.secondary)
                 }
 
-                // MARK: - 6b. On-Device 24/7 Background Terminal & Bot Runner
+                // MARK: - 6b. On-Device Local JS Jobs & Optional Keep-Alive
                 Section(preferences.tr(
-                    "Terminal & Treo Bot Chạy Ngầm 24/7 (Trên Máy)",
-                    "On-Device 24/7 Background Terminal & Bot Runner",
-                    zh: "本机 24/7 后台终端与机器人运行",
-                    ja: "端末内 24/7 バックグラウンド・Bot 実行",
-                    ko: "기기 내 24/7 백그라운드 터미널 & 봇 실행",
-                    ru: "Локальный 24/7 фон для терминала и ботов",
-                    es: "Terminal y Bots 24/7 en Segundo Plano (Local)"
+                    "Tiến trình JS Cục bộ & Bot (Trên Máy)",
+                    "On-Device JS Jobs & Bot Runner",
+                    zh: "本机 JS 任务与 Bot 运行器",
+                    ja: "端末内 JS ジョブ・Bot 実行",
+                    ko: "기기 내 JS 작업 & 봇 실행",
+                    ru: "Локальные JS-задачи и боты",
+                    es: "Tareas JS y Bots en el Dispositivo"
                 )) {
                     Toggle(
                         preferences.tr(
-                            "Giữ Terminal & Bot chạy ngầm 24/7 khi tắt màn hình (Chạy trên máy)",
-                            "Keep Terminal & Bots Alive 24/7 When Screen Off (On-Device)"
+                            "Giữ kết nối nền nỗ lực tối đa (Best-effort Audio Keep-Alive)",
+                            "Best-Effort Background Keep-Alive (iOS-Managed)"
                         ),
                         isOn: $daemonService.keepTerminalAliveInBackground
                     )
@@ -439,7 +439,7 @@ public struct SettingsAndThemesSheet: View {
 
                     Toggle(
                         preferences.tr(
-                            "Chống tự tắt màn hình khi đang mở 3012",
+                            "Giữ màn hình luôn sáng khi đang mở 3012",
                             "Prevent Screen Auto-Lock While 3012 is Open"
                         ),
                         isOn: $daemonService.preventScreenSleep
@@ -451,7 +451,7 @@ public struct SettingsAndThemesSheet: View {
                     } label: {
                         HStack {
                             Label(
-                                preferences.tr("Quản lý Bot Telegram & Tiến trình Ngầm", "Manage Telegram Bots & Background Jobs"),
+                                preferences.tr("Quản lý Bot Telegram & Tiến trình Cục bộ", "Manage Telegram Bots & Local Jobs"),
                                 systemImage: "cpu.fill"
                             )
                             Spacer()
@@ -466,8 +466,8 @@ public struct SettingsAndThemesSheet: View {
                     }
 
                     Text(preferences.tr(
-                        "Chạy hoàn toàn trên iPhone/iPad của bạn (không tải lên VPS chung), giữ kết nối mạng & tiến trình bot Telegram sống kể cả khi khóa màn hình miễn là còn pin & mạng.",
-                        "Runs 100% locally on your iPhone/iPad (not on any shared VPS), keeping Telegram bot pollers and scripts alive even with the screen locked as long as battery and network remain."
+                        "Chạy cục bộ bằng QuickJS trên iPhone/iPad (không dùng VPS chung). Lưu ý: iOS có thể tạm dừng ứng dụng nền tùy mức pin và bộ nhớ; hãy triển khai lên VPS SSH nếu cần chạy liên tục dài hạn.",
+                        "Runs locally via QuickJS on your iPhone/iPad (no shared VPS). Note: iOS may suspend background apps under memory or battery pressure; use an SSH VPS for uninterrupted hosting."
                     ))
                     .font(.footnote)
                     .foregroundColor(.secondary)

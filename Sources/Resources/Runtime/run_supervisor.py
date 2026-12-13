@@ -85,6 +85,19 @@ def run(root):
                     reason = 'disconnected'
                     break
                 if process.poll() is not None:
+                    # Drain all remaining buffered pipe bytes before closing stdout.
+                    if selector.get_map():
+                        fd = process.stdout.fileno()
+                        while True:
+                            try:
+                                data = os.read(fd, 65536)
+                            except BlockingIOError:
+                                break
+                            if not data:
+                                break
+                            room = 262144 - len(output)
+                            output.extend(data[:room])
+                            truncated |= len(data) > room
                     break
             returncode = process.poll()
     finally:

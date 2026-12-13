@@ -1,6 +1,24 @@
 import SwiftUI
 import UIKit
 
+private enum AIChatImageCache {
+    static let shared: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 48
+        return cache
+    }()
+
+    static func image(for attachment: AIAttachmentImage) -> UIImage? {
+        let key = attachment.id.uuidString as NSString
+        if let cached = shared.object(forKey: key) {
+            return cached
+        }
+        guard let decoded = UIImage(data: attachment.jpegData) else { return nil }
+        shared.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
+
 public struct AIAgentSidePanel: View {
     @ObservedObject var aiService: AIAgentService
     @ObservedObject var workspace: WorkspaceManager
@@ -22,6 +40,9 @@ public struct AIAgentSidePanel: View {
     @State private var newSkillCmd: String = ""
     @State private var newSkillTitle: String = ""
     @State private var newSkillInstruction: String = ""
+    @State private var showContextInspector: Bool = false
+    @StateObject private var voiceDictation = VoiceDictationService()
+    @State private var voiceBasePrompt: String = ""
 
     public init(
         aiService: AIAgentService,
@@ -273,11 +294,29 @@ public struct AIAgentSidePanel: View {
                             .foregroundColor(Color(hex: palette.gutterForeground))
                             .cornerRadius(6)
                     }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showContextInspector.toggle()
+                        }
+                    } label: {
+                        Label(estimatedContextBadge, systemImage: "eye")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(showContextInspector ? Color(hex: palette.accent).opacity(0.22) : Color(hex: palette.currentLineBackground))
+                            .foregroundColor(showContextInspector ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
+                            .cornerRadius(6)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
             .background(Color(hex: palette.sidebarBackground))
+
+            if showContextInspector {
+                contextInspectorPanel(palette: palette)
+            }
 
             Divider().overlay(Color.white.opacity(0.08))
 
@@ -326,7 +365,7 @@ public struct AIAgentSidePanel: View {
                     HStack(spacing: 8) {
                         ForEach(pendingImages) { img in
                             ZStack(alignment: .topTrailing) {
-                                if let uiImg = UIImage(data: img.jpegData) {
+                                if let uiImg = AIChatImageCache.image(for: img) {
                                     Image(uiImage: uiImg)
                                         .resizable()
                                         .scaledToFill()
@@ -363,6 +402,35 @@ public struct AIAgentSidePanel: View {
                     .padding(.vertical, 3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(hex: palette.headerBackground))
+            }
+
+            if let voiceErr = voiceDictation.errorMessage {
+                Text(voiceErr)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(hex: palette.headerBackground))
+            }
+
+            if let agentErr = projectAgent.errorMessage {
+                HStack(spacing: 6) {
+                    Text(agentErr)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        projectAgent.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.orange)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.10))
             }
 
             if let historyError = aiService.historySaveError {
@@ -447,6 +515,26 @@ public struct AIAgentSidePanel: View {
                 .foregroundColor(Color(hex: palette.foreground))
                 .cornerRadius(8)
 
+                // Voice Dictation Toggle
+                Button {
+                    if voiceDictation.isRecording {
+                        voiceDictation.stop()
+                    } else {
+                        voiceBasePrompt = promptInput
+                        let localeID = preferences.appLanguage == .vietnamese ? "vi-VN" : "en-US"
+                        voiceDictation.toggle(localeIdentifier: localeID) { spoken in
+                            let prefix = voiceBasePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            promptInput = prefix.isEmpty ? spoken : "\(prefix) \(spoken)"
+                        }
+                    }
+                } label: {
+                    Image(systemName: voiceDictation.isRecording ? "mic.circle.fill" : "mic.circle")
+                        .font(.system(size: 22))
+                        .foregroundColor(voiceDictation.isRecording ? .red : Color(hex: palette.gutterForeground))
+                        .frame(width: 28, height: 32)
+                }
+                .accessibilityLabel(preferences.tr("Nhập lệnh bằng giọng nói", "Voice Dictation"))
+
                 if aiService.isThinking {
                     Button {
                         aiService.stopGenerating()
@@ -457,6 +545,7 @@ public struct AIAgentSidePanel: View {
                     }
                 } else {
                     Button {
+                        voiceDictation.stop()
                         let current = promptInput
                         let imgs = pendingImages
                         promptInput = ""
@@ -481,6 +570,10 @@ public struct AIAgentSidePanel: View {
         .onChange(of: workspace.rootURL) { _ in
             showProjectTools = false
             proposedCommand = nil
+            voiceDictation.stop()
+        }
+        .onDisappear {
+            voiceDictation.stop()
         }
         .sheet(isPresented: $showProjectTools) {
             ProjectAgentToolsSheet(projectAgent: projectAgent, workspace: workspace, ai: aiService,
@@ -503,6 +596,32 @@ public struct AIAgentSidePanel: View {
             HStack(spacing: 6) {
                 switch trigger {
                 case .slash(let query, let range):
+                    let systemShortcuts: [(cmd: String, title: String)] = [
+                        ("/memory", preferences.tr("Mở Bộ nhớ Dự án", "Open Project Memory")),
+                        ("/checkpoints", preferences.tr("Xem Checkpoints khôi phục", "Open Restore Checkpoints")),
+                        ("/sshtest", preferences.tr("Mở SSH Test & VPS Agent", "Open SSH Test & VPS Agent")),
+                        ("/config", preferences.tr("Cấu hình AI & Model", "Configure AI & Models")),
+                        ("/model", preferences.tr("Đổi Model đang dùng", "Switch Active Model"))
+                    ].filter { query.isEmpty || $0.cmd.contains(query) || $0.title.lowercased().contains(query) }
+                    ForEach(systemShortcuts, id: \.cmd) { item in
+                        Button {
+                            promptInput.replaceSubrange(range, with: item.cmd)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.cmd)
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                Text(item.title)
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(hex: palette.currentLineBackground))
+                            .cornerRadius(7)
+                        }
+                    }
                     let matched = aiService.allSkills.filter {
                         query.isEmpty || $0.slashCommand.lowercased().contains(query) || $0.title.lowercased().contains(query)
                     }
@@ -696,7 +815,7 @@ public struct AIAgentSidePanel: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(msg.attachedImages) { img in
-                            if let uiImg = UIImage(data: img.jpegData) {
+                            if let uiImg = AIChatImageCache.image(for: img) {
                                 Image(uiImage: uiImg)
                                     .resizable()
                                     .scaledToFill()
@@ -765,7 +884,26 @@ public struct AIAgentSidePanel: View {
                     }
                 }
             }
-            if let error = projectAgent.errorMessage { Text(error).font(.caption).foregroundColor(.orange) }
+            if msg.pendingCodexOperationID != nil && !msg.isStreaming && msg.role == .assistant {
+                Button {
+                    let generationRoot = workspace.rootURL
+                    Task {
+                        await aiService.resumeCodexStream(messageID: msg.id) { relPath in
+                            safeExistingFileReader(relPath, expectedRoot: generationRoot)
+                        }
+                    }
+                } label: {
+                    Label(preferences.tr("Tiếp tục nhận phản hồi Codex", "Resume Codex Stream"), systemImage: "arrow.clockwise.circle.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(hex: palette.accent).opacity(0.22))
+                        .foregroundColor(Color(hex: palette.accent))
+                        .cornerRadius(6)
+                }
+                .disabled(aiService.isThinking)
+            }
+
             ForEach(msg.proposedEdits) { edit in
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
             }
@@ -801,6 +939,7 @@ public struct AIAgentSidePanel: View {
                             .foregroundColor(.green)
                         if edit.previousContent != nil || !edit.existedBeforeEdit {
                             Button {
+                                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                 aiService.revertAppliedEdit(
                                     messageID: messageID,
                                     editID: edit.id,
@@ -817,6 +956,7 @@ public struct AIAgentSidePanel: View {
                                     .foregroundColor(.orange)
                                     .cornerRadius(4)
                             }
+                            .disabled(projectAgent.isApplying || workspace.isApplyingAgentCheckpoint)
                         }
                     }
                 case .rejected:
@@ -879,20 +1019,98 @@ public struct AIAgentSidePanel: View {
         .disabled(projectAgent.isApplying)
     }
 
+    private var estimatedContextChars: Int {
+        let activeChars: Int = {
+            guard let tab = workspace.activeTab else { return 0 }
+            let rel = workspace.relativePath(for: tab.fileURL)
+            return AgentContextSecretGuard.isSensitivePath(rel) ? 0 : tab.content.count
+        }()
+        let memCap = aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000
+        let memChars = projectAgent.memory.context(maxCharacters: memCap).count
+        let treeChars = workspace.workspaceSummaryTree().count
+        let consoleChars = min(1800, runner.consoleOutput.count)
+        return activeChars + memChars + treeChars + consoleChars + promptInput.count
+    }
+
+    private var estimatedContextBadge: String {
+        let approxTokens = max(1, estimatedContextChars / 4)
+        if approxTokens >= 1000 {
+            return String(format: "~%.1fk tok", Double(approxTokens) / 1000.0)
+        }
+        return "~\(approxTokens) tok"
+    }
+
+    @ViewBuilder
+    private func contextInspectorPanel(palette: IDEColorPalette) -> some View {
+        let activeRel = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
+        let isActiveSensitive = activeRel.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false
+        let diagCount = intelligence?.diagnostics.count ?? 0
+        let gitCount = gitService?.changedFiles.count ?? 0
+        let memLen = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000).count
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label(preferences.tr("Ngữ cảnh sẽ gửi cho AI", "Context Inspector"), systemImage: "eye.fill")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(Color(hex: palette.accent))
+                Spacer()
+                Text(estimatedContextBadge)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            HStack(spacing: 8) {
+                Text(preferences.tr("File đang mở:", "Active:") + " \(activeRel ?? "—")")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(isActiveSensitive ? .orange : Color(hex: palette.foreground))
+                    .lineLimit(1)
+                if isActiveSensitive {
+                    Text(preferences.tr("Đã ẩn (.env/key)", "Protected"))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.orange)
+                }
+            }
+            Text("Memory: \(memLen) chars • @problems: \(diagCount) • @git: \(gitCount) • Secret Guard: ON")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(hex: palette.currentLineBackground).opacity(0.85))
+    }
+
+    private func safeExistingFileReader(_ relPath: String, expectedRoot: URL) -> String? {
+        guard workspace.rootURL == expectedRoot,
+              WorkspaceManager.isSafeRelativeSyncPath(relPath),
+              !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
+        let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let url = workspace.rootURL.appendingPathComponent(clean)
+        let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let canonTarget = WorkspaceManager.canonicalPath(url)
+        guard canonTarget == canonRoot || canonTarget.hasPrefix(canonRoot + "/") else { return nil }
+        if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+            return tab.isReadOnlyLargeFile ? nil : tab.content
+        }
+        return TextFileTransaction.readSnapshot(at: url, maxBytes: 256 * 1024)
+    }
+
     private func submitPrompt(_ text: String, images: [AIAttachmentImage] = []) {
         if images.isEmpty, ["/config", "/model"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
             showConfigSheet = true
             return
         }
         let localCommand = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if images.isEmpty, ["/memory", "/checkpoints", "/test"].contains(localCommand.lowercased()) {
+        if images.isEmpty, ["/memory", "/checkpoints", "/sshtest"].contains(localCommand.lowercased()) {
             proposedCommand = nil
             showProjectTools = true
             return
         }
         let generationRoot = workspace.rootURL
         let activePath = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
-        let activeCode = workspace.activeTab?.content
+        let activeCode: String? = {
+            guard let tab = workspace.activeTab, !tab.isReadOnlyLargeFile else { return nil }
+            if let activePath, AgentContextSecretGuard.isSensitivePath(activePath) { return nil }
+            return tab.content
+        }()
         let snippet = workspace.selectedSnippetInActiveTab()
         let tree = workspace.workspaceSummaryTree()
         let lastOut = runner.consoleOutput
@@ -924,17 +1142,7 @@ public struct AIAgentSidePanel: View {
                 workspaceRootPath: WorkspaceManager.canonicalPath(generationRoot),
                 projectMemoryContext: projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000),
                 existingFileReader: { relPath in
-                    guard workspace.rootURL == generationRoot,
-                          WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
-                    let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-                    let url = workspace.rootURL.appendingPathComponent(clean)
-                    let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
-                    let canonTarget = WorkspaceManager.canonicalPath(url)
-                    guard canonTarget == canonRoot || canonTarget.hasPrefix(canonRoot + "/") else { return nil }
-                    if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
-                        return tab.content
-                    }
-                    return try? String(contentsOf: url, encoding: .utf8)
+                    safeExistingFileReader(relPath, expectedRoot: generationRoot)
                 }
             )
             if workspace.rootURL == generationRoot, let reply = aiService.messages.last, reply.role == .assistant, !reply.isStreaming {

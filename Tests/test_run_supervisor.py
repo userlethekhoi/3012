@@ -83,6 +83,8 @@ assert exercise('while :; do :; done', timeout=0.2)['exitCode'] == 124
 assert exercise('while :; do :; done', lease=0.5, abandon=True)['exitCode'] == 125
 assert exercise('touch SHOULD_NOT_START', precancel=True)['exitCode'] == 130
 assert exercise('printf fail; exit 7')['exitCode'] == 7
+fast_large = exercise("python3 -c 'import sys; sys.stdout.write(\"a\"*150000 + \"END_MARKER_150K\\n\")'")
+assert fast_large['exitCode'] == 0 and fast_large['output'].endswith('END_MARKER_150K\n'), fast_large['output'][-80:]
 assert exercise("python3 -c 'print(\"x\"*600000)' ")['output'].endswith('[Output truncated at 256 KiB]')
 # Kill TERM-resistant descendants and a child that escapes the session (Linux subreaper).
 if sys.platform.startswith('linux'):

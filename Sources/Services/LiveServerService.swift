@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import AVFoundation
 import UIKit
 import CoreImage
 
@@ -42,36 +41,7 @@ public final class LiveServerService: ObservableObject {
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "com.dev.app3012.liveserver", qos: .userInitiated)
     private var rootDirectory: URL?
-    private var silentAudioPlayer: AVAudioPlayer?
     private var recentRemoteViewers: [String: Date] = [:]
-    private var hasRegisteredAudioObserver: Bool = false
-
-    private final class ObserverBag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var tokens: [NSObjectProtocol] = []
-
-        func add(_ token: NSObjectProtocol) {
-            lock.lock()
-            tokens.append(token)
-            lock.unlock()
-        }
-
-        func removeAll() {
-            lock.lock()
-            let current = tokens
-            tokens.removeAll()
-            lock.unlock()
-            for token in current {
-                NotificationCenter.default.removeObserver(token)
-            }
-        }
-    }
-
-    private let observerBag = ObserverBag()
-
-    deinit {
-        observerBag.removeAll()
-    }
 
     private final class LockedRootBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -95,7 +65,14 @@ public final class LiveServerService: ObservableObject {
         private let lock = NSLock()
         private var _enabled: Bool = false
         private var _pinCode: String = ""
+        private var _sessionToken: String = Self.makeSessionToken()
+        private var _failedAttempts: [String: (count: Int, blockedUntil: Date?)] = [:]
         private var _nonLoopbackConns: [ObjectIdentifier: NWConnection] = [:]
+
+        private static func makeSessionToken() -> String {
+            UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        }
 
         var enabled: Bool {
             lock.lock(); defer { lock.unlock() }; return _enabled
@@ -103,11 +80,39 @@ public final class LiveServerService: ObservableObject {
         var pinCode: String {
             lock.lock(); defer { lock.unlock() }; return _pinCode
         }
+        var sessionToken: String {
+            lock.lock(); defer { lock.unlock() }; return _sessionToken
+        }
         func setEnabled(_ val: Bool) {
-            lock.lock(); _enabled = val; lock.unlock()
+            lock.lock()
+            _enabled = val
+            _sessionToken = Self.makeSessionToken()
+            if !val { _failedAttempts.removeAll() }
+            lock.unlock()
         }
         func setPinCode(_ val: String) {
-            lock.lock(); _pinCode = val; lock.unlock()
+            lock.lock()
+            _pinCode = val
+            _sessionToken = Self.makeSessionToken()
+            _failedAttempts.removeAll()
+            lock.unlock()
+        }
+        func isRateLimited(host: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = _failedAttempts[host], let until = entry.blockedUntil else { return false }
+            if Date() < until { return true }
+            _failedAttempts[host] = (count: 0, blockedUntil: nil)
+            return false
+        }
+        func recordFailedPin(host: String) {
+            lock.lock(); defer { lock.unlock() }
+            let current = (_failedAttempts[host]?.count ?? 0) + 1
+            let until: Date? = current >= 5 ? Date().addingTimeInterval(60) : nil
+            _failedAttempts[host] = (count: current, blockedUntil: until)
+        }
+        func clearFailedPin(host: String) {
+            lock.lock(); defer { lock.unlock() }
+            _failedAttempts.removeValue(forKey: host)
         }
         func registerNonLoopback(_ conn: NWConnection) {
             lock.lock(); _nonLoopbackConns[ObjectIdentifier(conn)] = conn; lock.unlock()
@@ -252,65 +257,9 @@ public final class LiveServerService: ObservableObject {
         }
     }
 
-    private func registerAudioInterruptionObserverIfNeeded() {
-        guard !hasRegisteredAudioObserver else { return }
-        hasRegisteredAudioObserver = true
-        let token = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let typeVal = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let optVal = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
-            Task { @MainActor [weak self] in
-                guard let self,
-                      let raw = typeVal,
-                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-                if type == .ended {
-                    let opts = AVAudioSession.InterruptionOptions(rawValue: optVal ?? 0)
-                    if opts.contains(.shouldResume) || (self.isRunning && self.isBackgroundKeepAliveActive) {
-                        self.updateBackgroundKeepAlive(enabled: true)
-                    }
-                }
-            }
-        }
-        observerBag.add(token)
-    }
-
     public func updateBackgroundKeepAlive(enabled: Bool) {
-        if enabled && isRunning {
-            registerAudioInterruptionObserverIfNeeded()
-            if let existing = silentAudioPlayer {
-                if !existing.isPlaying {
-                    let session = AVAudioSession.sharedInstance()
-                    try? session.setCategory(.playback, options: [.mixWithOthers])
-                    try? session.setActive(true)
-                    existing.play()
-                }
-                isBackgroundKeepAliveActive = true
-                return
-            }
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, options: [.mixWithOthers])
-                try session.setActive(true)
-                let wavData = Self.makeSilentWAVData()
-                let player = try AVAudioPlayer(data: wavData)
-                player.numberOfLoops = -1
-                player.volume = 0.0
-                player.play()
-                self.silentAudioPlayer = player
-                self.isBackgroundKeepAliveActive = true
-            } catch {
-                self.isBackgroundKeepAliveActive = false
-            }
-        } else {
-            silentAudioPlayer?.stop()
-            silentAudioPlayer = nil
-            observerBag.removeAll()
-            hasRegisteredAudioObserver = false
-            isBackgroundKeepAliveActive = false
-        }
+        let shouldEnable = enabled && isRunning
+        isBackgroundKeepAliveActive = AudioKeepAliveCoordinator.shared.setLiveServerKeepAlive(shouldEnable)
     }
 
     // MARK: - HTTP Request Reader & Share Gatekeeper
@@ -415,18 +364,13 @@ public final class LiveServerService: ObservableObject {
                 return
             }
 
-            if !isLocalOwner {
-                if !self.shareBox.enabled {
-                    let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("403 Sharing Disabled".utf8), allowCORS: isLocalOwner)
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
-                    return
-                }
-                Task { @MainActor [weak self] in
-                    self?.recordRemoteViewer(host: remoteHost.isEmpty ? "viewer" : remoteHost)
-                }
+            if !isLocalOwner && !self.shareBox.enabled {
+                let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("403 Sharing Disabled".utf8), allowCORS: isLocalOwner)
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    self.shareBox.unregister(connection)
+                    connection.cancel()
+                })
+                return
             }
 
             let lines = requestText.components(separatedBy: "\r\n")
@@ -439,8 +383,9 @@ public final class LiveServerService: ObservableObject {
 
             // Optional 4-digit PIN gate for external shared viewers (owner 127.0.0.1 always bypasses)
             let requiredPIN = self.shareBox.pinCode
+            let viewerHostKey = remoteHost.isEmpty ? "viewer" : remoteHost
             if !isLocalOwner && !requiredPIN.isEmpty {
-                let expectedToken = "3012_pin=\(requiredPIN)"
+                let expectedCookie = "3012_auth=\(self.shareBox.sessionToken)"
                 let hasValidCookie = lines.contains { line in
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
                     guard trimmed.lowercased().hasPrefix("cookie:") else { return false }
@@ -448,30 +393,49 @@ public final class LiveServerService: ObservableObject {
                     return rawCookies
                         .split(separator: ";")
                         .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .contains(expectedToken)
+                        .contains(expectedCookie)
                 }
-                let queryPIN = Self.extractQueryValue(named: "pin", from: queryStr)
 
-                if pathOnly == "/__3012_auth" || queryPIN == requiredPIN {
-                    if queryPIN == requiredPIN {
-                        let redirHeaders = [
-                            "HTTP/1.1 302 Found",
-                            "Location: /",
-                            "Set-Cookie: 3012_pin=\(requiredPIN); Path=/; HttpOnly; SameSite=Lax",
-                            "Content-Length: 0",
-                            "Connection: close",
-                            "",
-                            ""
-                        ].joined(separator: "\r\n")
-                        connection.send(content: Data(redirHeaders.utf8), completion: .contentProcessed { _ in
+                if !hasValidCookie {
+                    if self.shareBox.isRateLimited(host: viewerHostKey) {
+                        let resp = Self.buildHTTPResponse(
+                            status: "429 Too Many Requests",
+                            contentType: "text/plain; charset=utf-8",
+                            body: Data("Too many wrong PIN attempts. Retry in 60 seconds.".utf8),
+                            allowCORS: isLocalOwner,
+                            extraHeaders: ["Retry-After: 60"]
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
                             self.shareBox.unregister(connection)
                             connection.cancel()
                         })
                         return
                     }
-                }
 
-                if !hasValidCookie {
+                    let queryPIN = Self.extractQueryValue(named: "pin", from: queryStr)
+                    if (pathOnly == "/__3012_auth" || queryPIN != nil), let queryPIN, !queryPIN.isEmpty {
+                        if queryPIN == requiredPIN {
+                            self.shareBox.clearFailedPin(host: viewerHostKey)
+                            let token = self.shareBox.sessionToken
+                            let redirHeaders = [
+                                "HTTP/1.1 302 Found",
+                                "Location: /",
+                                "Set-Cookie: 3012_auth=\(token); Path=/; HttpOnly; SameSite=Lax",
+                                "Content-Length: 0",
+                                "Connection: close",
+                                "",
+                                ""
+                            ].joined(separator: "\r\n")
+                            connection.send(content: Data(redirHeaders.utf8), completion: .contentProcessed { _ in
+                                self.shareBox.unregister(connection)
+                                connection.cancel()
+                            })
+                            return
+                        } else {
+                            self.shareBox.recordFailedPin(host: viewerHostKey)
+                        }
+                    }
+
                     let pinHTML = Self.buildPinGateHTML(wrongAttempt: queryPIN != nil && !queryPIN!.isEmpty)
                     let resp = Self.buildHTTPResponse(status: "401 Unauthorized", contentType: "text/html; charset=utf-8", body: Data(pinHTML.utf8), allowCORS: isLocalOwner)
                     connection.send(content: resp, completion: .contentProcessed { _ in
@@ -479,6 +443,13 @@ public final class LiveServerService: ObservableObject {
                         connection.cancel()
                     })
                     return
+                }
+            }
+
+            // Only count external viewers after PIN authentication has succeeded.
+            if !isLocalOwner {
+                Task { @MainActor [weak self] in
+                    self?.recordRemoteViewer(host: viewerHostKey)
                 }
             }
 
@@ -581,7 +552,8 @@ public final class LiveServerService: ObservableObject {
                 return
             }
 
-            guard var fileData = try? Data(contentsOf: resolvedURL) else {
+            guard let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path),
+                  let fileSizeNum = attrs[.size] as? NSNumber else {
                 let escapedRel = Self.escapeHTML(relative)
                 let notFoundHTML = """
                 <html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;">
@@ -597,9 +569,109 @@ public final class LiveServerService: ObservableObject {
                 return
             }
 
+            let totalFileBytes = fileSizeNum.intValue
             let ext = resolvedURL.pathExtension.lowercased()
             let mime = Self.mimeType(for: ext)
             let isHTML = (ext == "html" || ext == "htm")
+
+            // Stream Range requests directly via FileHandle without loading the full file into RAM.
+            if !isHTML, let rangeHeader = lines.first(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("range:") }) {
+                let rawSpec = rangeHeader.trimmingCharacters(in: .whitespaces).dropFirst("range:".count).trimmingCharacters(in: .whitespaces).lowercased()
+                if rawSpec.hasPrefix("bytes=") {
+                    let byteSpec = String(rawSpec.dropFirst("bytes=".count))
+                    let firstRange = byteSpec.split(separator: ",").first.map(String.init) ?? byteSpec
+                    let bounds = firstRange.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                    if totalFileBytes == 0 {
+                        let resp = Self.buildHTTPResponse(
+                            status: "416 Range Not Satisfiable",
+                            contentType: "text/plain",
+                            body: Data(),
+                            allowCORS: isLocalOwner,
+                            extraHeaders: ["Content-Range: bytes */0", "Accept-Ranges: bytes"]
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
+                            self.shareBox.unregister(connection)
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    if bounds.count == 2 {
+                        let startStr = bounds[0].trimmingCharacters(in: .whitespaces)
+                        let endStr = bounds[1].trimmingCharacters(in: .whitespaces)
+                        var parsedRange: ClosedRange<Int>? = nil
+                        let maxChunkBytes = 8 * 1024 * 1024
+                        if startStr.isEmpty, let suffixLen = Int(endStr), suffixLen > 0 {
+                            let start = max(0, totalFileBytes - min(suffixLen, maxChunkBytes))
+                            parsedRange = start...(totalFileBytes - 1)
+                        } else if let start = Int(startStr), start >= 0, start < totalFileBytes {
+                            let requestedEnd = endStr.isEmpty ? (totalFileBytes - 1) : min(totalFileBytes - 1, Int(endStr) ?? (totalFileBytes - 1))
+                            let cappedEnd = min(requestedEnd, start + maxChunkBytes - 1)
+                            if start <= cappedEnd {
+                                parsedRange = start...cappedEnd
+                            }
+                        }
+                        if let r = parsedRange, let handle = try? FileHandle(forReadingFrom: resolvedURL) {
+                            defer { try? handle.close() }
+                            try? handle.seek(toOffset: UInt64(r.lowerBound))
+                            let slice = (try? handle.read(upToCount: r.count)) ?? Data()
+                            let actualEnd = r.lowerBound + max(0, slice.count - 1)
+                            let resp = Self.buildHTTPResponse(
+                                status: "206 Partial Content",
+                                contentType: mime,
+                                body: slice,
+                                allowCORS: isLocalOwner,
+                                extraHeaders: [
+                                    "Accept-Ranges: bytes",
+                                    "Content-Range: bytes \(r.lowerBound)-\(actualEnd)/\(totalFileBytes)"
+                                ]
+                            )
+                            connection.send(content: resp, completion: .contentProcessed { _ in
+                                self.shareBox.unregister(connection)
+                                connection.cancel()
+                            })
+                            return
+                        } else {
+                            let resp = Self.buildHTTPResponse(
+                                status: "416 Range Not Satisfiable",
+                                contentType: "text/plain",
+                                body: Data(),
+                                allowCORS: isLocalOwner,
+                                extraHeaders: ["Content-Range: bytes */\(totalFileBytes)", "Accept-Ranges: bytes"]
+                            )
+                            connection.send(content: resp, completion: .contentProcessed { _ in
+                                self.shareBox.unregister(connection)
+                                connection.cancel()
+                            })
+                            return
+                        }
+                    }
+                }
+            }
+
+            let maxFullResponseBytes = 32 * 1024 * 1024
+            if totalFileBytes > maxFullResponseBytes {
+                let resp = Self.buildHTTPResponse(
+                    status: "413 Payload Too Large",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("File exceeds 32 MiB full-body limit. Request with HTTP Range headers for streaming.".utf8),
+                    allowCORS: isLocalOwner,
+                    extraHeaders: ["Accept-Ranges: bytes"]
+                )
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    self.shareBox.unregister(connection)
+                    connection.cancel()
+                })
+                return
+            }
+
+            guard var fileData = try? Data(contentsOf: resolvedURL) else {
+                let resp = Self.buildHTTPResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Could not read file".utf8), allowCORS: isLocalOwner)
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    self.shareBox.unregister(connection)
+                    connection.cancel()
+                })
+                return
+            }
 
             if isHTML, var htmlStr = String(data: fileData, encoding: .utf8) {
                 let liveReloadSnippet = """
@@ -624,75 +696,6 @@ public final class LiveServerService: ObservableObject {
                     htmlStr += liveReloadSnippet
                 }
                 fileData = Data(htmlStr.utf8)
-            }
-
-            if !isHTML, let rangeHeader = lines.first(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("range:") }) {
-                let rawSpec = rangeHeader.trimmingCharacters(in: .whitespaces).dropFirst("range:".count).trimmingCharacters(in: .whitespaces).lowercased()
-                if rawSpec.hasPrefix("bytes=") {
-                    let byteSpec = String(rawSpec.dropFirst("bytes=".count))
-                    let firstRange = byteSpec.split(separator: ",").first.map(String.init) ?? byteSpec
-                    let bounds = firstRange.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-                    let total = fileData.count
-                    if total == 0 {
-                        let resp = Self.buildHTTPResponse(
-                            status: "416 Range Not Satisfiable",
-                            contentType: "text/plain",
-                            body: Data(),
-                            allowCORS: isLocalOwner,
-                            extraHeaders: ["Content-Range: bytes */0", "Accept-Ranges: bytes"]
-                        )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
-                        return
-                    }
-                    if bounds.count == 2 {
-                        let startStr = bounds[0].trimmingCharacters(in: .whitespaces)
-                        let endStr = bounds[1].trimmingCharacters(in: .whitespaces)
-                        var parsedRange: ClosedRange<Int>? = nil
-                        if startStr.isEmpty, let suffixLen = Int(endStr), suffixLen > 0 {
-                            let start = max(0, total - suffixLen)
-                            parsedRange = start...(total - 1)
-                        } else if let start = Int(startStr), start >= 0, start < total {
-                            let end = endStr.isEmpty ? (total - 1) : min(total - 1, Int(endStr) ?? (total - 1))
-                            if start <= end {
-                                parsedRange = start...end
-                            }
-                        }
-                        if let r = parsedRange {
-                            let slice = Data(fileData[r.lowerBound...r.upperBound])
-                            let resp = Self.buildHTTPResponse(
-                                status: "206 Partial Content",
-                                contentType: mime,
-                                body: slice,
-                                allowCORS: isLocalOwner,
-                                extraHeaders: [
-                                    "Accept-Ranges: bytes",
-                                    "Content-Range: bytes \(r.lowerBound)-\(r.upperBound)/\(total)"
-                                ]
-                            )
-                            connection.send(content: resp, completion: .contentProcessed { _ in
-                                self.shareBox.unregister(connection)
-                                connection.cancel()
-                            })
-                            return
-                        } else {
-                            let resp = Self.buildHTTPResponse(
-                                status: "416 Range Not Satisfiable",
-                                contentType: "text/plain",
-                                body: Data(),
-                                allowCORS: isLocalOwner,
-                                extraHeaders: ["Content-Range: bytes */\(total)", "Accept-Ranges: bytes"]
-                            )
-                            connection.send(content: resp, completion: .contentProcessed { _ in
-                                self.shareBox.unregister(connection)
-                                connection.cancel()
-                            })
-                            return
-                        }
-                    }
-                }
             }
 
             let response = Self.buildHTTPResponse(
@@ -916,34 +919,5 @@ public final class LiveServerService: ObservableObject {
         case "wasm": return "application/wasm"
         default: return "text/plain; charset=utf-8"
         }
-    }
-
-    private static func makeSilentWAVData() -> Data {
-        let sampleRate: UInt32 = 8000
-        let numSamples: UInt32 = 8000
-        let dataSize: UInt32 = numSamples * 2
-        let riffSize: UInt32 = 36 + dataSize
-
-        var data = Data()
-        data.append(contentsOf: "RIFF".utf8)
-        data.append(withUnsafeBytes(of: riffSize.littleEndian) { Data($0) })
-        data.append(contentsOf: "WAVEfmt ".utf8)
-        let fmtSize: UInt32 = 16
-        let audioFormat: UInt16 = 1
-        let numChannels: UInt16 = 1
-        let byteRate: UInt32 = sampleRate * 2
-        let blockAlign: UInt16 = 2
-        let bitsPerSample: UInt16 = 16
-        data.append(withUnsafeBytes(of: fmtSize.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: audioFormat.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: numChannels.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: sampleRate.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: byteRate.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: blockAlign.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: bitsPerSample.littleEndian) { Data($0) })
-        data.append(contentsOf: "data".utf8)
-        data.append(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
-        data.append(Data(count: Int(dataSize)))
-        return data
     }
 }

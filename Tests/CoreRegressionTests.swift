@@ -13,10 +13,13 @@ enum CoreRegressionTests {
         testEditorIdentityAndSmartRun()
         try testCodexAccountProtocol()
         try testNonDestructiveFileOperations()
+        testAgentPatchAndSecretGuard()
+        try testSnapshotTarArchive()
+        try testProjectTestPresets()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots and SSH test protocol.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive and presets.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -388,5 +391,145 @@ enum CoreRegressionTests {
                 check(old.joined(separator: "\n"), new.joined(separator: "\n"), added: added, removed: removed)
             }
         }
+    }
+
+    static func testAgentPatchAndSecretGuard() {
+        // 1. Secret Guard checks
+        precondition(AgentContextSecretGuard.isSensitivePath(".env"))
+        precondition(AgentContextSecretGuard.isSensitivePath("config/.env.production"))
+        precondition(AgentContextSecretGuard.isSensitivePath("certs/signing.p12"))
+        precondition(AgentContextSecretGuard.isSensitivePath("keys/server.key"))
+        precondition(AgentContextSecretGuard.isSensitivePath(".ssh/id_ed25519"))
+        precondition(AgentContextSecretGuard.isSensitivePath("credentials.json"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".env.example"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".env.sample"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".ssh/id_ed25519.pub"))
+        precondition(!AgentContextSecretGuard.isSensitivePath("Sources/App/Main.swift"))
+
+        // 2. Exact surgical <file_patch> with two hunks
+        let original = "func greet() {\n    print(\"old\")\n}\n\nfunc bye() {\n    print(\"bye\")\n}\n"
+        let reply = """
+        Updating both functions:
+        <file_patch path="Sources/Demo.swift">
+        <<<<<<< SEARCH
+        func greet() {
+            print("old")
+        }
+        =======
+        func greet() {
+            print("hello 3012")
+        }
+        >>>>>>> REPLACE
+        <<<<<<< SEARCH
+            print("bye")
+        =======
+            print("goodbye 3012")
+        >>>>>>> REPLACE
+        </file_patch>
+        """
+        let extracted = AgentFilePatchEngine.extractAndApplyPatches(in: reply) { path in
+            path == "Sources/Demo.swift" ? original : nil
+        }
+        precondition(extracted.failures.isEmpty, "Unexpected patch failures: \(extracted.failures)")
+        precondition(extracted.patches.count == 1)
+        precondition(extracted.patches[0].newContent.contains("hello 3012"))
+        precondition(extracted.patches[0].newContent.contains("goodbye 3012"))
+
+        // 3. Reject ambiguous SEARCH block (matches twice)
+        let dupFile = "let x = 1\nlet x = 1\n"
+        let ambiguousHunks = [AgentFilePatchEngine.SearchReplaceHunk(search: "let x = 1", replace: "let x = 2")]
+        if case .applied = AgentFilePatchEngine.apply(hunks: ambiguousHunks, to: dupFile) {
+            fatalError("Ambiguous patch should have been rejected")
+        }
+
+        // 4. Reject missing SEARCH block
+        let missingHunks = [AgentFilePatchEngine.SearchReplaceHunk(search: "not present", replace: "x")]
+        if case .applied = AgentFilePatchEngine.apply(hunks: missingHunks, to: original) {
+            fatalError("Missing search block should have been rejected")
+        }
+
+        // 5. Preserves CRLF line endings
+        let crlf = "a = 1\r\nb = 2\r\n"
+        let crlfRes = AgentFilePatchEngine.apply(
+            hunks: [AgentFilePatchEngine.SearchReplaceHunk(search: "b = 2", replace: "b = 3")],
+            to: crlf
+        )
+        precondition(crlfRes == .applied("a = 1\r\nb = 3\r\n"))
+
+        // 6. Rejects path traversal in <file_patch>
+        let evil = "<file_patch path=\"../outside.txt\">\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n</file_patch>"
+        let evilRes = AgentFilePatchEngine.extractAndApplyPatches(in: evil) { _ in "a" }
+        precondition(evilRes.patches.isEmpty && evilRes.failures.count == 1)
+    }
+
+    static func testSnapshotTarArchive() throws {
+        let fm = FileManager.default
+        let srcRoot = fm.temporaryDirectory.appendingPathComponent("tar-src-\(UUID().uuidString)")
+        let dstRoot = fm.temporaryDirectory.appendingPathComponent("tar-dst-\(UUID().uuidString)")
+        let tarFile = fm.temporaryDirectory.appendingPathComponent("tar-out-\(UUID().uuidString).tar")
+        try fm.createDirectory(at: srcRoot, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: srcRoot)
+            try? fm.removeItem(at: dstRoot)
+            try? fm.removeItem(at: tarFile)
+        }
+
+        let deepDir = "very/deeply/nested/directory/structure/for/ustar/prefix/testing/segment_one/segment_two/segment_three"
+        let deepRel = "\(deepDir)/payload.txt"
+        precondition(deepRel.utf8.count > 100)
+        try fm.createDirectory(at: srcRoot.appendingPathComponent(deepDir), withIntermediateDirectories: true)
+        try "Xin chào Tiếng Việt 🙂\n".write(to: srcRoot.appendingPathComponent(deepRel), atomically: true, encoding: .utf8)
+
+        let scriptURL = srcRoot.appendingPathComponent("run.sh")
+        try "#!/bin/sh\necho ok\n".write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let tarData = try SnapshotTarArchive.build(root: srcRoot, files: ["run.sh", deepRel])
+        precondition(tarData.count % 512 == 0)
+        try tarData.write(to: tarFile, options: .atomic)
+
+        expectFailure {
+            _ = try SnapshotTarArchive.build(root: srcRoot, files: ["../escape.txt"])
+        }
+
+        // Verify real Python tarfile extraction via SnapshotTarArchive.remoteExtractCommand
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", SnapshotTarArchive.remoteExtractCommand(tarPath: tarFile.path, destDir: dstRoot.path)]
+        try proc.run()
+        proc.waitUntilExit()
+        precondition(proc.terminationStatus == 0, "Python tar extract failed")
+        precondition(!fm.fileExists(atPath: tarFile.path), "Temporary tar file should be deleted after extract")
+
+        let extractedDeep = try String(contentsOf: dstRoot.appendingPathComponent(deepRel), encoding: .utf8)
+        precondition(extractedDeep == "Xin chào Tiếng Việt 🙂\n")
+        let extractedPerms = (try fm.attributesOfItem(atPath: dstRoot.appendingPathComponent("run.sh").path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        precondition(extractedPerms & 0o100 != 0, "Executable bit should be preserved")
+    }
+
+    static func testProjectTestPresets() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("presets-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try #"{"scripts":{"test":"jest","build":"tsc","lint":"eslint ."}}"#.write(
+            to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8
+        )
+        try "FOO := bar\nall:\n\techo all\npackage:\n\techo pkg\n".write(
+            to: root.appendingPathComponent("Makefile"), atomically: true, encoding: .utf8
+        )
+        try "[tool.pytest.ini_options]\n".write(
+            to: root.appendingPathComponent("pyproject.toml"), atomically: true, encoding: .utf8
+        )
+
+        let presets = ProjectTestPresets.detect(in: root)
+        let cmds = presets.map(\.command)
+        precondition(cmds.contains("npm test"))
+        precondition(cmds.contains("npm run build"))
+        precondition(cmds.contains("npm run lint"))
+        precondition(cmds.contains("pytest -q"))
+        precondition(cmds.contains("make package"))
+        precondition(!cmds.contains("make FOO"))
     }
 }

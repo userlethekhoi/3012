@@ -167,8 +167,9 @@ public final class GitService: ObservableObject {
     }
 
     public func refreshStatus(workspaceRoot: URL, sshService: SSHWorkspaceService?) async {
-        if let ssh = sshService, ssh.isConnected {
-            let safeDir = ssh.currentRemoteDirectory.replacingOccurrences(of: "'", with: "'\\''")
+        if let ssh = sshService, ssh.isConnected,
+           let boundRemote = ssh.remoteDirectoryBound(to: workspaceRoot) {
+            let safeDir = boundRemote.replacingOccurrences(of: "'", with: "'\\''")
             let raw = await ssh.executeCommandOnVPS("cd '\(safeDir)' && git rev-parse --abbrev-ref HEAD 2>/dev/null && echo '---SPLIT---' && git status --porcelain 2>/dev/null")
             if raw.contains("---SPLIT---") {
                 let parts = raw.components(separatedBy: "---SPLIT---")
@@ -267,7 +268,12 @@ public final class GitService: ObservableObject {
         changedFiles = diffs
     }
 
-    public func commitAll(message: String, workspaceRoot: URL, sshService: SSHWorkspaceService?) async {
+    public func commitAll(
+        message: String,
+        workspaceRoot: URL,
+        sshService: SSHWorkspaceService?,
+        selectedPaths: Set<String>? = nil
+    ) async {
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else {
             statusBanner = L10n.tr("Vui lòng nhập nội dung commit.", "Please enter a commit message.")
@@ -276,21 +282,58 @@ public final class GitService: ObservableObject {
         isBusy = true
         defer { isBusy = false }
 
-        if let ssh = sshService, ssh.isConnected {
+        let activeFilter = (selectedPaths?.isEmpty == false) ? selectedPaths : nil
+
+        if let ssh = sshService, ssh.isConnected,
+           let boundRemote = ssh.remoteDirectoryBound(to: workspaceRoot) {
             let safeMsg = msg.replacingOccurrences(of: "'", with: "'\\''")
-            let safeDir = ssh.currentRemoteDirectory.replacingOccurrences(of: "'", with: "'\\''")
-            let out = await ssh.executeCommandOnVPS("cd '\(safeDir)' && git add -A && git commit -m '\(safeMsg)' 2>&1")
+            let safeDir = boundRemote.replacingOccurrences(of: "'", with: "'\\''")
+            let addClause: String
+            if let activeFilter {
+                let quotedPaths = activeFilter.sorted().map { SSHWorkspaceService.shellQuote($0) }.joined(separator: " ")
+                addClause = "git add -- \(quotedPaths)"
+            } else {
+                addClause = "git add -A"
+            }
+            let out = await ssh.executeCommandOnVPS("cd '\(safeDir)' && \(addClause) && git commit -m '\(safeMsg)' 2>&1")
             statusBanner = out.trimmingCharacters(in: .whitespacesAndNewlines)
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: sshService)
             return
         }
 
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
-        let currentPendingDeletes = Set(changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath))
+        let currentDisk = collectWorkspaceTextFiles(at: workspaceRoot)
+        let metaDir = workspaceMetaDirectory(for: workspaceRoot)
+        let fallbackBaseline: [String: String] = {
+            if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
+                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
+               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+                return decoded
+            }
+            return [:]
+        }()
+        let previousSnapshot = commits.first?.snapshotFiles ?? fallbackBaseline
+
+        let snapshot: [String: String]
         var mergedDeletes = Set(pendingPushDeletePaths)
-        mergedDeletes.formUnion(currentPendingDeletes)
-        let snapshot = collectWorkspaceTextFiles(at: workspaceRoot)
-        mergedDeletes.subtract(snapshot.keys)
+        if let activeFilter {
+            var partial = previousSnapshot
+            for path in activeFilter {
+                if let content = currentDisk[path] {
+                    partial[path] = content
+                    mergedDeletes.remove(path)
+                } else {
+                    partial.removeValue(forKey: path)
+                    mergedDeletes.insert(path)
+                }
+            }
+            snapshot = partial
+        } else {
+            let currentPendingDeletes = Set(changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath))
+            mergedDeletes.formUnion(currentPendingDeletes)
+            mergedDeletes.subtract(currentDisk.keys)
+            snapshot = currentDisk
+        }
         pendingPushDeletePaths = Array(mergedDeletes).sorted()
 
         let shortSHA = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7))
@@ -311,7 +354,9 @@ public final class GitService: ObservableObject {
         }
         saveLocalRepoMeta(workspaceRoot: workspaceRoot)
         await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-        statusBanner = "Committed [\(shortSHA)]: \(msg)"
+        statusBanner = activeFilter != nil
+            ? "Committed [\(shortSHA)] (\(activeFilter?.count ?? 0) files): \(msg)"
+            : "Committed [\(shortSHA)]: \(msg)"
     }
 
     public func discardChanges(for filePath: String, workspaceRoot: URL) async {
@@ -410,63 +455,95 @@ public final class GitService: ObservableObject {
         let oldLines = oldText.isEmpty ? [] : oldText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         let newLines = newText.isEmpty ? [] : newText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
 
-        if oldLines.count * newLines.count > 1_200_000 {
-            var fast: [UnifiedDiffLine] = []
-            var seq = 0
-            for (idx, line) in oldLines.prefix(250).enumerated() {
-                fast.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: idx + 1, newLineNumber: nil, text: line))
-                seq += 1
-            }
-            for (idx, line) in newLines.prefix(250).enumerated() {
-                fast.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: idx + 1, text: line))
-                seq += 1
-            }
-            return fast
+        var head = 0
+        let minLen = min(oldLines.count, newLines.count)
+        while head < minLen && oldLines[head] == newLines[head] { head += 1 }
+        var tail = 0
+        while tail < minLen - head && oldLines[oldLines.count - 1 - tail] == newLines[newLines.count - 1 - tail] {
+            tail += 1
         }
 
-        let m = oldLines.count
-        let n = newLines.count
-        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
-        if m > 0 && n > 0 {
+        var result: [UnifiedDiffLine] = []
+        var seq = 0
+        for idx in 0..<head {
+            result.append(UnifiedDiffLine(id: seq, kind: .context, oldLineNumber: idx + 1, newLineNumber: idx + 1, text: newLines[idx]))
+            seq += 1
+        }
+
+        let midOld = Array(oldLines[head..<(oldLines.count - tail)])
+        let midNew = Array(newLines[head..<(newLines.count - tail)])
+        let m = midOld.count
+        let n = midNew.count
+
+        if m == 0 {
+            for idx in 0..<n {
+                result.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: head + idx + 1, text: midNew[idx]))
+                seq += 1
+            }
+        } else if n == 0 {
+            for idx in 0..<m {
+                result.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: head + idx + 1, newLineNumber: nil, text: midOld[idx]))
+                seq += 1
+            }
+        } else if m > 800_000 / n {
+            for (idx, line) in midOld.prefix(250).enumerated() {
+                result.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: head + idx + 1, newLineNumber: nil, text: line))
+                seq += 1
+            }
+            for (idx, line) in midNew.prefix(250).enumerated() {
+                result.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: head + idx + 1, text: line))
+                seq += 1
+            }
+        } else {
+            // Bounded 1-byte direction table + 2 score rows (<= 800 KiB instead of 9.6 MiB [[Int]]).
+            var directions = [UInt8](repeating: 0, count: m * n)
+            var below = [Int](repeating: 0, count: n + 1)
+            var row = below
             for i in stride(from: m - 1, through: 0, by: -1) {
                 for j in stride(from: n - 1, through: 0, by: -1) {
-                    if oldLines[i] == newLines[j] {
-                        dp[i][j] = dp[i + 1][j + 1] + 1
+                    if midOld[i] == midNew[j] {
+                        row[j] = below[j + 1] + 1
+                        directions[i * n + j] = 0
+                    } else if below[j] >= row[j + 1] {
+                        row[j] = below[j]
+                        directions[i * n + j] = 1
                     } else {
-                        dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                        row[j] = row[j + 1]
+                        directions[i * n + j] = 2
                     }
+                }
+                swap(&row, &below)
+            }
+            var i = 0
+            var j = 0
+            while i < m || j < n {
+                if i < m, j < n, directions[i * n + j] == 0 {
+                    result.append(UnifiedDiffLine(id: seq, kind: .context, oldLineNumber: head + i + 1, newLineNumber: head + j + 1, text: midNew[j]))
+                    i += 1
+                    j += 1
+                    seq += 1
+                } else if i < m, j == n || directions[i * n + j] == 1 {
+                    result.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: head + i + 1, newLineNumber: nil, text: midOld[i]))
+                    i += 1
+                    seq += 1
+                } else {
+                    result.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: head + j + 1, text: midNew[j]))
+                    j += 1
+                    seq += 1
                 }
             }
         }
 
-        var result: [UnifiedDiffLine] = []
-        var i = 0
-        var j = 0
-        var seq = 0
-        while i < m && j < n {
-            if oldLines[i] == newLines[j] {
-                result.append(UnifiedDiffLine(id: seq, kind: .context, oldLineNumber: i + 1, newLineNumber: j + 1, text: newLines[j]))
-                i += 1
-                j += 1
-                seq += 1
-            } else if dp[i + 1][j] >= dp[i][j + 1] {
-                result.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: i + 1, newLineNumber: nil, text: oldLines[i]))
-                i += 1
-                seq += 1
-            } else {
-                result.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: j + 1, text: newLines[j]))
-                j += 1
-                seq += 1
-            }
-        }
-        while i < m {
-            result.append(UnifiedDiffLine(id: seq, kind: .removed, oldLineNumber: i + 1, newLineNumber: nil, text: oldLines[i]))
-            i += 1
-            seq += 1
-        }
-        while j < n {
-            result.append(UnifiedDiffLine(id: seq, kind: .added, oldLineNumber: nil, newLineNumber: j + 1, text: newLines[j]))
-            j += 1
+        let oldTailStart = oldLines.count - tail
+        let newTailStart = newLines.count - tail
+        for offset in 0..<tail {
+            result.append(UnifiedDiffLine(
+                id: seq,
+                kind: .context,
+                oldLineNumber: oldTailStart + offset + 1,
+                newLineNumber: newTailStart + offset + 1,
+                text: newLines[newTailStart + offset]
+            ))
             seq += 1
         }
         return result

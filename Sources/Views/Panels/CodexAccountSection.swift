@@ -43,27 +43,30 @@ struct CodexAccountSection: View {
                     Text("Chuyển workspace qua API thử nghiệm của Codex. Nếu tổ chức yêu cầu SSO/đăng nhập mới, dùng nút Đăng nhập lại bên dưới.")
                         .font(.caption).foregroundColor(.secondary)
                 }
-                Button("Dùng trong AI Chat / Use in AI Chat") {
+                Button(L10n.tr("Dùng trong AI Chat", "Use in AI Chat")) {
                     selecting = true
                     Task { await ai.useCodexAccount(profileID: profileID); selecting = false }
                 }
-                Button("Đăng xuất Codex trên VPS / Sign out", role: .destructive) { confirmLogout = true }
-                Button("Đăng nhập lại / Đổi tài khoản hoặc workspace") { confirmRelogin = true }
+                Button(L10n.tr("Đăng xuất Codex trên VPS", "Sign Out Codex on VPS"), role: .destructive) { confirmLogout = true }
+                Button(L10n.tr("Đăng nhập lại / Đổi tài khoản hoặc workspace", "Re-sign In / Switch Account or Workspace")) { confirmRelogin = true }
             } else if service.status?.ready == true, service.challenge == nil {
-                Button("Đăng nhập bằng ChatGPT / Sign in with ChatGPT") { Task { await service.login() } }
+                Button(L10n.tr("Đăng nhập bằng ChatGPT", "Sign in with ChatGPT")) { Task { await service.login() } }
             }
             if let challenge = service.challenge {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(challenge.userCode).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
-                    Button("Sao chép mã / Copy code") { UIPasteboard.general.string = challenge.userCode }
-                    if let url = challenge.trustedURL { Link("Mở trang đăng nhập OpenAI / Open sign-in", destination: url) }
-                    Text("Nhập mã trên trang OpenAI rồi quay lại 3012. Nếu bị chặn, kiểm tra quyền Device Code Login trong ChatGPT Security hoặc hỏi quản trị workspace.")
+                    Button(L10n.tr("Sao chép mã", "Copy Code")) { UIPasteboard.general.string = challenge.userCode }
+                    if let url = challenge.trustedURL { Link(L10n.tr("Mở trang đăng nhập OpenAI", "Open OpenAI Sign-In"), destination: url) }
+                    Text(L10n.tr(
+                        "Nhập mã trên trang OpenAI rồi quay lại 3012. Nếu bị chặn, kiểm tra quyền Device Code Login trong ChatGPT Security hoặc hỏi quản trị workspace.",
+                        "Enter the code on OpenAI and return to 3012. If blocked, verify Device Code Login in ChatGPT Security settings."
+                    ))
                         .font(.caption).foregroundColor(.secondary)
-                    Button("Hủy đăng nhập / Cancel sign-in", role: .cancel) { Task { await service.cancelLogin() } }
+                    Button(L10n.tr("Hủy đăng nhập", "Cancel Sign-In"), role: .cancel) { Task { await service.cancelLogin() } }
                 }
             }
-            Button("Cập nhật tài khoản / Refresh account") { Task { await service.refresh() } }
-            Button("Thiết lập Codex trên VPS / Set up runtime") { confirmInstall = true }
+            Button(L10n.tr("Cập nhật tài khoản", "Refresh Account")) { Task { await service.refresh() } }
+            Button(L10n.tr("Thiết lập Codex trên VPS", "Set Up Codex Runtime on VPS")) { confirmInstall = true }
             if service.busy || selecting { ProgressView() }
         } header: {
             HStack { AIProviderLogo(brand: .codex); Text("ChatGPT / Codex account") }

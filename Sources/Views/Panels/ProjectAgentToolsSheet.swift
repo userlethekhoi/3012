@@ -15,6 +15,7 @@ struct ProjectAgentToolsSheet: View {
     @State private var confirmTest = false
     @State private var restoreID: UUID?
     @State private var memorySaved = false
+    @State private var commandPresets: [ProjectTestPreset] = []
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -54,6 +55,26 @@ struct ProjectAgentToolsSheet: View {
                 Section(header: Text("Agent • SSH test")) {
                     Text(ssh.connectedProfile.map { "SSH: \($0.username)@\($0.host)" } ?? "Chưa kết nối VPS SSH / SSH disconnected")
                         .font(.caption)
+                    if !commandPresets.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(commandPresets) { preset in
+                                    Button {
+                                        command = preset.command
+                                    } label: {
+                                        Label(preset.title, systemImage: preset.icon)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(command == preset.command ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                                            .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
                     TextEditor(text: $command).font(.system(.caption, design: .monospaced)).frame(minHeight: 90)
                     Text("Chạy bản sao source trong thư mục tạm trên VPS, bằng quyền tài khoản SSH. Lệnh tối đa 180 giây; tự loại cache, .env và một số tệp khóa. Kiểm tra source trước khi gửi. Phụ thuộc cần được cài qua lệnh bạn duyệt.")
                         .font(.caption).foregroundColor(.secondary)
@@ -85,7 +106,8 @@ struct ProjectAgentToolsSheet: View {
                 guard root == workspace.rootURL else { return }
                 draft = projectAgent.memory
                 draftRoot = root
-                command = initialCommand ?? AgentTestSnapshot.suggestedCommand(root: root)
+                commandPresets = ProjectTestPresets.detect(in: root)
+                command = initialCommand ?? commandPresets.first?.command ?? AgentTestSnapshot.suggestedCommand(root: root)
             }
             .alert("Chạy lệnh trên VPS? / Run on VPS?", isPresented: $confirmTest) {
                 Button("Chạy / Run") {

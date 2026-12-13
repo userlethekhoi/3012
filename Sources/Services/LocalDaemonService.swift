@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import AVFoundation
 import Network
 
 public struct LocalDaemonJob: Identifiable, Equatable {
@@ -80,7 +79,6 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     private var nextPID: Int = 101
-    private var silentAudioPlayer: AVAudioPlayer?
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.dev.app3012.daemon.network")
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -171,13 +169,14 @@ public final class LocalDaemonService: ObservableObject {
         pathMonitor.cancel()
     }
 
-    // MARK: - 24/7 Screen-Off Background Keep-Alive (Lazy audio session only when bots/jobs are active)
+    // MARK: - Best-Effort Background Keep-Alive (delegated to shared AudioKeepAliveCoordinator)
     public func syncKeepAliveState() {
         let shouldStayAlive = runningJobsCount > 0 && keepTerminalAliveInBackground
-        if shouldStayAlive {
-            startSilentAudioLoopIfNeeded()
+        isKeepAliveActive = AudioKeepAliveCoordinator.shared.setDaemonKeepAlive(shouldStayAlive)
+        if isKeepAliveActive {
+            if keepAliveStartedAt == nil { keepAliveStartedAt = Date() }
         } else {
-            stopSilentAudioLoop()
+            keepAliveStartedAt = nil
         }
         statusSnapshot.updateMetrics(
             battery: batteryPercentage,
@@ -185,38 +184,6 @@ public final class LocalDaemonService: ObservableObject {
             networkOnline: networkOnline,
             keepAliveActive: isKeepAliveActive
         )
-    }
-
-    private func startSilentAudioLoopIfNeeded() {
-        if let player = silentAudioPlayer, player.isPlaying {
-            isKeepAliveActive = true
-            return
-        }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, options: [.mixWithOthers])
-            try session.setActive(true)
-            let wavData = Self.makeSilentWAVData()
-            let player = try AVAudioPlayer(data: wavData)
-            player.numberOfLoops = -1
-            player.volume = 0.0
-            player.prepareToPlay()
-            player.play()
-            self.silentAudioPlayer = player
-            self.isKeepAliveActive = true
-            if self.keepAliveStartedAt == nil {
-                self.keepAliveStartedAt = Date()
-            }
-        } catch {
-            self.isKeepAliveActive = false
-        }
-    }
-
-    private func stopSilentAudioLoop() {
-        silentAudioPlayer?.stop()
-        silentAudioPlayer = nil
-        isKeepAliveActive = false
-        keepAliveStartedAt = nil
     }
 
     private func startDeviceMonitors() {
@@ -269,7 +236,7 @@ public final class LocalDaemonService: ObservableObject {
                 guard let self else { return }
                 if self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
                     self.beginTransientBackgroundAssertion()
-                    self.startSilentAudioLoopIfNeeded()
+                    AudioKeepAliveCoordinator.shared.ensurePlayingIfRequested()
                 }
             }
         })
@@ -280,17 +247,6 @@ public final class LocalDaemonService: ObservableObject {
                 self.endTransientBackgroundAssertion()
                 self.refreshBatteryState()
                 self.syncKeepAliveState()
-            }
-        })
-
-        observerBag.add(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-            let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if rawType == AVAudioSession.InterruptionType.ended.rawValue,
-                   self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
-                    self.startSilentAudioLoopIfNeeded()
-                }
             }
         })
     }
@@ -526,10 +482,16 @@ public final class LocalDaemonService: ObservableObject {
             try? placeholder.write(to: envURL, atomically: true, encoding: .utf8)
         }
 
-        let botURL = root.appendingPathComponent("telegram_bot.js")
+        var botURL = root.appendingPathComponent("telegram_bot.js")
+        if FileManager.default.fileExists(atPath: botURL.path) {
+            var suffix = 2
+            while FileManager.default.fileExists(atPath: root.appendingPathComponent("telegram_bot_\(suffix).js").path) && suffix < 100 {
+                suffix += 1
+            }
+            botURL = root.appendingPathComponent("telegram_bot_\(suffix).js")
+        }
         let botTemplate = #"""
-        // 3012 On-Device 24/7 Telegram Bot (Runs locally on your iPhone/iPad — No VPS required)
-        // Enable "Keep Terminal & Bot Alive 24/7" so it keeps running even when the screen is off.
+        // 3012 On-Device Local Telegram Bot (Runs on your iPhone/iPad — best-effort while app is active; use VPS for always-on hosting)
 
         const token = process.env.TELEGRAM_BOT_TOKEN || '';
         const bot = new TelegramBot(token);
@@ -538,7 +500,7 @@ public final class LocalDaemonService: ObservableObject {
           const name = (msg.from && msg.from.first_name) ? msg.from.first_name : 'Developer';
           await bot.sendMessage(
             msg.chat.id,
-            `Xin chao ${name}! Bot nay dang chay 24/7 truc tiep tren iPhone/iPad bang 3012 IDE.`
+            `Xin chao ${name}! Bot nay dang chay cuc bo tren iPhone/iPad bang 3012 IDE.`
           );
         });
 
@@ -574,9 +536,13 @@ public final class LocalDaemonService: ObservableObject {
         });
 
         bot.startPolling(1200);
-        console.log('Bot polling loop active on device. Safe to lock screen when Keep-Alive is ON.');
+        console.log('Bot polling loop active on device. Note: iOS may suspend background apps; deploy to VPS for always-on uptime.');
         """#
-        try? botTemplate.write(to: botURL, atomically: true, encoding: .utf8)
+        do {
+            try botTemplate.write(to: botURL, atomically: true, encoding: .utf8)
+        } catch {
+            onTerminalOutput?("[Daemon] Failed to write \(botURL.lastPathComponent): \(error.localizedDescription)\r\n")
+        }
         workspace.reloadTree()
         workspace.openFile(at: botURL)
 
@@ -944,35 +910,6 @@ public final class LocalDaemonService: ObservableObject {
     }
     globalThis.TelegramBot = TelegramBot;
     """
-
-    private static func makeSilentWAVData() -> Data {
-        let sampleRate: UInt32 = 8000
-        let numSamples: UInt32 = 8000
-        let dataSize: UInt32 = numSamples * 2
-        let riffSize: UInt32 = 36 + dataSize
-
-        var data = Data()
-        data.append(contentsOf: "RIFF".utf8)
-        data.append(withUnsafeBytes(of: riffSize.littleEndian) { Data($0) })
-        data.append(contentsOf: "WAVEfmt ".utf8)
-        let fmtSize: UInt32 = 16
-        let audioFormat: UInt16 = 1
-        let numChannels: UInt16 = 1
-        let byteRate: UInt32 = sampleRate * 2
-        let blockAlign: UInt16 = 2
-        let bitsPerSample: UInt16 = 16
-        data.append(withUnsafeBytes(of: fmtSize.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: audioFormat.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: numChannels.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: sampleRate.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: byteRate.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: blockAlign.littleEndian) { Data($0) })
-        data.append(withUnsafeBytes(of: bitsPerSample.littleEndian) { Data($0) })
-        data.append(contentsOf: "data".utf8)
-        data.append(withUnsafeBytes(of: dataSize.littleEndian) { Data($0) })
-        data.append(Data(count: Int(dataSize)))
-        return data
-    }
 }
 
 private final class DeviceStatusSnapshotBox: @unchecked Sendable {

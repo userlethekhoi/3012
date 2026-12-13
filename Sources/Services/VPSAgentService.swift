@@ -116,17 +116,34 @@ final class VPSAgentService: ObservableObject {
             guard path.hasPrefix("/"), !path.contains("\n"), path.range(of: #"/\.cache/3012-agent/job\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil else { throw ProjectAgentFailure.recovery("Invalid private job directory") }
             directory = path
             _ = try await checked("mkdir -- " + AgentTestScript.quote(path + "/source"), ssh: ssh, epoch: epoch)
-            for (index, relative) in files.enumerated() {
-                errorMessage = nil
-                status = VPSAgentStatus(state: "uploading", detail: "Uploading \(index + 1)/\(files.count): \(relative)", events: [], tests: [], updated: Date().timeIntervalSince1970)
-                let parent = (relative as NSString).deletingLastPathComponent
-                if !parent.isEmpty { _ = try await checked("mkdir -p -- " + AgentTestScript.quote(path + "/source/" + parent), ssh: ssh, epoch: epoch) }
-                let source = try ProjectFileAccess.target(relative, root: snapshot)
-                let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
-                guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                try await ssh.uploadDataViaSFTP(data: data, remotePath: path + "/source/" + relative)
-                if let mode = try FileManager.default.attributesOfItem(atPath: source.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
-                    _ = try await checked("chmod u+x -- " + AgentTestScript.quote(path + "/source/" + relative), ssh: ssh, epoch: epoch)
+            var uploadedViaTar = false
+            if files.count > 3 {
+                status = VPSAgentStatus(state: "uploading", detail: "Packing & uploading \(files.count) files (tar)…", events: [], tests: [], updated: Date().timeIntervalSince1970)
+                if let tarData = try? await Task.detached(priority: .utility, operation: {
+                    try SnapshotTarArchive.build(root: snapshot, files: files)
+                }).value {
+                    guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    let remoteTar = path + "/source.tar"
+                    try await ssh.uploadDataViaSFTP(data: tarData, remotePath: remoteTar)
+                    let extract = try await ssh.executeAgentCommand(SnapshotTarArchive.remoteExtractCommand(tarPath: remoteTar, destDir: path + "/source"))
+                    if extract.exitCode == 0 {
+                        uploadedViaTar = true
+                    }
+                }
+            }
+            if !uploadedViaTar {
+                for (index, relative) in files.enumerated() {
+                    errorMessage = nil
+                    status = VPSAgentStatus(state: "uploading", detail: "Uploading \(index + 1)/\(files.count): \(relative)", events: [], tests: [], updated: Date().timeIntervalSince1970)
+                    let parent = (relative as NSString).deletingLastPathComponent
+                    if !parent.isEmpty { _ = try await checked("mkdir -p -- " + AgentTestScript.quote(path + "/source/" + parent), ssh: ssh, epoch: epoch) }
+                    let source = try ProjectFileAccess.target(relative, root: snapshot)
+                    let data = try await Task.detached(priority: .utility) { try Data(contentsOf: source) }.value
+                    guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    try await ssh.uploadDataViaSFTP(data: data, remotePath: path + "/source/" + relative)
+                    if let mode = try FileManager.default.attributesOfItem(atPath: source.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
+                        _ = try await checked("chmod u+x -- " + AgentTestScript.quote(path + "/source/" + relative), ssh: ssh, epoch: epoch)
+                    }
                 }
             }
             try await ssh.uploadDataViaSFTP(data: Data(contentsOf: workerURL), remotePath: path + "/agent_worker.py")
@@ -212,5 +229,17 @@ final class VPSAgentService: ObservableObject {
             try FileManager.default.removeItem(at: journal(root))
             self.job = nil; status = nil; result = nil; errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    /// Removes only the local iOS job record so a rebooted/orphaned VPS never permanently blocks new tasks.
+    func forceClearLocalJob() {
+        guard !busy else { return }
+        if let root {
+            try? FileManager.default.removeItem(at: journal(root))
+        }
+        job = nil
+        status = nil
+        result = nil
+        errorMessage = nil
     }
 }

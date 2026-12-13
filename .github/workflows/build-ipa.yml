@@ -93,6 +93,9 @@ jobs:
             Sources/Models/AIProviderModels.swift \
             Sources/Services/EditorDocumentGate.swift \
             Sources/Services/CodexAccountCore.swift \
+            Sources/Services/AgentPatchCore.swift \
+            Sources/Services/SnapshotTarArchive.swift \
+            Sources/Services/ProjectTestPresets.swift \
             Tests/CoreRegressionTests.swift \
             -o build/core-regression-tests
           build/core-regression-tests
@@ -186,8 +189,9 @@ jobs:
       - name: Generate Xcode Project via XcodeGen
         run: xcodegen generate
 
-      - name: Cache Swift Package Manager
-        uses: actions/cache@v4
+      - name: Restore Swift Package Manager Cache
+        id: spm-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
@@ -195,10 +199,18 @@ jobs:
           key: ${{ runner.os }}-spm-ios15-${{ hashFiles('project.yml') }}
           restore-keys: |
             ${{ runner.os }}-spm-ios15-
-          save-always: true
 
       - name: Resolve Swift Package Dependencies
         run: xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012 -clonedSourcePackagesDirPath build/SourcePackages
+
+      - name: Save Swift Package Manager Cache
+        if: always() && steps.spm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            build/SourcePackages
+          key: ${{ runner.os }}-spm-ios15-${{ hashFiles('project.yml') }}
 
       - name: Build Release App (Unsigned)
         run: |

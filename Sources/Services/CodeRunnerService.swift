@@ -285,6 +285,15 @@ public final class CodeRunnerService: ObservableObject {
             let outText = pieces.isEmpty ? "(Program exited with 0 — no output)" : pieces.joined(separator: "\n")
             let failed = (buildCode != 0 || exitCode != 0 || json["timedOut"] as? Bool == true)
             return (outText, failed, "Fast Engine (\(compilerID))")
+        } catch let urlErr as URLError {
+            let offlineCodes: Set<URLError.Code> = [
+                .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed,
+                .cannotConnectToHost, .dataNotAllowed, .internationalRoamingOff
+            ]
+            if offlineCodes.contains(urlErr.code) {
+                return ("[Network Error] Fast compiler unreachable (\(urlErr.localizedDescription)). Check internet connection or configure your VPS.", true, "Fast Engine (\(compilerID))")
+            }
+            return unconfirmed
         } catch {
             return unconfirmed
         }
@@ -436,9 +445,9 @@ public final class CodeRunnerService: ObservableObject {
               code <file>        Open or create & open file in 3012 Editor
               dir / ls | cd | pwd | tree | type / cat | copy / cp | move / mv | del / rm
               gcc / g++ / python / node / swift / npm / git / zip / unzip / wget / curl / ping
-              bot new [tok]      Create & launch 24/7 local Telegram bot
-              ps | logs | kill   Manage running background processes on device
-              keepalive on/off   Toggle screen-off 24/7 Keep-Alive
+              bot new [tok]      Create & launch local Telegram bot (foreground / optional keep-alive)
+              ps | logs | kill   Manage running local daemon jobs on device
+              keepalive on/off   Toggle best-effort background audio keep-alive (iOS-managed)
               cls / clear        Clear terminal history
             """)
         case "clear":

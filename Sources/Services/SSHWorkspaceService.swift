@@ -173,7 +173,26 @@ public final class SSHWorkspaceService: ObservableObject {
 
     private var sshClient: SSHClient?
     // An uncertain Stop must not silently allow another run on the same VPS.
-    private var pendingForegroundRuns: [UUID: String] = [:]
+    private var pendingForegroundRuns: [UUID: String] = [:] {
+        didSet { pendingForegroundRunsVersion &+= 1 }
+    }
+    @Published private var pendingForegroundRunsVersion: Int = 0
+
+    public var hasPendingUnconfirmedRun: Bool {
+        guard let id = connectedProfile?.id else { return false }
+        return pendingForegroundRuns[id] != nil
+    }
+
+    public func clearPendingForegroundRun() {
+        guard let id = connectedProfile?.id, let dir = pendingForegroundRuns.removeValue(forKey: id) else { return }
+        statusMessage = L10n.tr(
+            "Đã xóa trạng thái phiên chạy VPS chưa xác nhận.",
+            "Cleared unconfirmed VPS run lock."
+        )
+        Task { [weak self] in
+            _ = try? await self?.executeRunCommand("rm -rf -- " + AgentTestScript.quote(dir))
+        }
+    }
     private var sftpClient: SFTPClient?
     private var ptyTask: Task<Void, Never>?
     private var ptyStdinWriter: TTYStdinWriter?
@@ -972,12 +991,18 @@ public final class SSHWorkspaceService: ObservableObject {
         do {
             try Task.checkCancellation()
             if let profileID, let previous = pendingForegroundRuns[profileID] {
-                let reply = try await executeRunCommand(RemoteRunProtocol.poll(previous, cancel: true))
-                guard reply.exitCode == 0, try RemoteRunProtocol.status(reply.output).state == "finished" else {
-                    throw ProjectAgentFailure.recovery("Previous VPS run has not acknowledged Stop. Retry after reconnect/cleanup; no new program was started.")
+                let existsCheck = try? await executeRunCommand("[ -d " + AgentTestScript.quote(previous) + " ] && echo PRESENT || echo GONE")
+                if let existsCheck, existsCheck.exitCode == 0,
+                   existsCheck.output.trimmingCharacters(in: .whitespacesAndNewlines) == "GONE" {
+                    pendingForegroundRuns[profileID] = nil
+                } else {
+                    let reply = try await executeRunCommand(RemoteRunProtocol.poll(previous, cancel: true))
+                    guard reply.exitCode == 0, try RemoteRunProtocol.status(reply.output).state == "finished" else {
+                        throw ProjectAgentFailure.recovery("Previous VPS run has not acknowledged Stop. Retry after reconnect/cleanup or clear the lock in Connections Hub; no new program was started.")
+                    }
+                    _ = try? await executeRunCommand("rm -rf -- " + AgentTestScript.quote(previous))
+                    pendingForegroundRuns[profileID] = nil
                 }
-                _ = try? await executeRunCommand("rm -rf -- " + AgentTestScript.quote(previous))
-                pendingForegroundRuns[profileID] = nil
             }
             let plan = try RuntimeRunPlan.make(language: language.rawValue, entry: entry, code: code)
             guard let worker = Bundle.main.url(forResource: "run_supervisor", withExtension: "py") else {
@@ -1006,22 +1031,39 @@ public final class SSHWorkspaceService: ObservableObject {
             let project = directory + "/project"
             let made = try await executeRunCommand("mkdir -p -- " + AgentTestScript.quote(project))
             guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
-            for relative in files {
-                try Task.checkCancellation()
-                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                let parent = (relative as NSString).deletingLastPathComponent
-                if !parent.isEmpty {
-                    let made = try await executeRunCommand("mkdir -p -- " + AgentTestScript.quote(project + "/" + parent))
-                    guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
+            var uploadedViaTar = false
+            if files.count > 3 {
+                if let tarData = try? await Task.detached(priority: .utility, operation: {
+                    try SnapshotTarArchive.build(root: snapshot, files: files)
+                }).value {
+                    try Task.checkCancellation()
+                    guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    let remoteTar = directory + "/snapshot.tar"
+                    try await uploadDataViaSFTP(data: tarData, remotePath: remoteTar)
+                    let extracted = try await executeRunCommand(SnapshotTarArchive.remoteExtractCommand(tarPath: remoteTar, destDir: project))
+                    if extracted.exitCode == 0 {
+                        uploadedViaTar = true
+                    }
                 }
-                let file = try ProjectFileAccess.target(relative, root: snapshot)
-                let data = try await Task.detached(priority: .utility) { try Data(contentsOf: file) }.value
-                try Task.checkCancellation()
-                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                try await uploadDataViaSFTP(data: data, remotePath: project + "/" + relative)
-                if let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
-                    let chmod = try await executeRunCommand("chmod u+x -- " + AgentTestScript.quote(project + "/" + relative))
-                    guard chmod.exitCode == 0 else { throw ProjectAgentFailure.recovery(chmod.output) }
+            }
+            if !uploadedViaTar {
+                for relative in files {
+                    try Task.checkCancellation()
+                    guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    let parent = (relative as NSString).deletingLastPathComponent
+                    if !parent.isEmpty {
+                        let made = try await executeRunCommand("mkdir -p -- " + AgentTestScript.quote(project + "/" + parent))
+                        guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
+                    }
+                    let file = try ProjectFileAccess.target(relative, root: snapshot)
+                    let data = try await Task.detached(priority: .utility) { try Data(contentsOf: file) }.value
+                    try Task.checkCancellation()
+                    guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                    try await uploadDataViaSFTP(data: data, remotePath: project + "/" + relative)
+                    if let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
+                        let chmod = try await executeRunCommand("chmod u+x -- " + AgentTestScript.quote(project + "/" + relative))
+                        guard chmod.exitCode == 0 else { throw ProjectAgentFailure.recovery(chmod.output) }
+                    }
                 }
             }
             for (name, data) in [("supervisor.py", try Data(contentsOf: worker)),
@@ -1319,6 +1361,35 @@ public final class SSHWorkspaceService: ObservableObject {
                     }
                 }
                 nwConn.start(queue: queue)
+            }
+
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                switch state {
+                case .failed(let err):
+                    let message = err.localizedDescription
+                    Task { @MainActor [weak self, weak listener] in
+                        guard let self else { return }
+                        if let listener, self.tunnelListeners[localPort] === listener {
+                            self.tunnelListeners.removeValue(forKey: localPort)
+                        }
+                        self.tunnelConnectionStore.cancelAll(forPort: localPort)
+                        self.activeTunnels.removeAll { $0.localPort == localPort }
+                        self.statusMessage = L10n.tr(
+                            "Cổng forward \(localPort) lỗi: \(message)",
+                            "Port forward \(localPort) failed: \(message)"
+                        )
+                    }
+                case .cancelled:
+                    Task { @MainActor [weak self, weak listener] in
+                        guard let self else { return }
+                        if let listener, self.tunnelListeners[localPort] === listener {
+                            self.tunnelListeners.removeValue(forKey: localPort)
+                        }
+                        self.activeTunnels.removeAll { $0.localPort == localPort }
+                    }
+                default:
+                    break
+                }
             }
 
             listener.start(queue: tunnelQueue)

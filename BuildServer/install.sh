@@ -5,14 +5,175 @@
 #
 # Flags / Env:
 #   --rebuild-image / FORCE_REBUILD=1 : rebuild 3012-theos-builder Docker image from scratch
+#   --small-vps : apply the 2 GB RAM resource profile, including existing installations
+#   --source-dir <checkout-or-BuildServer> : install local source without fetching GitHub
+
+say()  { printf '\033[1;32m[3012]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[3012]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[3012] %s\033[0m\n' "$*" >&2; exit 1; }
+
+redact_tunnel_output() {
+    # Use stdin so neither the token nor raw diagnostics enter Python's argv or a file.
+    printf '%s\0%s' "$1" "$2" | python3 -c '
+import re
+import sys
+
+token, _, output = sys.stdin.read().partition("\0")
+if token:
+    output = output.replace(token, "[REDACTED]")
+output = re.sub(r"eyJ[A-Za-z0-9_./+=-]+", "[REDACTED]", output)
+sys.stdout.write(output)
+if output and not output.endswith("\n"):
+    sys.stdout.write("\n")
+'
+}
+
+install_tunnel_service() {
+    local token_input="$1" tunnel_token install_output install_status
+    # The dashboard's hidden text is not a usable token. Reject before changing services.
+    if [[ "$token_input" == *'*'* ]]; then
+        printf '[3012] Token đang bị che bằng dấu *. Hãy dùng nút Copy của Cloudflare để lấy token/câu lệnh đầy đủ; chưa thay đổi dịch vụ tunnel.\n' >&2
+        return 1
+    fi
+    token_input="${token_input#"${token_input%%[![:space:]]*}"}"
+    token_input="${token_input%"${token_input##*[![:space:]]}"}"
+    # Accept either the raw token or the dashboard's full service-install command.
+    if [[ "$token_input" =~ (eyJ[A-Za-z0-9_./+=-]+) ]]; then
+        tunnel_token="${BASH_REMATCH[1]}"
+    else
+        tunnel_token="$token_input"
+    fi
+    if [ -z "$tunnel_token" ]; then
+        printf '[3012] Chưa nhập token; chưa thay đổi dịch vụ tunnel.\n' >&2
+        return 1
+    fi
+    # Do not uninstall an existing service just to attempt installation. On conflict,
+    # retain its configuration and show cloudflared's original error below.
+    if install_output=$(cloudflared service install "$tunnel_token" 2>&1); then
+        say "Đã cài dịch vụ Cloudflare Tunnel."
+        return 0
+    else
+        install_status=$?
+        printf '[3012] cloudflared service install thất bại (mã thoát %s). Chi tiết đã ẩn token:\n' "$install_status" >&2
+        redact_tunnel_output "$tunnel_token" "$install_output" >&2
+        return "$install_status"
+    fi
+}
+
+resolve_local_build_source() {
+    local candidate="$1" required
+    [ -d "$candidate" ] || die "Thư mục --source-dir không tồn tại: $candidate"
+    candidate=$(cd "$candidate" && pwd -P)
+    if [ -d "$candidate/BuildServer" ]; then
+        candidate="$candidate/BuildServer"
+    fi
+    for required in server/build_server.py image/Dockerfile image/entrypoint.sh \
+                    config/3012-build.env.example config/3012-build.small-vps.env \
+                    systemd/3012-build.service; do
+        [ -f "$candidate/$required" ] || die "Source local thiếu BuildServer/$required: $candidate"
+    done
+    printf '%s\n' "$candidate"
+}
+
+copy_local_build_source() {
+    python3 - "$1" "$2" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1]).resolve()
+destination = Path(sys.argv[2]).resolve()
+if source == destination:
+    sys.exit(0)
+if source in destination.parents:
+    sys.exit("[3012] Không thể chép source vào thư mục con của chính source.")
+shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=True)
+PY
+}
+
+use_small_vps_profile() {
+    local requested="$1" existing_config="$2" total_ram_mb="$3"
+    [ "$requested" = "1" ] && return 0
+    [ "$existing_config" = "0" ] || return 1
+    [[ "$total_ram_mb" =~ ^[0-9]+$ ]] || return 1
+    [ "$total_ram_mb" -gt 0 ] && [ "$total_ram_mb" -le 3072 ]
+}
+
+apply_env_profile() {
+    local env_path="$1" profile_path="$2" temporary_path
+    [ -s "$profile_path" ] || die "Không tìm thấy resource profile: $profile_path"
+    temporary_path=$(mktemp "${env_path}.tmp.XXXXXX")
+    # Replace only keys declared by the selected profile, keeping other settings/comments.
+    if ! awk -F= '
+        FNR == NR {
+            if ($0 ~ /^[A-Z0-9_]+=/) {
+                keys[++count] = $1
+                values[$1] = substr($0, index($0, "=") + 1)
+            }
+            next
+        }
+        $1 in values {
+            if (!seen[$1]++) print $1 "=" values[$1]
+            next
+        }
+        { print }
+        END {
+            for (i = 1; i <= count; i++)
+                if (!seen[keys[i]]) print keys[i] "=" values[keys[i]]
+        }
+    ' "$profile_path" "$env_path" > "$temporary_path"; then
+        rm -f "$temporary_path"
+        die "Không thể áp resource profile vào $env_path"
+    fi
+    chmod --reference="$env_path" "$temporary_path"
+    chown --reference="$env_path" "$temporary_path"
+    mv -f "$temporary_path" "$env_path"
+}
+
+disk_available_mb() {
+    df -Pm "$1" | awk 'NR == 2 { print $4 }'
+}
+
+preflight_build_resources() {
+    local rebuilding="$1" docker_root="$2" data_parent="$3" total_ram_mb="$4" cpu_count="$5"
+    local docker_free_mb data_free_mb
+    docker_free_mb=$(disk_available_mb "$docker_root")
+    data_free_mb=$(disk_available_mb "$data_parent")
+    [[ "$docker_free_mb" =~ ^[0-9]+$ && "$data_free_mb" =~ ^[0-9]+$ ]] \
+        || die "Không đọc được dung lượng trống của Docker/data directory."
+    say "Preflight: CPU ${cpu_count} luồng • RAM ${total_ram_mb} MiB • Docker trống ${docker_free_mb} MiB ($docker_root) • Dữ liệu trống ${data_free_mb} MiB ($data_parent)."
+    if [ "$rebuilding" = "1" ] && [ "$docker_free_mb" -lt 8192 ]; then
+        # Dockerfile downloads LLVM and two iOS SDKs on top of Ubuntu/build tools.
+        # Archives, extracted SDKs and intermediate layers coexist during the first build.
+        # 8 GiB is an installer headroom floor, not a measured image size/guarantee.
+        die "Không đủ đĩa để build image Theos: cần tối thiểu 8192 MiB trống tại $docker_root (hiện ${docker_free_mb} MiB). Ubuntu + compiler LLVM + hai iOS SDK và các layer/tệp tải tạm cùng chiếm đĩa; hãy giải phóng hoặc mở rộng đĩa rồi chạy lại."
+    fi
+    if [ "$data_free_mb" -lt 1024 ]; then
+        die "Thư mục dữ liệu chỉ còn ${data_free_mb} MiB trống; cần ít nhất 1024 MiB dự phòng trước khi cài/cập nhật build server."
+    fi
+    if [ "$rebuilding" != "1" ] && [ "$docker_free_mb" -lt 2048 ]; then
+        warn "Docker còn dưới 2048 MiB trống. Lần này chỉ cập nhật entrypoint; cần dọn đĩa trước khi rebuild toàn bộ toolchain."
+    fi
+}
+
+main() {
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
 REBUILD_IMAGE="${FORCE_REBUILD:-0}"
-for arg in "$@"; do
-    case "$arg" in
-        --rebuild-image) REBUILD_IMAGE=1 ;;
+SMALL_VPS_REQUESTED=0
+LOCAL_SOURCE_INPUT=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --rebuild-image) REBUILD_IMAGE=1; shift ;;
+        --small-vps) SMALL_VPS_REQUESTED=1; shift ;;
+        --source-dir)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || die "--source-dir cần đường dẫn checkout hoặc thư mục BuildServer."
+            LOCAL_SOURCE_INPUT="$2"
+            shift 2
+            ;;
+        *) shift ;;
     esac
 done
 
@@ -25,14 +186,22 @@ SERVICE=3012-build
 SVC_USER=b3012
 IMAGE=3012-theos-builder:latest
 
-say()  { printf '\033[1;32m[3012]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[3012]\033[0m %s\n' "$*"; }
-die()  { printf '\033[1;31m[3012] %s\033[0m\n' "$*" >&2; exit 1; }
-
 [ "$(id -u)" -eq 0 ] || die "Hãy chạy bằng quyền root (sudo)."
 [ "$(uname -m)" = "x86_64" ] || die "Hiện chỉ hỗ trợ VPS x86_64."
 . /etc/os-release
 [ "${ID:-}" = "ubuntu" ] || die "Hiện chỉ hỗ trợ Ubuntu 22.04 / 24.04."
+LOCAL_BUILD_SOURCE=""
+if [ -n "$LOCAL_SOURCE_INPUT" ]; then
+    LOCAL_BUILD_SOURCE=$(resolve_local_build_source "$LOCAL_SOURCE_INPUT")
+fi
+HOST_RAM_MB=$(awk '/^MemTotal:/ { printf "%d\n", $2 / 1024; found=1; exit } END { if (!found) print 0 }' /proc/meminfo)
+HOST_CPU_COUNT=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1')
+EXISTING_CONFIG=0
+[ ! -f "$ENV_FILE" ] || EXISTING_CONFIG=1
+SMALL_VPS_ACTIVE=0
+if use_small_vps_profile "$SMALL_VPS_REQUESTED" "$EXISTING_CONFIG" "$HOST_RAM_MB"; then
+    SMALL_VPS_ACTIVE=1
+fi
 
 say "1/6 Kiểm tra gói cần thiết (git, python3, curl)..."
 if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
@@ -45,10 +214,23 @@ if ! command -v docker >/dev/null 2>&1; then
     curl -fsSL https://get.docker.com | sh
 fi
 systemctl is-active --quiet docker || systemctl start docker
+DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+[ -n "$DOCKER_ROOT" ] && [ -d "$DOCKER_ROOT" ] || die "Không xác định được Docker Root Dir. Kiểm tra docker info."
+NEEDS_IMAGE_BUILD="$REBUILD_IMAGE"
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    NEEDS_IMAGE_BUILD=1
+fi
+preflight_build_resources "$NEEDS_IMAGE_BUILD" "$DOCKER_ROOT" "$(dirname "$DATA_DIR")" "$HOST_RAM_MB" "$HOST_CPU_COUNT"
+if [ "$SMALL_VPS_ACTIVE" = "1" ]; then
+    say "Sẽ áp profile VPS nhỏ: 1 build/lần, make -j1, tối đa 1 GiB RAM/build. Thời gian và mức RAM thực tế còn tùy dự án."
+fi
 
-say "2/6 Tải mã nguồn build & sync server vào $INSTALL_DIR ..."
+say "2/6 Chuẩn bị mã nguồn build & sync server tại $INSTALL_DIR ..."
 mkdir -p "$INSTALL_DIR"
-if [ -d "$INSTALL_DIR/src/.git" ]; then
+if [ -n "$LOCAL_BUILD_SOURCE" ]; then
+    say "Dùng source local: $LOCAL_BUILD_SOURCE"
+    copy_local_build_source "$LOCAL_BUILD_SOURCE" "$INSTALL_DIR/src/BuildServer"
+elif [ -d "$INSTALL_DIR/src/.git" ]; then
     git -C "$INSTALL_DIR/src" fetch -q --depth 1 origin "$BRANCH"
     git -C "$INSTALL_DIR/src" reset -q --hard FETCH_HEAD
 else
@@ -67,7 +249,7 @@ mkdir -p "$DATA_DIR/artifacts" "$DATA_DIR/queue" "$DATA_DIR/cas" "$DATA_DIR/cas/
 chown -R "$SVC_USER:$SVC_USER" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
-if [ "$REBUILD_IMAGE" = "1" ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+if [ "$NEEDS_IMAGE_BUILD" = "1" ]; then
     say "4/6 Build Docker image Theos (lần đầu khoảng 5-10 phút)..."
     docker build --pull -t "$IMAGE" "$INSTALL_DIR/src/BuildServer/image"
     docker image prune -f >/dev/null 2>&1 || true
@@ -96,6 +278,10 @@ else
             printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
         fi
     done < "$INSTALL_DIR/src/BuildServer/config/3012-build.env.example"
+fi
+if [ "$SMALL_VPS_ACTIVE" = "1" ]; then
+    apply_env_profile "$ENV_FILE" "$INSTALL_DIR/src/BuildServer/config/3012-build.small-vps.env"
+    say "Đã áp resource profile VPS nhỏ vào $ENV_FILE; giữ nguyên URL/port, giới hạn dự án và các cấu hình ngoài profile."
 fi
 BUILD_PORT=$(grep -E '^BUILD_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2 | tr -dc '0-9' || true)
 BUILD_PORT="${BUILD_PORT:-8787}"
@@ -132,14 +318,10 @@ else
         read -rs TOKEN < /dev/tty || true
         printf '\n' > /dev/tty
     fi
-    if printf '%s' "$TOKEN" | grep -qE 'eyJ[A-Za-z0-9_.=-]+'; then
-        TOKEN="$(printf '%s' "$TOKEN" | grep -oE 'eyJ[A-Za-z0-9_.=-]+' | head -n 1)"
-    fi
     if [ -n "$TOKEN" ]; then
-        cloudflared service uninstall >/dev/null 2>&1 || true
-        cloudflared service install "$TOKEN" >/dev/null 2>&1 || die "Không cài được tunnel — kiểm tra lại token."
+        install_tunnel_service "$TOKEN" \
+            || die "Chưa cài được tunnel. Xem nguyên nhân cloudflared ở trên; build server nội bộ vẫn chạy."
         unset TOKEN
-        say "Đã kết nối Cloudflare Tunnel."
     else
         warn "Bỏ qua tunnel. Chạy lại script này khi đã có token."
     fi
@@ -163,5 +345,14 @@ cat <<EOF
    - Log        : journalctl -u $SERVICE -f
    - Rebuild Docker (khi cần cập nhật SDK mới):
        curl -fsSL https://raw.githubusercontent.com/userlethekhoi/3012/main/BuildServer/install.sh | sudo bash -s -- --rebuild-image
+   - Áp profile VPS 2 GB RAM cho bản cài hiện có:
+       curl -fsSL https://raw.githubusercontent.com/userlethekhoi/3012/main/BuildServer/install.sh | sudo bash -s -- --small-vps
 ────────────────────────────────────────────────────────────
 EOF
+}
+
+# Sourcing exposes the pure profile/preflight helpers for tests without installing.
+# bash via stdin (curl | bash) has no BASH_SOURCE entry and still runs main.
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    main "$@"
+fi

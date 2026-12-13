@@ -145,6 +145,45 @@ class AgentWorkerTests(unittest.TestCase):
         self.assertNotIn('test-secret', json.dumps(value))
         self.assertFalse((self.job / 'result.json').exists())
 
+    def test_parse_action_json_strips_fences_and_think_blocks(self):
+        fenced = '```json\n{"tool": "read_file", "path": "main.py"}\n```'
+        self.assertEqual(worker.parse_action_json(fenced), {'tool': 'read_file', 'path': 'main.py'})
+        thought = '<think>Let me inspect main.py</think>\n```json\n{"tool":"list_files"}\n```'
+        self.assertEqual(worker.parse_action_json(thought), {'tool': 'list_files'})
+        prosey = 'Sure, calling tool:\n{"tool": "run_test"}\nDone.'
+        self.assertEqual(worker.parse_action_json(prosey), {'tool': 'run_test'})
+        self.assertTrue(worker.is_reasoning_model('o3-mini'))
+        self.assertTrue(worker.is_reasoning_model('openai/gpt-5'))
+        self.assertFalse(worker.is_reasoning_model('gpt-4o'))
+
+    def test_reasoning_model_uses_max_completion_tokens(self):
+        captured = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                captured.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                data = json.dumps(dict(choices=[dict(message=dict(content='```json\n{"tool":"finish","summary":"ok"}\n```'))])).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(data)
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            self.config['endpoint'] = 'http://127.0.0.1:%d/v1/chat/completions' % server.server_port
+            self.config['model'] = 'gpt-5-mini'
+            self.save_config()
+            task = worker.Worker(self.job)
+            raw = task.model([dict(role='user', content='hi')])
+            self.assertEqual(worker.parse_action_json(raw)['tool'], 'finish')
+            self.assertIn('max_completion_tokens', captured[0])
+            self.assertNotIn('max_tokens', captured[0])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()

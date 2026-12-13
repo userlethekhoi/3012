@@ -77,6 +77,7 @@ public struct LeftExplorerDrawer: View {
     @State private var commitMessageInput: String = ""
     @State private var cloneRepoInput: String = ""
     @State private var selectedGitDiffText: String? = nil
+    @State private var selectedGitPaths: Set<String> = []
     @State private var remoteBranches: [String] = []
     @State private var isLoadingBranches: Bool = false
     @State private var showCreateBranchAlert: Bool = false
@@ -1138,7 +1139,9 @@ public struct LeftExplorerDrawer: View {
                         Button {
                             Task {
                                 await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-                                if !sshService.isConnected && !gitService.remoteOriginURL.isEmpty {
+                                let validPaths = Set(gitService.changedFiles.map(\.relativePath))
+                                selectedGitPaths = selectedGitPaths.intersection(validPaths)
+                                if sshService.remoteDirectoryBound(to: workspace.rootURL) == nil && !gitService.remoteOriginURL.isEmpty {
                                     await gitService.refreshRemoteDivergence(workspaceRoot: workspace.rootURL)
                                 }
                             }
@@ -1166,13 +1169,26 @@ public struct LeftExplorerDrawer: View {
                         Button {
                             let msg = commitMessageInput
                             commitMessageInput = ""
+                            let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
                             guard workspace.saveAllTabs() else { return }
                             Task {
-                                await gitService.commitAll(message: msg, workspaceRoot: workspace.rootURL, sshService: sshService)
+                                await gitService.commitAll(
+                                    message: msg,
+                                    workspaceRoot: workspace.rootURL,
+                                    sshService: sshService,
+                                    selectedPaths: staged.isEmpty ? nil : staged
+                                )
+                                selectedGitPaths.removeAll()
                                 workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                             }
                         } label: {
-                            Label("Commit All", systemImage: "checkmark.circle.fill")
+                            let stagedCount = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath))).count
+                            Label(
+                                stagedCount > 0
+                                    ? preferences.tr("Commit (\(stagedCount))", "Commit (\(stagedCount))")
+                                    : "Commit All",
+                                systemImage: "checkmark.circle.fill"
+                            )
                                 .font(.system(size: 10.5, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
@@ -1184,13 +1200,14 @@ public struct LeftExplorerDrawer: View {
 
                         Button {
                             Task {
-                                if sshService.isConnected {
+                                if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["pull", "--rebase"],
-                                        in: sshService.currentRemoteDirectory,
+                                        in: boundRemote,
                                         githubToken: githubAuth.activeToken
                                     )
                                     gitService.statusBanner = res.output
+                                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
                                 } else {
                                     let root = workspace.rootURL
                                     let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
@@ -1214,28 +1231,35 @@ public struct LeftExplorerDrawer: View {
 
                         Button {
                             let msg = commitMessageInput
+                            let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
                             guard workspace.saveAllTabs() else { return }
                             Task {
-                                if sshService.isConnected {
-                                    let escapedDir = sshService.currentRemoteDirectory.replacingOccurrences(of: "'", with: "'\"'\"'")
+                                if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
+                                    let escapedDir = boundRemote.replacingOccurrences(of: "'", with: "'\"'\"'")
                                     let trimmedMsg = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if !trimmedMsg.isEmpty {
                                         let escapedMsg = trimmedMsg.replacingOccurrences(of: "'", with: "'\"'\"'")
-                                        _ = await sshService.executeCommandOnVPS("cd '\(escapedDir)' && git add -A && (git commit -m '\(escapedMsg)' || true) 2>&1")
+                                        let addCmd = staged.isEmpty
+                                            ? "git add -A"
+                                            : "git add -- " + staged.sorted().map { SSHWorkspaceService.shellQuote($0) }.joined(separator: " ")
+                                        _ = await sshService.executeCommandOnVPS("cd '\(escapedDir)' && \(addCmd) && (git commit -m '\(escapedMsg)' || true) 2>&1")
                                         commitMessageInput = ""
+                                        selectedGitPaths.removeAll()
                                     }
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["push"],
-                                        in: sshService.currentRemoteDirectory,
+                                        in: boundRemote,
                                         githubToken: githubAuth.activeToken
                                     )
                                     gitService.statusBanner = res.output
+                                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
                                 } else {
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: workspace.rootURL, commitMessage: msg)
                                     if ok {
                                         if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                             commitMessageInput = ""
                                         }
+                                        selectedGitPaths.removeAll()
                                         workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                     }
                                 }
@@ -1252,7 +1276,7 @@ public struct LeftExplorerDrawer: View {
                         .buttonStyle(.plain)
                     }
 
-                    if gitService.lastPushRejectedNonFastForward && !sshService.isConnected {
+                    if gitService.lastPushRejectedNonFastForward && sshService.remoteDirectoryBound(to: workspace.rootURL) == nil {
                         HStack(spacing: 6) {
                             Button {
                                 Task {
@@ -1302,9 +1326,29 @@ public struct LeftExplorerDrawer: View {
                 Divider().overlay(Color.white.opacity(0.08))
 
                 // Changed Files List
-                Text("THAY ĐỔI (\(gitService.changedFiles.count))")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                HStack {
+                    Text(preferences.tr("THAY ĐỔI (\(gitService.changedFiles.count))", "CHANGES (\(gitService.changedFiles.count))"))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                    Spacer()
+                    if !gitService.changedFiles.isEmpty {
+                        Button {
+                            let all = Set(gitService.changedFiles.map(\.relativePath))
+                            if selectedGitPaths.intersection(all).count == all.count {
+                                selectedGitPaths.removeAll()
+                            } else {
+                                selectedGitPaths = all
+                            }
+                        } label: {
+                            Text(selectedGitPaths.isEmpty
+                                 ? preferences.tr("Chọn từng file", "Select files")
+                                 : preferences.tr("Bỏ chọn (\(selectedGitPaths.count))", "Clear (\(selectedGitPaths.count))"))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(Color(hex: palette.accent))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 ForEach(gitService.changedFiles) { item in
                     let statusColor: Color = {
@@ -1313,8 +1357,22 @@ public struct LeftExplorerDrawer: View {
                         }
                         return Color(hex: palette.foreground)
                     }()
+                    let isSelected = selectedGitPaths.contains(item.relativePath)
 
                     HStack(spacing: 6) {
+                        Button {
+                            if isSelected {
+                                selectedGitPaths.remove(item.relativePath)
+                            } else {
+                                selectedGitPaths.insert(item.relativePath)
+                            }
+                        } label: {
+                            Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(isSelected ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
+                        }
+                        .buttonStyle(.plain)
+
                         Text(item.statusBadge)
                             .font(.system(size: 10, weight: .black, design: .monospaced))
                             .foregroundColor(statusColor)
