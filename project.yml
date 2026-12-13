@@ -141,7 +141,7 @@ targets:
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.dev.app3012.oauth
             CFBundleURLSchemes:
-              - 3012auth
+              - app3012auth
         UIBackgroundModes:
           - audio
         NSAppTransportSecurity:

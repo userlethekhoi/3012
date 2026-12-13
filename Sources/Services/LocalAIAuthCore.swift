@@ -248,10 +248,10 @@ public enum LocalOAuthEndpoints {
     public static let openAICodexCallbackPath = "/auth/callback"
     public static let openAIDeviceRedirectURI = "https://auth.openai.com/deviceauth/callback"
 
-    public static let customURLScheme = "3012auth"
+    public static let customURLScheme = "app3012auth"
     public static let openRouterCallbackHost = "openrouter-callback"
-    public static let openRouterDefaultCallbackURL = "3012auth://openrouter-callback"
-    public static let loopbackDoneRedirectURL = "3012auth://loopback-done"
+    public static let openRouterDefaultCallbackURL = "app3012auth://openrouter-callback"
+    public static let loopbackDoneRedirectURL = "app3012auth://loopback-done"
 
     public static let githubCopilotClientID = "Iv1.b507a08c87ecfe98"
     public static let anthropicOAuthClientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"

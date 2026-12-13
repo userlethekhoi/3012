@@ -3928,7 +3928,7 @@ enum CoreRegressionTests {
         )
         precondition(parsedCallback.code == "auth_code_123" && parsedCallback.state == "state_xyz")
 
-        let customSchemeURL = URL(string: "3012auth://openrouter-callback?code=or_code_99&state=or_state")!
+        let customSchemeURL = URL(string: "app3012auth://openrouter-callback?code=or_code_99&state=or_state")!
         let customCallback = try LocalOAuthEndpoints.parseOAuthCallback(
             url: customSchemeURL,
             expectedScheme: LocalOAuthEndpoints.customURLScheme,
