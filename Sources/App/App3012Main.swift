@@ -81,6 +81,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var showSymbolOutlineSheet: Bool = false
     @State private var showLanguagePickerSheet: Bool = false
     @State private var showTimelineSheet: Bool = false
+    @State private var showCodeSnapSheet: Bool = false
     @State private var showThemeStudioDirect: Bool = false
     @State private var showTheosBuilderSheet: Bool = false
     @State private var showXtoolBuilderSheet: Bool = false
@@ -567,6 +568,21 @@ public struct MainIDEWorkspaceView: View {
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
                     showTimelineSheet = false
+                }
+            }
+        }
+        .sheet(isPresented: $showCodeSnapSheet) {
+            if let activeTab = workspace.activeTab {
+                CodeSnapPreviewSheet(
+                    fileName: activeTab.title,
+                    fullCode: activeTab.content,
+                    selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
+                    language: activeTab.language,
+                    preferences: preferences
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    showCodeSnapSheet = false
                 }
             }
         }
@@ -1445,6 +1461,23 @@ public struct MainIDEWorkspaceView: View {
                         .foregroundColor(Color(hex: palette.accent))
                         .cornerRadius(4)
                     }
+
+                    Button {
+                        showCodeSnapSheet = true
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "camera.viewfinder")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("Snap")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.pink.opacity(0.20))
+                        .foregroundColor(.pink)
+                        .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Menu {
@@ -1497,6 +1530,10 @@ public struct MainIDEWorkspaceView: View {
                         Label(preferences.tr("Mở lại Tab vừa đóng (Cmd+Shift+T)", "Reopen Closed Tab (Cmd+Shift+T)"), systemImage: "arrow.uturn.left.circle")
                     }
                     .disabled(!workspace.canReopenClosedTab)
+                    Divider()
+                    Button { showCodeSnapSheet = true } label: {
+                        Label(preferences.tr("Chụp ảnh Code (SnapCode)", "SnapCode Screenshot"), systemImage: "camera.viewfinder")
+                    }
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "scissors")
@@ -1628,6 +1665,16 @@ public struct MainIDEWorkspaceView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                 }
+
+                // 7.5 1-Tap SnapCode (CodeSnap-style Preview & PNG Export)
+                Button {
+                    showCodeSnapSheet = true
+                } label: {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.accent))
+                }
+                .buttonStyle(.plain)
 
                 // 8. 1-Tap Full-Screen Zen Mode Toggle
                 Button {
@@ -1963,6 +2010,11 @@ public struct MainIDEWorkspaceView: View {
                 onTimeline: {
                     if workspace.activeTab != nil {
                         showTimelineSheet = true
+                    }
+                },
+                onOpenCodeSnap: {
+                    if workspace.activeTab != nil {
+                        showCodeSnapSheet = true
                     }
                 },
                 onSetCodeCompletion: { preferences.enableCodeCompletion = $0 },
@@ -3209,6 +3261,9 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Mở Lịch sử Phiên bản File (Timeline)", "Open File Version Timeline (Restore Snapshot)"), "clock.arrow.circlepath", {
                 if workspace.activeTab != nil { showTimelineSheet = true }
             }),
+            (preferences.tr("SnapCode: Xem trước & Chụp ảnh Code đẹp (PNG @3x)", "SnapCode: Preview & Export Code Screenshot (PNG @3x)"), "camera.viewfinder", {
+                if workspace.activeTab != nil { showCodeSnapSheet = true }
+            }),
             (preferences.tr("Chế độ Toàn Màn Hình (Full-Screen Zen)", "Toggle Full-Screen Zen Mode"), "arrow.up.left.and.arrow.down.right", {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isFullScreenZenMode.toggle()
@@ -3357,6 +3412,7 @@ private struct HeaderToolsMenuView: View, Equatable {
     let onSaveSnapshot: () -> Void
     let onSymbolOutline: () -> Void
     let onTimeline: () -> Void
+    let onOpenCodeSnap: () -> Void
     let onSetCodeCompletion: (Bool) -> Void
     let onSetLiveDiagnostics: (Bool) -> Void
     let onSetFormatOnSave: (Bool) -> Void
@@ -3433,6 +3489,10 @@ private struct HeaderToolsMenuView: View, Equatable {
 
             Button(action: onTimeline) {
                 Label(tr("Lịch sử Phiên bản File (Timeline)", "File Version Timeline", nil, nil, nil, nil, nil), systemImage: "clock.arrow.circlepath")
+            }
+
+            Button(action: onOpenCodeSnap) {
+                Label(tr("SnapCode — Chụp ảnh Code đẹp", "SnapCode — Code Screenshot", nil, nil, nil, nil, nil), systemImage: "camera.viewfinder")
             }
 
             Divider()

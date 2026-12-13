@@ -16,10 +16,11 @@ enum CoreRegressionTests {
         testAgentPatchAndSecretGuard()
         try testSnapshotTarArchive()
         try testProjectTestPresets()
+        testCodeSnapCore()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive and presets.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets and CodeSnap.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -531,5 +532,57 @@ enum CoreRegressionTests {
         precondition(cmds.contains("pytest -q"))
         precondition(cmds.contains("make package"))
         precondition(!cmds.contains("make FOO"))
+    }
+
+    static func testCodeSnapCore() {
+        // 1. Auto-dedent preserves relative indentation and ignores blank lines
+        let dedented = CodeSnapCore.dedent(["    func demo() {", "        return 42", "", "    }"])
+        precondition(dedented == ["func demo() {", "    return 42", "", "}"])
+
+        // 2. Selection extraction preserves exact 1-based starting line number and trims trailing empty line
+        let source = "import Foundation\nstruct App {\n    func run() {\n        print(\"hi\")\n    }\n}\n"
+        let needle = "    func run() {\n        print(\"hi\")\n    }\n"
+        let nsRange = (source as NSString).range(of: needle)
+        precondition(nsRange.location != NSNotFound)
+        let selected = CodeSnapCore.extractExcerpt(from: source, selectedRange: nsRange, autoDedent: true)
+        precondition(selected.fromSelection)
+        precondition(selected.startLineNumber == 3 && selected.endLineNumber == 5)
+        precondition(selected.lines == ["func run() {", "    print(\"hi\")", "}"])
+
+        // 3. Custom line-range extraction clamps safely
+        let ranged = CodeSnapCore.extractLines(from: source, fromLine: 0, toLine: 999, autoDedent: false)
+        precondition(!ranged.fromSelection && ranged.startLineNumber == 1 && ranged.endLineNumber == ranged.totalFileLines)
+
+        // 4. Multi-line block comment state carries across lines and closes cleanly
+        let swiftTokens = CodeSnapCore.tokenize("/* block\nstill comment */\n@MainActor func greet(name: String) { print(42) }", languageHint: "Swift")
+        precondition(swiftTokens.count == 3)
+        precondition(swiftTokens[0].first?.kind == .comment)
+        precondition(swiftTokens[1].first?.kind == .comment)
+        precondition(swiftTokens[2].contains(where: { $0.kind == .attribute && $0.text == "@MainActor" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .keyword && $0.text == "func" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .function && $0.text == "greet" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .typeName && $0.text == "String" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .number && $0.text == "42" }))
+
+        // 5. Python '#', SQL '--', and TSX/HTML markup tags
+        let pyTokens = CodeSnapCore.tokenize("# python comment\ndef run(): return \"ok\"", languageHint: "Python")
+        precondition(pyTokens[0].first?.kind == .comment)
+        precondition(pyTokens[1].contains(where: { $0.kind == .string && $0.text == "\"ok\"" }))
+
+        let sqlTokens = CodeSnapCore.tokenize("-- note\nSELECT id FROM users", languageHint: "SQL")
+        precondition(sqlTokens[0].first?.kind == .comment)
+        precondition(sqlTokens[1].contains(where: { $0.kind == .keyword && $0.text == "SELECT" }))
+
+        let tsxTokens = CodeSnapCore.tokenize("<Button className=\"ok\">Hi</Button>", languageHint: "TypeScript React (TSX)")
+        precondition(tsxTokens[0].contains(where: { $0.kind == .tag && $0.text == "<Button" }))
+        precondition(tsxTokens[0].contains(where: { $0.kind == .tag && $0.text == "</Button" }))
+
+        // 6. Preset invariants
+        precondition(CodeSnapBackgroundPreset.transparent.isTransparent && CodeSnapBackgroundPreset.transparent.gradientHexes.isEmpty)
+        for preset in CodeSnapBackgroundPreset.allCases where !preset.isTransparent {
+            precondition(preset.gradientHexes.count >= 2)
+        }
+        precondition(CodeSnapAspectRatio.auto.ratioValue == nil)
+        precondition(CodeSnapAspectRatio.square1x1.ratioValue == 1.0)
     }
 }

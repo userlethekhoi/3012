@@ -96,6 +96,7 @@ jobs:
             Sources/Services/AgentPatchCore.swift \
             Sources/Services/SnapshotTarArchive.swift \
             Sources/Services/ProjectTestPresets.swift \
+            Sources/Services/CodeSnapCore.swift \
             Tests/CoreRegressionTests.swift \
             -o build/core-regression-tests
           build/core-regression-tests

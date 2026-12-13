@@ -63,8 +63,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "5.13.0"
-        CURRENT_PROJECT_VERSION: "39"
+        MARKETING_VERSION: "5.14.0"
+        CURRENT_PROJECT_VERSION: "40"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
         GCC_C_LANGUAGE_STANDARD: gnu11
@@ -106,6 +106,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: "3012 kết nối tới PC VS Code Sync, máy chủ AI offline (Ollama, LM Studio), VPS và Live Server trong mạng Wi-Fi của bạn."
         NSPhotoLibraryUsageDescription: "3012 cho phép đính kèm ảnh chụp màn hình giao diện hoặc log lỗi vào AI Coding Agent để phân tích trực quan."
+        NSPhotoLibraryAddUsageDescription: "3012 lưu ảnh chụp mã nguồn (SnapCode PNG) trực tiếp vào Thư viện Ảnh của bạn."
         NSCameraUsageDescription: "3012 cho phép chụp ảnh sơ đồ hoặc màn hình lỗi để gửi trực tiếp cho AI Coding Agent."
         NSSpeechRecognitionUsageDescription: "3012 dùng nhận diện giọng nói để chuyển lời nói thành prompt cho AI Coding Agent."
         NSMicrophoneUsageDescription: "3012 dùng micro khi bạn bật nhập prompt bằng giọng nói trong khung AI Coding Agent."
