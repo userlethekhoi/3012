@@ -16,7 +16,7 @@ PY
   swiftc -swift-version 5 -warnings-as-errors -import-objc-header Sources/Runtime/AppJavaScript.h \
     Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/RuntimeRunPlan.swift \
     Sources/Services/CommonJSModuleResolver.swift Sources/Services/JavaScriptFileBridge.swift \
-    Sources/Services/InterruptibleJavaScriptRuntime.swift Sources/Services/CodeRunnerService.swift \
-    build/TestCodeLanguage.swift Tests/ForegroundRunTests.swift build/js-interrupt/*.o -o build/foreground-run-tests
+    Sources/Services/InterruptibleJavaScriptRuntime.swift Sources/Services/SQLiteRunnerCore.swift Sources/Services/CodeRunnerService.swift \
+    build/TestCodeLanguage.swift Tests/ForegroundRunTests.swift build/js-interrupt/*.o -lsqlite3 -o build/foreground-run-tests
   python3 -c 'import subprocess; subprocess.run(["build/foreground-run-tests"],check=True,timeout=25)'
 fi
