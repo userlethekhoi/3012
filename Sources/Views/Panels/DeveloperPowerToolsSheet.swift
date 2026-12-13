@@ -145,7 +145,7 @@ public struct DeveloperPowerToolsSheet: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "plus.circle")
-                            Text(preferences.tr("+ Thêm Test", "+ Add Test"))
+                            Text(preferences.tr("Thêm Test", "Add Test"))
                         }
                         .font(.system(size: 12, weight: .semibold))
                     }
@@ -219,7 +219,8 @@ public struct DeveloperPowerToolsSheet: View {
                                 .font(.system(size: 12, design: .monospaced))
                                 .padding(6)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.black.opacity(0.15))
+                                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
                                 .cornerRadius(6)
                         }
                     }
@@ -304,7 +305,7 @@ public struct DeveloperPowerToolsSheet: View {
                         Text(m).tag(m)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
 
                 TextField("https://api.example.com/v1/...", text: $requestURL)
                     .font(.system(size: 12.5, design: .monospaced))

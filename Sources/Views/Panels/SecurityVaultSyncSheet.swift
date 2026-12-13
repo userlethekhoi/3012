@@ -693,7 +693,7 @@ public struct SecurityVaultSyncSheet: View {
 
                     Toggle(isOn: $vaultService.isPreCommitSecretGuardEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("Chặn Git Commit khi có Secret (#32)", "Pre-Commit Secret Guard (#32)"))
+                            Text(L10n.tr("Chặn Git Commit khi có Secret", "Pre-Commit Secret Guard"))
                                 .font(.system(size: 13, weight: .semibold))
                             Text(L10n.tr(
                                 "Quét tự động khóa AWS, GitHub, OpenAI, PEM, DB URI trước khi GitService commit.",
@@ -738,7 +738,7 @@ public struct SecurityVaultSyncSheet: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.shield.fill")
                             .foregroundColor(.red)
-                        Text(L10n.tr("Quét Secret toàn Workspace (#32)", "Workspace Pre-Commit Secret Scanner (#32)"))
+                        Text(L10n.tr("Quét Secret toàn Workspace", "Workspace Pre-Commit Secret Scanner"))
                             .font(.system(size: 13, weight: .bold))
                     }
 
@@ -786,7 +786,7 @@ public struct SecurityVaultSyncSheet: View {
                     HStack(spacing: 8) {
                         severitySummaryPill(title: "CRITICAL", count: criticalCount, color: .red)
                         severitySummaryPill(title: "HIGH", count: highCount, color: .orange)
-                        severitySummaryPill(title: "MEDIUM", count: mediumCount, color: .yellow)
+                        severitySummaryPill(title: "MEDIUM", count: mediumCount, color: Color(red: 0.78, green: 0.54, blue: 0.0))
                         Spacer()
                         Text(L10n.tr("\(scannedFileCount) file", "\(scannedFileCount) files"))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -906,7 +906,7 @@ public struct SecurityVaultSyncSheet: View {
                     HStack(spacing: 6) {
                         Image(systemName: "ant.fill")
                             .foregroundColor(.purple)
-                        Text(L10n.tr("Kiểm toán CVE Thư viện (OSV.dev) (#33)", "Dependency CVE Auditor (OSV.dev) (#33)"))
+                        Text(L10n.tr("Kiểm toán CVE Thư viện (OSV.dev)", "Dependency CVE Auditor (OSV.dev)"))
                             .font(.system(size: 13, weight: .bold))
                     }
 
@@ -1772,7 +1772,7 @@ public struct SecurityVaultSyncSheet: View {
         switch severity {
         case .critical: return .red
         case .high: return .orange
-        case .medium: return .yellow
+        case .medium: return Color(red: 0.78, green: 0.54, blue: 0.0)
         }
     }
 
@@ -1780,7 +1780,7 @@ public struct SecurityVaultSyncSheet: View {
         switch severity {
         case .critical: return .red
         case .high: return .orange
-        case .medium: return .yellow
+        case .medium: return Color(red: 0.78, green: 0.54, blue: 0.0)
         case .low: return .blue
         case .unknown: return .secondary
         }

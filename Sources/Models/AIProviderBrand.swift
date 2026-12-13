@@ -3,8 +3,18 @@ import Foundation
 enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
     case openai, codex, claude, deepseek, antigravity, gemini, openrouter, xai, mistral, groq
     case together, fireworks, kimi, qwen, zai, apple, ollama, lmstudio
+    case kilo, aihorde, github, cerebras
 
     var assetName: String { "AIProvider-" + rawValue }
+    var sfSymbolName: String? {
+        switch self {
+        case .kilo: return "terminal"
+        case .aihorde: return "server.rack"
+        case .github: return "chevron.left.forwardslash.chevron.right"
+        case .cerebras: return "cube"
+        default: return nil
+        }
+    }
     var displayName: String {
         switch self {
         case .openai: return "OpenAI"
@@ -25,19 +35,34 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case .apple: return "Apple"
         case .ollama: return "Ollama"
         case .lmstudio: return "LM Studio"
+        case .kilo: return "3012 Free AI"
+        case .aihorde: return "AI Horde"
+        case .github: return "GitHub"
+        case .cerebras: return "Cerebras"
         }
     }
     static func provider(_ presetID: String) -> AIProviderBrand? {
         switch presetID.lowercased() {
-        case "openai_responses": return .openai
+        case "openai_responses", "chatgpt_local": return .openai
         case "anthropic", "claude-code": return .claude
         case "moonshot": return .kimi
         case "openrouter_free": return .openrouter
+        case "builtin_free_ai", "kilo-gateway", "kilo": return .kilo
+        case "ai_horde_free", "ai-horde", "aihorde": return .aihorde
+        case "github_models", "github_copilot", "github-models", "github": return .github
+        case "cerebras": return .cerebras
+        case "google", "google-ai-studio", "google-gemini": return .gemini
+        case "mistral-ai": return .mistral
+        case "together-ai": return .together
+        case "fireworks-ai": return .fireworks
         default: return Self(rawValue: presetID.lowercased())
         }
     }
     static func model(_ modelID: String) -> AIProviderBrand? {
-        let model = modelID.lowercased().split(separator: "/").last.map(String.init) ?? ""
+        let fullLower = modelID.lowercased()
+        if fullLower.hasPrefix("kilo-auto/") { return .kilo }
+        if fullLower == "openrouter/free" { return .openrouter }
+        let model = fullLower.split(separator: "/").last.map(String.init) ?? ""
         if model.contains("codex") { return .codex }
         if model.hasPrefix("claude") { return .claude }
         if model.hasPrefix("deepseek") { return .deepseek }

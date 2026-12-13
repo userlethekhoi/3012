@@ -2155,7 +2155,7 @@ public struct DebugTestOpsSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 // Config Card
                 VStack(alignment: .leading, spacing: 10) {
-                    Label(L10n.tr("So khớp tự động CP Stress-Tester", "CP Auto Stress-Tester"), systemImage: "bolt.fill")
+                    Label(L10n.tr("So khớp tự động CP Stress-Tester", "CP Auto Stress-Tester"), systemImage: "gauge")
                         .font(.system(size: 13.5, weight: .semibold))
 
                     Picker("CP Language", selection: $cpLanguage) {

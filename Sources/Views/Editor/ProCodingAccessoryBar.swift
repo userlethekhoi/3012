@@ -1,10 +1,15 @@
+import Foundation
 import UIKit
 import Runestone
 
 public final class ProCodingAccessoryBar: UIInputView {
     public static let vimSaveCommandNotification = Notification.Name("3012.editor.vimSaveCommand")
 
-    public weak var targetTextView: TextView?
+    public weak var targetTextView: TextView? {
+        didSet {
+            applyAppearance()
+        }
+    }
     public var tabWidthProvider: (() -> Int)?
     public var commentPrefixProvider: (() -> String)?
     public var languageProvider: (() -> CodeLanguage)?
@@ -20,7 +25,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     private var selectionAnchor: Int? = nil
     private var isSelectionMode: Bool = false {
         didSet {
-            selectButton?.backgroundColor = isSelectionMode ? UIColor.systemBlue : UIColor.white.withAlphaComponent(0.12)
+            updateSelectButtonStyle()
             if isSelectionMode {
                 if let tv = targetTextView {
                     let maxLen = (tv.text as NSString).length
@@ -33,10 +38,20 @@ public final class ProCodingAccessoryBar: UIInputView {
     }
     private weak var selectButton: UIButton?
     private weak var compactToggleButton: UIButton?
+    private weak var topBorderView: UIView?
     private weak var rowDividerView: UIView?
     private weak var row2ScrollView: UIScrollView?
     private weak var vimQuickBarStack: UIStackView?
     private weak var vimQuickBarSpacer: UIView?
+    private var groupSpacerViews: [UIView] = []
+    private var regularButtons: [UIButton] = []
+    private var arrowButtons: [UIButton] = []
+    private var vimButtons: [UIButton] = []
+    private var flickButtons: [(button: UIButton, hintLabel: UILabel, mainLabel: UILabel)] = []
+    private weak var trackpadPillView: UIView?
+    private weak var trackpadIconView: UIImageView?
+    private weak var trackpadLabel: UILabel?
+    private var lastAppliedIsDark: Bool? = nil
     private var isCompactBar: Bool = UserDefaults.standard.bool(forKey: "3012.compactCodingBar")
     private var accumulatedX: CGFloat = 0
     private var accumulatedY: CGFloat = 0
@@ -46,15 +61,49 @@ public final class ProCodingAccessoryBar: UIInputView {
         UserDefaults.standard.bool(forKey: EditorProSettingsKeys.enableVimQuickBar)
     }
 
+    private var isDarkAppearance: Bool {
+        if let themeID = UserDefaults.standard.string(forKey: "3012.themeID"), !themeID.isEmpty {
+            if let builtIn = IDEColorPalette.builtInThemes.first(where: { $0.id == themeID }) {
+                return builtIn.isDark
+            }
+            if let data = UserDefaults.standard.data(forKey: "3012.customThemes"),
+               let customThemes = try? JSONDecoder().decode([IDEColorPalette].self, from: data),
+               let matched = customThemes.first(where: { $0.id == themeID }) {
+                return matched.isDark
+            }
+        }
+        if let kbAppearance = targetTextView?.keyboardAppearance, kbAppearance != .default {
+            return kbAppearance == .dark
+        }
+        let style = window?.traitCollection.userInterfaceStyle ?? UITraitCollection.current.userInterfaceStyle
+        return style != .light
+    }
+
+    private var regularButtonBackgroundColor: UIColor {
+        isDarkAppearance
+            ? UIColor.white.withAlphaComponent(0.12)
+            : UIColor.white.withAlphaComponent(0.94)
+    }
+
+    private var arrowButtonBackgroundColor: UIColor {
+        isDarkAppearance
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.white.withAlphaComponent(0.94)
+    }
+
+    private var regularButtonForegroundColor: UIColor {
+        isDarkAppearance
+            ? .white
+            : UIColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1.0)
+    }
+
     public override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: isCompactBar ? 36 : 64)
     }
 
     public func setHasActiveCompletion(_ active: Bool) {
         hasActiveCompletion = active
-        tabButton?.backgroundColor = active
-            ? UIColor.systemBlue.withAlphaComponent(0.92)
-            : UIColor.white.withAlphaComponent(0.12)
+        updateTabButtonStyle()
     }
 
     public init() {
@@ -78,7 +127,13 @@ public final class ProCodingAccessoryBar: UIInputView {
         super.willMove(toWindow: newWindow)
         if newWindow != nil {
             refreshVimQuickBarVisibility()
+            applyAppearance()
         }
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        applyAppearance(force: false)
     }
 
     private nonisolated func registerDefaultsObserver() {
@@ -93,6 +148,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     @objc private nonisolated func handleUserDefaultsDidChange() {
         Task { @MainActor [weak self] in
             self?.refreshVimQuickBarVisibility()
+            self?.applyAppearance()
         }
     }
 
@@ -100,6 +156,131 @@ public final class ProCodingAccessoryBar: UIInputView {
         let enabled = isVimQuickBarEnabled
         vimQuickBarStack?.isHidden = !enabled
         vimQuickBarSpacer?.isHidden = !enabled
+    }
+
+    private func updateSelectButtonStyle() {
+        guard let btn = selectButton else { return }
+        if isSelectionMode {
+            btn.backgroundColor = UIColor.systemBlue
+            btn.tintColor = .white
+            btn.setTitleColor(.white, for: .normal)
+            btn.layer.borderWidth = 0
+        } else {
+            btn.backgroundColor = regularButtonBackgroundColor
+            btn.tintColor = regularButtonForegroundColor
+            btn.setTitleColor(regularButtonForegroundColor, for: .normal)
+            btn.layer.borderWidth = isDarkAppearance ? 0 : 0.5
+            btn.layer.borderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+        }
+    }
+
+    private func updateTabButtonStyle() {
+        guard let btn = tabButton else { return }
+        if hasActiveCompletion {
+            btn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
+            btn.tintColor = .white
+            btn.setTitleColor(.white, for: .normal)
+            btn.layer.borderWidth = 0
+        } else {
+            btn.backgroundColor = regularButtonBackgroundColor
+            btn.tintColor = regularButtonForegroundColor
+            btn.setTitleColor(regularButtonForegroundColor, for: .normal)
+            btn.layer.borderWidth = isDarkAppearance ? 0 : 0.5
+            btn.layer.borderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+        }
+    }
+
+    private func applyAppearance(force: Bool = false) {
+        let dark = isDarkAppearance
+        if !force && lastAppliedIsDark == dark {
+            return
+        }
+        lastAppliedIsDark = dark
+        let targetStyle: UIUserInterfaceStyle = dark ? .dark : .light
+        if overrideUserInterfaceStyle != targetStyle {
+            overrideUserInterfaceStyle = targetStyle
+        }
+
+        backgroundColor = dark
+            ? UIColor(red: 0.10, green: 0.11, blue: 0.15, alpha: 0.98)
+            : UIColor(red: 0.91, green: 0.92, blue: 0.95, alpha: 0.98)
+
+        topBorderView?.backgroundColor = dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.black.withAlphaComponent(0.12)
+        rowDividerView?.backgroundColor = dark
+            ? UIColor.white.withAlphaComponent(0.08)
+            : UIColor.black.withAlphaComponent(0.08)
+
+        let spacerColor = dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.black.withAlphaComponent(0.14)
+        for spacer in groupSpacerViews {
+            spacer.backgroundColor = spacerColor
+        }
+
+        let regBg = regularButtonBackgroundColor
+        let regFg = regularButtonForegroundColor
+        let keyBorderWidth: CGFloat = dark ? 0 : 0.5
+        let keyBorderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+
+        for btn in regularButtons {
+            if btn === selectButton || btn === tabButton {
+                continue
+            }
+            btn.backgroundColor = regBg
+            btn.tintColor = regFg
+            btn.setTitleColor(regFg, for: .normal)
+            btn.layer.borderWidth = keyBorderWidth
+            btn.layer.borderColor = keyBorderColor
+        }
+        updateSelectButtonStyle()
+        updateTabButtonStyle()
+
+        let arrowBg = arrowButtonBackgroundColor
+        for btn in arrowButtons {
+            btn.backgroundColor = arrowBg
+            btn.tintColor = regFg
+            btn.layer.borderWidth = keyBorderWidth
+            btn.layer.borderColor = keyBorderColor
+        }
+
+        let vimBg = dark
+            ? UIColor.systemTeal.withAlphaComponent(0.22)
+            : UIColor.systemTeal.withAlphaComponent(0.15)
+        let vimBorder = dark
+            ? UIColor.systemTeal.withAlphaComponent(0.55).cgColor
+            : UIColor.systemTeal.withAlphaComponent(0.45).cgColor
+        let vimFg = dark
+            ? UIColor.white
+            : UIColor(red: 0.03, green: 0.36, blue: 0.42, alpha: 1.0)
+        for btn in vimButtons {
+            btn.backgroundColor = vimBg
+            btn.tintColor = vimFg
+            btn.setTitleColor(vimFg, for: .normal)
+            btn.layer.borderColor = vimBorder
+        }
+
+        let hintColor = dark
+            ? UIColor.white.withAlphaComponent(0.48)
+            : UIColor.black.withAlphaComponent(0.45)
+        for entry in flickButtons {
+            entry.button.backgroundColor = regBg
+            entry.button.layer.borderWidth = keyBorderWidth
+            entry.button.layer.borderColor = keyBorderColor
+            entry.hintLabel.textColor = hintColor
+            entry.mainLabel.textColor = regFg
+        }
+
+        trackpadPillView?.backgroundColor = dark
+            ? UIColor.systemIndigo.withAlphaComponent(0.30)
+            : UIColor.systemIndigo.withAlphaComponent(0.14)
+        trackpadPillView?.layer.borderColor = dark
+            ? UIColor.systemIndigo.withAlphaComponent(0.65).cgColor
+            : UIColor.systemIndigo.withAlphaComponent(0.45).cgColor
+        let trackpadFg: UIColor = dark ? .white : .systemIndigo
+        trackpadIconView?.tintColor = trackpadFg
+        trackpadLabel?.textColor = trackpadFg
     }
 
     private func setupUI() {
@@ -110,6 +291,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         topBorder.translatesAutoresizingMaskIntoConstraints = false
         topBorder.backgroundColor = UIColor.white.withAlphaComponent(0.14)
         addSubview(topBorder)
+        self.topBorderView = topBorder
 
         let rowDivider = UIView()
         rowDivider.translatesAutoresizingMaskIntoConstraints = false
@@ -271,7 +453,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         registerDefaultsObserver()
 
         // MARK: Populate Row 2 — AI, Tab, Flick Symbols, Line Ops, Find
-        let aiBtn = makeActionButton(title: nil, systemIcon: "cpu", accent: true) { [weak self] in
+        let aiBtn = makeActionButton(title: nil, systemIcon: "bubble.left.and.bubble.right", accent: true) { [weak self] in
             self?.feedback.impactOccurred()
             self?.onTriggerAI?()
         }
@@ -345,6 +527,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         for v in [makeGroupSpacer(), commentBtn, moveUpBtn, moveDownBtn, dupLineBtn, delLineBtn, goToLineBtn, findBtn] {
             row2Stack.addArrangedSubview(v)
         }
+        applyAppearance(force: true)
     }
 
     private func makeGroupSpacer() -> UIView {
@@ -355,6 +538,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             sep.widthAnchor.constraint(equalToConstant: 1),
             sep.heightAnchor.constraint(equalToConstant: 18)
         ])
+        groupSpacerViews.append(sep)
         return sep
     }
 
@@ -411,6 +595,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             btn.heightAnchor.constraint(equalToConstant: 29)
         ])
         btn.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        vimButtons.append(btn)
         return btn
     }
 
@@ -872,6 +1057,9 @@ public final class ProCodingAccessoryBar: UIInputView {
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTrackpadPan(_:)))
         pill.addGestureRecognizer(pan)
+        self.trackpadPillView = pill
+        self.trackpadIconView = iconView
+        self.trackpadLabel = label
         return pill
     }
 
@@ -1098,6 +1286,9 @@ public final class ProCodingAccessoryBar: UIInputView {
             btn.heightAnchor.constraint(equalToConstant: 29)
         ])
         btn.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        if !accent {
+            regularButtons.append(btn)
+        }
         return btn
     }
 
@@ -1112,6 +1303,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             btn.widthAnchor.constraint(equalToConstant: 32),
             btn.heightAnchor.constraint(equalToConstant: 29)
         ])
+        arrowButtons.append(btn)
         return btn
     }
 
@@ -1185,6 +1377,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             self.onAfterProgrammaticEdit?(tv)
         })
 
+        flickButtons.append((button: container, hintLabel: topHint, mainLabel: mainLbl))
         return container
     }
 

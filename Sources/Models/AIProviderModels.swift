@@ -715,13 +715,21 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
+        AIProviderPreset(id: "builtin_free_ai", name: "3012 Free AI (Dùng ngay • 0 Key)", format: .openAICompatible,
+                         baseURL: FreeLLMDirectoryCore.kiloGatewayBaseURL, requiresAPIKey: false, isLocal: false,
+                         symbol: "terminal", defaultModelFilter: ":free, kilo-auto/free, openrouter/free",
+                         note: "Sẵn dùng ngay không cần API Key hay đăng ký (Kilo AI Gateway • 200 lượt/giờ)"),
+        AIProviderPreset(id: "ai_horde_free", name: "AI Horde Free (Dự phòng • 0 Key)", format: .openAICompatible,
+                         baseURL: FreeLLMDirectoryCore.aiHordeBaseURL, requiresAPIKey: false, isLocal: false,
+                         symbol: "server.rack", defaultModelFilter: "",
+                         note: "Cụm cộng đồng miễn phí không cần API Key (dự phòng tự động)"),
         AIProviderPreset(id: "chatgpt_local", name: "ChatGPT Account (Local)", format: .chatgptLocalOAuth,
                          baseURL: "https://chatgpt.com/backend-api/codex/responses", requiresAPIKey: false, isLocal: false,
                          symbol: "person.crop.circle.badge.checkmark", defaultModelFilter: "",
                          note: "Đăng nhập ChatGPT Plus/Pro/Business trực tiếp trên iPhone — không cần VPS"),
         AIProviderPreset(id: "github_copilot", name: "GitHub Copilot", format: .githubCopilot,
                          baseURL: "https://api.githubcopilot.com", requiresAPIKey: false, isLocal: false,
-                         symbol: "sparkles", defaultModelFilter: "",
+                         symbol: "chevron.left.forwardslash.chevron.right", defaultModelFilter: "",
                          note: "Đăng nhập GitHub Copilot trực tiếp trên iPhone (GPT / Claude / Gemini)"),
         AIProviderPreset(id: "codex", name: "ChatGPT / Codex", format: .codexAccount,
                          baseURL: "", requiresAPIKey: false, isLocal: false,
@@ -732,7 +740,7 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          symbol: "cloud", defaultModelFilter: "", note: "GPT / o-series"),
         AIProviderPreset(id: "openai_responses", name: "OpenAI Responses (/responses)", format: .openAIResponses,
                          baseURL: "https://api.openai.com/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "bolt.horizontal.circle", defaultModelFilter: "",
+                         symbol: "arrow.left.arrow.right.circle", defaultModelFilter: "",
                          note: "Hỗ trợ o1-pro / o3-pro / GPT Responses API"),
         AIProviderPreset(id: "anthropic", name: "Anthropic Claude", format: .anthropic,
                          baseURL: "https://api.anthropic.com/v1", requiresAPIKey: true, isLocal: false,
@@ -742,18 +750,18 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          symbol: "cloud", defaultModelFilter: "gemini", note: "Có gói miễn phí lớn (AI Studio) — Gemini Pro / Flash"),
         AIProviderPreset(id: "github_models", name: "GitHub Models (Free)", format: .openAICompatible,
                          baseURL: "https://models.inference.ai.azure.com", requiresAPIKey: false, isLocal: false,
-                         symbol: "sparkles.rectangle.stack", defaultModelFilter: "",
+                         symbol: "square.stack.3d.up", defaultModelFilter: "",
                          note: "Miễn phí bằng GitHub Token đã đăng nhập trong 3012 (GPT-4o / DeepSeek / Llama)"),
         AIProviderPreset(id: "openrouter_free", name: "OpenRouter Free (:free)", format: .openAICompatible,
                          baseURL: "https://openrouter.ai/api/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "gift.fill", defaultModelFilter: ":free",
+                         symbol: "arrow.triangle.branch", defaultModelFilter: ":free",
                          note: "Tự lọc model miễn phí (:free) — DeepSeek / Qwen / Llama / Gemini"),
         AIProviderPreset(id: "deepseek", name: "DeepSeek", format: .openAICompatible,
                          baseURL: "https://api.deepseek.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "DeepSeek Chat / Reasoner"),
         AIProviderPreset(id: "openrouter", name: "OpenRouter", format: .openAICompatible,
                          baseURL: "https://openrouter.ai/api/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "point.3.connected.trianglepath.dotted", defaultModelFilter: "openai/, anthropic/, google/",
+                         symbol: "arrow.triangle.branch", defaultModelFilter: "openai/, anthropic/, google/",
                          note: "Hàng trăm model qua 1 API key"),
         AIProviderPreset(id: "xai", name: "xAI Grok", format: .openAICompatible,
                          baseURL: "https://api.x.ai/v1", requiresAPIKey: true, isLocal: false,
@@ -763,10 +771,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          symbol: "cloud", defaultModelFilter: "", note: "Có gói miễn phí — Mistral / Codestral"),
         AIProviderPreset(id: "groq", name: "Groq (Free Ultra-Fast)", format: .openAICompatible,
                          baseURL: "https://api.groq.com/openai/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "bolt", defaultModelFilter: "", note: "Gói miễn phí siêu tốc (Llama 3.3 / Qwen / DeepSeek)"),
+                         symbol: "speedometer", defaultModelFilter: "", note: "Gói miễn phí siêu tốc (Llama 3.3 / Qwen / DeepSeek)"),
         AIProviderPreset(id: "cerebras", name: "Cerebras (Free Ultra-Fast)", format: .openAICompatible,
                          baseURL: "https://api.cerebras.ai/v1", requiresAPIKey: true, isLocal: false,
-                         symbol: "bolt.circle", defaultModelFilter: "", note: "Gói miễn phí tốc độ cực nhanh (~2000 tok/s)"),
+                         symbol: "cube", defaultModelFilter: "", note: "Gói miễn phí tốc độ cực nhanh (~2000 tok/s)"),
         AIProviderPreset(id: "together", name: "Together AI", format: .openAICompatible,
                          baseURL: "https://api.together.xyz/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "Model mã nguồn mở"),
@@ -803,7 +811,7 @@ public struct AIProviderPreset: Identifiable, Hashable {
     ]
 
     public var isFreeTierReady: Bool {
-        ["github_models", "openrouter_free", "gemini", "groq", "cerebras", "mistral", "apple", "ollama", "lmstudio"].contains(id)
+        ["builtin_free_ai", "ai_horde_free", "github_models", "openrouter_free", "gemini", "groq", "cerebras", "mistral", "apple", "ollama", "lmstudio"].contains(id)
     }
 
     public static func preset(id: String) -> AIProviderPreset? {
@@ -825,6 +833,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
     public var localWorkspaceName: String? = nil
     public var localWorkspaceKind: String? = nil
     public var enablePromptCaching: Bool = true
+    public var allowKeylessAccess: Bool = false
     public var format: AIAPIFormat
     public var baseURL: String
     public var selectionMode: AIModelSelectionMode
@@ -843,17 +852,32 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         self.presetID = preset.id
         self.format = preset.format
         self.baseURL = preset.baseURL
-        if preset.format == .customPost {
+        if preset.id == "builtin_free_ai" {
+            self.selectionMode = .fixed
+            self.fixedModelID = FreeLLMDirectoryCore.kiloDefaultModel
+            self.customPostConfig = nil
+            self.cachedModels = FreeLLMDirectoryCore.kiloFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+            self.allowKeylessAccess = true
+        } else if preset.id == "ai_horde_free" {
+            self.selectionMode = .latestFlagship
+            self.fixedModelID = FreeLLMDirectoryCore.aiHordeFallbackModels.first ?? ""
+            self.customPostConfig = nil
+            self.cachedModels = FreeLLMDirectoryCore.aiHordeFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+            self.allowKeylessAccess = true
+        } else if preset.format == .customPost {
             self.selectionMode = .fixed
             self.fixedModelID = "gpt-4o"
             self.customPostConfig = AICustomPostConfig(endpointURL: preset.baseURL)
+            self.cachedModels = []
+            self.allowKeylessAccess = false
         } else {
             self.selectionMode = .latestFlagship
             self.fixedModelID = ""
             self.customPostConfig = nil
+            self.cachedModels = []
+            self.allowKeylessAccess = false
         }
         self.modelFilter = preset.defaultModelFilter
-        self.cachedModels = []
         self.lastModelRefresh = nil
         self.useCustomTemperature = false
         self.temperature = 0.2
@@ -877,6 +901,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         case localWorkspaceName
         case localWorkspaceKind
         case enablePromptCaching
+        case allowKeylessAccess
     }
 
     public init(from decoder: Decoder) throws {
@@ -892,6 +917,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         localWorkspaceName = try c.decodeIfPresent(String.self, forKey: .localWorkspaceName)
         localWorkspaceKind = try c.decodeIfPresent(String.self, forKey: .localWorkspaceKind)
         enablePromptCaching = try c.decodeIfPresent(Bool.self, forKey: .enablePromptCaching) ?? true
+        allowKeylessAccess = try c.decodeIfPresent(Bool.self, forKey: .allowKeylessAccess) ?? false
         format = try c.decodeIfPresent(AIAPIFormat.self, forKey: .format) ?? .openAICompatible
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         selectionMode = try c.decodeIfPresent(AIModelSelectionMode.self, forKey: .selectionMode) ?? .latestFlagship
@@ -919,6 +945,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             }
             return cfg.headers.contains { $0.isEnabled && $0.value.contains("{{api_key}}") }
         }
+        if allowKeylessAccess { return false }
         return preset?.requiresAPIKey ?? (format != .appleOnDevice)
     }
     public var needsAuthToken: Bool {
@@ -980,11 +1007,18 @@ public enum AIModelRanker {
 
     public static func isChatCandidate(_ id: String, presetID: String, format: AIAPIFormat = .openAICompatible) -> Bool {
         let lower = id.lowercased()
+        if lower == FreeLLMDirectoryCore.kiloDefaultModel || lower == "openrouter/free" {
+            return true
+        }
         if excludedSubstrings.contains(where: { lower.contains($0) }) { return false }
         let toks = tokens(id)
         if toks.contains(where: { excludedTokens.contains($0) }) { return false }
-        // Legacy completion/instruct models across all presets.
-        if lower.contains("-instruct") || toks.contains("instruct") {
+        // Preserve `:free` and keyless community instruct chat models while filtering legacy OpenAI completion `-instruct` endpoints.
+        let isFreeOrCommunityChat = lower.hasSuffix(":free")
+            || presetID == "builtin_free_ai"
+            || presetID == "ai_horde_free"
+            || presetID == "openrouter_free"
+        if !isFreeOrCommunityChat && (lower.contains("-instruct") || toks.contains("instruct")) {
             return false
         }
         // Only filter Responses-API `-pro` models when using Chat Completions endpoints.

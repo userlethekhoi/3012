@@ -190,7 +190,7 @@ struct ConnectionsHubSheet: View {
                         dismiss()
                         onOpenGitHub(3)
                     } label: {
-                        Label(preferences.tr("Xem GitHub Actions & Releases (CI)", "View GitHub Actions & Releases (CI)"), systemImage: "bolt.shield")
+                        Label(preferences.tr("Xem GitHub Actions & Releases (CI)", "View GitHub Actions & Releases (CI)"), systemImage: "gearshape.2")
                     }
                 }
 

@@ -127,7 +127,7 @@ public struct ServerKioskModeSheet: View {
                         icon: "memorychip",
                         title: "RAM App",
                         value: String(format: "%.0f MB", memoryMB),
-                        color: .cyan
+                        color: .blue
                     )
                 }
                 .padding(.vertical, 4)
@@ -199,7 +199,7 @@ public struct ServerKioskModeSheet: View {
                 HStack(spacing: 10) {
                     let runningCount = daemonService.jobs.filter(\.isRunning).count
                     Circle()
-                        .fill(runningCount > 0 ? Color.cyan : Color.gray)
+                        .fill(runningCount > 0 ? Color.blue : Color.gray)
                         .frame(width: 9, height: 9)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(preferences.tr("Bot Telegram & Tác vụ JS QuickJS", "Telegram Bots & QuickJS Workers"))
@@ -395,7 +395,7 @@ public struct ServerKioskModeSheet: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-                runtimeCapabilityRow(icon: "bolt.fill", color: .yellow, title: "QuickJS (JavaScript ES2023)", detail: preferences.tr("Chạy offline 100% ngay trên iPhone • Hỗ trợ Stop/Timeout thật", "100% offline on iPhone • Real atomic Stop & timeout"))
+                runtimeCapabilityRow(icon: "curlybraces", color: .orange, title: "QuickJS (JavaScript ES2023)", detail: preferences.tr("Chạy offline 100% ngay trên iPhone • Hỗ trợ Stop/Timeout thật", "100% offline on iPhone • Real atomic Stop & timeout"))
                 runtimeCapabilityRow(icon: "cylinder.split.1x2.fill", color: .green, title: "SQLite3 Native (.sql)", detail: preferences.tr("Chạy truy vấn SQL cục bộ 100% offline • Xuất bảng ASCII", "100% offline SQL execution • Formatted ASCII tables"))
                 runtimeCapabilityRow(icon: "globe", color: .blue, title: "HTML / CSS / JS Live Server + Web F12", detail: preferences.tr("Máy chủ HTTP cục bộ + LAN + Webhook Inspector", "Built-in HTTP server + LAN share + Webhook Inspector"))
             }
@@ -519,7 +519,7 @@ public struct ServerKioskModeSheet: View {
     private func thermalColor(_ state: ProcessInfo.ThermalState) -> Color {
         switch state {
         case .nominal: return .green
-        case .fair: return .yellow
+        case .fair: return Color(red: 0.78, green: 0.54, blue: 0.0)
         case .serious: return .orange
         case .critical: return .red
         @unknown default: return .secondary
@@ -530,7 +530,7 @@ public struct ServerKioskModeSheet: View {
         let lvl = UIDevice.current.batteryLevel
         batteryPercent = lvl >= 0 ? Int(round(lvl * 100)) : -1
         switch UIDevice.current.batteryState {
-        case .charging: batteryStateLabel = "⚡"
+        case .charging: batteryStateLabel = preferences.tr("Sạc", "Chg")
         case .full: batteryStateLabel = "Full"
         case .unplugged: batteryStateLabel = "Bat"
         default: batteryStateLabel = ""

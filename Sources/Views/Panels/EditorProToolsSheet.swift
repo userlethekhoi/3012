@@ -772,11 +772,11 @@ public struct EditorProToolsSheet: View {
                             .font(.system(size: 13, weight: .bold))
                     }
 
-                    Toggle(preferences.tr("Ghim thanh Sticky Scroll Header (#8)", "Sticky Scroll Header (#8)"), isOn: $enableStickyScroll)
+                    Toggle(preferences.tr("Ghim thanh Sticky Scroll Header", "Sticky Scroll Header"), isOn: $enableStickyScroll)
                         .font(.system(size: 12.5))
-                    Toggle(preferences.tr("Thanh Vim Quick Bar trên bàn phím (#15)", "Vim Quick Bar Accessory (#15)"), isOn: $enableVimQuickBar)
+                    Toggle(preferences.tr("Thanh Vim Quick Bar trên bàn phím", "Vim Quick Bar Accessory"), isOn: $enableVimQuickBar)
                         .font(.system(size: 12.5))
-                    Toggle(preferences.tr("Vuốt 3 ngón chuyển Tab nhanh (#15)", "3-Finger Tab Swipe Gesture (#15)"), isOn: $enableThreeFingerTabSwipe)
+                    Toggle(preferences.tr("Vuốt 3 ngón chuyển Tab nhanh", "3-Finger Tab Swipe Gesture"), isOn: $enableThreeFingerTabSwipe)
                         .font(.system(size: 12.5))
                 }
                 .padding(12)
@@ -799,7 +799,7 @@ public struct EditorProToolsSheet: View {
             HStack {
                 Image(systemName: "chevron.right")
                     .foregroundColor(.accentColor)
-                Text(preferences.tr("Sticky Scroll & Thu gọn khối (#8)", "Sticky Scroll & Code Folding (#8)"))
+                Text(preferences.tr("Sticky Scroll & Thu gọn khối", "Sticky Scroll & Code Folding"))
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
                 Text("L\(currentLine) • \(regions.count) blocks")
@@ -935,13 +935,15 @@ public struct EditorProToolsSheet: View {
         imageRefs: [InlineImageReference]
     ) -> some View {
         let maxDepth = brackets.map(\.depth).max().map { $0 + 1 } ?? 0
-        let rainbowHexes = ["#FFD700", "#DA70D6", "#179FFF", "#50FA7B", "#FF9E64", "#F7768E"]
+        let rainbowHexes = preferences.activePalette.isDark
+            ? ["#FFD700", "#DA70D6", "#179FFF", "#50FA7B", "#FF9E64", "#F7768E"]
+            : ["#B45309", "#9333EA", "#0284C7", "#15803D", "#C2410C", "#BE123C"]
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "paintpalette")
                     .foregroundColor(.purple)
-                Text(preferences.tr("Ngoặc cầu vồng, Mã màu & Ảnh nội tuyến (#9)", "Rainbow Brackets, Inline Colors & Images (#9)"))
+                Text(preferences.tr("Ngoặc cầu vồng, Mã màu & Ảnh nội tuyến", "Rainbow Brackets, Inline Colors & Images"))
                     .font(.system(size: 13, weight: .bold))
             }
 
@@ -1096,7 +1098,7 @@ public struct EditorProToolsSheet: View {
             HStack {
                 Image(systemName: "terminal")
                     .foregroundColor(.green)
-                Text(preferences.tr("Vim Command & Motion Pad (#15)", "Vim Command & Motion Pad (#15)"))
+                Text(preferences.tr("Vim Command & Motion Pad", "Vim Command & Motion Pad"))
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
                 Text(vimMode.rawValue.uppercased())
@@ -1228,7 +1230,7 @@ public struct EditorProToolsSheet: View {
                 viewerLauncherCard(
                     icon: "rectangle.split.2x1",
                     tint: .blue,
-                    title: preferences.tr("Dual-File Split Editor (#12)", "Dual-File Split Editor (#12)"),
+                    title: preferences.tr("Dual-File Split Editor", "Dual-File Split Editor"),
                     subtitle: preferences.tr(
                         "Mở và chỉnh sửa đồng thời 2 file bất kỳ cạnh nhau (hoặc xếp dọc trên iPhone), đổi khung nhanh và lưu an toàn qua TextFileTransaction.",
                         "Open and edit any 2 workspace files side-by-side (or stacked on narrow iPhone), swap panes, and save atomically via TextFileTransaction."
@@ -1242,7 +1244,7 @@ public struct EditorProToolsSheet: View {
                 viewerLauncherCard(
                     icon: "doc.text",
                     tint: .orange,
-                    title: preferences.tr("Jupyter Notebook Studio (.ipynb) (#13)", "Jupyter Notebook Studio (.ipynb) (#13)"),
+                    title: preferences.tr("Jupyter Notebook Studio (.ipynb)", "Jupyter Notebook Studio (.ipynb)"),
                     subtitle: preferences.tr(
                         "Đọc, chỉnh sửa ô Markdown & Code, chạy trực tiếp JS cục bộ (QuickJS) hoặc Python (SSH / Cloud) và lưu chuẩn nbformat 4.",
                         "Open, edit Markdown & Code cells, run JS locally (QuickJS) or Python (SSH / Cloud), and save valid nbformat 4 JSON."
@@ -1270,7 +1272,7 @@ public struct EditorProToolsSheet: View {
                 viewerLauncherCard(
                     icon: "photo",
                     tint: .purple,
-                    title: preferences.tr("Hex Dump & Image / SVG Studio (#14)", "Hex Dump & Image / SVG Studio (#14)"),
+                    title: preferences.tr("Hex Dump & Image / SVG Studio", "Hex Dump & Image / SVG Studio"),
                     subtitle: preferences.tr(
                         "Zoom ảnh PNG/JPG/WebP/GIF, nén lại JPEG/PNG, kết xuất SVG → PNG trong WKWebView tắt JS, và soi mã Hex + ASCII 16 byte/dòng cho mọi file nhị phân.",
                         "Inspect & zoom PNG/JPG/WebP/GIF, compress/re-export JPEG/PNG, sandboxed SVG → PNG rasterizer, and 16-byte Hex + ASCII dump for binaries."

@@ -92,7 +92,7 @@ public struct InlineAIEditSheet: View {
             VStack(spacing: 0) {
                 // Target Header
                 HStack(spacing: 8) {
-                    Image(systemName: "wand.and.stars")
+                    Image(systemName: "square.and.pencil")
                         .foregroundColor(.accentColor)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(fileName) • \(languageName)")
@@ -293,7 +293,7 @@ public struct InlineAIEditSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(Color.green)
-                            .foregroundColor(.black)
+                            .foregroundColor(.white)
                             .cornerRadius(9)
                         }
                         .buttonStyle(.plain)
@@ -462,7 +462,7 @@ public struct InlineAIEditSheet: View {
     private func diffLineColor(_ line: String, palette: IDEColorPalette) -> Color {
         if line.hasPrefix("+") { return .green }
         if line.hasPrefix("-") { return .red }
-        if line.hasPrefix("@@") { return .cyan }
+        if line.hasPrefix("@@") { return palette.isDark ? .cyan : .blue }
         return Color(hex: palette.foreground)
     }
 

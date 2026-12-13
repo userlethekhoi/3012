@@ -1024,6 +1024,8 @@ public struct EcosystemMarketplaceSheet: View {
                                     Image(systemName: "arrow.clockwise")
                                 }
                                 Text(L10n.tr("Kiểm tra Quota & Models", "Check Quota & Models"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                             }
                             .font(.system(size: 12.5, weight: .semibold))
                             .frame(maxWidth: .infinity)
@@ -1036,8 +1038,10 @@ public struct EcosystemMarketplaceSheet: View {
                             applyGatewayToAIAgent()
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: "sparkles")
+                                Image(systemName: "checkmark.circle.fill")
                                 Text(L10n.tr("Áp dụng vào AI Agent", "Apply to AI Agent"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                             }
                             .font(.system(size: 12.5, weight: .bold))
                             .frame(maxWidth: .infinity)
@@ -1115,7 +1119,7 @@ public struct EcosystemMarketplaceSheet: View {
 
     private var gatewayModelsCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionHeader(L10n.tr("Models khả dụng (\(gatewayModels.count))", "Available Models (\(gatewayModels.count))"), icon: "cpu")
+            sectionHeader(L10n.tr("Models khả dụng (\(gatewayModels.count))", "Available Models (\(gatewayModels.count))"), icon: "square.stack.3d.up")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -1280,6 +1284,8 @@ public struct EcosystemMarketplaceSheet: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.clockwise")
                                 Text(L10n.tr("Danh sách phiên", "List Sandboxes"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                             }
                             .font(.system(size: 12.5, weight: .semibold))
                             .frame(maxWidth: .infinity)
@@ -1305,9 +1311,11 @@ public struct EcosystemMarketplaceSheet: View {
                                 if isRunningSandboxOp {
                                     ProgressView().scaleEffect(0.8)
                                 } else {
-                                    Image(systemName: "bolt.fill")
+                                    Image(systemName: "server.rack")
                                 }
                                 Text(L10n.tr("Khởi tạo Sandbox", "Provision Sandbox"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                             }
                             .font(.system(size: 12.5, weight: .bold))
                             .frame(maxWidth: .infinity)
@@ -1824,7 +1832,7 @@ public struct EcosystemMarketplaceSheet: View {
                 .fill(Color.purple.opacity(0.18))
                 .frame(width: 28, height: 28)
                 .overlay(
-                    Image(systemName: "wand.and.stars")
+                    Image(systemName: "terminal")
                         .font(.system(size: 13))
                         .foregroundColor(.purple)
                 )

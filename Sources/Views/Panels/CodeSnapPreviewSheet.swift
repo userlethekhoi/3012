@@ -1124,54 +1124,61 @@ public struct CodeSnapPreviewSheet: View {
                     }
                     .frame(height: clampedStageHeight)
                     .clipped()
-                    .overlay(alignment: .topTrailing) {
-                        // Quick Card Width Resize Pill (-40 / width / +40) — zero gesture conflict with UIScrollView
-                        HStack(spacing: 4) {
-                            Button {
-                                adjustCardWidth(delta: -40, currentResolvedWidth: layout.cardWidth)
-                            } label: {
-                                Text("−40")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                            }
-                            .buttonStyle(.plain)
+                    .overlay(alignment: .top) {
+                        HStack(spacing: 6) {
+                            Text("L\(excerpt.startLineNumber)–\(excerpt.endLineNumber) • \(config.aspectRatio.title) • @3x")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Capsule())
 
-                            Button {
-                                config.manualCardWidth = nil
-                                fitTrigger += 1
-                            } label: {
-                                Text(config.manualCardWidth == nil ? "Auto \(Int(layout.cardWidth))" : "\(Int(layout.cardWidth))pt")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(config.manualCardWidth == nil ? .secondary : .accentColor)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 4)
-                            }
-                            .buttonStyle(.plain)
+                            Spacer(minLength: 6)
 
-                            Button {
-                                adjustCardWidth(delta: 40, currentResolvedWidth: layout.cardWidth)
-                            } label: {
-                                Text("+40")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
+                            // Quick Card Width Resize Pill (-40 / width / +40) — zero gesture conflict with UIScrollView
+                            HStack(spacing: 4) {
+                                Button {
+                                    adjustCardWidth(delta: -40, currentResolvedWidth: layout.cardWidth)
+                                } label: {
+                                    Text("−40")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 4)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    config.manualCardWidth = nil
+                                    fitTrigger += 1
+                                } label: {
+                                    Text(config.manualCardWidth == nil ? "Auto \(Int(layout.cardWidth))" : "\(Int(layout.cardWidth))pt")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(config.manualCardWidth == nil ? .secondary : .accentColor)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 4)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    adjustCardWidth(delta: 40, currentResolvedWidth: layout.cardWidth)
+                                } label: {
+                                    Text("+40")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 4)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 4)
-                        .background(.ultraThinMaterial)
-                        .clipShape(Capsule())
-                        .padding(8)
-                    }
-                    .overlay(alignment: .bottomLeading) {
-                        Text("L\(excerpt.startLineNumber)–\(excerpt.endLineNumber) • \(config.aspectRatio.title) • @3x")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 4)
                             .background(.ultraThinMaterial)
                             .clipShape(Capsule())
-                            .padding(8)
+                        }
+                        .padding(8)
                     }
                     .overlay(alignment: .bottomTrailing) {
                         // Floating Zoom / Wrap / Fullscreen Control Pill
@@ -1974,7 +1981,8 @@ public struct CodeSnapPreviewSheet: View {
             .padding(.top, layout.cardInnerPadTop)
             .padding(.bottom, layout.cardInnerPadBottom)
         }
-        .frame(width: layout.cardWidth, minHeight: layout.cardHeight, alignment: .topLeading)
+        .frame(width: layout.cardWidth, alignment: .topLeading)
+        .frame(minHeight: layout.cardHeight, alignment: .topLeading)
         .background(Color(hex: palette.editorBackground))
         .clipShape(RoundedRectangle(cornerRadius: config.cornerRadius, style: .continuous))
         .overlay(
@@ -2091,7 +2099,8 @@ public struct CodeSnapPreviewSheet: View {
             .padding(.horizontal, layout.cardInnerPadX)
             .opacity(shouldDim ? 0.38 : 1.0)
         }
-        .frame(width: layout.cardWidth, minHeight: entry.height, alignment: .topLeading)
+        .frame(width: layout.cardWidth, alignment: .topLeading)
+        .frame(minHeight: entry.height, alignment: .topLeading)
     }
 
     @ViewBuilder

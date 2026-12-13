@@ -131,16 +131,17 @@ public struct GitHubAccountAndReposSheet: View {
 
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        Picker("", selection: $selectedTab) {
-                            Text(preferences.tr("TK", "Acct")).tag(0)
-                            Text("Repos").tag(1)
-                            Text("Publish").tag(2)
-                            Text("CI").tag(3)
-                            Text("PR/Issue").tag(4)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                githubTabPill(tag: 0, icon: "person.crop.circle", title: preferences.tr("Tài khoản", "Account"))
+                                githubTabPill(tag: 1, icon: "folder", title: "Repos")
+                                githubTabPill(tag: 2, icon: "square.and.arrow.up", title: "Publish")
+                                githubTabPill(tag: 3, icon: "gearshape.2", title: "Actions CI")
+                                githubTabPill(tag: 4, icon: "arrow.triangle.pull", title: "PR / Issues")
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
                         }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
                         Divider()
                     }
                     .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -747,7 +748,7 @@ public struct GitHubAccountAndReposSheet: View {
                     HStack(spacing: 3) {
                         Image(systemName: "star.fill")
                             .font(.system(size: 10))
-                            .foregroundColor(.yellow)
+                            .foregroundColor(Color(red: 0.78, green: 0.54, blue: 0.0))
                         Text("\(repo.stargazersCount)")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
@@ -1544,7 +1545,7 @@ public struct GitHubAccountAndReposSheet: View {
                                             ForEach(Array(file.patch.components(separatedBy: "\n").prefix(80).enumerated()), id: \.offset) { _, line in
                                                 Text(line)
                                                     .font(.system(size: 10, design: .monospaced))
-                                                    .foregroundColor(line.hasPrefix("+") ? .green : (line.hasPrefix("-") ? .red : (line.hasPrefix("@@") ? .cyan : .primary)))
+                                                    .foregroundColor(line.hasPrefix("+") ? .green : (line.hasPrefix("-") ? .red : (line.hasPrefix("@@") ? .blue : .primary)))
                                             }
                                         }
                                         .padding(6)
@@ -1568,6 +1569,30 @@ public struct GitHubAccountAndReposSheet: View {
                 }
             }
         }
+    }
+
+    private func githubTabPill(tag: Int, icon: String, title: String) -> some View {
+        let isSelected = selectedTab == tag
+        return Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                selectedTab = tag
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground))
+            .foregroundColor(isSelected ? .white : .primary)
+            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
     }
 
     private func loadPRsAndIssues() async {

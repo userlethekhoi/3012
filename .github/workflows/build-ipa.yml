@@ -89,6 +89,7 @@ jobs:
             Sources/Services/BoundedLineDiff.swift \
             Sources/Services/ProjectAgentCore.swift \
             Sources/Services/CommonJSModuleResolver.swift \
+            Sources/Services/FreeLLMDirectoryCore.swift \
             Sources/Models/AIProviderBrand.swift \
             Sources/Models/AIProviderModels.swift \
             Sources/Services/EditorDocumentGate.swift \

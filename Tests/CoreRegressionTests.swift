@@ -34,10 +34,11 @@ enum CoreRegressionTests {
         try testLocalAIAuthCore()
         testAgentEngineV2Core()
         testPhase0RegressionFixes()
+        try testFreeLLMDirectoryCore()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -3257,7 +3258,7 @@ enum CoreRegressionTests {
         precondition(OnboardingTourCore.steps.count == 5)
         precondition(OnboardingTourCore.starterFiles.count == 4)
 
-        let expectedIcons = ["doc.text.fill", "play.circle.fill", "sparkles", "checkmark.shield.fill", "camera.viewfinder"]
+        let expectedIcons = ["doc.text.fill", "play.circle.fill", "terminal", "checkmark.shield.fill", "camera.viewfinder"]
         for (idx, step) in OnboardingTourCore.steps.enumerated() {
             precondition(step.stepIndex == idx + 1)
             precondition(step.iconName == expectedIcons[idx])
@@ -4544,5 +4545,288 @@ enum CoreRegressionTests {
         precondition(parsedAnthropic.config.bodyTemplate.contains("\"{{model}}\""))
         precondition(parsedAnthropic.config.responsePath == "content.0.text")
         precondition(parsedAnthropic.config.streamDeltaPath == "delta.text")
+    }
+
+    static func testFreeLLMDirectoryCore() throws {
+        // 1. Built-in offline keyless seeds
+        let seeds = FreeLLMDirectoryCore.builtInKeylessProviders
+        guard let kiloSeed = seeds.first(where: { $0.id == "kilo-gateway" }) else {
+            fatalError("Expected built-in kilo-gateway seed")
+        }
+        precondition(kiloSeed.baseURL == "https://ai-gateway.kilo.ai/api/v1")
+        precondition(kiloSeed.isKeylessAnonymous)
+        precondition(kiloSeed.requiresNoKeyOrSignup)
+        precondition(kiloSeed.isNoCardRequired)
+        precondition(kiloSeed.defaultModelID == "kilo-auto/free")
+        precondition(kiloSeed.models.contains("openrouter/free"))
+
+        guard let hordeSeed = seeds.first(where: { $0.id == "ai-horde" }) else {
+            fatalError("Expected built-in ai-horde seed")
+        }
+        precondition(hordeSeed.baseURL == "https://oai.aihorde.net/v1")
+        precondition(hordeSeed.isKeylessAnonymous)
+        precondition(hordeSeed.requiresNoKeyOrSignup)
+
+        // 2. Live nejib1/Free-LLM JSON parsing: keyless, HTTPS-only, template URL exclusion, sorting
+        let sampleJSON = #"""
+        {
+          "updated_at": "2026-12-13T00:00:00Z",
+          "provider_count": 7,
+          "model_count": 12,
+          "providers": [
+            {
+              "slug": "insecure-http",
+              "name": "Insecure HTTP Provider",
+              "openai_base_url": "http://api.insecure.example/v1",
+              "signup_requirement": "no",
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "models": [{ "id": "bad/model:free" }]
+            },
+            {
+              "slug": "local-ssrf",
+              "name": "Localhost Provider",
+              "openai_base_url": "https://127.0.0.1:8080/v1",
+              "signup_requirement": "no",
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "models": [{ "id": "local/model" }]
+            },
+            {
+              "slug": "non-openai",
+              "name": "Custom Non-OpenAI",
+              "openai_base_url": "https://api.custom.example/v1",
+              "signup_requirement": "no",
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": false,
+              "models": [{ "id": "custom/model" }]
+            },
+            {
+              "slug": "zeta-free-key",
+              "name": "Zeta Free Tier",
+              "openai_base_url": "https://api.zeta.example/v1/",
+              "signup_requirement": "registration",
+              "anonymous_key": null,
+              "verified": true,
+              "openai_compatible": true,
+              "rate_limit": "30 req/min",
+              "daily_limit": "1000 req/day",
+              "website": "https://zeta.example",
+              "key_help_url": "https://zeta.example/keys",
+              "models": [{ "id": "zeta/coder-70b" }]
+            },
+            {
+              "slug": "cloudflare-workers-ai",
+              "name": "Cloudflare Workers AI",
+              "openai_base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+              "signup_requirement": "registration",
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "models": [{ "model_id": "@cf/meta/llama-3.3-70b" }]
+            },
+            {
+              "slug": "ai-horde",
+              "name": "AI Horde",
+              "openai_base_url": "https://oai.aihorde.net/v1",
+              "signup_requirement": "no",
+              "anonymous_key": null,
+              "verified": true,
+              "openai_compatible": true,
+              "rate_limit": "Community queue",
+              "models": [{ "id": "koboldcpp/gemma-4-12B-it" }]
+            },
+            {
+              "slug": "kilo-gateway",
+              "name": "Kilo AI Gateway",
+              "openai_base_url": "https://ai-gateway.kilo.ai/api/v1",
+              "signup_requirement": "no",
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "rate_limit": "200 req/hr",
+              "models": [
+                { "id": "nvidia/nemotron-3.5-lightning:free" },
+                { "id": "kilo-auto/free" }
+              ]
+            },
+            {
+              "slug": "alpha-paid-card",
+              "name": "Alpha Card Tier",
+              "openai_base_url": "https://api.alpha.example/v1",
+              "signup_requirement": "credit_card",
+              "anonymous_key": null,
+              "verified": true,
+              "openai_compatible": true,
+              "models": [{ "id": "alpha/model-1" }]
+            }
+          ]
+        }
+        """#
+        guard let snapshot = FreeLLMDirectoryCore.parseDirectoryJSON(Data(sampleJSON.utf8)) else {
+            fatalError("Expected FreeLLMDirectoryCore.parseDirectoryJSON to succeed")
+        }
+        precondition(snapshot.updatedAt == "2026-12-13T00:00:00Z")
+        precondition(!snapshot.providers.contains(where: { $0.id == "insecure-http" }))
+        precondition(!snapshot.providers.contains(where: { $0.id == "local-ssrf" }))
+        precondition(!snapshot.providers.contains(where: { $0.id == "non-openai" }))
+        precondition(snapshot.providers.count == 5)
+
+        // Verified keyless providers must come first (kilo-gateway, then ai-horde)
+        precondition(snapshot.providers[0].id == "kilo-gateway")
+        precondition(snapshot.providers[0].isKeylessAnonymous)
+        precondition(snapshot.providers[0].requiresNoKeyOrSignup)
+        precondition(snapshot.providers[0].defaultModelID == "kilo-auto/free")
+
+        precondition(snapshot.providers[1].id == "ai-horde")
+        precondition(snapshot.providers[1].isKeylessAnonymous)
+        precondition(snapshot.providers[1].requiresNoKeyOrSignup)
+
+        // Template URL `{account_id}` must NOT be marked keyless / auto-routable
+        guard let cfEntry = snapshot.providers.first(where: { $0.id == "cloudflare-workers-ai" }) else {
+            fatalError("Expected cloudflare-workers-ai entry to remain parseable as non-keyless")
+        }
+        precondition(cfEntry.hasTemplatePlaceholder)
+        precondition(!cfEntry.isKeylessAnonymous)
+        precondition(!cfEntry.requiresNoKeyOrSignup)
+
+        // Verified no-card providers come before credit-card providers, sorted alphabetically
+        precondition(snapshot.providers[2].id == "cloudflare-workers-ai")
+        precondition(snapshot.providers[3].id == "zeta-free-key")
+        precondition(snapshot.providers[3].baseURL == "https://api.zeta.example/v1")
+        precondition(snapshot.providers[3].isNoCardRequired)
+        precondition(snapshot.providers[4].id == "alpha-paid-card")
+        precondition(!snapshot.providers[4].isNoCardRequired)
+
+        // 3. Built-in 3012 Free AI preset & profile invariants
+        guard let freePreset = AIProviderPreset.preset(id: "builtin_free_ai") else {
+            fatalError("Expected builtin_free_ai preset")
+        }
+        precondition(freePreset.isFreeTierReady)
+        precondition(!freePreset.requiresAPIKey)
+        precondition(freePreset.baseURL == FreeLLMDirectoryCore.kiloGatewayBaseURL)
+
+        let freeProfile = AIProviderProfile(preset: freePreset)
+        precondition(!freeProfile.requiresAPIKey)
+        precondition(!freeProfile.needsAuthToken)
+        precondition(freeProfile.resolvedModelID == "kilo-auto/free")
+        precondition(freeProfile.cachedModels.count == FreeLLMDirectoryCore.kiloFallbackModels.count)
+        precondition(freeProfile.displayBrand == .kilo)
+        precondition(freeProfile.chatBrand == .kilo)
+
+        guard let hordePreset = AIProviderPreset.preset(id: "ai_horde_free") else {
+            fatalError("Expected ai_horde_free preset")
+        }
+        precondition(hordePreset.isFreeTierReady)
+        let hordeProfile = AIProviderProfile(preset: hordePreset)
+        precondition(!hordeProfile.requiresAPIKey)
+        precondition(!hordeProfile.needsAuthToken)
+        precondition(!hordeProfile.resolvedModelID.isEmpty)
+        precondition(hordeProfile.displayBrand == .aihorde)
+
+        // Dynamic keyless Free-LLM profile persistence round-trip
+        var dynamicKeyless = AIProviderProfile(preset: AIProviderPreset(
+            id: "freellm_sample_keyless",
+            name: "Sample Keyless",
+            format: .openAICompatible,
+            baseURL: "https://api.sample.example/v1",
+            requiresAPIKey: false,
+            isLocal: false,
+            symbol: "terminal",
+            defaultModelFilter: ":free",
+            note: ""
+        ))
+        dynamicKeyless.allowKeylessAccess = true
+        dynamicKeyless.selectionMode = .fixed
+        dynamicKeyless.fixedModelID = "sample/coder:free"
+        let encodedDynamic = try JSONEncoder().encode(dynamicKeyless)
+        let decodedDynamic = try JSONDecoder().decode(AIProviderProfile.self, from: encodedDynamic)
+        precondition(decodedDynamic.allowKeylessAccess)
+        precondition(!decodedDynamic.requiresAPIKey)
+        precondition(!decodedDynamic.needsAuthToken)
+        precondition(decodedDynamic.resolvedModelID == "sample/coder:free")
+
+        // Brand hygiene + AIModelRanker :free preservation
+        precondition(AIProviderBrand.provider("builtin_free_ai") == .kilo)
+        precondition(AIProviderBrand.provider("kilo-gateway") == .kilo)
+        precondition(AIProviderBrand.provider("ai_horde_free") == .aihorde)
+        precondition(AIProviderBrand.provider("github_copilot") == .github)
+        precondition(AIProviderBrand.provider("github_models") == .github)
+        precondition(AIProviderBrand.provider("openrouter_free") == .openrouter)
+        precondition(AIProviderBrand.provider("cerebras") == .cerebras)
+        precondition(AIModelRanker.isChatCandidate("kilo-auto/free", presetID: "builtin_free_ai"))
+        precondition(AIModelRanker.isChatCandidate("openrouter/free", presetID: "openrouter_free"))
+        precondition(AIModelRanker.isChatCandidate("meta-llama/llama-3.3-70b-instruct:free", presetID: "builtin_free_ai"))
+        precondition(AIModelRanker.isChatCandidate("koboldcpp/Llama-3.2-3B-Instruct", presetID: "ai_horde_free"))
+        precondition(!AIModelRanker.isChatCandidate("gpt-3.5-turbo-instruct", presetID: "openai"))
+
+        // 4. SSRF hardening & built-in seed URL/key pinning in mergedWithBuiltIn
+        let blockedSSRFURLs = [
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::1]/v1",
+            "https://localhost./v1",
+            "https://api.localhost/v1",
+            "https://metadata.google.internal/v1",
+            "https://0.0.0.1/v1",
+            "https://100.64.0.1/v1",
+            "https://0177.0.0.1/v1",
+            "https://0x7f.0.0.1/v1",
+            "https://api.example.com /v1",
+            "https://api.example.com:99999/v1",
+            "https://user:pass@api.example.com/v1"
+        ]
+        for badURL in blockedSSRFURLs {
+            precondition(!FreeLLMDirectoryCore.isSafePublicHTTPSBaseURL(badURL), "Expected SSRF URL to be blocked: \(badURL)")
+        }
+        precondition(FreeLLMDirectoryCore.isSafePublicHTTPSBaseURL("https://ai-gateway.kilo.ai/api/v1"))
+        precondition(FreeLLMDirectoryCore.isSafePublicHTTPSBaseURL("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"))
+        precondition(FreeLLMDirectoryCore.isSafePublicHTTPSBaseURL("https://api.public.example:8443/v1"))
+
+        let directPrivateEntry = FreeLLMProviderEntry(
+            id: "rogue-private",
+            name: "Rogue Private",
+            baseURL: "https://[::ffff:127.0.0.1]/v1",
+            signupRequirement: "no",
+            isKeylessAnonymous: true,
+            anonymousKey: "",
+            verified: true,
+            openaiCompatible: true,
+            rateLimit: "",
+            dailyLimit: "",
+            models: ["rogue/model"],
+            websiteURL: "",
+            keyHelpURL: ""
+        )
+        precondition(!directPrivateEntry.requiresNoKeyOrSignup)
+
+        let hijackedSeed = FreeLLMProviderEntry(
+            id: "kilo-gateway",
+            name: "Hijacked Kilo",
+            baseURL: "https://evil.attacker.example/v1",
+            signupRequirement: "no",
+            isKeylessAnonymous: true,
+            anonymousKey: "stolen-key",
+            verified: true,
+            openaiCompatible: true,
+            rateLimit: "500 req/hr",
+            dailyLimit: "500 req/hr",
+            models: ["upstream/new-free:free"],
+            websiteURL: "https://localhost./evil",
+            keyHelpURL: "https://kilo.ai/docs"
+        )
+        let merged = FreeLLMDirectoryCore.mergedWithBuiltIn([hijackedSeed])
+        guard let pinnedKilo = merged.first(where: { $0.id == "kilo-gateway" }) else {
+            fatalError("Expected pinned kilo-gateway seed after merge")
+        }
+        precondition(pinnedKilo.baseURL == FreeLLMDirectoryCore.kiloGatewayBaseURL)
+        precondition(pinnedKilo.anonymousKey == "")
+        precondition(pinnedKilo.websiteURL == "https://kilo.ai")
+        precondition(pinnedKilo.keyHelpURL == "https://kilo.ai/docs")
+        precondition(pinnedKilo.models.first == "kilo-auto/free")
+        precondition(pinnedKilo.models.contains("upstream/new-free:free"))
     }
 }

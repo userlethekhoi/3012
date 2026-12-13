@@ -48,7 +48,7 @@ public struct AIArenaSheet: View {
             VStack(spacing: 0) {
                 if eligibleProfiles.isEmpty {
                     VStack(spacing: 12) {
-                        Image(systemName: "bolt.horizontal.circle")
+                        Image(systemName: "square.split.2x1")
                             .font(.system(size: 34))
                             .foregroundColor(.accentColor)
                         Text(preferences.tr("Chưa có cấu hình AI để so sánh", "No AI Profiles Configured"))
@@ -95,9 +95,9 @@ public struct AIArenaSheet: View {
                                 Button {
                                     startArenaBattle()
                                 } label: {
-                                    Image(systemName: "bolt.circle.fill")
+                                    Image(systemName: "arrow.up.circle.fill")
                                         .font(.system(size: 26))
-                                        .foregroundColor(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : .orange)
+                                        .foregroundColor(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .gray : Color.accentColor)
                                 }
                                 .disabled(promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }

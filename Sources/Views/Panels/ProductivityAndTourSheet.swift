@@ -1262,7 +1262,7 @@ public struct ProductivityAndTourSheet: View {
                                     ProgressView()
                                         .scaleEffect(0.75)
                                 } else {
-                                    Image(systemName: "wand.and.stars")
+                                    Image(systemName: "rectangle.stack.badge.plus")
                                 }
                                 Text(L10n.tr("Tự tạo Deck", "Auto-Generate"))
                             }
@@ -1704,7 +1704,7 @@ public struct ProductivityAndTourSheet: View {
                             title: L10n.tr("Kỷ lục chuỗi", "Best Streak"),
                             value: L10n.tr("\(activitySummary.longestStreakDays) ngày", "\(activitySummary.longestStreakDays)d"),
                             icon: "star.fill",
-                            color: .yellow
+                            color: Color(red: 0.78, green: 0.54, blue: 0.0)
                         )
                         analyticsMetricCard(
                             title: L10n.tr("Pomodoro", "Pomodoros"),
@@ -1838,11 +1838,11 @@ public struct ProductivityAndTourSheet: View {
                 // Header card
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Image(systemName: isTourCompleted ? "checkmark.circle.fill" : "sparkles")
+                        Image(systemName: isTourCompleted ? "checkmark.circle.fill" : "map")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundColor(isTourCompleted ? .green : .accentColor)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("Tour tương tác 30 giây (#38)", "30-Second Interactive Onboarding Tour"))
+                            Text(L10n.tr("Tour tương tác 30 giây", "30-Second Interactive Onboarding Tour"))
                                 .font(.system(size: 13.5, weight: .bold))
                             Text(isTourCompleted
                                  ? L10n.tr("Bạn đã hoàn thành tour khởi động nhanh!", "Tour completed! Revisit any step anytime.")
@@ -2819,7 +2819,7 @@ public struct ProductivityAndTourSheet: View {
         case "swift": return .orange
         case "python": return .blue
         case "typescript": return .indigo
-        case "javascript": return .yellow
+        case "javascript": return Color(red: 0.78, green: 0.54, blue: 0.0)
         case "rust": return .red
         case "go": return .teal
         case "html": return .pink

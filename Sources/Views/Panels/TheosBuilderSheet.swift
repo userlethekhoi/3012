@@ -103,12 +103,12 @@ public struct TheosBuilderSheet: View {
                                 triggerTheosFixWithAI()
                             } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "wand.and.stars")
+                                    Image(systemName: "wrench.and.screwdriver.fill")
                                         .font(.system(size: 13, weight: .bold))
                                     Text(preferences.tr("Fix with AI — Sửa lỗi Theos & Makefile", "Fix with AI — Diagnose & Repair Theos Build"))
                                         .font(.system(size: 13.5, weight: .bold))
                                     Spacer()
-                                    Image(systemName: "wrench.and.screwdriver.fill")
+                                    Image(systemName: "chevron.right")
                                         .font(.system(size: 11.5, weight: .semibold))
                                 }
                                 .foregroundColor(.white)
@@ -406,7 +406,7 @@ public struct TheosBuilderSheet: View {
                                     triggerTheosFixWithAI()
                                 } label: {
                                     HStack(spacing: 4) {
-                                        Image(systemName: "wand.and.stars")
+                                        Image(systemName: "wrench.and.screwdriver.fill")
                                             .font(.system(size: 10.5, weight: .bold))
                                         Text(preferences.tr("Fix with AI", "Fix with AI"))
                                             .font(.system(size: 11, weight: .bold))

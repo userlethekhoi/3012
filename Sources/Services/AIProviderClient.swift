@@ -288,6 +288,12 @@ public enum AIProviderClient {
         for (k, v) in extraHeaders {
             let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedKey.isEmpty, !internalKeys.contains(trimmedKey.lowercased()) else { continue }
+            if trimmedKey.caseInsensitiveCompare("Authorization") == .orderedSame {
+                let trimmedVal = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedVal.isEmpty || trimmedVal.caseInsensitiveCompare("Bearer") == .orderedSame {
+                    continue
+                }
+            }
             req.setValue(v, forHTTPHeaderField: trimmedKey)
         }
     }
@@ -428,7 +434,8 @@ public enum AIProviderClient {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         applyStandardHeaders(to: &req)
-        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
         applyExtraHeaders(extraHeaders, to: &req)
         let json = try await fetchJSON(req)
 
@@ -443,13 +450,25 @@ public enum AIProviderClient {
             items = []
         }
 
-        return items.compactMap { item in
-            guard let id = (item["id"] as? String) ?? (item["model"] as? String) ?? (item["name"] as? String) else { return nil }
+        var seen = Set<String>()
+        var parsed: [AIModelInfo] = []
+        for item in items {
+            let rawID = (item["id"] as? String) ?? (item["model"] as? String) ?? (item["name"] as? String) ?? ""
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
             let created = unixDate(item["created"]) ?? isoDate(item["created_at"] as? String)
             let ctx = intValue(item["context_length"]) ?? intValue(item["context_window"]) ?? intValue(item["max_context_length"])
             let name = (item["name"] as? String) ?? (item["display_name"] as? String) ?? id
-            return AIModelInfo(id: id, displayName: name, createdAt: created, contextWindow: ctx)
+            parsed.append(AIModelInfo(id: id, displayName: name, createdAt: created, contextWindow: ctx))
         }
+        if base.lowercased().contains("ai-gateway.kilo.ai"),
+           !seen.contains(FreeLLMDirectoryCore.kiloDefaultModel) {
+            parsed.insert(
+                AIModelInfo(id: FreeLLMDirectoryCore.kiloDefaultModel, displayName: FreeLLMDirectoryCore.kiloDefaultModel),
+                at: 0
+            )
+        }
+        return parsed
     }
 
     private static func listAnthropicModels(base: String, key: String, extraHeaders: [String: String] = [:]) async throws -> [AIModelInfo] {
@@ -842,7 +861,8 @@ public enum AIProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         applyStandardHeaders(to: &req)
-        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
@@ -1859,7 +1879,8 @@ public enum AIProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         applyStandardHeaders(to: &req)
-        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")

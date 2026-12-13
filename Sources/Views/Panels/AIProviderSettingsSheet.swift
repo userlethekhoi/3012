@@ -1,6 +1,22 @@
 import SwiftUI
 import UIKit
 
+private enum FreeLLMCatalogFilter: String, CaseIterable, Identifiable {
+    case keylessOnly
+    case noCardOnly
+    case all
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .keylessOnly: return L10n.tr("Không cần Key", "No API Key")
+        case .noCardOnly: return L10n.tr("Không cần Thẻ", "No Card")
+        case .all: return L10n.tr("Tất cả", "All")
+        }
+    }
+}
+
 /// Generic AI provider manager: users add any number of providers (online or offline),
 /// store keys in the Keychain and let 3012 track each provider's newest model automatically.
 public struct AIProviderSettingsSheet: View {
@@ -8,6 +24,9 @@ public struct AIProviderSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
     @State private var showAdvancedVPSCodex: Bool = false
+    @State private var showFreeLLMCatalog: Bool = false
+    @State private var freeLLMFilter: FreeLLMCatalogFilter = .noCardOnly
+    @State private var freeLLMSearch: String = ""
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -54,14 +73,25 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section {
-                    ForEach(AIProviderPreset.all.filter { $0.isFreeTierReady && !$0.isLocal }) { preset in
+                    instantZeroKeyCard
+
+                    ForEach(AIProviderPreset.all.filter {
+                        $0.isFreeTierReady && !$0.isLocal
+                            && $0.id != "builtin_free_ai"
+                            && $0.id != "ai_horde_free"
+                    }) { preset in
                         presetButton(preset)
                     }
                 } header: {
-                    Text("⚡ AI Miễn Phí (Bắt đầu 0đ)")
+                    Text(L10n.tr("AI Miễn Phí (Sẵn dùng 0đ)", "Free AI (Zero-Cost Ready)"))
                 } footer: {
-                    Text("GitHub Models tự dùng lại GitHub Token bạn đã đăng nhập trong 3012 (không cần tạo key riêng). Gemini, Groq, Cerebras, OpenRouter :free đều có gói miễn phí cho lập trình viên.")
+                    Text(L10n.tr(
+                        "3012 Free AI (Kilo Gateway) và AI Horde dùng ngay không cần API Key hay đăng ký. GitHub Models tự dùng lại GitHub Token trong 3012. Gemini, Groq, Cerebras, OpenRouter :free đều có gói miễn phí cho lập trình viên.",
+                        "3012 Free AI (Kilo Gateway) and AI Horde work immediately with zero API key or signup. GitHub Models reuses your 3012 GitHub Token. Gemini, Groq, Cerebras, and OpenRouter :free provide developer free tiers."
+                    ))
                 }
+
+                freeLLMCatalogSection
 
                 Section("Thêm nhà cung cấp — Online (Khác)") {
                     ForEach(AIProviderPreset.all.filter {
@@ -119,7 +149,308 @@ public struct AIProviderSettingsSheet: View {
                     AIProviderProfileEditor(aiService: aiService, profileID: profileID)
                 }
             }
+            .onChange(of: showFreeLLMCatalog) { expanded in
+                if expanded {
+                    Task { await aiService.refreshFreeLLMDirectory(force: false) }
+                }
+            }
         }
+    }
+
+    private var filteredFreeLLMEntries: [FreeLLMProviderEntry] {
+        let query = freeLLMSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return aiService.freeLLMDirectory.filter { entry in
+            switch freeLLMFilter {
+            case .keylessOnly:
+                guard entry.requiresNoKeyOrSignup else { return false }
+            case .noCardOnly:
+                guard entry.isNoCardRequired else { return false }
+            case .all:
+                break
+            }
+            guard !query.isEmpty else { return true }
+            if entry.name.lowercased().contains(query) || entry.id.lowercased().contains(query) {
+                return true
+            }
+            return entry.models.contains { $0.lowercased().contains(query) }
+        }
+    }
+
+    @ViewBuilder
+    private var instantZeroKeyCard: some View {
+        let isKiloActive = aiService.activeProfile?.presetID == "builtin_free_ai"
+        let isHordeActive = aiService.activeProfile?.presetID == "ai_horde_free"
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.green)
+                Text(L10n.tr("Dùng ngay không cần API Key", "Instant Use — Zero API Key"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.green)
+                Spacer()
+                Text("0đ")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.green.opacity(0.16)))
+                    .foregroundColor(.green)
+            }
+
+            HStack(spacing: 10) {
+                AIProviderLogo(brand: .kilo, size: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("3012 Free AI")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        Text("0 Key")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.green.opacity(0.16)))
+                            .foregroundColor(.green)
+                    }
+                    Text(L10n.tr(
+                        "Kilo AI Gateway • 200 lượt/giờ • kilo-auto/free",
+                        "Kilo AI Gateway • 200 req/hr • kilo-auto/free"
+                    ))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                IDEPillButton(prominence: isKiloActive ? .secondary : .prominent, tint: .green) {
+                    aiService.ensureBuiltInFreeAIProfile(activate: true)
+                } label: {
+                    if isKiloActive {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text(L10n.tr("Đang dùng", "Active"))
+                    } else {
+                        Text(L10n.tr("Dùng ngay", "Use Now"))
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                AIProviderLogo(brand: .aihorde, size: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(L10n.tr("AI Horde Dự phòng", "AI Horde Backup"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                        Text("0 Key")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.blue.opacity(0.16)))
+                            .foregroundColor(.blue)
+                    }
+                    Text(L10n.tr(
+                        "Cụm cộng đồng miễn phí • tự dự phòng khi 429",
+                        "Community volunteer queue • auto-fallback on 429"
+                    ))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                IDEPillButton(prominence: .secondary, tint: isHordeActive ? .green : .blue) {
+                    aiService.ensureBuiltInBackupAIHordeProfile(activate: true)
+                } label: {
+                    if isHordeActive {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text(L10n.tr("Đang dùng", "Active"))
+                    } else {
+                        Text(L10n.tr("Dùng ngay", "Use Now"))
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var freeLLMCatalogSection: some View {
+        let entries = filteredFreeLLMEntries
+        Section {
+            DisclosureGroup(isExpanded: $showFreeLLMCatalog) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker(L10n.tr("Bộ lọc", "Filter"), selection: $freeLLMFilter) {
+                        ForEach(FreeLLMCatalogFilter.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                        TextField(
+                            L10n.tr("Tìm nguồn AI hoặc model...", "Search provider or model..."),
+                            text: $freeLLMSearch
+                        )
+                        .font(.system(size: 13))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        if !freeLLMSearch.isEmpty {
+                            Button {
+                                freeLLMSearch = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground))
+                    .cornerRadius(8)
+
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(L10n.tr(
+                                "Hiển thị \(entries.count) / \(aiService.freeLLMDirectory.count) nguồn HTTPS",
+                                "Showing \(entries.count) / \(aiService.freeLLMDirectory.count) HTTPS sources"
+                            ))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            if !aiService.freeLLMUpdatedAt.isEmpty {
+                                Text(L10n.tr("Cập nhật: \(aiService.freeLLMUpdatedAt)", "Updated: \(aiService.freeLLMUpdatedAt)"))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        IDEPillButton(prominence: .secondary, tint: .blue) {
+                            Task { await aiService.refreshFreeLLMDirectory(force: true) }
+                        } label: {
+                            if aiService.isRefreshingFreeLLMDirectory {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            Text(L10n.tr("Làm mới", "Refresh"))
+                        }
+                        .disabled(aiService.isRefreshingFreeLLMDirectory)
+                    }
+
+                    if let dirErr = aiService.freeLLMDirectoryError, !dirErr.isEmpty {
+                        Text(dirErr)
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    }
+                }
+                .padding(.vertical, 4)
+
+                if entries.isEmpty {
+                    Text(L10n.tr(
+                        "Không tìm thấy nguồn nào khớp bộ lọc. Thử chuyển sang 'Không cần Thẻ' hoặc bấm Làm mới.",
+                        "No providers match this filter. Try 'No Card' or tap Refresh."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                } else {
+                    ForEach(entries.prefix(60)) { entry in
+                        freeLLMEntryRow(entry)
+                    }
+                    if entries.count > 60 {
+                        Text(L10n.tr(
+                            "Đang hiện 60/\(entries.count) nguồn đầu tiên — gõ tên hoặc model vào ô tìm kiếm để lọc nhanh.",
+                            "Showing first 60/\(entries.count) sources — search by provider or model to narrow results."
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "globe")
+                        .foregroundColor(.blue)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(L10n.tr(
+                            "Danh mục Free-LLM (90+ nguồn miễn phí cập nhật hằng ngày)",
+                            "Free-LLM Directory (90+ Daily Free Sources)"
+                        ))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        Text(L10n.tr(
+                            "Nguồn HTTPS chuẩn OpenAI từ nejib1/Free-LLM • thêm 1 chạm",
+                            "Verified HTTPS OpenAI-compatible catalog from nejib1/Free-LLM"
+                        ))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(aiService.freeLLMDirectory.count)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.blue.opacity(0.14)))
+                        .foregroundColor(.blue)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func freeLLMEntryRow(_ entry: FreeLLMProviderEntry) -> some View {
+        let isKeyless = entry.requiresNoKeyOrSignup
+        let rateSummary = !entry.rateLimit.isEmpty ? entry.rateLimit : entry.dailyLimit
+        HStack(spacing: 10) {
+            AIProviderLogo(
+                brand: AIProviderBrand.provider(entry.id),
+                size: 20,
+                fallback: isKeyless ? "terminal" : "cloud"
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(entry.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                    if isKeyless {
+                        Text("0 Key")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.green.opacity(0.16)))
+                            .foregroundColor(.green)
+                    } else if entry.isNoCardRequired {
+                        Text(L10n.tr("0 Thẻ", "No Card"))
+                            .font(.system(size: 9.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.blue.opacity(0.14)))
+                            .foregroundColor(.blue)
+                    }
+                }
+                let modelText = entry.models.isEmpty
+                    ? L10n.tr("Tự tải /models", "Auto /models")
+                    : L10n.tr("\(entry.models.count) model", "\(entry.models.count) models")
+                Text(rateSummary.isEmpty ? modelText : "\(modelText) • \(rateSummary)")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            IDEPillButton(prominence: isKeyless ? .prominent : .secondary, tint: isKeyless ? .green : .blue) {
+                let addedID = aiService.addProfile(fromFreeLLM: entry)
+                if !isKeyless {
+                    editingProfileID = addedID
+                }
+            } label: {
+                Image(systemName: "plus")
+                Text(L10n.tr("Thêm", "Add"))
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func profileRow(_ profile: AIProviderProfile) -> some View {
@@ -127,7 +458,7 @@ public struct AIProviderSettingsSheet: View {
         let model = profile.resolvedModelID
         return HStack(spacing: 10) {
             if profile.format == .githubCopilot {
-                Image(systemName: "sparkles")
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.indigo)
                     .frame(width: 22, height: 22)
@@ -623,6 +954,14 @@ struct AIProviderProfileEditor: View {
                     Text(L10n.tr(
                         "Đang tự dùng GitHub Token từ tài khoản GitHub đang đăng nhập trong 3012 (chỉ nhập ở trên nếu muốn ghi đè PAT riêng).",
                         "Automatically reusing your active 3012 GitHub account token (enter a PAT above only to override)."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                } else if (profile.presetID == "builtin_free_ai" || profile.presetID == "ai_horde_free" || profile.allowKeylessAccess)
+                            && apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(L10n.tr(
+                        "Không cần API Key — cấu hình này sẵn dùng ngay lập tức (chỉ nhập key nếu bạn muốn dùng key riêng).",
+                        "No API key required — ready to use immediately (enter a key only if you want to override)."
                     ))
                     .font(.caption)
                     .foregroundColor(.secondary)

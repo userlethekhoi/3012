@@ -250,6 +250,10 @@ public struct AIAgentSidePanel: View {
         }
     }
 
+    private func subtleHairlineColor(_ palette: IDEColorPalette) -> Color {
+        palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -268,7 +272,7 @@ public struct AIAgentSidePanel: View {
                 livePlanChecklistBanner(plan: livePlan, palette: palette)
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(subtleHairlineColor(palette))
 
             chatTimelineView(palette: palette)
 
@@ -303,7 +307,7 @@ public struct AIAgentSidePanel: View {
 
             statusBannersSection(palette: palette)
 
-            Divider().overlay(Color.white.opacity(0.1))
+            Divider().overlay(subtleHairlineColor(palette))
 
             composerBar(palette: palette)
         }
@@ -458,64 +462,89 @@ public struct AIAgentSidePanel: View {
         }
     }
 
-    // MARK: - 1. Header Bar (Workspace Badge + Model/Routing Menu + Thread Switcher)
+    // MARK: - 1. Header Bar (Brand + Model/Provider Pill + Threads + Overflow + Close)
 
     private func headerBar(palette: IDEColorPalette) -> some View {
-        HStack(spacing: 6) {
-            AIProviderLogo(brand: aiService.activeProfile?.chatBrand, size: 17)
-            Text("Agent")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(Color(hex: palette.foreground))
-
-            workspaceSafetyBadgeView()
+        HStack(spacing: 4) {
+            HStack(spacing: 5) {
+                AIProviderLogo(brand: aiService.activeProfile?.chatBrand, size: 17)
+                Text("Agent")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
 
             modelAndRoutingMenu(palette: palette)
+                .frame(maxWidth: 165, alignment: .leading)
+                .padding(.leading, 2)
+
+            Spacer(minLength: 4)
 
             threadSwitcherMenu(palette: palette)
 
-            Spacer(minLength: 2)
-
-            Button {
-                activeSheet = .projectTools(initialCommand: nil)
-            } label: {
-                Image(systemName: "square.stack.3d.up")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(Color(hex: palette.accent))
-            }
-            .accessibilityLabel("Project memory, checkpoints and SSH tests")
-
-            Button {
-                aiService.clearConversation()
-                onDeviceAgent.activePlan = nil
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-            }
-
-            Button {
-                activeSheet = .config
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(Color(hex: palette.foreground))
-            }
+            headerOverflowMenu(palette: palette)
 
             Button {
                 onClose()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Color(hex: palette.gutterForeground))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(preferences.tr("Đóng Agent", "Close Agent"))
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 5)
         .background(Color(hex: palette.headerBackground))
     }
 
+    private func headerOverflowMenu(palette: IDEColorPalette) -> some View {
+        Menu {
+            Button {
+                activeSheet = .projectTools(initialCommand: nil)
+            } label: {
+                Label(
+                    preferences.tr("Bộ nhớ Dự án, Checkpoints & SSH Tests", "Project Memory, Checkpoints & SSH Tests"),
+                    systemImage: "square.stack.3d.up"
+                )
+            }
+
+            Button {
+                activeSheet = .config
+            } label: {
+                Label(
+                    preferences.tr("Cấu hình AI & Model miễn phí...", "Configure AI & Free Models..."),
+                    systemImage: "slider.horizontal.3"
+                )
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                aiService.clearConversation()
+                onDeviceAgent.activePlan = nil
+            } label: {
+                Label(
+                    preferences.tr("Xóa cuộc hội thoại", "Clear Conversation"),
+                    systemImage: "trash"
+                )
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(Color(hex: palette.foreground))
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(preferences.tr("Tùy chọn Agent", "Agent Options"))
+    }
+
     @ViewBuilder
-    private func workspaceSafetyBadgeView() -> some View {
+    private func workspaceSafetyBadgeView(palette: IDEColorPalette) -> some View {
         if let active = aiService.activeProfile {
             switch active.format {
             case .chatgptLocalOAuth:
@@ -553,11 +582,10 @@ public struct AIAgentSidePanel: View {
                                             crossesBoundary: transition.crossesBoundary
                                         )
                                     } label: {
-                                        let icon = workspaceBadgeEmoji(ws.classification)
                                         if isSelected {
-                                            Label("\(icon) \(ws.displayTitle)", systemImage: "checkmark")
+                                            Label(ws.displayTitle, systemImage: "checkmark")
                                         } else {
-                                            Text("\(icon) \(ws.displayTitle)")
+                                            Label(ws.displayTitle, systemImage: workspaceBadgeSymbol(ws.classification))
                                         }
                                     }
                                     .disabled(ws.isDeactivated)
@@ -575,23 +603,26 @@ public struct AIAgentSidePanel: View {
                         )
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(workspaceBadgeEmoji(classification))
-                            .font(.system(size: 8.5))
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(badgeColor)
+                            .frame(width: 6, height: 6)
+                        Image(systemName: workspaceBadgeSymbol(classification))
+                            .font(.system(size: 9, weight: .semibold))
                         Text(wsShortName)
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(badgeColor.opacity(0.18))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(badgeColor.opacity(0.16))
                     .foregroundColor(badgeColor)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(badgeColor.opacity(0.45), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(badgeColor.opacity(0.42), lineWidth: 0.8)
                     )
-                    .cornerRadius(5)
+                    .cornerRadius(6)
                 }
 
             case .codexAccount:
@@ -621,11 +652,10 @@ public struct AIAgentSidePanel: View {
                                         sourceLabel: selectedWS?.label ?? wsShortName
                                     )
                                 } label: {
-                                    let icon = workspaceBadgeEmoji(wsClass)
                                     if isSelected {
-                                        Label("\(icon) \(ws.label)", systemImage: "checkmark")
+                                        Label(ws.label, systemImage: "checkmark")
                                     } else {
-                                        Text("\(icon) \(ws.label)")
+                                        Label(ws.label, systemImage: workspaceBadgeSymbol(wsClass))
                                     }
                                 }
                             }
@@ -643,53 +673,83 @@ public struct AIAgentSidePanel: View {
                         Label(preferences.tr("Cấu hình Codex...", "Codex Settings..."), systemImage: "slider.horizontal.3")
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(workspaceBadgeEmoji(classification))
-                            .font(.system(size: 8.5))
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(badgeColor)
+                            .frame(width: 6, height: 6)
+                        Image(systemName: workspaceBadgeSymbol(classification))
+                            .font(.system(size: 9, weight: .semibold))
                         Text(wsShortName)
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(badgeColor.opacity(0.18))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(badgeColor.opacity(0.16))
                     .foregroundColor(badgeColor)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(badgeColor.opacity(0.45), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(badgeColor.opacity(0.42), lineWidth: 0.8)
                     )
-                    .cornerRadius(5)
+                    .cornerRadius(6)
                 }
 
             case .githubCopilot:
-                Menu {
+                let copilotTint: Color = palette.isDark ? .cyan : .blue
+                Button {
+                    activeSheet = .config
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(copilotTint)
+                            .frame(width: 6, height: 6)
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("Copilot")
+                            .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(copilotTint.opacity(0.16))
+                    .foregroundColor(copilotTint)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(copilotTint.opacity(0.42), lineWidth: 0.8)
+                    )
+                    .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(preferences.tr("Cấu hình GitHub Copilot", "GitHub Copilot Settings"))
+
+            default:
+                if AIProviderPreset.preset(id: active.presetID)?.isFreeTierReady == true {
                     Button {
                         activeSheet = .config
                     } label: {
-                        Label(preferences.tr("Cấu hình GitHub Copilot...", "GitHub Copilot Settings..."), systemImage: "sparkles")
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                            Image(systemName: active.isLocal ? "desktopcomputer" : "person.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(active.isLocal ? "Local" : "Free AI")
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.16))
+                        .foregroundColor(.green)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.green.opacity(0.42), lineWidth: 0.8)
+                        )
+                        .cornerRadius(6)
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 8.5, weight: .bold))
-                        Text("Copilot")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.cyan.opacity(0.18))
-                    .foregroundColor(.cyan)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(Color.cyan.opacity(0.45), lineWidth: 0.8)
-                    )
-                    .cornerRadius(5)
+                    .buttonStyle(.plain)
                 }
-
-            default:
-                EmptyView()
             }
         }
     }
@@ -702,11 +762,11 @@ public struct AIAgentSidePanel: View {
         }
     }
 
-    private func workspaceBadgeEmoji(_ classification: WorkspaceClassification) -> String {
+    private func workspaceBadgeSymbol(_ classification: WorkspaceClassification) -> String {
         switch classification {
-        case .personal: return "🟢"
-        case .business: return "🏢"
-        case .edu: return "🟣"
+        case .personal: return "person.fill"
+        case .business: return "building.2.fill"
+        case .edu: return "graduationcap.fill"
         }
     }
 
@@ -817,7 +877,7 @@ public struct AIAgentSidePanel: View {
                     if aiService.enableAutoFallback {
                         Label(title, systemImage: "checkmark")
                     } else {
-                        Label(title, systemImage: "bolt.horizontal")
+                        Label(title, systemImage: "arrow.triangle.2.circlepath")
                     }
                 }
             }
@@ -838,28 +898,28 @@ public struct AIAgentSidePanel: View {
                 Label(preferences.tr("Cấu hình AI...", "Configure AI..."), systemImage: "slider.horizontal.3")
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 if let active = aiService.activeProfile, active.isLocal {
                     Image(systemName: "wifi.slash")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                 }
                 if aiService.enableSmartRouting {
                     Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .foregroundColor(Color(hex: palette.accent))
                 }
                 Text(aiService.modelName)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7.5, weight: .bold))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
             .background(Color(hex: palette.currentLineBackground))
-            .cornerRadius(4)
-            .foregroundColor(Color(hex: palette.gutterForeground))
+            .cornerRadius(6)
+            .foregroundColor(Color(hex: palette.foreground))
         }
     }
 
@@ -907,9 +967,12 @@ public struct AIAgentSidePanel: View {
             }
         } label: {
             Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 12))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundColor(Color(hex: palette.gutterForeground))
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel(preferences.tr("Phiên hội thoại & Skills", "Chat Threads & Skills"))
     }
 
     // MARK: - 2. Secondary Control Strip (Unified 3-Mode Ask/Plan/Agent + L0-L3 Shield)
@@ -1023,7 +1086,7 @@ public struct AIAgentSidePanel: View {
 
     private func modeAccentColor(_ mode: AgentChatMode, palette: IDEColorPalette) -> Color {
         switch mode {
-        case .ask: return .cyan
+        case .ask: return palette.isDark ? .cyan : .blue
         case .plan: return .orange
         case .agent: return Color(hex: palette.accent)
         }
@@ -1047,6 +1110,8 @@ public struct AIAgentSidePanel: View {
 
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                workspaceSafetyBadgeView(palette: palette)
+
                 // Context Window Meter Pill
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -1146,7 +1211,7 @@ public struct AIAgentSidePanel: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 4)
                             .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(chip.hasPrefix("/") ? Color.orange : Color.cyan)
+                            .foregroundColor(chip.hasPrefix("/") ? Color.orange : (palette.isDark ? Color.cyan : Color.blue))
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
@@ -1244,7 +1309,7 @@ public struct AIAgentSidePanel: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.10))
+                        .fill(subtleHairlineColor(palette))
                         .frame(height: 3)
                     Capsule()
                         .fill(plan.progressRatio >= 1.0 ? Color.green : Color.orange)
@@ -1286,13 +1351,13 @@ public struct AIAgentSidePanel: View {
                         } label: {
                             Label(
                                 preferences.tr("Thực thi Plan (Agent)", "Execute Plan (Agent)"),
-                                systemImage: "bolt.circle.fill"
+                                systemImage: "play.fill"
                             )
                             .font(.system(size: 10.5, weight: .bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                             .background(Color.orange)
-                            .foregroundColor(.black)
+                            .foregroundColor(.white)
                             .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
@@ -1424,7 +1489,7 @@ public struct AIAgentSidePanel: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(Color(hex: palette.accent))
-                            .foregroundColor(.black)
+                            .foregroundColor(.white)
                             .clipShape(Capsule())
                             .shadow(color: .black.opacity(0.35), radius: 5, x: 0, y: 2)
                         }
@@ -1512,61 +1577,73 @@ public struct AIAgentSidePanel: View {
             .background(Color(hex: palette.editorBackground))
             .cornerRadius(6)
 
-            HStack(spacing: 6) {
-                Button {
-                    onDeviceAgent.resolvePendingApproval(.approveOnce)
-                } label: {
-                    Text(preferences.tr("Duyệt 1 lần", "Approve Once"))
-                        .font(.system(size: 10.5, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(Color.green)
-                        .foregroundColor(.black)
-                        .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
-
-                if approval.invocation.tool != .deleteFile && approval.invocation.tool != .gitCommit {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
                     Button {
-                        onDeviceAgent.resolvePendingApproval(.allowToolForSession)
+                        onDeviceAgent.resolvePendingApproval(.approveOnce)
                     } label: {
-                        Text(preferences.tr("Cho cả phiên", "Allow Session"))
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(preferences.tr("Duyệt 1 lần", "Approve Once"))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(Color.blue.opacity(0.22))
-                            .foregroundColor(.blue)
+                            .padding(.vertical, 7)
+                            .background(Color.green)
+                            .foregroundColor(.white)
+                            .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+
+                    if approval.invocation.tool != .deleteFile && approval.invocation.tool != .gitCommit {
+                        Button {
+                            onDeviceAgent.resolvePendingApproval(.allowToolForSession)
+                        } label: {
+                            Text(preferences.tr("Cho cả phiên", "Allow Session"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(Color.blue.opacity(0.20))
+                                .foregroundColor(.blue)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        onDeviceAgent.resolvePendingApproval(.deny)
+                    } label: {
+                        Text(preferences.tr("Từ chối", "Deny"))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(Color.red.opacity(0.20))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        suppressNextQueueDrain = true
+                        onDeviceAgent.resolvePendingApproval(.stopRun)
+                    } label: {
+                        Text(preferences.tr("Dừng", "Stop"))
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(subtleHairlineColor(palette))
+                            .foregroundColor(Color(hex: palette.foreground))
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
                 }
-
-                Button {
-                    onDeviceAgent.resolvePendingApproval(.deny)
-                } label: {
-                    Text(preferences.tr("Từ chối", "Deny"))
-                        .font(.system(size: 10.5, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.red.opacity(0.22))
-                        .foregroundColor(.red)
-                        .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    suppressNextQueueDrain = true
-                    onDeviceAgent.resolvePendingApproval(.stopRun)
-                } label: {
-                    Text(preferences.tr("Dừng", "Stop"))
-                        .font(.system(size: 10.5, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.12))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
             }
         }
         .padding(9)
@@ -1621,7 +1698,7 @@ public struct AIAgentSidePanel: View {
                         ProgressView()
                             .scaleEffect(0.6)
                     } else {
-                        Image(systemName: "sparkles.rectangle.stack")
+                        Image(systemName: "checkmark.shield")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(.purple)
                     }
@@ -1637,6 +1714,8 @@ public struct AIAgentSidePanel: View {
                 } label: {
                     Label(preferences.tr("Duyệt Hunk", "Review Hunks"), systemImage: "text.magnifyingglass")
                         .font(.system(size: 10.5, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
                         .background(Color(hex: palette.accent).opacity(0.22))
@@ -1650,10 +1729,12 @@ public struct AIAgentSidePanel: View {
                 } label: {
                     Label(preferences.tr("Duyệt tất cả", "Accept All"), systemImage: "checkmark.circle.fill")
                         .font(.system(size: 10.5, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
-                        .background(Color.green.opacity(0.88))
-                        .foregroundColor(.black)
+                        .background(Color.green)
+                        .foregroundColor(.white)
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
@@ -1664,6 +1745,8 @@ public struct AIAgentSidePanel: View {
                 } label: {
                     Text(preferences.tr("Từ chối", "Reject"))
                         .font(.system(size: 10.5, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(Color.red.opacity(0.20))
@@ -1772,7 +1855,7 @@ public struct AIAgentSidePanel: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.cmd)
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.cyan)
+                                    .foregroundColor(palette.isDark ? .cyan : .blue)
                                 Text(item.title)
                                     .font(.system(size: 9.5))
                                     .foregroundColor(Color(hex: palette.gutterForeground))
@@ -1840,7 +1923,7 @@ public struct AIAgentSidePanel: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(builtins.contains(item) ? .cyan : Color(hex: palette.foreground))
+                                .foregroundColor(builtins.contains(item) ? (palette.isDark ? .cyan : .blue) : Color(hex: palette.foreground))
                                 .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
@@ -2325,60 +2408,65 @@ public struct AIAgentSidePanel: View {
 
             // Multi-Edit Controls & Cross-Model Review Row
             if msg.role == .assistant && !msg.proposedEdits.isEmpty {
-                HStack(spacing: 6) {
-                    if pendingEditsCount > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if pendingEditsCount > 1 {
+                            Button {
+                                let pending = msg.proposedEdits.filter { $0.state == .pending }
+                                applyEditsSafely(pending, messageID: msg.id)
+                            } label: {
+                                Label(
+                                    preferences.tr("Duyệt tất cả (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"),
+                                    systemImage: "checkmark.circle.fill"
+                                )
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.green)
+                                .foregroundColor(.white)
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                aiService.rejectAllEdits(in: msg.id)
+                            } label: {
+                                Label(preferences.tr("Từ chối hết", "Reject All"), systemImage: "xmark.circle")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.red.opacity(0.18))
+                                    .foregroundColor(.red)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         Button {
-                            let pending = msg.proposedEdits.filter { $0.state == .pending }
-                            applyEditsSafely(pending, messageID: msg.id)
+                            triggerCrossModelReview(for: msg.proposedEdits)
                         } label: {
-                            Label(
-                                preferences.tr("Duyệt tất cả (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"),
-                                systemImage: "checkmark.circle.fill"
-                            )
-                            .font(.system(size: 10, weight: .bold))
+                            HStack(spacing: 4) {
+                                if isReviewingAlternateModel {
+                                    ProgressView().scaleEffect(0.55)
+                                } else {
+                                    Image(systemName: "checkmark.shield")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
+                                Text(preferences.tr("Review bằng model khác", "Cross-Model Review"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
+                            .background(Color.purple.opacity(0.18))
+                            .foregroundColor(.purple)
                             .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
-
-                        Button {
-                            aiService.rejectAllEdits(in: msg.id)
-                        } label: {
-                            Label(preferences.tr("Từ chối hết", "Reject All"), systemImage: "xmark.circle")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.red.opacity(0.18))
-                                .foregroundColor(.red)
-                                .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
+                        .disabled(isReviewingAlternateModel || isBusy)
                     }
-
-                    Button {
-                        triggerCrossModelReview(for: msg.proposedEdits)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isReviewingAlternateModel {
-                                ProgressView().scaleEffect(0.55)
-                            } else {
-                                Image(systemName: "sparkles.rectangle.stack")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            Text(preferences.tr("Review bằng model khác", "Cross-Model Review"))
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.purple.opacity(0.18))
-                        .foregroundColor(.purple)
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isReviewingAlternateModel || isBusy)
                 }
             }
 
@@ -2500,7 +2588,7 @@ public struct AIAgentSidePanel: View {
                     if isLiveThinking {
                         ProgressView().scaleEffect(0.6)
                     } else {
-                        Image(systemName: "brain.head.profile")
+                        Image(systemName: "list.bullet.indent")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundColor(.purple)
                     }
@@ -2591,7 +2679,7 @@ public struct AIAgentSidePanel: View {
             segments.append(preferences.tr("\(checkCount) kiểm tra", "\(checkCount) check"))
         }
         let summaryText = segments.joined(separator: " • ") + (hasRunning ? "" : (hasFailed ? " !" : " ✓"))
-        let accentTint: Color = hasRunning ? .cyan : (hasFailed ? .orange : .green)
+        let accentTint: Color = hasRunning ? (palette.isDark ? .cyan : .blue) : (hasFailed ? .orange : .green)
 
         return VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -2629,7 +2717,7 @@ public struct AIAgentSidePanel: View {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
                         let toolKind = AgentToolKind(rawValue: step.toolName)
-                        let statusColor = inlineToolStatusColor(step.statusRaw)
+                        let statusColor = inlineToolStatusColor(step.statusRaw, palette: palette)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -2682,12 +2770,12 @@ public struct AIAgentSidePanel: View {
         .cornerRadius(7)
     }
 
-    private func inlineToolStatusColor(_ raw: String) -> Color {
+    private func inlineToolStatusColor(_ raw: String, palette: IDEColorPalette) -> Color {
         switch raw {
         case OnDeviceAgentStepStatus.awaitingApproval.rawValue: return .orange
-        case OnDeviceAgentStepStatus.running.rawValue: return .cyan
+        case OnDeviceAgentStepStatus.running.rawValue: return palette.isDark ? .cyan : .blue
         case OnDeviceAgentStepStatus.succeeded.rawValue: return .green
-        case OnDeviceAgentStepStatus.denied.rawValue: return .yellow
+        case OnDeviceAgentStepStatus.denied.rawValue: return palette.isDark ? .yellow : .orange
         case OnDeviceAgentStepStatus.failed.rawValue: return .red
         default: return .secondary
         }
@@ -2757,13 +2845,13 @@ public struct AIAgentSidePanel: View {
             } label: {
                 Label(
                     preferences.tr("Thực thi Plan (Agent)", "Execute Plan (Agent)"),
-                    systemImage: "bolt.circle.fill"
+                    systemImage: "play.fill"
                 )
                 .font(.system(size: 11.5, weight: .bold))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 7)
-                .background(isBusy ? Color.gray.opacity(0.35) : Color.orange)
-                .foregroundColor(isBusy ? Color.white.opacity(0.6) : .black)
+                .background(isBusy ? Color.secondary.opacity(0.22) : Color.orange)
+                .foregroundColor(isBusy ? .secondary : .white)
                 .cornerRadius(7)
             }
             .buttonStyle(.plain)
@@ -2840,49 +2928,54 @@ public struct AIAgentSidePanel: View {
                 .padding(6)
             }
             .frame(maxHeight: 150)
-            .background(Color.black.opacity(0.28))
+            .background(Color(hex: palette.editorBackground))
             .cornerRadius(6)
 
             if edit.state == .pending {
-                HStack(spacing: 6) {
-                    Button {
-                        activeSheet = .hunkDiff(messageID: messageID, edits: [edit])
-                    } label: {
-                        Label(preferences.tr("Duyệt Hunk", "Review Hunks"), systemImage: "text.magnifyingglass")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.accent).opacity(0.22))
-                            .foregroundColor(Color(hex: palette.accent))
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button {
+                            activeSheet = .hunkDiff(messageID: messageID, edits: [edit])
+                        } label: {
+                            Label(preferences.tr("Duyệt Hunk", "Review Hunks"), systemImage: "text.magnifyingglass")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: palette.accent).opacity(0.22))
+                                .foregroundColor(Color(hex: palette.accent))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
 
-                    Button {
-                        applyEditsSafely([edit], messageID: messageID)
-                    } label: {
-                        Label(preferences.tr("Accept", "Accept"), systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
+                        Button {
+                            applyEditsSafely([edit], messageID: messageID)
+                        } label: {
+                            Label(preferences.tr("Accept", "Accept"), systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.green)
+                                .foregroundColor(.white)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
 
-                    Button {
-                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
-                    } label: {
-                        Label(preferences.tr("Reject", "Reject"), systemImage: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.2))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
+                        Button {
+                            aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
+                        } label: {
+                            Label(preferences.tr("Reject", "Reject"), systemImage: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color.red.opacity(0.2))
+                                .foregroundColor(.red)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }

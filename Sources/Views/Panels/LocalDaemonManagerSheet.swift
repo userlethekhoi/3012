@@ -60,7 +60,7 @@ public struct LocalDaemonManagerSheet: View {
                                 color: daemonService.batteryPercentage <= 15 ? .red : .blue
                             )
                             statusBadge(
-                                icon: "cpu",
+                                icon: "terminal",
                                 text: "\(daemonService.runningJobsCount) " + preferences.tr("đang chạy", "running"),
                                 color: daemonService.runningJobsCount > 0 ? .green : .secondary
                             )

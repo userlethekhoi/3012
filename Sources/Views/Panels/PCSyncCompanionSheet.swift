@@ -31,10 +31,6 @@ public struct PCSyncCompanionSheet: View {
         self.preferences = preferences
     }
 
-    private var palette: IDEColorPalette {
-        preferences.activePalette
-    }
-
     private var effectiveSyncBaseAndKey: (base: String, key: String) {
         let base = pcSync.relayServerURL
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -187,7 +183,7 @@ public struct PCSyncCompanionSheet: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(color.opacity(0.14))
-        .foregroundColor(color == .secondary ? Color(hex: palette.foreground) : color)
+        .foregroundColor(color == .secondary ? .primary : color)
         .cornerRadius(6)
     }
 
@@ -197,7 +193,7 @@ public struct PCSyncCompanionSheet: View {
         Section {
             // Option A: 6-digit Quick PIN
             VStack(alignment: .leading, spacing: 8) {
-                Label(preferences.tr("Ghép đôi siêu tốc qua Relay (4G / Wi-Fi)", "Instant Relay Pairing (4G / Wi-Fi)"), systemImage: "bolt.fill")
+                Label(preferences.tr("Ghép đôi siêu tốc qua Relay (4G / Wi-Fi)", "Instant Relay Pairing (4G / Wi-Fi)"), systemImage: "link")
                     .font(.subheadline.bold())
 
                 Text(preferences.tr(
@@ -262,7 +258,7 @@ public struct PCSyncCompanionSheet: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "bolt.fill")
+                            Image(systemName: "arrow.triangle.2.circlepath")
                             Text(pcSync.isConnected
                                  ? preferences.tr("Kết nối lại", "Reconnect")
                                  : preferences.tr("Kết nối ngay", "Connect Now"))
@@ -525,7 +521,7 @@ public struct PCSyncCompanionSheet: View {
                             .padding(8)
                     }
                     .frame(maxHeight: 150)
-                    .background(Color.black.opacity(0.25))
+                    .background(Color(uiColor: .secondarySystemGroupedBackground))
                     .cornerRadius(8)
                 }
             }

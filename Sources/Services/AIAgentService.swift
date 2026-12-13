@@ -291,10 +291,14 @@ public final class AIAgentService: ObservableObject {
     private static let enableSmartRoutingKey = "3012.ai.enableSmartRouting.v1"
     private static let fastRouteProfileKey = "3012.ai.fastRouteProfileID.v1"
     private static let strongRouteProfileKey = "3012.ai.strongRouteProfileID.v1"
+    private static let freeLLMDirectoryCacheKey = "3012.ai.freeLLMDirectory.cache.v1"
+    private static let freeLLMDirectoryFetchedAtKey = "3012.ai.freeLLMDirectory.fetchedAt.v1"
     public static let tokenUsageStorageKey = "3012.ai.tokenUsageRecords.v1"
     public static let tokenUsageRecordedNotification = Notification.Name("3012.ai.tokenUsageRecorded")
     /// How often the model catalogue is re-fetched to pick up newly released models.
     private static let modelRefreshInterval: TimeInterval = 6 * 3600
+    /// How often the remote `nejib1/Free-LLM` daily directory is refreshed.
+    private static let freeLLMDirectoryRefreshInterval: TimeInterval = 12 * 3600
 
     private static let defaultWelcomeMessage = AIChatMessage(
         role: .assistant,
@@ -331,6 +335,10 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var isThinking: Bool = false
     @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
     @Published public var lastRefreshMessage: [UUID: String] = [:]
+    @Published public private(set) var freeLLMDirectory: [FreeLLMProviderEntry] = FreeLLMDirectoryCore.builtInKeylessProviders
+    @Published public private(set) var freeLLMUpdatedAt: String = ""
+    @Published public private(set) var isRefreshingFreeLLMDirectory: Bool = false
+    @Published public private(set) var freeLLMDirectoryError: String? = nil
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
     @Published public private(set) var streamRevision: Int = 0
 
@@ -369,6 +377,12 @@ public final class AIAgentService: ObservableObject {
             self.strongRouteProfileID = UUID(uuidString: rawStrong)
         }
         loadProfiles()
+        if profiles.isEmpty {
+            let primaryID = ensureBuiltInFreeAIProfile(activate: false)
+            _ = ensureBuiltInBackupAIHordeProfile(activate: false)
+            activeProfileID = primaryID
+        }
+        loadCachedFreeLLMDirectory()
         loadCustomSkills()
         loadSessions()
         localAuth.onAccountAuthenticated = { [weak self] record in
@@ -1288,7 +1302,7 @@ public final class AIAgentService: ObservableObject {
                     baseURL: "https://api.githubcopilot.com",
                     requiresAPIKey: false,
                     isLocal: false,
-                    symbol: "sparkles",
+                    symbol: "chevron.left.forwardslash.chevron.right",
                     defaultModelFilter: "",
                     note: ""
                 )
@@ -1488,6 +1502,187 @@ public final class AIAgentService: ObservableObject {
     }
 
 
+    // MARK: - Built-In Zero-Key Free AI & Live Free-LLM Directory
+
+    @discardableResult
+    public func ensureBuiltInFreeAIProfile(activate: Bool = true) -> UUID {
+        if let existing = profiles.first(where: { $0.presetID == "builtin_free_ai" }) {
+            if activate {
+                setActiveProfile(existing.id)
+            }
+            return existing.id
+        }
+        let preset = AIProviderPreset.preset(id: "builtin_free_ai")
+            ?? AIProviderPreset(
+                id: "builtin_free_ai",
+                name: "3012 Free AI (Dùng ngay • 0 Key)",
+                format: .openAICompatible,
+                baseURL: FreeLLMDirectoryCore.kiloGatewayBaseURL,
+                requiresAPIKey: false,
+                isLocal: false,
+                symbol: "terminal",
+                defaultModelFilter: ":free, kilo-auto/free, openrouter/free",
+                note: "Sẵn dùng ngay không cần API Key hay đăng ký (Kilo AI Gateway • 200 lượt/giờ)"
+            )
+        let profile = AIProviderProfile(preset: preset)
+        profiles.insert(profile, at: 0)
+        persistProfiles()
+        if activate {
+            setActiveProfile(profile.id)
+        }
+        return profile.id
+    }
+
+    @discardableResult
+    public func ensureBuiltInBackupAIHordeProfile(activate: Bool = false) -> UUID {
+        if let existing = profiles.first(where: { $0.presetID == "ai_horde_free" }) {
+            if activate {
+                setActiveProfile(existing.id)
+            }
+            return existing.id
+        }
+        let preset = AIProviderPreset.preset(id: "ai_horde_free")
+            ?? AIProviderPreset(
+                id: "ai_horde_free",
+                name: "AI Horde Free (Dự phòng • 0 Key)",
+                format: .openAICompatible,
+                baseURL: FreeLLMDirectoryCore.aiHordeBaseURL,
+                requiresAPIKey: false,
+                isLocal: false,
+                symbol: "server.rack",
+                defaultModelFilter: "",
+                note: "Cụm cộng đồng miễn phí không cần API Key (dự phòng tự động)"
+            )
+        let profile = AIProviderProfile(preset: preset)
+        profiles.append(profile)
+        persistProfiles()
+        if activate {
+            setActiveProfile(profile.id)
+        }
+        return profile.id
+    }
+
+    private func loadCachedFreeLLMDirectory() {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: Self.freeLLMDirectoryCacheKey),
+              let snapshot = try? JSONDecoder().decode(FreeLLMDirectorySnapshot.self, from: data) else {
+            freeLLMDirectory = FreeLLMDirectoryCore.builtInKeylessProviders
+            return
+        }
+        freeLLMDirectory = FreeLLMDirectoryCore.mergedWithBuiltIn(snapshot.providers)
+        freeLLMUpdatedAt = snapshot.updatedAt
+    }
+
+    public func refreshFreeLLMDirectory(force: Bool = false) async {
+        guard !isRefreshingFreeLLMDirectory else { return }
+        let defaults = UserDefaults.standard
+        if !force {
+            let lastFetched = defaults.double(forKey: Self.freeLLMDirectoryFetchedAtKey)
+            let isFresh = lastFetched > 0 && (Date().timeIntervalSince1970 - lastFetched) < Self.freeLLMDirectoryRefreshInterval
+            if isFresh && freeLLMDirectory.count > FreeLLMDirectoryCore.builtInKeylessProviders.count {
+                return
+            }
+        }
+        guard let url = URL(string: FreeLLMDirectoryCore.feedURLString) else { return }
+
+        isRefreshingFreeLLMDirectory = true
+        defer { isRefreshingFreeLLMDirectory = false }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                freeLLMDirectoryError = L10n.tr(
+                    "Không tải được danh mục Free-LLM (HTTP \(http.statusCode)). Đang dùng danh sách cục bộ.",
+                    "Could not refresh Free-LLM catalog (HTTP \(http.statusCode)). Using built-in list."
+                )
+                return
+            }
+            guard let snapshot = FreeLLMDirectoryCore.parseDirectoryJSON(data) else {
+                freeLLMDirectoryError = L10n.tr(
+                    "Dữ liệu danh mục Free-LLM không hợp lệ. Đang dùng danh sách cục bộ.",
+                    "Invalid Free-LLM catalog payload. Using built-in list."
+                )
+                return
+            }
+            let merged = FreeLLMDirectoryCore.mergedWithBuiltIn(snapshot.providers)
+            freeLLMDirectory = merged
+            freeLLMUpdatedAt = snapshot.updatedAt
+            freeLLMDirectoryError = nil
+
+            let persistedSnapshot = FreeLLMDirectorySnapshot(
+                updatedAt: snapshot.updatedAt,
+                providerCount: merged.count,
+                modelCount: snapshot.modelCount,
+                providers: merged
+            )
+            if let encoded = try? JSONEncoder().encode(persistedSnapshot) {
+                defaults.set(encoded, forKey: Self.freeLLMDirectoryCacheKey)
+                defaults.set(Date().timeIntervalSince1970, forKey: Self.freeLLMDirectoryFetchedAtKey)
+            }
+        } catch {
+            freeLLMDirectoryError = L10n.tr(
+                "Không thể cập nhật Free-LLM lúc này: \(error.localizedDescription)",
+                "Unable to refresh Free-LLM right now: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    @discardableResult
+    public func addProfile(fromFreeLLM entry: FreeLLMProviderEntry) -> UUID {
+        if entry.id == "kilo-gateway" {
+            return ensureBuiltInFreeAIProfile(activate: true)
+        }
+        if entry.id == "ai-horde" {
+            return ensureBuiltInBackupAIHordeProfile(activate: true)
+        }
+        let isKeyless = entry.requiresNoKeyOrSignup
+        let slugPresetID = "freellm_\(entry.id)"
+        let defaultModel = entry.defaultModelID
+        let filterHint = defaultModel.lowercased().contains(":free") ? ":free" : ""
+        let dynamicPreset = AIProviderPreset(
+            id: slugPresetID,
+            name: entry.name,
+            format: .openAICompatible,
+            baseURL: entry.baseURL,
+            requiresAPIKey: !isKeyless,
+            isLocal: false,
+            symbol: isKeyless ? "terminal" : "cloud",
+            defaultModelFilter: filterHint,
+            note: entry.rateLimit
+        )
+        var profile = AIProviderProfile(preset: dynamicPreset)
+        profile.allowKeylessAccess = isKeyless
+        if let brand = AIProviderBrand.provider(entry.id) {
+            profile.brandID = brand.rawValue
+        }
+        let sameCount = profiles.filter { $0.presetID == slugPresetID }.count
+        if sameCount > 0 {
+            profile.name = "\(entry.name) \(sameCount + 1)"
+        }
+        if !entry.models.isEmpty {
+            profile.cachedModels = entry.models.map { AIModelInfo(id: $0, displayName: $0) }
+        }
+        if !defaultModel.isEmpty {
+            profile.selectionMode = .fixed
+            profile.fixedModelID = defaultModel
+        }
+        profiles.append(profile)
+        if isKeyless,
+           let anonKey = entry.anonymousKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !anonKey.isEmpty {
+            KeychainVault.saveString(anonKey, forKey: profile.keychainAccount)
+        }
+        persistProfiles()
+        setActiveProfile(profile.id)
+        return profile.id
+    }
+
     @discardableResult
     public func addProfile(preset: AIProviderPreset) -> UUID {
         var profile = AIProviderProfile(preset: preset)
@@ -1635,7 +1830,13 @@ public final class AIAgentService: ObservableObject {
                 models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
             }
             guard var latest = self.profile(id: profileID) else { return false }
-            latest.cachedModels = models
+            if latest.presetID == "builtin_free_ai" && models.isEmpty {
+                latest.cachedModels = FreeLLMDirectoryCore.kiloFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+            } else if latest.presetID == "ai_horde_free" && models.isEmpty {
+                latest.cachedModels = FreeLLMDirectoryCore.aiHordeFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+            } else {
+                latest.cachedModels = models
+            }
             latest.lastModelRefresh = Date()
             if latest.format == .codexAccount {
                 latest.selectionMode = .fixed
@@ -2544,7 +2745,7 @@ public final class AIAgentService: ObservableObject {
                         $0.modelLabel = backupReq.modelLabel
                         $0.providerLabel = "\(backupReq.profileName) (Fallback)"
                         $0.providerBrandID = backupProfile?.chatBrand?.rawValue
-                        $0.text = "_⚡ \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
+                        $0.text = "_[Auto-Fallback] \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
                     }
                     var fallbackAccumulated = ""
                     var fbFlush = Date.distantPast
@@ -2559,7 +2760,7 @@ public final class AIAgentService: ObservableObject {
                             let now = Date()
                             if now.timeIntervalSince(fbFlush) > 0.05 {
                                 updateMessage(messageID) {
-                                    $0.text = "_⚡ Auto-Fallback → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n" + fallbackAccumulated
+                                    $0.text = "_[Auto-Fallback] → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n" + fallbackAccumulated
                                 }
                                 streamRevision &+= 1
                                 fbFlush = now
@@ -2577,7 +2778,7 @@ public final class AIAgentService: ObservableObject {
                             return edit
                         }
                         let testProposal = AgentTestProposal.extract(from: cleaned)
-                        let banner = "_⚡ Auto-Fallback: \(profile.name) → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
+                        let banner = "_[Auto-Fallback] \(profile.name) → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
                         updateMessage(messageID) {
                             $0.text = banner + (testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text)
                             $0.proposedTestCommand = testProposal.command

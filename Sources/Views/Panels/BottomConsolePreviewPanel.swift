@@ -153,11 +153,23 @@ public struct BottomConsolePreviewPanel: View {
         self.onClose = onClose
     }
 
+    private var hasActiveTabActions: Bool {
+        switch selectedTab {
+        case .livePreview, .terminal:
+            return true
+        case .output:
+            return runner.canStopExecution || !runner.consoleOutput.isEmpty
+        case .problems:
+            return false
+        }
+    }
+
     public var body: some View {
         let palette = preferences.activePalette
+        let borderColor = palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)
 
         VStack(spacing: 0) {
-            // Compact Panel Header with 3-detent resize & Safari launcher
+            // Row 1: Full-width scrollable tab strip + fixed right resize & close buttons
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -169,7 +181,7 @@ public struct BottomConsolePreviewPanel: View {
                                     if tab == .livePreview && liveServer.isRunning {
                                         Circle().fill(Color.green).frame(width: 6, height: 6)
                                     } else if tab == .terminal && sshService.isConnected {
-                                        Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                                        Circle().fill(palette.isDark ? Color.cyan : Color.blue).frame(width: 6, height: 6)
                                     } else if tab == .problems && !intelligence.diagnostics.isEmpty {
                                         Circle()
                                             .fill(intelligence.errorCount > 0 ? Color.red : Color.orange)
@@ -177,250 +189,17 @@ public struct BottomConsolePreviewPanel: View {
                                     }
                                     Text(tabLabel(tab))
                                         .font(.system(size: 11.5, weight: selectedTab == tab ? .bold : .medium))
+                                        .lineLimit(1)
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(selectedTab == tab ? Color(hex: palette.currentLineBackground) : Color.clear)
                                 .foregroundColor(selectedTab == tab ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
                                 .cornerRadius(6)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                if selectedTab == .livePreview {
-                    // Web F12 Console Toggle
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showWebConsoleDrawer.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "ladybug")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("F12")
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            if hasWebDevToolsErrors {
-                                Circle().fill(Color.red).frame(width: 5, height: 5)
-                            }
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(showWebConsoleDrawer ? Color(hex: palette.accent) : Color(hex: palette.currentLineBackground))
-                        .foregroundColor(showWebConsoleDrawer ? .white : Color(hex: palette.foreground))
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    if !sshService.activeTunnels.isEmpty {
-                        Menu {
-                            Button("Local Live Server (:\(liveServer.port))") {
-                                selectedPreviewPort = nil
-                            }
-                            ForEach(sshService.activeTunnels) { t in
-                                Button("SSH Tunnel localhost:\(t.localPort)") {
-                                    selectedPreviewPort = t.localPort
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "network")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.cyan)
-                        }
-                    }
-
-                    Button {
-                        if !liveServer.isRunning {
-                            liveServer.start(
-                                serving: workspace.rootURL,
-                                keepAliveInBackground: preferences.keepServerInBackground
-                            )
-                        }
-                        liveServer.refreshLANAddress()
-                        onOpenShareSheet()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: liveServer.isShareLinkEnabled ? "dot.radiowaves.left.and.right" : "link.badge.plus")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(liveServer.isShareLinkEnabled
-                                 ? (preferences.tr("Share", "Share") + " (\(liveServer.sharedViewerCount))")
-                                 : preferences.tr("Share", "Share"))
-                                .font(.system(size: 10.5, weight: .bold))
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(liveServer.isShareLinkEnabled ? Color.green.opacity(0.85) : Color(hex: palette.currentLineBackground))
-                        .foregroundColor(liveServer.isShareLinkEnabled ? .black : Color(hex: palette.foreground))
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        openCurrentPreviewInSafari()
-                    } label: {
-                        Label("Safari", systemImage: "safari.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.blue.opacity(0.85))
-                            .foregroundColor(.white)
-                            .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                } else if selectedTab == .terminal {
-                    Button {
-                        onOpenSSHQuickSheet()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(sshService.isConnected ? Color.green : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(sshService.isConnected
-                                 ? "VPS: \(sshService.connectedProfile?.host ?? "SSH")"
-                                 : preferences.tr("Gắn VPS SSH", "Attach VPS SSH"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(sshService.isConnected ? Color.green.opacity(0.18) : Color.orange.opacity(0.16))
-                        .foregroundColor(sshService.isConnected ? .green : .orange)
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    if sshService.isConnected {
-                        Menu {
-                            Button {
-                                if let theos = theosService,
-                                   theos.isTheosWorkspace(theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL) {
-                                    theos.buildMode = .directVPSTerminal
-                                    let root = theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL
-                                    theos.startBuild(workspaceRoot: root, sshService: sshService, runner: runner, workspace: workspace) {
-                                        workspace.reloadTree()
-                                    }
-                                } else {
-                                    let dir = sshService.remoteDirectoryBound(to: workspace.rootURL) ?? sshService.currentRemoteDirectory
-                                    let cmd = "cd \(SSHWorkspaceService.shellQuote(dir)) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && make -j2 package FINALPACKAGE=1"
-                                    sshService.sendPTYCommand(cmd)
-                                }
-                            } label: {
-                                Label(preferences.tr("Chạy make package (Rootless)", "Run make package (Rootless)"), systemImage: "hammer.fill")
-                            }
-
-                            Button {
-                                sshService.sendPTYCommand("make -j2")
-                            } label: {
-                                Label(preferences.tr("Chạy make tại thư mục hiện tại", "Run make in current directory"), systemImage: "play.fill")
-                            }
-
-                            Button {
-                                sshService.sendPTYCommand("make clean")
-                            } label: {
-                                Label(preferences.tr("Dọn cache (make clean)", "Clean build (make clean)"), systemImage: "trash")
-                            }
-
-                            if let theos = theosService {
-                                Divider()
-                                Button {
-                                    let root = theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL
-                                    Task {
-                                        await theos.pullCompiledArtifactsFromVPS(
-                                            localWorkspaceRoot: root,
-                                            sshService: sshService,
-                                            runner: runner
-                                        ) {
-                                            workspace.reloadTree()
-                                        }
-                                    }
-                                } label: {
-                                    Label(preferences.tr("Lấy .deb / .dylib từ VPS về máy", "Pull .deb / .dylib from VPS"), systemImage: "arrow.down.circle.fill")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "hammer.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("make")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.16))
-                            .foregroundColor(.green)
-                            .cornerRadius(6)
-                        }
-                    }
-
-                    Button {
-                        daemonService.keepTerminalAliveInBackground.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(daemonService.isKeepAliveActive ? Color.green : Color.gray)
-                                .frame(width: 6, height: 6)
-                            Text(daemonService.keepTerminalAliveInBackground
-                                 ? preferences.tr("Keep-Alive: ON", "Keep-Alive: ON")
-                                 : preferences.tr("Keep-Alive: OFF", "Keep-Alive: OFF"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(daemonService.isKeepAliveActive ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                        .foregroundColor(daemonService.isKeepAliveActive ? .green : Color(hex: palette.gutterForeground))
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onOpenDaemonManager()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "paperplane.circle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(preferences.tr("Treo Bot", "Daemons") + " (\(daemonService.runningJobsCount))")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color(hex: palette.accent).opacity(0.2))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-                } else if selectedTab == .output {
-                    if consoleOutputHasError {
-                        Button {
-                            triggerConsoleFixWithAI()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "wand.and.stars")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text(preferences.tr("Fix with AI", "Fix with AI"))
-                                    .font(.system(size: 10.5, weight: .bold))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color(hex: palette.accent))
-                            .foregroundColor(.white)
-                            .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if runner.canStopExecution {
-                        Button { runner.stopExecution() } label: {
-                            Label(runner.isStopping ? "Stopping…" : runner.stopActionTitle, systemImage: "stop.fill").font(.system(size: 12)).foregroundColor(.red)
-                        }
-                    }
-                    Button {
-                        runner.consoleOutput = ""
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
                     }
                 }
 
@@ -433,7 +212,9 @@ public struct BottomConsolePreviewPanel: View {
                     Image(systemName: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(hex: palette.foreground))
+                        .frame(width: 24, height: 24)
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     onClose()
@@ -441,13 +222,272 @@ public struct BottomConsolePreviewPanel: View {
                     Image(systemName: "chevron.down.circle.fill")
                         .font(.system(size: 15))
                         .foregroundColor(Color(hex: palette.gutterForeground))
+                        .frame(width: 24, height: 24)
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(Color(hex: palette.headerBackground))
 
-            Divider().overlay(Color.white.opacity(0.08))
+            // Row 2: Compact horizontally scrollable contextual toolbar for the active tab
+            if hasActiveTabActions {
+                Divider().overlay(borderColor)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if selectedTab == .livePreview {
+                            // Web F12 Console Toggle
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    showWebConsoleDrawer.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "ladybug")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("F12")
+                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    if hasWebDevToolsErrors {
+                                        Circle().fill(Color.red).frame(width: 5, height: 5)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(showWebConsoleDrawer ? Color(hex: palette.accent) : Color(hex: palette.currentLineBackground))
+                                .foregroundColor(showWebConsoleDrawer ? .white : Color(hex: palette.foreground))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            if !sshService.activeTunnels.isEmpty {
+                                Menu {
+                                    Button("Local Live Server (:\(liveServer.port))") {
+                                        selectedPreviewPort = nil
+                                    }
+                                    ForEach(sshService.activeTunnels) { t in
+                                        Button("SSH Tunnel localhost:\(t.localPort)") {
+                                            selectedPreviewPort = t.localPort
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "network")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(selectedPreviewPort.map { ":\($0)" } ?? "Tunnels")
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(Color(hex: palette.currentLineBackground))
+                                    .foregroundColor(palette.isDark ? .cyan : .blue)
+                                    .cornerRadius(6)
+                                }
+                            }
+
+                            Button {
+                                if !liveServer.isRunning {
+                                    liveServer.start(
+                                        serving: workspace.rootURL,
+                                        keepAliveInBackground: preferences.keepServerInBackground
+                                    )
+                                }
+                                liveServer.refreshLANAddress()
+                                onOpenShareSheet()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: liveServer.isShareLinkEnabled ? "dot.radiowaves.left.and.right" : "link.badge.plus")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(liveServer.isShareLinkEnabled
+                                         ? (preferences.tr("Share", "Share") + " (\(liveServer.sharedViewerCount))")
+                                         : preferences.tr("Share", "Share"))
+                                        .font(.system(size: 10.5, weight: .bold))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(liveServer.isShareLinkEnabled ? Color.green.opacity(0.85) : Color(hex: palette.currentLineBackground))
+                                .foregroundColor(liveServer.isShareLinkEnabled ? .black : Color(hex: palette.foreground))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                openCurrentPreviewInSafari()
+                            } label: {
+                                Label("Safari", systemImage: "safari.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.85))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        } else if selectedTab == .terminal {
+                            Button {
+                                onOpenSSHQuickSheet()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(sshService.isConnected ? Color.green : Color.orange)
+                                        .frame(width: 6, height: 6)
+                                    Text(sshService.isConnected
+                                         ? "VPS: \(sshService.connectedProfile?.host ?? "SSH")"
+                                         : preferences.tr("Gắn VPS SSH", "Attach VPS SSH"))
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(sshService.isConnected ? Color.green.opacity(0.18) : Color.orange.opacity(0.16))
+                                .foregroundColor(sshService.isConnected ? .green : .orange)
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            if sshService.isConnected {
+                                Menu {
+                                    Button {
+                                        if let theos = theosService,
+                                           theos.isTheosWorkspace(theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL) {
+                                            theos.buildMode = .directVPSTerminal
+                                            let root = theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL
+                                            theos.startBuild(workspaceRoot: root, sshService: sshService, runner: runner, workspace: workspace) {
+                                                workspace.reloadTree()
+                                            }
+                                        } else {
+                                            let dir = sshService.remoteDirectoryBound(to: workspace.rootURL) ?? sshService.currentRemoteDirectory
+                                            let cmd = "cd \(SSHWorkspaceService.shellQuote(dir)) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && make -j2 package FINALPACKAGE=1"
+                                            sshService.sendPTYCommand(cmd)
+                                        }
+                                    } label: {
+                                        Label(preferences.tr("Chạy make package (Rootless)", "Run make package (Rootless)"), systemImage: "hammer.fill")
+                                    }
+
+                                    Button {
+                                        sshService.sendPTYCommand("make -j2")
+                                    } label: {
+                                        Label(preferences.tr("Chạy make tại thư mục hiện tại", "Run make in current directory"), systemImage: "play.fill")
+                                    }
+
+                                    Button {
+                                        sshService.sendPTYCommand("make clean")
+                                    } label: {
+                                        Label(preferences.tr("Dọn cache (make clean)", "Clean build (make clean)"), systemImage: "trash")
+                                    }
+
+                                    if let theos = theosService {
+                                        Divider()
+                                        Button {
+                                            let root = theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL
+                                            Task {
+                                                await theos.pullCompiledArtifactsFromVPS(
+                                                    localWorkspaceRoot: root,
+                                                    sshService: sshService,
+                                                    runner: runner
+                                                ) {
+                                                    workspace.reloadTree()
+                                                }
+                                            }
+                                        } label: {
+                                            Label(preferences.tr("Lấy .deb / .dylib từ VPS về máy", "Pull .deb / .dylib from VPS"), systemImage: "arrow.down.circle.fill")
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "hammer.fill")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Text("make")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.green.opacity(0.16))
+                                    .foregroundColor(.green)
+                                    .cornerRadius(6)
+                                }
+                            }
+
+                            Button {
+                                daemonService.keepTerminalAliveInBackground.toggle()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(daemonService.isKeepAliveActive ? Color.green : Color.gray)
+                                        .frame(width: 6, height: 6)
+                                    Text(daemonService.keepTerminalAliveInBackground
+                                         ? preferences.tr("Keep-Alive: ON", "Keep-Alive: ON")
+                                         : preferences.tr("Keep-Alive: OFF", "Keep-Alive: OFF"))
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(daemonService.isKeepAliveActive ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
+                                .foregroundColor(daemonService.isKeepAliveActive ? .green : Color(hex: palette.gutterForeground))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onOpenDaemonManager()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "paperplane.circle.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(preferences.tr("Treo Bot", "Daemons") + " (\(daemonService.runningJobsCount))")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color(hex: palette.accent).opacity(0.2))
+                                .foregroundColor(Color(hex: palette.accent))
+                                .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        } else if selectedTab == .output {
+                            if runner.canStopExecution {
+                                Button { runner.stopExecution() } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "stop.fill")
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text(runner.isStopping ? "Stopping…" : runner.stopActionTitle)
+                                            .font(.system(size: 10.5, weight: .bold))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.red.opacity(0.18))
+                                    .foregroundColor(.red)
+                                    .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if !runner.consoleOutput.isEmpty {
+                                Button {
+                                    runner.consoleOutput = ""
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text(preferences.tr("Xóa log", "Clear"))
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(hex: palette.currentLineBackground))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                }
+                .background(Color(hex: palette.sidebarBackground))
+            }
+
+            Divider().overlay(borderColor)
 
             Group {
                 switch selectedTab {
@@ -576,9 +616,9 @@ public struct BottomConsolePreviewPanel: View {
                                 onFixDiagnosticWithAgent(diag)
                             } label: {
                                 HStack(spacing: 3) {
-                                    Image(systemName: "cpu")
+                                    Image(systemName: "wrench.and.screwdriver.fill")
                                         .font(.system(size: 10, weight: .semibold))
-                                    Text("Sửa")
+                                    Text(preferences.tr("Sửa", "Fix"))
                                         .font(.system(size: 10.5, weight: .bold))
                                 }
                                 .padding(.horizontal, 8)
@@ -612,7 +652,7 @@ public struct BottomConsolePreviewPanel: View {
             }
 
             if consoleOutputHasError && !runner.isRunning {
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .font(.system(size: 12))
@@ -644,7 +684,7 @@ public struct BottomConsolePreviewPanel: View {
                 .background(Color.red.opacity(0.12))
             }
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
             DisclosureGroup("stdin • Nhập trước khi Run / Input before Run") {
                 TextEditor(text: $runner.stdinInput)
@@ -669,9 +709,9 @@ public struct BottomConsolePreviewPanel: View {
             VStack(spacing: 0) {
                 // Sub-toolbar: URL + Viewport Responsive Presets (Auto / 390px / 768px / 1280px)
                 HStack(spacing: 6) {
-                    Image(systemName: selectedPreviewPort != nil ? "point.3.connected.trianglepath.dotted" : (liveServer.isBackgroundKeepAliveActive ? "antenna.radiowaves.left.and.right" : "globe"))
+                    Image(systemName: selectedPreviewPort != nil ? "network" : (liveServer.isBackgroundKeepAliveActive ? "antenna.radiowaves.left.and.right" : "globe"))
                         .font(.system(size: 10))
-                        .foregroundColor(selectedPreviewPort != nil ? .cyan : .green)
+                        .foregroundColor(selectedPreviewPort != nil ? (palette.isDark ? .cyan : .blue) : .green)
 
                     Text(activeURL.absoluteString)
                         .font(.system(size: 10.5, design: .monospaced))
@@ -730,7 +770,7 @@ public struct BottomConsolePreviewPanel: View {
 
                 // F12 Web DevTools Pro Drawer (Console + Network + DOM & Storage)
                 if showWebConsoleDrawer {
-                    Divider().overlay(Color.white.opacity(0.12))
+                    Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
                     VStack(spacing: 0) {
                         HStack(spacing: 6) {
                             ForEach(WebDevToolsTab.allCases) { tab in
@@ -768,7 +808,7 @@ public struct BottomConsolePreviewPanel: View {
                                     triggerWebF12FixWithAI()
                                 } label: {
                                     HStack(spacing: 3) {
-                                        Image(systemName: "wand.and.stars")
+                                        Image(systemName: "wrench.and.screwdriver.fill")
                                             .font(.system(size: 10, weight: .bold))
                                         Text(preferences.tr("Fix with AI", "Fix with AI"))
                                             .font(.system(size: 10, weight: .bold))
@@ -834,7 +874,7 @@ public struct BottomConsolePreviewPanel: View {
                             .frame(height: 86)
                             .background(Color(hex: palette.editorBackground))
 
-                            Divider().overlay(Color.white.opacity(0.08))
+                            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                             HStack(spacing: 6) {
                                 Image(systemName: "chevron.right")
@@ -874,7 +914,7 @@ public struct BottomConsolePreviewPanel: View {
                                                 HStack(spacing: 6) {
                                                     Text(net.method)
                                                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                                        .foregroundColor(.cyan)
+                                                        .foregroundColor(palette.isDark ? .cyan : .blue)
                                                     Text(net.status > 0 ? "\(net.status)" : "ERR")
                                                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                                         .padding(.horizontal, 4)

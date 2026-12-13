@@ -31,7 +31,7 @@ public enum AgentPermissionLevel: Int, Codable, CaseIterable, Identifiable, Send
         case .readOnly: return "eye.fill"
         case .askEveryAction: return "hand.raised.fill"
         case .workspaceSafeAuto: return "checkmark.shield.fill"
-        case .fullAutoGuardrailed: return "bolt.shield.fill"
+        case .fullAutoGuardrailed: return "checkmark.shield.fill"
         }
     }
 
@@ -153,7 +153,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .gitStatus: return "arrow.triangle.branch"
         case .gitDiff: return "plus.forwardslash.minus"
         case .gitLog: return "clock.arrow.circlepath"
-        case .patchFile: return "wand.and.stars"
+        case .patchFile: return "square.and.pencil"
         case .multiEdit: return "doc.on.doc"
         case .writeFile: return "square.and.pencil"
         case .renameMoveFile: return "arrow.left.arrow.right"

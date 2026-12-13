@@ -379,27 +379,29 @@ public struct DualFileSplitEditorSheet: View {
     }
 
     private var splitToolbar: some View {
-        HStack(spacing: 8) {
-            IDEPillButton(prominence: .secondary, tint: .accentColor) {
-                swapPanes()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.left.arrow.right")
-                    Text(preferences.tr("Đổi khung", "Swap"))
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    IDEPillButton(prominence: .secondary, tint: .accentColor) {
+                        swapPanes()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right")
+                            Text(preferences.tr("Đổi khung", "Swap"))
+                        }
+                    }
+
+                    IDEPillButton(prominence: .prominent, tint: .green) {
+                        saveBothPanes()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.down")
+                            Text(preferences.tr("Lưu cả 2", "Save Both"))
+                        }
+                    }
+                    .disabled(!paneA.isDirty && !paneB.isDirty)
                 }
             }
-
-            IDEPillButton(prominence: .prominent, tint: .green) {
-                saveBothPanes()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.and.arrow.down")
-                    Text(preferences.tr("Lưu cả 2", "Save Both"))
-                }
-            }
-            .disabled(!paneA.isDirty && !paneB.isDirty)
-
-            Spacer()
 
             Picker("Layout", selection: $layoutMode) {
                 Text(preferences.tr("Tự động", "Auto")).tag(LayoutMode.auto)
@@ -407,7 +409,6 @@ public struct DualFileSplitEditorSheet: View {
                 Text(preferences.tr("Dọc", "Stack")).tag(LayoutMode.stacked)
             }
             .pickerStyle(.segmented)
-            .frame(maxWidth: 190)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -818,7 +819,7 @@ public struct JupyterNotebookSheet: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "plus")
-                                        Text(preferences.tr("+ Ô Code", "+ Code Cell"))
+                                        Text(preferences.tr("Ô Code", "Code Cell"))
                                     }
                                 }
                                 .disabled(isExecutingNotebook)
@@ -828,7 +829,7 @@ public struct JupyterNotebookSheet: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "plus")
-                                        Text(preferences.tr("+ Ô Markdown", "+ Markdown Cell"))
+                                        Text(preferences.tr("Ô Markdown", "Markdown Cell"))
                                     }
                                 }
                                 .disabled(isExecutingNotebook)
@@ -927,7 +928,7 @@ public struct JupyterNotebookSheet: View {
                     createSampleNotebook()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "doc.badge.plus")
                         Text(preferences.tr("Tạo mẫu .ipynb", "New Sample"))
                     }
                 }

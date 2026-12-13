@@ -217,7 +217,7 @@ public struct LeftExplorerDrawer: View {
                 _ = workspace.scaffoldStarterTemplate(kind: .cppCompetitive)
                 liveServer.updateRootDirectory(workspace.rootURL)
             } label: {
-                Label("C++20 Competitive", systemImage: "cpu")
+                Label("C++20 Competitive", systemImage: "terminal")
             }
             Button {
                 _ = workspace.scaffoldStarterTemplate(kind: .pythonAutomation)
@@ -305,7 +305,7 @@ public struct LeftExplorerDrawer: View {
             .frame(width: 42)
             .background(Color(hex: palette.headerBackground))
 
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
             // Main Sidebar Content Area
             VStack(spacing: 0) {
@@ -341,7 +341,7 @@ public struct LeftExplorerDrawer: View {
                     }
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                 // Bottom Status Strip (Open Folder / Import-Export .zip / Go Live)
                 HStack(spacing: 6) {
@@ -627,16 +627,6 @@ public struct LeftExplorerDrawer: View {
                     showNewFolderAlert = true
                 } label: {
                     Image(systemName: "folder.badge.plus").font(.system(size: 12.5)).foregroundColor(Color(hex: palette.foreground))
-                }
-                Button {
-                    onOpenTheosBuilder()
-                } label: {
-                    Image(systemName: "hammer").font(.system(size: 12)).foregroundColor(Color(hex: palette.accent))
-                }
-                Button {
-                    onOpenXtoolBuilder()
-                } label: {
-                    Image(systemName: "cube.transparent").font(.system(size: 12)).foregroundColor(.blue)
                 }
                 Button {
                     workspace.reloadTree()
@@ -1333,7 +1323,7 @@ public struct LeftExplorerDrawer: View {
                     }
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                 // Changed Files List
                 HStack {
@@ -1458,11 +1448,11 @@ public struct LeftExplorerDrawer: View {
                             .foregroundColor(Color(hex: palette.foreground))
                     }
                     .padding(6)
-                    .background(Color.black.opacity(0.3))
+                    .background(Color(hex: palette.editorBackground))
                     .cornerRadius(6)
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                 // Clone GitHub Repo (Auth handled automatically via GitHubAccountService)
                 VStack(alignment: .leading, spacing: 6) {
@@ -1590,7 +1580,7 @@ public struct LeftExplorerDrawer: View {
                 }
 
                 if sshService.isConnected {
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                     // 1-Click Auto Provision Toolchain on VPS
                     Button {
@@ -1654,7 +1644,7 @@ public struct LeftExplorerDrawer: View {
                             HStack {
                                 Text("localhost:\(t.localPort) ⇄ VPS:\(t.remotePort)")
                                     .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.cyan)
+                                    .foregroundColor(palette.isDark ? .cyan : .blue)
                                 Spacer()
                                 Button("Safari") {
                                     if let u = URL(string: "http://localhost:\(t.localPort)") {
@@ -1673,7 +1663,7 @@ public struct LeftExplorerDrawer: View {
                         }
                     }
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                     IDEActionButton(prominence: .secondary, tint: .green, compact: true) {
                         Task {
@@ -1825,7 +1815,7 @@ public struct LeftExplorerDrawer: View {
                         }
                     }
 
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                     Text("CHỢ EXTENSION OPEN VSX (.VSIX)")
                         .font(.system(size: 9.5, weight: .bold))

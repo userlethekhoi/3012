@@ -300,7 +300,7 @@ public enum WorkspaceDropImportPolicy {
         ),
         KeyboardShortcutReference(
             id: "ai-panel",
-            keys: "⌘⇧A",
+            keys: "⌘I",
             category: "AI & Git",
             title: "Toggle AI Coding Agent",
             description: "Open or focus the side-by-side AI Agent panel with checkpoint Diff Review."
@@ -1200,7 +1200,7 @@ public enum OnboardingTourCore {
             summary: "Open app.js and summon the AI Agent to refactor code with safe checkpointed Diff Review.",
             targetRelativePath: "Demo3012Tour/app.js",
             actionLabel: "Open & Ask AI",
-            iconName: "sparkles"
+            iconName: "terminal"
         ),
         OnboardingTourStep(
             id: "tour-step-4",

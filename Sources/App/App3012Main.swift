@@ -1306,7 +1306,7 @@ public struct MainIDEWorkspaceView: View {
                 onDoubleTapReset()
             }
         }
-        .overlay(Divider().overlay(Color.white.opacity(0.12)))
+        .overlay(Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)))
     }
 
     @ViewBuilder
@@ -1489,7 +1489,7 @@ public struct MainIDEWorkspaceView: View {
                                     .background(Color(hex: palette.editorBackground))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 7)
-                                            .stroke(idx == 0 ? Color(hex: palette.accent).opacity(0.8) : Color.white.opacity(0.08), lineWidth: 1)
+                                            .stroke(idx == 0 ? Color(hex: palette.accent).opacity(0.8) : (palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)), lineWidth: 1)
                                     )
                                     .cornerRadius(7)
                                 }
@@ -1761,7 +1761,7 @@ public struct MainIDEWorkspaceView: View {
                         }
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: "cpu")
+                            Image(systemName: "bubble.left.and.bubble.right")
                                 .font(.system(size: 9.5, weight: .bold))
                             Text("AI")
                                 .font(.system(size: 9.5, weight: .bold))
@@ -1777,7 +1777,7 @@ public struct MainIDEWorkspaceView: View {
                         showInlineAIEditSheet = true
                     } label: {
                         HStack(spacing: 3) {
-                            Image(systemName: "wand.and.stars")
+                            Image(systemName: "square.and.pencil")
                                 .font(.system(size: 9.5, weight: .bold))
                             Text("⌘K")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -1860,7 +1860,7 @@ public struct MainIDEWorkspaceView: View {
                     .disabled(!workspace.canReopenClosedTab)
                     Divider()
                     Button { showInlineAIEditSheet = true } label: {
-                        Label(preferences.tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)"), systemImage: "wand.and.stars")
+                        Label(preferences.tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)"), systemImage: "square.and.pencil")
                     }
                     Button { showCodeSnapSheet = true } label: {
                         Label(preferences.tr("Chụp ảnh Code (SnapCode)", "SnapCode Screenshot"), systemImage: "camera.viewfinder")
@@ -1997,15 +1997,17 @@ public struct MainIDEWorkspaceView: View {
                         .foregroundColor(Color(hex: palette.gutterForeground))
                 }
 
-                // 7.5 1-Tap SnapCode (CodeSnap-style Preview & PNG Export)
-                Button {
-                    showCodeSnapSheet = true
-                } label: {
-                    Image(systemName: "camera.viewfinder")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.accent))
+                // 7.5 1-Tap SnapCode (CodeSnap-style Preview & PNG Export — hidden while selection pill already shows Snap)
+                if activeTab.selectedRangeLength == 0 {
+                    Button {
+                        showCodeSnapSheet = true
+                    } label: {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(hex: palette.accent))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 // 8. 1-Tap Full-Screen Zen Mode Toggle
                 Button {
@@ -2028,7 +2030,7 @@ public struct MainIDEWorkspaceView: View {
         .frame(height: 27)
         .background(Color(hex: palette.sidebarBackground))
         .overlay(alignment: .bottom) {
-            Divider().overlay(Color.white.opacity(0.06))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
         }
     }
 
@@ -2080,7 +2082,7 @@ public struct MainIDEWorkspaceView: View {
                 .background(Color(hex: palette.editorBackground))
                 .overlay(
                     RoundedRectangle(cornerRadius: 5)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 0.8)
+                        .stroke(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10), lineWidth: 0.8)
                 )
                 .cornerRadius(5)
 
@@ -2152,7 +2154,7 @@ public struct MainIDEWorkspaceView: View {
                         .background(Color(hex: palette.editorBackground))
                         .overlay(
                             RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.white.opacity(0.1), lineWidth: 0.8)
+                                .stroke(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10), lineWidth: 0.8)
                         )
                         .cornerRadius(5)
 
@@ -2190,7 +2192,7 @@ public struct MainIDEWorkspaceView: View {
         .padding(.vertical, 5)
         .background(Color(hex: palette.sidebarBackground))
         .overlay(alignment: .bottom) {
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
         }
     }
 
@@ -2249,6 +2251,7 @@ public struct MainIDEWorkspaceView: View {
                         .font(.system(size: isCompactPhone ? 10.5 : 11, weight: .semibold))
                         .foregroundColor(Color(hex: palette.foreground))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     if pcSyncService.isConnected {
                         Circle()
                             .fill(pcSyncService.transportMode == .wifiLAN ? Color.green : Color.cyan)
@@ -2261,7 +2264,7 @@ public struct MainIDEWorkspaceView: View {
                 .cornerRadius(6)
             }
             .buttonStyle(.plain)
-            .layoutPriority(-1)
+            .layoutPriority(1)
 
             Spacer(minLength: 2)
 
@@ -2301,7 +2304,7 @@ public struct MainIDEWorkspaceView: View {
                         Image(systemName: "play.fill")
                             .font(.system(size: 10.5, weight: .bold))
                     }
-                    Text(runner.isStopping ? "Stopping…" : runner.canStopExecution ? runner.stopActionTitle : "Run")
+                    Text(runner.isStopping ? (isCompactPhone ? "Stop…" : "Stopping…") : runner.canStopExecution ? (isCompactPhone ? "Stop" : runner.stopActionTitle) : "Run")
                         .font(.system(size: 11, weight: .bold))
                 }
                 .padding(.horizontal, isCompactPhone ? 7 : 8)
@@ -2453,7 +2456,7 @@ public struct MainIDEWorkspaceView: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "cpu")
+                    Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 11, weight: .semibold))
                     Text(isCompactPhone ? "AI" : "Agent")
                         .font(.system(size: 11, weight: .semibold))
@@ -2596,7 +2599,7 @@ public struct MainIDEWorkspaceView: View {
                             .background(isSelected ? Color(hex: palette.editorBackground) : Color(hex: palette.sidebarBackground).opacity(0.65))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .stroke(isSelected ? Color(hex: palette.accent).opacity(0.45) : Color.white.opacity(0.06), lineWidth: 1)
+                                    .stroke(isSelected ? Color(hex: palette.accent).opacity(0.45) : (palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)), lineWidth: 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                             .opacity(isSelected ? 1.0 : 0.76)
@@ -2665,7 +2668,7 @@ public struct MainIDEWorkspaceView: View {
         .frame(height: 35)
         .background(Color(hex: palette.headerBackground).opacity(0.92))
         .overlay(alignment: .bottom) {
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
         }
     }
 
@@ -2840,6 +2843,8 @@ public struct MainIDEWorkspaceView: View {
                             } label: {
                                 Label(preferences.tr("Mở Thư mục (Folder)", "Open Folder (Folder)"), systemImage: "folder")
                                     .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(Color(hex: palette.currentLineBackground))
@@ -2852,6 +2857,8 @@ public struct MainIDEWorkspaceView: View {
                             } label: {
                                 Label(preferences.tr("Nhập & Giải nén .zip", "Import & Extract .zip"), systemImage: "doc.zipper")
                                     .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(Color(hex: palette.currentLineBackground))
@@ -2866,6 +2873,8 @@ public struct MainIDEWorkspaceView: View {
                             } label: {
                                 Label(preferences.tr("Đồng bộ PC (Wi-Fi / 4G)", "PC Sync (Wi-Fi / 4G)"), systemImage: "desktopcomputer")
                                     .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(Color.green.opacity(0.16))
@@ -2878,6 +2887,8 @@ public struct MainIDEWorkspaceView: View {
                             } label: {
                                 Label(preferences.tr("Công cụ Dev", "Dev Tools"), systemImage: "wrench.and.screwdriver")
                                     .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(Color(hex: palette.currentLineBackground))
@@ -3657,16 +3668,16 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("SnapCode: Xem trước & Chụp ảnh Code đẹp (PNG @3x)", "SnapCode: Preview & Export Code Screenshot (PNG @3x)"), "camera.viewfinder", {
                 if workspace.activeTab != nil { showCodeSnapSheet = true }
             }),
-            (preferences.tr("Sửa nhanh AI tại chỗ (Cmd+K Inline Edit)", "Inline AI Edit (Cmd+K)"), "wand.and.stars", {
+            (preferences.tr("Sửa nhanh AI tại chỗ (Cmd+K Inline Edit)", "Inline AI Edit (Cmd+K)"), "square.and.pencil", {
                 if workspace.activeTab != nil { showInlineAIEditSheet = true }
             }),
             (preferences.tr("iPhone Server Kiosk & Webhook Inspector (/__webhook/*)", "iPhone Server Kiosk & Webhook Inspector (/__webhook/*)"), "server.rack", {
                 showServerKioskSheet = true
             }),
-            (preferences.tr("AI Model Arena — So sánh 2 Model trực tiếp", "AI Model Arena — Side-by-Side Comparison"), "bolt.horizontal.circle", {
+            (preferences.tr("AI Model Arena — So sánh 2 Model trực tiếp", "AI Model Arena — Side-by-Side Comparison"), "square.split.2x1", {
                 showAIArenaSheet = true
             }),
-            (preferences.tr("Skill Hub — Thư viện & .3012/skills/*.md", "Skill Hub — Curated & Workspace Skills"), "sparkles.rectangle.stack", {
+            (preferences.tr("Skill Hub — Thư viện & .3012/skills/*.md", "Skill Hub — Curated & Workspace Skills"), "square.stack.3d.up", {
                 showSkillHubSheet = true
             }),
             (preferences.tr("GitHub Pull Requests & Issues (Review / Merge)", "GitHub Pull Requests & Issues (Review / Merge)"), "arrow.triangle.pull", {
@@ -3700,7 +3711,7 @@ public struct MainIDEWorkspaceView: View {
             }),
             (preferences.tr("Xem Problems & Báo lỗi trực tiếp", "Show Problems & Inline Diagnostics"), "checklist", { checkSyntaxAndLSPDiagnostics() }),
             (preferences.tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI / Live)", "Connections Hub (VPS / GitHub / PC Sync / AI / Live)"), "dot.radiowaves.left.and.right", { showConnectionsHubSheet = true }),
-            (preferences.tr("GitHub Actions & Releases (CI)", "GitHub Actions & Releases (CI)"), "bolt.shield", {
+            (preferences.tr("GitHub Actions & Releases (CI)", "GitHub Actions & Releases (CI)"), "gearshape.2", {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     guard !vaultService.isLocked else { return }
                     githubSheetInitialTab = 3
@@ -3769,16 +3780,13 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Gắn Terminal Linux VPS & Mở Dự Án SSH (0 Upload)", "Attach Linux VPS Terminal & Mount SSH Project"), "server.rack", {
                 showSSHQuickSheet = true
             }),
-            (preferences.tr("Đóng/mở Coding Agent Panel (Cmd+I)", "Toggle Coding Agent Panel (Cmd+I)"), "cpu", {
-                withAnimation { showRightAIPanel.toggle() }
-            }),
-            (preferences.tr("AI Agent Chat v2 (Ask / Plan / Agent • 22 Tools)", "AI Agent Chat v2 (Ask / Plan / Agent • 22 Tools)"), "sparkles", {
+            (preferences.tr("Mở khung AI Agent Chat (Cmd+I)", "Toggle AI Agent Chat (Cmd+I)"), "bubble.left.and.bubble.right", {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     isFullScreenZenMode = false
-                    showRightAIPanel = true
+                    showRightAIPanel.toggle()
                 }
             }),
-            (preferences.tr("Cấu hình tài khoản AI Local (OAuth / API Key / Workspace)", "Local AI Account Hub (OAuth / API Keys / Workspaces)"), "person.badge.key.fill", {
+            (preferences.tr("Cấu hình tài khoản AI Local (OAuth / API Key / Workspace)", "Local AI Account Hub (OAuth / API Keys / Workspaces)"), "person.crop.circle.badge.checkmark", {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
                     guard !vaultService.isLocked else { return }
                     showAIConfigSheet = true
@@ -3790,107 +3798,107 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Mở Cài đặt, Theme & Font chữ", "Open Themes, Fonts & IDE Settings"), "slider.horizontal.3", {
                 showSettingsSheet = true
             }),
-            // MARK: v7.0.0 Pro Studios (Roadmap #1–#42)
-            (preferences.tr("v7 AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Token/$", "v7 AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Usage"), "cpu", {
+            // MARK: Pro Studios
+            (preferences.tr("AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Token/$", "AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Usage"), "square.stack.3d.up", {
                 presentV7StudioFromPalette(.aiProIntelligence)
             }),
-            (preferences.tr("v7 Editor Pro — Tìm & Thay thế toàn Project (Regex + Diff)", "v7 Editor Pro — Project Search & Replace (Regex + Diff)"), "text.magnifyingglass", {
+            (preferences.tr("Editor Pro — Tìm & Thay thế toàn Project (Regex + Diff)", "Editor Pro — Project Search & Replace (Regex + Diff)"), "text.magnifyingglass", {
                 presentV7StudioFromPalette(.editorProTools(initialTab: 0))
             }),
-            (preferences.tr("v7 Editor Pro — Bookmarks & TODO/FIXME Explorer", "v7 Editor Pro — Bookmarks & TODO/FIXME Explorer"), "bookmark", {
+            (preferences.tr("Editor Pro — Bookmarks & TODO/FIXME Explorer", "Editor Pro — Bookmarks & TODO/FIXME Explorer"), "bookmark", {
                 presentV7StudioFromPalette(.editorProTools(initialTab: 1))
             }),
-            (preferences.tr("v7 Editor Pro — Code Folding, Sticky Scroll, Colors & Vim", "v7 Editor Pro — Code Folding, Sticky Scroll, Colors & Vim"), "paintpalette", {
+            (preferences.tr("Editor Pro — Code Folding, Sticky Scroll, Colors & Vim", "Editor Pro — Code Folding, Sticky Scroll, Colors & Vim"), "paintpalette", {
                 presentV7StudioFromPalette(.editorProTools(initialTab: 2))
             }),
-            (preferences.tr("v7 Dual-File Split Editor — Soạn 2 tệp song song", "v7 Dual-File Split Editor — Edit 2 Files Side by Side"), "rectangle.split.2x1", {
+            (preferences.tr("Dual-File Split Editor — Soạn 2 tệp song song", "Dual-File Split Editor — Edit 2 Files Side by Side"), "rectangle.split.2x1", {
                 presentV7StudioFromPalette(.dualSplitEditor)
             }),
-            (preferences.tr("v7 Jupyter Notebook (.ipynb) — Chạy từng Cell", "v7 Jupyter Notebook (.ipynb) — Interactive Cell Runner"), "book.closed", {
+            (preferences.tr("Jupyter Notebook (.ipynb) — Chạy từng Cell", "Jupyter Notebook (.ipynb) — Interactive Cell Runner"), "book.closed", {
                 presentV7StudioFromPalette(.jupyterNotebook)
             }),
-            (preferences.tr("v7 Hex & Asset Studio — Hex Dump, PNG/JPEG & SVG Inspector", "v7 Hex & Asset Studio — Hex Dump, PNG/JPEG & SVG Inspector"), "photo.on.rectangle", {
+            (preferences.tr("Hex & Asset Studio — Hex Dump, PNG/JPEG & SVG Inspector", "Hex & Asset Studio — Hex Dump, PNG/JPEG & SVG Inspector"), "photo.on.rectangle", {
                 presentV7StudioFromPalette(.hexAssetStudio)
             }),
-            (preferences.tr("v7 Git Pro — Visual Commit Graph (Swim-Lane)", "v7 Git Pro — Visual Commit Graph (Swim-Lane)"), "arrow.triangle.branch", {
+            (preferences.tr("Git Pro — Visual Commit Graph (Swim-Lane)", "Git Pro — Visual Commit Graph (Swim-Lane)"), "arrow.triangle.branch", {
                 presentV7StudioFromPalette(.gitProStudio(initialTab: 0))
             }),
-            (preferences.tr("v7 Git Pro — Git Blame & Timeline Diff Compare", "v7 Git Pro — Git Blame & Timeline Diff Compare"), "clock.arrow.circlepath", {
+            (preferences.tr("Git Pro — Git Blame & Timeline Diff Compare", "Git Pro — Git Blame & Timeline Diff Compare"), "clock.arrow.circlepath", {
                 presentV7StudioFromPalette(.gitProStudio(initialTab: 1))
             }),
-            (preferences.tr("v7 Git Pro — Git Stash & .gitignore Generator", "v7 Git Pro — Git Stash & .gitignore Generator"), "tray.and.arrow.down", {
+            (preferences.tr("Git Pro — Git Stash & .gitignore Generator", "Git Pro — Git Stash & .gitignore Generator"), "tray.and.arrow.down", {
                 presentV7StudioFromPalette(.gitProStudio(initialTab: 2))
             }),
-            (preferences.tr("v7 Git Pro — LAN Live Pair Coding (Read/Write)", "v7 Git Pro — LAN Live Pair Coding (Read/Write)"), "person.2", {
+            (preferences.tr("Git Pro — LAN Live Pair Coding (Read/Write)", "Git Pro — LAN Live Pair Coding (Read/Write)"), "person.2", {
                 presentV7StudioFromPalette(.gitProStudio(initialTab: 3))
             }),
-            (preferences.tr("v7 Git Pro — GitHub Gist Publish & Import", "v7 Git Pro — GitHub Gist Publish & Import"), "doc.on.doc", {
+            (preferences.tr("Git Pro — GitHub Gist Publish & Import", "Git Pro — GitHub Gist Publish & Import"), "doc.on.doc", {
                 presentV7StudioFromPalette(.gitProStudio(initialTab: 4))
             }),
-            (preferences.tr("v7 Debug & Test — DAP Breakpoints & Stack Inspector", "v7 Debug & Test — DAP Breakpoints & Stack Inspector"), "ant", {
+            (preferences.tr("Debug & Test — DAP Breakpoints & Stack Inspector", "Debug & Test — DAP Breakpoints & Stack Inspector"), "ant", {
                 presentV7StudioFromPalette(.debugTestOps(initialTab: 0))
             }),
-            (preferences.tr("v7 Debug & Test — Multi-Framework Test Explorer & LCOV", "v7 Debug & Test — Multi-Framework Test Explorer & LCOV"), "checkmark.seal", {
+            (preferences.tr("Debug & Test — Multi-Framework Test Explorer & LCOV", "Debug & Test — Multi-Framework Test Explorer & LCOV"), "checkmark.seal", {
                 presentV7StudioFromPalette(.debugTestOps(initialTab: 1))
             }),
-            (preferences.tr("v7 Debug & Test — Live Structured Log Tail (Docker/PM2/JSON)", "v7 Debug & Test — Live Structured Log Tail (Docker/PM2/JSON)"), "doc.text.magnifyingglass", {
+            (preferences.tr("Debug & Test — Live Structured Log Tail (Docker/PM2/JSON)", "Debug & Test — Live Structured Log Tail (Docker/PM2/JSON)"), "doc.text.magnifyingglass", {
                 presentV7StudioFromPalette(.debugTestOps(initialTab: 2))
             }),
-            (preferences.tr("v7 Debug & Test — CP Stress Tester (main vs brute vs gen)", "v7 Debug & Test — CP Stress Tester (main vs brute vs gen)"), "flame", {
+            (preferences.tr("Debug & Test — CP Stress Tester (main vs brute vs gen)", "Debug & Test — CP Stress Tester (main vs brute vs gen)"), "flame", {
                 presentV7StudioFromPalette(.debugTestOps(initialTab: 3))
             }),
-            (preferences.tr("v7 DevOps & Cloud — Docker & Compose Manager (SSH)", "v7 DevOps & Cloud — Docker & Compose Manager (SSH)"), "shippingbox", {
+            (preferences.tr("DevOps & Cloud — Docker & Compose Manager (SSH)", "DevOps & Cloud — Docker & Compose Manager (SSH)"), "shippingbox", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 0))
             }),
-            (preferences.tr("v7 DevOps & Cloud — VPS Systemd / PM2 / RAM Ops", "v7 DevOps & Cloud — VPS Systemd / PM2 / RAM Ops"), "server.rack", {
+            (preferences.tr("DevOps & Cloud — VPS Systemd / PM2 / RAM Ops", "DevOps & Cloud — VPS Systemd / PM2 / RAM Ops"), "server.rack", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 1))
             }),
-            (preferences.tr("v7 DevOps & Cloud — Multi-DB Explorer (Postgres/MySQL/Redis/Mongo)", "v7 DevOps & Cloud — Multi-DB Explorer (Postgres/MySQL/Redis/Mongo)"), "cylinder.split.1x2", {
+            (preferences.tr("DevOps & Cloud — Multi-DB Explorer (Postgres/MySQL/Redis/Mongo)", "DevOps & Cloud — Multi-DB Explorer (Postgres/MySQL/Redis/Mongo)"), "cylinder.split.1x2", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 2))
             }),
-            (preferences.tr("v7 DevOps & Cloud — Cloud Deploy (Vercel/Cloudflare/Railway/Fly)", "v7 DevOps & Cloud — Cloud Deploy (Vercel/Cloudflare/Railway/Fly)"), "icloud.and.arrow.up", {
+            (preferences.tr("DevOps & Cloud — Cloud Deploy (Vercel/Cloudflare/Railway/Fly)", "DevOps & Cloud — Cloud Deploy (Vercel/Cloudflare/Railway/Fly)"), "icloud.and.arrow.up", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 3))
             }),
-            (preferences.tr("v7 DevOps & Cloud — SFTP File Manager, chmod & ProxyJump", "v7 DevOps & Cloud — SFTP File Manager, chmod & ProxyJump"), "folder.fill", {
+            (preferences.tr("DevOps & Cloud — SFTP File Manager, chmod & ProxyJump", "DevOps & Cloud — SFTP File Manager, chmod & ProxyJump"), "folder.fill", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 4))
             }),
-            (preferences.tr("v7 DevOps & Cloud — Net Probe, JWT, Cron & Crypto Belt", "v7 DevOps & Cloud — Net Probe, JWT, Cron & Crypto Belt"), "network", {
+            (preferences.tr("DevOps & Cloud — Net Probe, JWT, Cron & Crypto Belt", "DevOps & Cloud — Net Probe, JWT, Cron & Crypto Belt"), "network", {
                 presentV7StudioFromPalette(.devOpsCloudStudio(initialTab: 5))
             }),
-            (preferences.tr("v7 Security — Biometric Face ID Vault & Privacy Blur", "v7 Security — Biometric Face ID Vault & Privacy Blur"), "lock.shield", {
+            (preferences.tr("Security — Biometric Face ID Vault & Privacy Blur", "Security — Biometric Face ID Vault & Privacy Blur"), "lock.shield", {
                 presentV7StudioFromPalette(.securityVaultSync(initialTab: 0))
             }),
-            (preferences.tr("v7 Security — Pre-Commit Secret Scanner", "v7 Security — Pre-Commit Secret Scanner"), "exclamationmark.shield", {
+            (preferences.tr("Security — Pre-Commit Secret Scanner", "Security — Pre-Commit Secret Scanner"), "exclamationmark.shield", {
                 presentV7StudioFromPalette(.securityVaultSync(initialTab: 1))
             }),
-            (preferences.tr("v7 Security — Dependency CVE Auditor (OSV.dev)", "v7 Security — Dependency CVE Auditor (OSV.dev)"), "checkmark.shield", {
+            (preferences.tr("Security — Dependency CVE Auditor (OSV.dev)", "Security — Dependency CVE Auditor (OSV.dev)"), "checkmark.shield", {
                 presentV7StudioFromPalette(.securityVaultSync(initialTab: 2))
             }),
-            (preferences.tr("v7 Security — Cross-Device Safe Settings Sync (No Secrets)", "v7 Security — Cross-Device Safe Settings Sync (No Secrets)"), "arrow.triangle.2.circlepath", {
+            (preferences.tr("Security — Cross-Device Safe Settings Sync (No Secrets)", "Security — Cross-Device Safe Settings Sync (No Secrets)"), "arrow.triangle.2.circlepath", {
                 presentV7StudioFromPalette(.securityVaultSync(initialTab: 3))
             }),
-            (preferences.tr("v7 Productivity — Code Walkthrough Slide Deck", "v7 Productivity — Code Walkthrough Slide Deck"), "play.rectangle", {
+            (preferences.tr("Productivity — Code Walkthrough Slide Deck", "Productivity — Code Walkthrough Slide Deck"), "play.rectangle", {
                 presentV7StudioFromPalette(.productivityTour(initialTab: 0))
             }),
-            (preferences.tr("v7 Productivity — Pomodoro Focus & Coding Analytics", "v7 Productivity — Pomodoro Focus & Coding Analytics"), "timer", {
+            (preferences.tr("Productivity — Pomodoro Focus & Coding Analytics", "Productivity — Pomodoro Focus & Coding Analytics"), "timer", {
                 presentV7StudioFromPalette(.productivityTour(initialTab: 1))
             }),
-            (preferences.tr("v7 Productivity — Interactive 30s Onboarding Tour", "v7 Productivity — Interactive 30s Onboarding Tour"), "sparkles", {
+            (preferences.tr("Productivity — Interactive 30s Onboarding Tour", "Productivity — Interactive 30s Onboarding Tour"), "map", {
                 presentV7StudioFromPalette(.productivityTour(initialTab: 2))
             }),
-            (preferences.tr("v7 Productivity — iPadOS Desktop Pro, Drag & Drop & Shortcuts", "v7 Productivity — iPadOS Desktop Pro, Drag & Drop & Shortcuts"), "keyboard", {
+            (preferences.tr("Productivity — iPadOS Desktop Pro, Drag & Drop & Shortcuts", "Productivity — iPadOS Desktop Pro, Drag & Drop & Shortcuts"), "keyboard", {
                 presentV7StudioFromPalette(.productivityTour(initialTab: 3))
             }),
-            (preferences.tr("v7 Ecosystem — Self-Hostable AI Gateway Connector", "v7 Ecosystem — Self-Hostable AI Gateway Connector"), "dot.radiowaves.left.and.right", {
+            (preferences.tr("Ecosystem — Self-Hostable AI Gateway Connector", "Ecosystem — Self-Hostable AI Gateway Connector"), "dot.radiowaves.left.and.right", {
                 presentV7StudioFromPalette(.ecosystemMarketplace(initialTab: 0))
             }),
-            (preferences.tr("v7 Ecosystem — Cloud Linux Sandbox Broker Connector", "v7 Ecosystem — Cloud Linux Sandbox Broker Connector"), "terminal", {
+            (preferences.tr("Ecosystem — Cloud Linux Sandbox Broker Connector", "Ecosystem — Cloud Linux Sandbox Broker Connector"), "terminal", {
                 presentV7StudioFromPalette(.ecosystemMarketplace(initialTab: 1))
             }),
-            (preferences.tr("v7 Ecosystem — Community Theme / Skill / Template Marketplace", "v7 Ecosystem — Community Theme / Skill / Template Marketplace"), "bag", {
+            (preferences.tr("Ecosystem — Community Theme / Skill / Template Marketplace", "Ecosystem — Community Theme / Skill / Template Marketplace"), "bag", {
                 presentV7StudioFromPalette(.ecosystemMarketplace(initialTab: 2))
             }),
-            (preferences.tr("v7 Ecosystem — Project Showcase Card Generator (PNG)", "v7 Ecosystem — Project Showcase Card Generator (PNG)"), "photo", {
+            (preferences.tr("Ecosystem — Project Showcase Card Generator (PNG)", "Ecosystem — Project Showcase Card Generator (PNG)"), "photo", {
                 presentV7StudioFromPalette(.ecosystemMarketplace(initialTab: 3))
             })
         ]
@@ -4318,7 +4326,7 @@ public struct MainIDEWorkspaceView: View {
         }
         .buttonStyle(.plain)
         .overlay(alignment: .bottom) {
-            Divider().overlay(Color.white.opacity(0.08))
+            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
         }
     }
 
@@ -4567,11 +4575,11 @@ private struct HeaderToolsMenuView: View, Equatable {
 
             Divider()
 
-            // v7.0.0 Pro Studios (All 8 Studios & File Inspectors — Zero Toolbar Bloat)
+            // Pro Studios (All 8 Studios & File Inspectors — Zero Toolbar Bloat)
             Menu {
                 Menu {
                     Button { onOpenV7Studio(.aiProIntelligence) } label: {
-                        Label(tr("AI Pro (Swarm, Queue, Index, Usage)", "AI Pro (Swarm, Queue, Index, Usage)", nil, nil, nil, nil, nil), systemImage: "cpu")
+                        Label(tr("AI Pro (Swarm, Queue, Index, Usage)", "AI Pro (Swarm, Queue, Index, Usage)", nil, nil, nil, nil, nil), systemImage: "square.stack.3d.up")
                     }
                     Button { onOpenV7Studio(.editorProTools(initialTab: 0)) } label: {
                         Label(tr("Editor Pro (Tìm/Thay, Marks, Fold, Vim)", "Editor Pro (Search, Marks, Fold, Vim)", nil, nil, nil, nil, nil), systemImage: "text.magnifyingglass")
@@ -4590,7 +4598,7 @@ private struct HeaderToolsMenuView: View, Equatable {
                         Label(tr("Hex & Asset Studio (PNG/SVG/Bin)", "Hex & Asset Studio (PNG/SVG/Bin)", nil, nil, nil, nil, nil), systemImage: "photo.on.rectangle")
                     }
                 } label: {
-                    Label(tr("AI & Editor Pro", "AI & Editor Pro", nil, nil, nil, nil, nil), systemImage: "sparkles")
+                    Label(tr("AI & Editor Pro", "AI & Editor Pro", nil, nil, nil, nil, nil), systemImage: "slider.horizontal.3")
                 }
 
                 Menu {
@@ -4647,7 +4655,7 @@ private struct HeaderToolsMenuView: View, Equatable {
                     Label(tr("Năng suất & Hệ sinh thái", "Productivity & Ecosystem", nil, nil, nil, nil, nil), systemImage: "rectangle.stack")
                 }
             } label: {
-                Label(tr("v7 Pro Studios (42 Tính năng)", "v7 Pro Studios (42 Features)", nil, nil, nil, nil, nil), systemImage: "square.grid.2x2.fill")
+                Label(tr("Pro Studios", "Pro Studios", nil, nil, nil, nil, nil), systemImage: "square.grid.2x2.fill")
             }
 
             Divider()
@@ -4655,7 +4663,7 @@ private struct HeaderToolsMenuView: View, Equatable {
             // 1. Editor & Code Intelligence Submenu
             Menu {
                 Button(action: onOpenInlineAIEdit) {
-                    Label(tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)", nil, nil, nil, nil, nil), systemImage: "wand.and.stars")
+                    Label(tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)", nil, nil, nil, nil, nil), systemImage: "square.and.pencil")
                 }
                 Button(action: onSaveSnapshot) {
                     Label(tr("Lưu File & Tạo Mốc Lịch Sử", "Save & Record Snapshot", nil, nil, nil, nil, nil), systemImage: "externaldrive.badge.checkmark")
@@ -4757,22 +4765,22 @@ private struct HeaderToolsMenuView: View, Equatable {
                 }
                 Divider()
                 Button(action: onOpenAIAgentChat) {
-                    Label(tr("AI Agent Chat v2 (Ask / Plan / Agent)", "AI Agent Chat v2 (Ask / Plan / Agent)", nil, nil, nil, nil, nil), systemImage: "sparkles")
+                    Label(tr("AI Agent Chat (Ask / Plan / Agent)", "AI Agent Chat (Ask / Plan / Agent)", nil, nil, nil, nil, nil), systemImage: "bubble.left.and.bubble.right")
                 }
                 Button(action: onOpenLocalAIAccountHub) {
-                    Label(tr("Cấu hình tài khoản AI Local", "Local AI Account Hub", nil, nil, nil, nil, nil), systemImage: "person.badge.key.fill")
+                    Label(tr("Cấu hình tài khoản AI Local", "Local AI Account Hub", nil, nil, nil, nil, nil), systemImage: "person.crop.circle.badge.checkmark")
                 }
                 Button(action: onOpenAIArena) {
-                    Label(tr("AI Model Arena (So sánh 2 Model)", "AI Model Arena (Compare 2 Models)", nil, nil, nil, nil, nil), systemImage: "bolt.horizontal.circle")
+                    Label(tr("AI Model Arena (So sánh 2 Model)", "AI Model Arena (Compare 2 Models)", nil, nil, nil, nil, nil), systemImage: "square.split.2x1")
                 }
                 Button(action: onOpenSkillHub) {
-                    Label(tr("Skill Hub (.3012/skills & Thư viện)", "Skill Hub (Catalog & Workspace)", nil, nil, nil, nil, nil), systemImage: "sparkles.rectangle.stack")
+                    Label(tr("Skill Hub (.3012/skills & Thư viện)", "Skill Hub (Catalog & Workspace)", nil, nil, nil, nil, nil), systemImage: "square.stack.3d.up")
                 }
                 Button(action: onOpenPowerTools) {
                     Label(tr("Bộ Công Cụ Dev (CP / API / .env)", "Developer Power Tools", nil, nil, nil, nil, nil), systemImage: "wrench.and.screwdriver.fill")
                 }
             } label: {
-                Label(tr("GitHub, Đồng bộ & AI Pro", "GitHub, Sync & AI Pro", nil, nil, nil, nil, nil), systemImage: "sparkles")
+                Label(tr("GitHub, Đồng bộ & AI Pro", "GitHub, Sync & AI Pro", nil, nil, nil, nil, nil), systemImage: "square.grid.2x2")
             }
 
             // 4. Build, Workspace & Files Submenu
@@ -4795,7 +4803,7 @@ private struct HeaderToolsMenuView: View, Equatable {
                         Label("Web HTML/CSS/JS Live", systemImage: "globe")
                     }
                     Button { onScaffoldStarter(.cppCompetitive) } label: {
-                        Label("C++20 Competitive", systemImage: "cpu")
+                        Label("C++20 Competitive", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
                     Button { onScaffoldStarter(.pythonAutomation) } label: {
                         Label("Python 3.12 Automation", systemImage: "terminal")
@@ -4846,11 +4854,19 @@ private struct HeaderToolsMenuView: View, Equatable {
                 Label(tr("Theme, Font & Cài đặt", "Themes, Fonts & Settings", nil, nil, nil, nil, nil), systemImage: "slider.horizontal.3")
             }
         } label: {
-            Image(systemName: liveServerRunning ? "antenna.radiowaves.left.and.right" : "ellipsis.circle")
-                .symbolRenderingMode(.hierarchical)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(liveServerRunning ? .green : Color(hex: foregroundHex))
-                .frame(width: 28, height: 30)
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "ellipsis.circle")
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Color(hex: foregroundHex))
+                    .frame(width: 28, height: 30)
+                if liveServerRunning || isShareLinkEnabled {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 5, height: 5)
+                        .offset(x: -3, y: 5)
+                }
+            }
         }
     }
 }

@@ -586,7 +586,7 @@ public struct AIProIntelligenceSheet: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "wand.and.stars")
+                            Image(systemName: "square.and.pencil")
                             Text(preferences.tr("Sinh & Tự tối ưu HTML/CSS", "Generate & Self-Polish"))
                                 .font(.system(size: 12, weight: .bold))
                         }
@@ -957,7 +957,7 @@ public struct AIProIntelligenceSheet: View {
             HStack {
                 Image(systemName: "doc.text.magnifyingglass")
                     .foregroundColor(.accentColor)
-                Text(preferences.tr("Workspace Rules tự động (#4)", "Auto-Detected Workspace Rules (#4)"))
+                Text(preferences.tr("Workspace Rules tự động", "Auto-Detected Workspace Rules"))
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
                 Button {
@@ -1036,7 +1036,7 @@ public struct AIProIntelligenceSheet: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass.circle.fill")
                     .foregroundColor(.blue)
-                Text(preferences.tr("Tìm kiếm Code BM25 cục bộ (#1)", "Local Semantic BM25 Code Search (#1)"))
+                Text(preferences.tr("Tìm kiếm Code BM25 cục bộ", "Local Semantic BM25 Code Search"))
                     .font(.system(size: 13, weight: .bold))
             }
 
@@ -1133,9 +1133,9 @@ public struct AIProIntelligenceSheet: View {
     private var callGraphSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
+                Image(systemName: "arrow.triangle.branch")
                     .foregroundColor(.purple)
-                Text(preferences.tr("Biểu đồ gọi hàm Call Graph (#1)", "Symbol Call Graph Lookup (#1)"))
+                Text(preferences.tr("Biểu đồ gọi hàm Call Graph", "Symbol Call Graph Lookup"))
                     .font(.system(size: 13, weight: .bold))
             }
 
@@ -1212,9 +1212,9 @@ public struct AIProIntelligenceSheet: View {
     private func nextEditSection(palette: IDEColorPalette) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: "sparkles.rectangle.stack")
+                Image(systemName: "arrow.turn.down.right")
                     .foregroundColor(.orange)
-                Text(preferences.tr("Dự đoán Sửa tiếp theo (#3)", "Next-Edit Predictor (#3)"))
+                Text(preferences.tr("Dự đoán Sửa tiếp theo", "Next-Edit Predictor"))
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
                 Button {
@@ -1248,7 +1248,7 @@ public struct AIProIntelligenceSheet: View {
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "bolt.fill")
+                        Image(systemName: "arrow.turn.down.right")
                         Text(preferences.tr("Dự đoán từ thay đổi trong \(tab.title)", "Predict from \(tab.title) Edits"))
                             .font(.system(size: 11.5, weight: .bold))
                     }

@@ -66,20 +66,24 @@ public struct AgentHunkDiffReviewSheet: View {
         }.count
     }
 
+    private var subtleHairlineColor: Color {
+        palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)
+    }
+
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
                 if edits.count > 1 {
                     fileTabsStrip
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(subtleHairlineColor)
                 }
 
                 if let edit = activeEdit {
                     let hunks = hunksByEditID[edit.id] ?? []
                     fileHeaderBar(edit: edit, hunks: hunks)
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(subtleHairlineColor)
                     bulkActionBar(edit: edit, hunks: hunks)
-                    Divider().overlay(Color.white.opacity(0.08))
+                    Divider().overlay(subtleHairlineColor)
 
                     if hunks.isEmpty {
                         emptyHunksView(edit: edit)
@@ -101,7 +105,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     Spacer()
                 }
 
-                Divider().overlay(Color.white.opacity(0.1))
+                Divider().overlay(subtleHairlineColor)
                 bottomApplyBar
             }
             .background(Color(hex: palette.sidebarBackground))
@@ -188,7 +192,7 @@ public struct AgentHunkDiffReviewSheet: View {
                                 .background(
                                     acceptedCount > 0
                                         ? Color.green.opacity(0.24)
-                                        : Color.white.opacity(0.10)
+                                        : subtleHairlineColor
                                 )
                                 .foregroundColor(acceptedCount > 0 ? .green : Color(hex: palette.gutterForeground))
                                 .cornerRadius(4)
@@ -204,7 +208,7 @@ public struct AgentHunkDiffReviewSheet: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 7)
                                 .stroke(
-                                    isSelected ? Color(hex: palette.accent).opacity(0.65) : Color.white.opacity(0.08),
+                                    isSelected ? Color(hex: palette.accent).opacity(0.65) : subtleHairlineColor,
                                     lineWidth: 1
                                 )
                         )
@@ -376,7 +380,7 @@ public struct AgentHunkDiffReviewSheet: View {
         switch decision {
         case .accepted: return Color.green.opacity(0.65)
         case .rejected: return Color.red.opacity(0.45)
-        case .pending: return Color.white.opacity(0.10)
+        case .pending: return subtleHairlineColor
         }
     }
 
@@ -455,7 +459,7 @@ public struct AgentHunkDiffReviewSheet: View {
             .background(Color(hex: palette.editorBackground))
             .opacity(isRejected ? 0.55 : 1.0)
 
-            Divider().overlay(Color.white.opacity(0.06))
+            Divider().overlay(subtleHairlineColor)
 
             // Independent Per-Hunk Accept / Reject Controls
             HStack(spacing: 8) {
@@ -470,7 +474,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .background(isAccepted ? Color.green : Color.green.opacity(0.16))
-                    .foregroundColor(isAccepted ? .black : .green)
+                    .foregroundColor(isAccepted ? .white : .green)
                     .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
@@ -567,8 +571,8 @@ public struct AgentHunkDiffReviewSheet: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background(totalAcceptedHunkCount > 0 ? Color.green : Color.gray.opacity(0.35))
-                .foregroundColor(totalAcceptedHunkCount > 0 ? .black : Color.white.opacity(0.6))
+                .background(totalAcceptedHunkCount > 0 ? Color.green : Color.secondary.opacity(0.22))
+                .foregroundColor(totalAcceptedHunkCount > 0 ? .white : .secondary)
                 .cornerRadius(9)
             }
             .buttonStyle(.plain)

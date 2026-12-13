@@ -115,15 +115,19 @@ public struct LocalAIAccountHubSection: View {
                         localAuth.startChatGPTLocalDeviceFlow()
                     } label: {
                         Image(systemName: "qrcode")
-                        Text(L10n.tr("ChatGPT Mã thiết bị", "ChatGPT Device Code"))
+                        Text(L10n.tr("Mã thiết bị", "Device Code"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .disabled(localAuth.isAuthenticating)
 
                     IDEActionButton(prominence: .secondary, tint: .indigo, fullWidth: true, compact: true) {
                         localAuth.startGitHubCopilotDeviceFlow()
                     } label: {
-                        Image(systemName: "sparkles")
-                        Text(L10n.tr("GitHub Copilot", "GitHub Copilot"))
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        Text("Copilot")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .disabled(localAuth.isAuthenticating)
                 }
@@ -136,6 +140,8 @@ public struct LocalAIAccountHubSection: View {
                     } label: {
                         AIProviderLogo(brand: .openrouter, size: 14)
                         Text(L10n.tr("OpenRouter 1-Tap", "OpenRouter 1-Tap"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     .disabled(localAuth.isAuthenticating)
 
@@ -144,6 +150,8 @@ public struct LocalAIAccountHubSection: View {
                     } label: {
                         AIProviderLogo(brand: .gemini, size: 14)
                         Text("Google Gemini")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                 }
 
@@ -229,7 +237,7 @@ public struct LocalAIAccountHubSection: View {
     private func deviceCodeCard(_ challenge: LocalDeviceAuthChallenge) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: challenge.kind == .githubCopilot ? "sparkles" : "lock.shield.fill")
+                Image(systemName: challenge.kind == .githubCopilot ? "chevron.left.forwardslash.chevron.right" : "lock.shield.fill")
                     .foregroundColor(challenge.kind == .githubCopilot ? .indigo : .green)
                 Text(challenge.kind == .githubCopilot
                      ? L10n.tr("Mã thiết bị GitHub Copilot", "GitHub Copilot Device Code")
@@ -475,7 +483,7 @@ public struct LocalAIAccountHubSection: View {
         case .chatgptLocal:
             AIProviderLogo(brand: .openai, size: 22)
         case .githubCopilot:
-            Image(systemName: "sparkles")
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(.indigo)
                 .frame(width: 22, height: 22)

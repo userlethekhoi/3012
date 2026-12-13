@@ -24,7 +24,7 @@ public enum AgentChatMode: String, Codable, CaseIterable, Identifiable, Sendable
         switch self {
         case .ask: return "bubble.left.and.bubble.right"
         case .plan: return "list.bullet.rectangle"
-        case .agent: return "bolt.circle.fill"
+        case .agent: return "terminal"
         }
     }
 

@@ -4,13 +4,19 @@ import SwiftUI
 struct AIProviderLogo: View {
     let brand: AIProviderBrand?
     var size: CGFloat = 18
-    var fallback = "cpu"
+    var fallback = "cube"
     var body: some View {
         Group {
             if let brand {
-                Image(brand.assetName).resizable().scaledToFit()
-                    .foregroundColor(.primary)
-                    .accessibilityLabel(Text(brand.displayName))
+                if let symbol = brand.sfSymbolName {
+                    Image(systemName: symbol).resizable().scaledToFit()
+                        .foregroundColor(.primary)
+                        .accessibilityLabel(Text(brand.displayName))
+                } else {
+                    Image(brand.assetName).resizable().scaledToFit()
+                        .foregroundColor(.primary)
+                        .accessibilityLabel(Text(brand.displayName))
+                }
             } else {
                 Image(systemName: fallback).resizable().scaledToFit()
                     .accessibilityLabel(Text("AI"))
