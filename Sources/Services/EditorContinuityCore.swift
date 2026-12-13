@@ -74,10 +74,12 @@ struct EditorDiskSnapshot: Codable, Equatable, Sendable {
 
     static func capture(_ url: URL) throws -> Self {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            if (try? fm.attributesOfItem(atPath: url.path)[.type]) != nil {
-                throw EditorContinuityFailure.invalid("Không duyệt symlink hỏng / Broken symlink")
-            }
+        do { _ = try fm.attributesOfItem(atPath: url.path) }
+        catch let error as NSError {
+            let missingCocoa = error.domain == NSCocoaErrorDomain &&
+                (error.code == CocoaError.fileNoSuchFile.rawValue || error.code == CocoaError.fileReadNoSuchFile.rawValue)
+            let missingPOSIX = error.domain == NSPOSIXErrorDomain && error.code == 2
+            guard missingCocoa || missingPOSIX else { throw error }
             return Self(entries: [EditorDiskEntry(path: "", kind: .missing, data: nil)])
         }
         var entries: [EditorDiskEntry] = []

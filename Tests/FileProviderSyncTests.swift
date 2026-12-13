@@ -108,6 +108,13 @@ enum FileProviderSyncTests {
         let reloaded = try journal.loadLast()!
         precondition(reloaded.fileProviderLinks == state.fileProviderLinks)
         #if canImport(Darwin)
+        let parent = source.deletingLastPathComponent()
+        let mode = try fm.attributesOfItem(atPath: parent.path)[.posixPermissions]!
+        do {
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: parent.path)
+            defer { try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: parent.path) }
+            expectFailure { _ = try preview() } // EACCES is not a deleted source.
+        }
         try coordinatedCases(root: root, store: store)
         #endif
         print("Files sync passed: exact two-sided stale checks, buffer safety, direction, delete/create, binary/symlink/limits, failed-backup preservation and durable links.")
