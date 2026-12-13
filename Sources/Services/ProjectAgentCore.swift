@@ -355,7 +355,6 @@ enum AgentTestSnapshot {
                 continue
             }
             if type == .typeSymbolicLink {
-                enumerator.skipDescendants()
                 continue
             }
             if type == .typeDirectory { continue }

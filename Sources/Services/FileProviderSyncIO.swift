@@ -36,9 +36,12 @@ enum FileProviderSyncIO {
                         for case let file as URL in iterator {
                             count += 1
                             guard count <= 2000, Date() < deadline else { throw EditorContinuityFailure.limit }
-                            if ignored.contains(file.lastPathComponent) { iterator.skipDescendants(); continue }
                             let values = try file.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
-                            if values.isSymbolicLink == true { iterator.skipDescendants(); continue }
+                            if values.isSymbolicLink == true { continue }
+                            if ignored.contains(file.lastPathComponent) {
+                                if values.isDirectory == true { iterator.skipDescendants() }
+                                continue
+                            }
                             if values.isRegularFile == true, (values.fileSize ?? Int.max) <= 1_048_576 {
                                 let prefix = base.standardizedFileURL.path + "/"
                                 guard file.standardizedFileURL.path.hasPrefix(prefix) else { throw EditorContinuityFailure.stale }

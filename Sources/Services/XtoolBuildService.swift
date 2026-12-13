@@ -1365,14 +1365,13 @@ public final class XtoolBuildService: ObservableObject {
                 options: []
             ) {
                 for case let url as URL in enumerator {
-                    let name = url.lastPathComponent
-                    if excludedDirs.contains(name) || name.hasPrefix(".3012") || name == ".DS_Store" {
-                        enumerator.skipDescendants()
+                    let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    if rv?.isSymbolicLink == true {
                         continue
                     }
-                    let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                     let isDir = rv?.isDirectory ?? false
-                    if rv?.isSymbolicLink == true {
+                    let name = url.lastPathComponent
+                    if excludedDirs.contains(name) || name.hasPrefix(".3012") || name == ".DS_Store" {
                         if isDir { enumerator.skipDescendants() }
                         continue
                     }
