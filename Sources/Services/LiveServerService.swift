@@ -4,6 +4,11 @@ import Network
 import UIKit
 import CoreImage
 
+private struct LivePairUpdateResponsePayload: Encodable, Sendable {
+    let accepted: Bool
+    let snapshot: PairDocumentSnapshot
+}
+
 @MainActor
 public final class LiveServerService: ObservableObject {
     @Published public private(set) var isRunning: Bool = false
@@ -42,6 +47,14 @@ public final class LiveServerService: ObservableObject {
         didSet { webhookEnabledBox.enabled = isWebhookInspectorEnabled }
     }
     @Published public private(set) var capturedWebhooks: [CapturedWebhookRequest] = []
+    @Published public private(set) var activePairSnapshot: PairDocumentSnapshot? = nil
+    @Published public private(set) var activePairWorkspaceRootCanon: String? = nil
+    @Published public private(set) var activePairFileCanon: String? = nil
+
+    public let pairRoomStore = PairRoomStore()
+    public var onPairRemoteContentAccepted: ((String, String) -> Void)?
+    private var pairHostObserver: AnyCancellable? = nil
+    private static let qrCIContext = CIContext()
 
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "com.dev.app3012.liveserver", qos: .userInitiated)
@@ -165,6 +178,55 @@ public final class LiveServerService: ObservableObject {
         return "http://\(lanIPAddress):\(port)"
     }
 
+    public var shareablePairURLString: String? {
+        guard pairRoomStore.isActive else { return nil }
+        let token = pairRoomStore.sessionToken
+        guard !token.isEmpty else { return nil }
+        if let lan = shareableLANURLString {
+            return "\(lan)/__pair?token=\(token)"
+        }
+        return "\(serverBaseURLString)/__pair?token=\(token)"
+    }
+
+    @discardableResult
+    public func startPairCodingRoom(
+        filePath: String,
+        content: String,
+        hostName: String,
+        workspaceRootCanon: String? = nil,
+        fileCanon: String? = nil
+    ) -> PairDocumentSnapshot {
+        pairHostObserver?.cancel()
+        pairHostObserver = nil
+        let snapshot = pairRoomStore.startRoom(filePath: filePath, initialContent: content, hostName: hostName)
+        activePairSnapshot = snapshot
+        activePairWorkspaceRootCanon = workspaceRootCanon ?? rootDirectory.map { WorkspaceManager.canonicalPath($0) }
+        activePairFileCanon = fileCanon
+        return snapshot
+    }
+
+    public func attachPairHostSyncObserver(_ cancellable: AnyCancellable?) {
+        pairHostObserver?.cancel()
+        pairHostObserver = cancellable
+    }
+
+    public func stopPairCodingRoom() {
+        pairRoomStore.stopRoom()
+        activePairSnapshot = nil
+        activePairWorkspaceRootCanon = nil
+        activePairFileCanon = nil
+        onPairRemoteContentAccepted = nil
+        pairHostObserver?.cancel()
+        pairHostObserver = nil
+    }
+
+    @discardableResult
+    public func pushHostPairContent(content: String, filePath: String, hostName: String) -> PairDocumentSnapshot? {
+        let updated = pairRoomStore.updateFromHost(content: content, filePath: filePath, hostName: hostName)
+        activePairSnapshot = updated
+        return updated
+    }
+
     public init() {
         refreshLANAddress()
     }
@@ -188,6 +250,12 @@ public final class LiveServerService: ObservableObject {
     }
 
     public func start(serving directory: URL, preferredPort: UInt16 = 5500, keepAliveInBackground: Bool = true) {
+        let newRootCanon = WorkspaceManager.canonicalPath(directory)
+        if pairRoomStore.isActive,
+           let activeRoot = activePairWorkspaceRootCanon,
+           activeRoot != newRootCanon {
+            stopPairCodingRoom()
+        }
         self.rootDirectory = directory
         self.rootBox.url = directory
         refreshLANAddress()
@@ -250,6 +318,7 @@ public final class LiveServerService: ObservableObject {
     }
 
     public func stop() {
+        stopPairCodingRoom()
         closeNonLoopbackConnections()
         isShareLinkEnabled = false
         listener?.cancel()
@@ -260,6 +329,12 @@ public final class LiveServerService: ObservableObject {
 
     public func updateRootDirectory(_ directory: URL) {
         // Hot-swap root directory atomically without restarting NWListener (keeps :5500 stable!)
+        let oldRootCanon = rootDirectory.map { WorkspaceManager.canonicalPath($0) }
+        let newRootCanon = WorkspaceManager.canonicalPath(directory)
+        if pairRoomStore.isActive,
+           (oldRootCanon != newRootCanon || (activePairWorkspaceRootCanon != nil && activePairWorkspaceRootCanon != newRootCanon)) {
+            stopPairCodingRoom()
+        }
         self.rootDirectory = directory
         self.rootBox.url = directory
         notifyFileChanged()
@@ -325,19 +400,31 @@ public final class LiveServerService: ObservableObject {
             if let chunk {
                 buffer.append(chunk)
             }
-            if error != nil || ((chunk == nil || chunk?.isEmpty == true) && isComplete) {
+            if error != nil {
+                completion(nil)
+                return
+            }
+            if (chunk == nil || chunk?.isEmpty == true) && isComplete {
                 completion(buffer.isEmpty ? nil : buffer)
                 return
             }
             let headerEnd = Data("\r\n\r\n".utf8)
             if let headerRange = buffer.range(of: headerEnd) {
                 let headerSlice = buffer[..<headerRange.lowerBound]
-                let expectedBodyLen: Int = {
-                    guard let headerStr = String(data: headerSlice, encoding: .utf8) else { return 0 }
-                    return min(max(0, 65536 - headerRange.upperBound), WebhookInspectorParser.extractContentLength(from: headerStr))
-                }()
+                let headerStr = String(data: headerSlice, encoding: .utf8) ?? ""
+                let isPairUpdate = headerStr.hasPrefix("POST /__pair/update")
+                let maxAllowedBytes = isPairUpdate ? (1024 * 1024) : 65536
+                let declaredBodyLen = WebhookInspectorParser.extractContentLength(from: headerStr)
+                if isPairUpdate && (headerRange.upperBound + declaredBodyLen > maxAllowedBytes) {
+                    completion(buffer)
+                    return
+                }
+                let expectedBodyLen = min(
+                    max(0, maxAllowedBytes - headerRange.upperBound),
+                    declaredBodyLen
+                )
                 let receivedBodyLen = buffer.count - headerRange.upperBound
-                if receivedBodyLen >= expectedBodyLen || buffer.count >= 65536 || isComplete {
+                if receivedBodyLen >= expectedBodyLen || buffer.count >= maxAllowedBytes || isComplete {
                     completion(buffer.isEmpty ? nil : buffer)
                     return
                 }
@@ -527,6 +614,291 @@ public final class LiveServerService: ObservableObject {
                     })
                     return
                 }
+            }
+
+            if pathOnly == "/__pair" || pathOnly == "/__pair/state" || pathOnly == "/__pair/update" {
+                let httpMethod = parts.first.map { String($0).uppercased() } ?? "GET"
+                if !isLocalOwner && !self.shareBox.enabled {
+                    let resp = Self.buildHTTPResponse(
+                        status: "403 Forbidden",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"LAN sharing is disabled in 3012"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                guard self.pairRoomStore.isActive else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "404 Not Found",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"No active pair-coding room"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let pairToken = Self.extractQueryValue(named: "token", from: queryStr)
+                guard self.pairRoomStore.isValidToken(pairToken) else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "403 Forbidden",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Invalid or missing pair room token"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+
+                if pathOnly == "/__pair" {
+                    guard httpMethod == "GET" else {
+                        let resp = Self.buildHTTPResponse(
+                            status: "405 Method Not Allowed",
+                            contentType: "application/json; charset=utf-8",
+                            body: Data(#"{"ok":false,"error":"GET required"}"#.utf8),
+                            allowCORS: false,
+                            extraHeaders: ["Allow: GET"]
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
+                            self.shareBox.unregister(connection)
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    guard let snap = self.pairRoomStore.currentSnapshot() else {
+                        let resp = Self.buildHTTPResponse(
+                            status: "404 Not Found",
+                            contentType: "text/plain; charset=utf-8",
+                            body: Data("Pair room closed".utf8),
+                            allowCORS: false
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
+                            self.shareBox.unregister(connection)
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    let fileName = (snap.filePath as NSString).lastPathComponent
+                    let html = PairRoomStore.buildBrowserPairClientHTML(
+                        roomCode: snap.roomCode,
+                        fileName: fileName.isEmpty ? snap.filePath : fileName
+                    )
+                    let resp = Self.buildHTTPResponse(
+                        status: "200 OK",
+                        contentType: "text/html; charset=utf-8",
+                        body: Data(html.utf8),
+                        allowCORS: false,
+                        extraHeaders: ["Referrer-Policy: no-referrer"]
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                if pathOnly == "/__pair/state" {
+                    guard httpMethod == "GET" else {
+                        let resp = Self.buildHTTPResponse(
+                            status: "405 Method Not Allowed",
+                            contentType: "application/json; charset=utf-8",
+                            body: Data(#"{"ok":false,"error":"GET required"}"#.utf8),
+                            allowCORS: false,
+                            extraHeaders: ["Allow: GET"]
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
+                            self.shareBox.unregister(connection)
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    guard let snap = self.pairRoomStore.currentSnapshot(),
+                          let jsonData = try? encoder.encode(snap) else {
+                        let resp = Self.buildHTTPResponse(
+                            status: "404 Not Found",
+                            contentType: "application/json; charset=utf-8",
+                            body: Data(#"{"ok":false,"error":"Pair room unavailable"}"#.utf8),
+                            allowCORS: false
+                        )
+                        connection.send(content: resp, completion: .contentProcessed { _ in
+                            self.shareBox.unregister(connection)
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    let resp = Self.buildHTTPResponse(
+                        status: "200 OK",
+                        contentType: "application/json; charset=utf-8",
+                        body: jsonData,
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                // POST /__pair/update
+                guard httpMethod == "POST" else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "405 Method Not Allowed",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"POST required"}"#.utf8),
+                        allowCORS: false,
+                        extraHeaders: ["Allow: POST"]
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let maxPairWireBytes = 1024 * 1024
+                let declaredContentLength = WebhookInspectorParser.extractContentLength(from: requestText)
+                let headerByteCount = headerData.count + headerEndMarker.count
+                if headerByteCount + declaredContentLength > maxPairWireBytes {
+                    let resp = Self.buildHTTPResponse(
+                        status: "413 Payload Too Large",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Payload exceeds maximum allowed size"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let bodySlice: Data
+                if let sepRange = data.range(of: headerEndMarker) {
+                    bodySlice = Data(data[sepRange.upperBound...])
+                } else {
+                    bodySlice = Data()
+                }
+
+                if declaredContentLength > 0 && bodySlice.count < declaredContentLength {
+                    let resp = Self.buildHTTPResponse(
+                        status: "400 Bad Request",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Incomplete request body"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                guard let jsonObj = try? JSONSerialization.jsonObject(with: bodySlice) as? [String: Any],
+                      let newContent = (jsonObj["content"] as? String) ?? (jsonObj["newContent"] as? String) else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "400 Bad Request",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Invalid JSON update payload"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                if newContent.utf8.count > PairRoomStore.maxContentUTF8Bytes {
+                    let resp = Self.buildHTTPResponse(
+                        status: "413 Payload Too Large",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Content exceeds 512 KiB limit"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let peerID = (jsonObj["peerID"] as? String) ?? viewerHostKey
+                let displayName = (jsonObj["displayName"] as? String) ?? "Guest"
+                let baseRevision = (jsonObj["baseRevision"] as? Int) ?? 0
+                let cursorLine = (jsonObj["cursorLine"] as? Int) ?? 1
+                let cursorColumn = (jsonObj["cursorColumn"] as? Int) ?? 1
+
+                let outcome = self.pairRoomStore.applyRemoteUpdate(
+                    roomToken: pairToken ?? "",
+                    peerID: peerID,
+                    displayName: displayName,
+                    baseRevision: baseRevision,
+                    newContent: newContent,
+                    cursorLine: cursorLine,
+                    cursorColumn: cursorColumn
+                )
+
+                guard let updatedSnap = outcome.snapshot,
+                      let replyData = try? encoder.encode(LivePairUpdateResponsePayload(
+                          accepted: outcome.accepted,
+                          snapshot: updatedSnap
+                      )) else {
+                    let resp = Self.buildHTTPResponse(
+                        status: "403 Forbidden",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data(#"{"ok":false,"error":"Update rejected"}"#.utf8),
+                        allowCORS: false
+                    )
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
+
+                let accepted = outcome.accepted
+                let expectedRoomCode = updatedSnap.roomCode
+                let expectedRevision = updatedSnap.revision
+                let expectedFilePath = updatedSnap.filePath
+                let expectedContent = updatedSnap.content
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.pairRoomStore.isValidToken(pairToken),
+                          let latest = self.pairRoomStore.currentSnapshot(),
+                          latest.roomCode == expectedRoomCode else {
+                        return
+                    }
+                    self.activePairSnapshot = latest
+                    if accepted && latest.revision == expectedRevision {
+                        self.onPairRemoteContentAccepted?(expectedFilePath, expectedContent)
+                    }
+                }
+
+                let resp = Self.buildHTTPResponse(
+                    status: accepted ? "200 OK" : "409 Conflict",
+                    contentType: "application/json; charset=utf-8",
+                    body: replyData,
+                    allowCORS: false
+                )
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    self.shareBox.unregister(connection)
+                    connection.cancel()
+                })
+                return
             }
 
             guard let rootDir = self.rootBox.url else {
@@ -850,8 +1222,7 @@ public final class LiveServerService: ObservableObject {
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let outputImage = filter.outputImage else { return nil }
         let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
     }
 

@@ -104,6 +104,7 @@ jobs:
             Sources/Services/SkillHubCore.swift \
             Sources/Services/AIWorkspaceIndexCore.swift \
             Sources/Services/EditorProToolsCore.swift \
+            Sources/Services/GitProCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests
