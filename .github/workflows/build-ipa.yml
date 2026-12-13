@@ -106,6 +106,7 @@ jobs:
             Sources/Services/EditorProToolsCore.swift \
             Sources/Services/GitProCore.swift \
             Sources/Services/DebugAndTestingCore.swift \
+            Sources/Services/DevOpsAndNetCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests
