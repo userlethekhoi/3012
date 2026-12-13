@@ -83,12 +83,14 @@ struct EditorDiskSnapshot: Codable, Equatable, Sendable {
         var entries: [EditorDiskEntry] = []
         var total = 0
         func append(_ file: URL, path: String) throws {
-            let info = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey, .fileSizeKey])
-            guard info.isSymbolicLink != true else { throw EditorContinuityFailure.invalid("Symlink cần xử lý thủ công / Review symlinks manually") }
-            if info.isDirectory == true {
+            // URL.resourceValues can retain attributes from before a file was replaced.
+            let attributes = try fm.attributesOfItem(atPath: file.path)
+            let type = attributes[.type] as? FileAttributeType
+            guard type != .typeSymbolicLink else { throw EditorContinuityFailure.invalid("Symlink cần xử lý thủ công / Review symlinks manually") }
+            if type == .typeDirectory {
                 entries.append(EditorDiskEntry(path: path, kind: .directory, data: nil))
             } else {
-                guard info.isRegularFile == true, let size = info.fileSize, size <= 1_048_576 else { throw EditorContinuityFailure.limit }
+                guard type == .typeRegular, let size = (attributes[.size] as? NSNumber)?.intValue, size <= 1_048_576 else { throw EditorContinuityFailure.limit }
                 let handle = try FileHandle(forReadingFrom: file)
                 defer { try? handle.close() }
                 let data = try handle.read(upToCount: 1_048_577) ?? Data()
@@ -164,6 +166,7 @@ struct EditorSessionSnapshot: Codable, Sendable {
     var activeIndex: Int?
     var reviews: [EditorSyncReview]
     var externalReconnectRequired: Bool? = nil
+    var fileProviderLinks: [FileProviderLink]? = nil
 
     func validate() throws {
         guard version == 1, key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
@@ -177,10 +180,86 @@ struct EditorSessionSnapshot: Codable, Sendable {
             bytes += tab.resource.storageCost + 256
         }
         for review in reviews { bytes += review.bytes }
+        for link in fileProviderLinks ?? [] { bytes += link.storageCost }
+        guard (fileProviderLinks?.count ?? 0) <= 512 else { throw EditorContinuityFailure.limit }
+        guard Set((fileProviderLinks ?? []).map(\.id)).count == (fileProviderLinks?.count ?? 0) else { throw EditorContinuityFailure.stale }
         guard tabs.count <= 64, reviews.count <= 512, bytes <= 8 * 1024 * 1024,
               tabs.allSatisfy({ $0.text.utf8.count <= 1_048_576 && ($0.baseline?.utf8.count ?? 0) <= 1_048_576 }) else {
             throw EditorContinuityFailure.limit
         }
+    }
+}
+
+/// A bookmark belongs to the selected file/folder, never a guessed provider path.
+struct FileProviderLink: Codable, Equatable, Identifiable, Sendable {
+    var id = UUID()
+    var local: EditorResource
+    var source: EditorResource
+    var relativePath: String? = nil
+    var isFolder = false
+    var storageCost: Int { local.storageCost + source.storageCost + (relativePath?.utf8.count ?? 0) + 256 }
+    var name: String { local.documentsPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? URL(string: local.externalURL ?? "")?.lastPathComponent ?? "File" }
+}
+
+struct FileProviderPreview: Equatable, Sendable {
+    var linkID: UUID
+    var localPath: String
+    var externalPath: String
+    var localURL: URL { URL(fileURLWithPath: localPath) }
+    var externalURL: URL { URL(fileURLWithPath: externalPath) }
+    var local: EditorDiskSnapshot
+    var external: EditorDiskSnapshot
+    var buffer: String?
+    var localText: String? { buffer ?? local.text }
+    var hasUnsavedBuffer: Bool { buffer != nil && buffer != local.text }
+    var identical: Bool { localText == external.text && local.missing == external.missing }
+}
+
+enum FileProviderDirection: String, Sendable { case receive, send }
+
+enum FileProviderSyncCore {
+    static func preview(linkID: UUID, local: URL, external: URL, buffer: String?) throws -> FileProviderPreview {
+        let localURL = local.standardizedFileURL.resolvingSymlinksInPath()
+        let externalURL = external.standardizedFileURL.resolvingSymlinksInPath()
+        guard localURL != externalURL else { throw EditorContinuityFailure.invalid("Nguồn ngoài trùng file local / Source is local file") }
+        let a = try EditorDiskSnapshot.capture(local)
+        let b = try EditorDiskSnapshot.capture(external)
+        for state in [a, b] {
+            guard state.missing || (state.entries.count == 1 && state.text != nil && state.entries[0].data?.contains(0) == false) else {
+                throw EditorContinuityFailure.invalid("Chỉ đồng bộ file văn bản UTF-8, không symlink/thư mục/nhị phân / Text files only")
+            }
+        }
+        guard (buffer?.utf8.count ?? 0) <= 1_048_576 else { throw EditorContinuityFailure.limit }
+        return FileProviderPreview(linkID: linkID, localPath: localURL.path, externalPath: externalURL.path, local: a, external: b, buffer: buffer)
+    }
+
+    static func apply(_ preview: FileProviderPreview, direction: FileProviderDirection, local: URL, external: URL,
+                      buffer: String?, backups: EditorContinuityStore, beforeWrite: () throws -> Void = {}) throws {
+        let current = try self.preview(linkID: preview.linkID, local: local, external: external, buffer: buffer)
+        guard current == preview else { throw EditorContinuityFailure.stale }
+        if direction == .send, preview.hasUnsavedBuffer {
+            throw EditorContinuityFailure.invalid("Lưu bản nháp local rồi lấy lại preview trước khi gửi / Save local draft first")
+        }
+        let states = [("Local", preview.local), ("Files-iCloud", preview.external)]
+        for (label, state) in states {
+            try backups.backup(EditorSyncReview(source: "Files/iCloud — " + label, operation: .upsert,
+                path: local.lastPathComponent, disk: state,
+                buffers: preview.buffer.map { [EditorReviewBuffer(path: local.lastPathComponent, text: $0)] } ?? []))
+        }
+        // Backup IO can take time; recheck inside the caller's file coordination block.
+        try beforeWrite()
+        guard try self.preview(linkID: preview.linkID, local: local, external: external, buffer: buffer) == preview else {
+            throw EditorContinuityFailure.stale
+        }
+        let target = direction == .send ? external : local
+        let desired = direction == .send ? preview.local : preview.external
+        if desired.missing {
+            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
+        } else if let data = desired.entries.first?.data {
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: target, options: .atomic)
+        } else { throw EditorContinuityFailure.stale }
+        guard try EditorDiskSnapshot.capture(target) == desired else { throw EditorContinuityFailure.stale }
     }
 }
 

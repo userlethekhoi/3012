@@ -18,6 +18,7 @@ enum EditorContinuityTests {
         try choices()
         try diskAndReview()
         try storeAndRestart()
+        try FileProviderSyncTests.run()
         if CommandLine.arguments.count > 1 {
             let support = try String(contentsOfFile: "Tools/vscode-3012-sync/sync_review.js", encoding: .utf8)
             let script = PCSyncCompanionScript.make(port: 30120, suggestedToken: "test-review",

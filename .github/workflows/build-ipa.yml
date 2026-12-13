@@ -47,7 +47,7 @@ jobs:
           node-version: '24'
       - name: Test editor restart and reviewed sync protocol
         run: |
-          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Sources/Services/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
           build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
@@ -108,7 +108,7 @@ jobs:
           node-version: '24'
       - name: Test editor journal and generated PC companion
         run: |
-          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Sources/Services/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
           build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js

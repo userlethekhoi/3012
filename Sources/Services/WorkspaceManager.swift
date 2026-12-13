@@ -97,6 +97,10 @@ public final class WorkspaceManager: ObservableObject {
     private var directRootHasSecurityScope: Bool = false
     private var externalSingleFileURLs: [String: (url: URL, hasScope: Bool)] = [:]
     private var continuityExternalReconnect = false
+    @Published private(set) var fileProviderLinks: [FileProviderLink] = [] { didSet { scheduleEditorSession() } }
+    @Published private(set) var fileProviderPreview: FileProviderPreview?
+    @Published private(set) var fileProviderBusy = false
+    @Published var fileProviderMessage: String?
 
     private func releaseExternalSingleFileScopes() {
         for entry in externalSingleFileURLs.values where entry.hasScope {
@@ -881,10 +885,6 @@ public final class WorkspaceManager: ObservableObject {
             return
         }
         try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        let rel = relativePathIfInsideRoot(target) ?? relativePath(for: target)
-        if let externalRoot = externalMirroredFolderURL, !rel.isEmpty {
-            try? FileManager.default.createDirectory(at: externalRoot.appendingPathComponent(rel, isDirectory: true), withIntermediateDirectories: true)
-        }
         reloadTree()
         if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(target) {
             onWorkspaceMutation?(.createDirectory(relativePath: insideRel))
@@ -893,6 +893,7 @@ public final class WorkspaceManager: ObservableObject {
 
     @discardableResult
     public func deleteItem(at url: URL) -> Bool {
+        guard !isApplyingAgentCheckpoint else { return false }
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let path = url.standardizedFileURL.path
         let prefix = path + "/"
@@ -918,11 +919,7 @@ public final class WorkspaceManager: ObservableObject {
             }
         } else { capture(url) }
         do {
-            let mirrorTarget = externalSingleFileURLs[path]?.url
-                ?? insideRel.flatMap { externalMirroredFolderURL?.appendingPathComponent($0) }
-            if let mirrorTarget, FileManager.default.fileExists(atPath: mirrorTarget.path) {
-                try FileManager.default.removeItem(at: mirrorTarget)
-            }
+            // External deletion is a separately reviewed Files/iCloud operation.
             try FileManager.default.removeItem(at: url)
         } catch {
             reportSaveError(error, at: url)
@@ -1110,19 +1107,8 @@ public final class WorkspaceManager: ObservableObject {
                 }
             }
 
-            if let externalRoot = externalMirroredFolderURL, !oldRel.isEmpty, !newRel.isEmpty {
-                let extSrc = externalRoot.appendingPathComponent(oldRel)
-                let extDst = externalRoot.appendingPathComponent(newRel)
-                if isCaseOnlyRename && FileManager.default.fileExists(atPath: extDst.path) {
-                    let extTmp = extSrc.deletingLastPathComponent()
-                        .appendingPathComponent(".3012_rename_\(UUID().uuidString)_\(trimmed)")
-                    try? FileManager.default.moveItem(at: extSrc, to: extTmp)
-                    try? FileManager.default.moveItem(at: extTmp, to: extDst)
-                } else {
-                    try? FileManager.default.moveItem(at: extSrc, to: extDst)
-                }
-            }
 
+            rebaseFileProviderLinks(from: url, to: dest)
             reloadTree()
             onFileSavedOrChanged?()
             if !suppressOutboundSyncEvents,
@@ -1199,32 +1185,18 @@ public final class WorkspaceManager: ObservableObject {
             let mirrorContainer = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
             try? fm.createDirectory(at: mirrorContainer, withIntermediateDirectories: true)
             let localMirror = mirrorContainer.appendingPathComponent("\(safeFolderName)-\(stableShortHash(targetCanonical))", isDirectory: true)
-            let retainedMirror = fm.fileExists(atPath: localMirror.path)
             let mirrorResult = mirrorExternalDirectory(from: externalURL, to: localMirror)
             if mirrorResult.success {
                 releaseActiveFolderSecurityScopes()
                 releaseExternalSingleFileScopes()
                 self.rootURL = localMirror
                 self.workspaceDisplayName = safeFolderName
-                self.externalMirroredFolderURL = retainedMirror ? nil : externalURL
-                self.externalMirrorHasSecurityScope = retainedMirror ? false : acquiredScope
-                if retainedMirror {
-                    if acquiredScope { externalURL.stopAccessingSecurityScopedResource() }
-                    continuityExternalReconnect = true
-                    editorRecoveryMessage = "Đã giữ cache và bản nháp cũ. Ghi về thư mục ngoài đang tắt; xuất bản sao hoặc chọn từng file để đối chiếu trước."
-                }
-                self.directScopedRootURL = nil
-                self.directRootHasSecurityScope = false
-            } else if (try? fm.contentsOfDirectory(at: externalURL, includingPropertiesForKeys: nil, options: [])) != nil {
-                // Direct read works even without mirror
-                releaseActiveFolderSecurityScopes()
-                releaseExternalSingleFileScopes()
-                self.rootURL = externalURL
-                self.workspaceDisplayName = safeFolderName
                 self.externalMirroredFolderURL = nil
                 self.externalMirrorHasSecurityScope = false
-                self.directScopedRootURL = externalURL
-                self.directRootHasSecurityScope = acquiredScope
+                // The retained scope is owned separately; no legacy automatic write-back.
+                self.externalSingleFileURLs[externalURL.standardizedFileURL.path] = (externalURL, acquiredScope)
+                self.directScopedRootURL = nil
+                self.directRootHasSecurityScope = false
             } else {
                 // iOS (.p12 sideload) denied folder FileProvider access — preserve active workspace and show banner!
                 if acquiredScope {
@@ -1244,6 +1216,10 @@ public final class WorkspaceManager: ObservableObject {
 
         self.openTabs.removeAll()
         self.syncReviews.removeAll()
+        self.fileProviderLinks.removeAll()
+        self.fileProviderPreview = nil
+        self.fileProviderMessage = nil
+        self.continuityExternalReconnect = false
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
         loadOrInitializeBaseline(at: self.rootURL)
@@ -1252,6 +1228,9 @@ public final class WorkspaceManager: ObservableObject {
         if let previous = try? continuityStore.load(key: editorSessionKey) {
             _ = restoreEditorSession(previous, reopenRoot: false)
         } else { openPreferredEntryFile() }
+        if !targetCanonical.hasPrefix(docsCanonical + "/"), targetCanonical != docsCanonical {
+            registerFileProviderLink(local: rootURL, source: externalURL, folder: true)
+        }
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = true
         statusBannerMessage = "Đã mở thư mục: \(self.workspaceDisplayName)"
@@ -1332,6 +1311,9 @@ public final class WorkspaceManager: ObservableObject {
             }
         }
         guard saveAllTabs() else { return false }
+        guard flushEditorSession() else { return false }
+        continuityPaused = true
+        defer { continuityPaused = false; scheduleEditorSession() }
         guard let importedDir = FileTimelineAndArchiveService.shared.importProjectZip(from: zipURL, into: documentsDirectory) else {
             let msg = FileTimelineAndArchiveService.shared.archiveStatusMessage
             lastFolderOpenError = msg
@@ -1344,6 +1326,11 @@ public final class WorkspaceManager: ObservableObject {
         self.rootURL = importedDir
         self.workspaceDisplayName = importedDir.lastPathComponent
         self.openTabs.removeAll()
+        self.syncReviews.removeAll()
+        self.fileProviderLinks.removeAll()
+        self.fileProviderPreview = nil
+        self.fileProviderMessage = nil
+        self.continuityExternalReconnect = false
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
         loadOrInitializeBaseline(at: importedDir)
@@ -1387,6 +1374,10 @@ public final class WorkspaceManager: ObservableObject {
         hasSecurityScope: Bool = false,
         isTemporaryCopy: Bool = false
     ) {
+        guard !isApplyingAgentCheckpoint else {
+            if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
+            return
+        }
         let actualScope = hasSecurityScope ? true : (!isTemporaryCopy && externalURL.startAccessingSecurityScopedResource())
         let ext = externalURL.pathExtension.lowercased()
         let isDir = (try? externalURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -1471,6 +1462,7 @@ public final class WorkspaceManager: ObservableObject {
                 oldEntry.url.stopAccessingSecurityScopedResource()
             }
             externalSingleFileURLs[destKey] = (url: externalURL, hasScope: actualScope)
+            registerFileProviderLink(local: dest, source: externalURL)
         }
 
         reloadTree()
@@ -1571,28 +1563,12 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func syncFileChangeBackToExternalMirror(localFileURL: URL, content: String) throws {
-        func coordinatedWrite(to target: URL) throws {
-            let coordinator = NSFileCoordinator(filePresenter: nil)
-            var coordinationError: NSError?
-            var writeError: Error?
-            var didWrite = false
-            coordinator.coordinate(writingItemAt: target, options: .forReplacing, error: &coordinationError) { url in
-                do {
-                    try TextFileTransaction.write(content, to: url)
-                    didWrite = true
-                } catch { writeError = error }
-            }
-            if let writeError { throw writeError }
-            if let coordinationError { throw coordinationError }
-            guard didWrite else { throw CocoaError(.fileWriteUnknown) }
-        }
-        let localKey = localFileURL.standardizedFileURL.path
-        if let linked = externalSingleFileURLs[localKey] {
-            try coordinatedWrite(to: linked.url)
-        }
-        if let externalRoot = externalMirroredFolderURL,
-           let rel = relativePathIfInsideRoot(localFileURL), !rel.isEmpty {
-            try coordinatedWrite(to: externalRoot.appendingPathComponent(rel))
+        // Saving, Agent checkpoints and PC/Git operations change the local cache only.
+        // A fresh, explicit Files/iCloud preview is required for every external write.
+        ensureFileProviderChildLink(for: localFileURL)
+        fileProviderPreview = nil
+        if fileProviderLinks.contains(where: { !$0.isFolder && $0.local == editorResource(localFileURL) }) {
+            fileProviderMessage = "Local đã đổi. Mở Đồng bộ Files để so sánh và duyệt ghi về nguồn."
         }
     }
 
@@ -1989,6 +1965,7 @@ public final class WorkspaceManager: ObservableObject {
                 let dstCanon = Self.canonicalPath(dstURL)
                 if Self.canonicalPath(srcURL) == dstCanon { return }
                 try TextFileTransaction.moveWithoutReplacing(from: srcURL, to: dstURL)
+                rebaseFileProviderLinks(from: srcURL, to: dstURL)
                 if isDir {
                     let oldBasePrefix = oldRelativePath + "/"
                     let baseKeys = baselineSnapshots.keys.filter { $0 == oldRelativePath || $0.hasPrefix(oldBasePrefix) }
@@ -2079,12 +2056,6 @@ public final class WorkspaceManager: ObservableObject {
                             selectedRangeLocation: oldRec.selectedRangeLocation
                         )
                     }
-                }
-                if let externalRoot = externalMirroredFolderURL {
-                    let extSrc = externalRoot.appendingPathComponent(oldRelativePath)
-                    let extDst = externalRoot.appendingPathComponent(newRelativePath)
-                    try? FileManager.default.createDirectory(at: extDst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? FileManager.default.moveItem(at: extSrc, to: extDst)
                 }
                 reloadTree()
                 onFileSavedOrChanged?()
@@ -2302,11 +2273,7 @@ public final class WorkspaceManager: ObservableObject {
                     onWorkspaceMutation?(.upsertFile(relativePath: change.path, content: content))
                     onAnyTabSavedWithURL?(url, content)
                 } else {
-                    if let externalRoot = externalMirroredFolderURL {
-                        let target = externalRoot.appendingPathComponent(change.path)
-                        if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-                    }
-                    onWorkspaceMutation?(.deleteItem(relativePath: change.path, isDirectory: false))
+                        onWorkspaceMutation?(.deleteItem(relativePath: change.path, isDirectory: false))
                 }
             } catch { reportSaveError(error, at: url) }
         }
@@ -2451,7 +2418,8 @@ extension WorkspaceManager {
         let snapshot = EditorSessionSnapshot(key: editorSessionKey, root: editorResource(rootURL),
             mirror: externalMirroredFolderURL.map { editorResource($0) }, tabs: tabs,
             activeIndex: textTabs.firstIndex(where: { $0.id == activeTabID }), reviews: syncReviews,
-            externalReconnectRequired: continuityExternalReconnect || externalMirroredFolderURL != nil || !externalSingleFileURLs.isEmpty)
+            externalReconnectRequired: continuityExternalReconnect || externalMirroredFolderURL != nil || !externalSingleFileURLs.isEmpty,
+            fileProviderLinks: fileProviderLinks)
         try snapshot.validate()
         return snapshot
     }
@@ -2495,7 +2463,7 @@ extension WorkspaceManager {
     }
 
     private func restoreEditorSession(_ snapshot: EditorSessionSnapshot, reopenRoot: Bool = true) -> Bool {
-        if reopenRoot, let resolved = try? resolveEditorResource(snapshot.root, root: true),
+        if reopenRoot, snapshot.root.documentsPath != nil, let resolved = try? resolveEditorResource(snapshot.root, root: true),
            (try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             rootURL = resolved
             workspaceDisplayName = resolved.lastPathComponent
@@ -2509,12 +2477,20 @@ extension WorkspaceManager {
         loadOrInitializeBaseline(at: rootURL)
         reloadTree()
         syncReviews = snapshot.key == editorSessionKey ? snapshot.reviews : []
+        fileProviderLinks = snapshot.key == editorSessionKey ? (snapshot.fileProviderLinks ?? []) : []
+        fileProviderPreview = nil
+        if !fileProviderLinks.isEmpty {
+            editorRecoveryMessage = "Đã khôi phục liên kết Files/iCloud. Mở Đồng bộ Files để lấy preview mới trước khi nhận/gửi."
+        }
         var restored: [OpenTab] = []
         for draft in snapshot.tabs {
             var target: URL
             var disk: String?
             var fallback = false
             do {
+                guard draft.resource.documentsPath != nil else {
+                    throw EditorContinuityFailure.invalid("External draft requires a local recovery copy")
+                }
                 target = try resolveEditorResource(draft.resource)
                 let state = try EditorDiskSnapshot.capture(target)
                 if !state.missing && state.text == nil { throw EditorContinuityFailure.invalid("Unreadable text file") }
@@ -2721,5 +2697,184 @@ extension WorkspaceManager {
             }
         }
         _ = flushEditorSession()
+    }
+
+    private func registerFileProviderLink(local: URL, source: URL, folder: Bool = false) {
+        do {
+            guard editorResource(local).documentsPath != nil, Self.canonicalPath(local) != Self.canonicalPath(source) else {
+                throw EditorContinuityFailure.invalid("Liên kết cần bản local riêng trong Documents.")
+            }
+            resourceCache[source.standardizedFileURL] = nil // Refresh bookmark after a new picker grant.
+            let resource = editorResource(source)
+            guard resource.bookmark != nil || resource.documentsPath != nil else {
+                throw EditorContinuityFailure.invalid("Không lưu được quyền Files; chọn lại nguồn khi cần đồng bộ.")
+            }
+            let previous = fileProviderLinks
+            if let index = fileProviderLinks.firstIndex(where: { $0.local == editorResource(local) && $0.isFolder == folder }) {
+                let oldSource = fileProviderLinks[index].source
+                fileProviderLinks[index].source = resource
+                if folder {
+                    for child in fileProviderLinks.indices where fileProviderLinks[child].source == oldSource && fileProviderLinks[child].relativePath != nil {
+                        fileProviderLinks[child].source = resource
+                    }
+                }
+            } else {
+                fileProviderLinks.append(FileProviderLink(local: editorResource(local), source: resource, isFolder: folder))
+            }
+            do { try editorSnapshot().validate() } catch { fileProviderLinks = previous; throw error }
+            fileProviderPreview = nil
+            continuityExternalReconnect = false
+            fileProviderMessage = "Đã liên kết Files/iCloud. Chưa ghi nguồn ngoài; lấy preview trước khi nhận/gửi."
+        } catch { fileProviderMessage = error.localizedDescription }
+    }
+
+    private func ensureFileProviderChildLink(for local: URL) {
+        guard !fileProviderLinks.contains(where: { !$0.isFolder && $0.local == editorResource(local) }) else { return }
+        for folder in fileProviderLinks where folder.isFolder {
+            guard let base = try? resolveEditorResource(folder.local, root: true) else { continue }
+            let prefix = Self.canonicalPath(base) + "/"
+            let path = Self.canonicalPath(local)
+            guard path.hasPrefix(prefix) else { continue }
+            let relative = String(path.dropFirst(prefix.count))
+            guard (try? ProjectFileAccess.target(relative, root: base)) != nil else { continue }
+            let child = FileProviderLink(local: editorResource(local), source: folder.source, relativePath: relative)
+            fileProviderLinks.append(child)
+            do { try editorSnapshot().validate() }
+            catch { fileProviderLinks.removeAll { $0.id == child.id }; fileProviderMessage = error.localizedDescription }
+            return
+        }
+    }
+
+    private func fileProviderURLs(_ link: FileProviderLink) throws -> (URL, URL) {
+        let local = try resolveEditorResource(link.local, root: link.isFolder)
+        let base = try resolveEditorResource(link.source, root: false)
+        let source = try link.relativePath.map { try ProjectFileAccess.target($0, root: base) } ?? base
+        return (local, source)
+    }
+
+    private func rebaseFileProviderLinks(from old: URL, to new: URL) {
+        let path = Self.canonicalPath(old)
+        for index in fileProviderLinks.indices {
+            guard let local = try? resolveEditorResource(fileProviderLinks[index].local, root: fileProviderLinks[index].isFolder) else { continue }
+            let current = Self.canonicalPath(local)
+            guard current == path || current.hasPrefix(path + "/") else { continue }
+            let tail = String(current.dropFirst(path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            fileProviderLinks[index].local = editorResource(tail.isEmpty ? new : new.appendingPathComponent(tail))
+        }
+        fileProviderPreview = nil
+    }
+
+    private func fileProviderBuffer(_ url: URL) -> String? {
+        openTabs.first { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }?.content
+    }
+
+    func selectFileProviderSource(for id: UUID? = nil) {
+        guard !fileProviderBusy, !isApplyingAgentCheckpoint else { return }
+        let selected = id.flatMap { id in fileProviderLinks.first { $0.id == id } }
+        guard let local = selected.flatMap({ try? resolveEditorResource($0.local, root: $0.isFolder) }) ?? activeTabID else {
+            fileProviderMessage = "Mở một file local trước khi chọn nguồn gốc."
+            return
+        }
+        let key = editorSessionKey
+        NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: selected?.isFolder == true ? .folder : .singleFile) { [weak self] resources in
+            defer { for resource in resources where resource.hasSecurityScope { resource.url.stopAccessingSecurityScopedResource() } }
+            guard let self, self.editorSessionKey == key, !self.fileProviderBusy,
+                  let resource = resources.first, !resource.isTemporaryCopy else { return }
+            self.registerFileProviderLink(local: local, source: resource.url, folder: selected?.isFolder == true)
+            _ = self.flushEditorSession()
+        }
+    }
+
+    func unlinkFileProvider(_ id: UUID) {
+        guard !fileProviderBusy else { return }
+        guard let link = fileProviderLinks.first(where: { $0.id == id }) else { return }
+        // Folder children are also detached. Files on either side are untouched.
+        fileProviderLinks.removeAll { $0.id == id || (link.isFolder && $0.source == link.source && $0.relativePath != nil) }
+        fileProviderPreview = nil
+        _ = flushEditorSession()
+    }
+
+    func scanFileProviderFolder(_ id: UUID) async {
+        guard !fileProviderBusy, !isApplyingAgentCheckpoint, let link = fileProviderLinks.first(where: { $0.id == id && $0.isFolder }) else { return }
+        fileProviderBusy = true
+        defer { fileProviderBusy = false }
+        let key = editorSessionKey
+        do {
+            let (local, source) = try fileProviderURLs(link)
+            let paths = try await Task.detached(priority: .utility) { try FileProviderSyncIO.textPaths(local: local, external: source) }.value
+            guard key == editorSessionKey, fileProviderLinks.contains(link) else { throw EditorContinuityFailure.stale }
+            let old = fileProviderLinks
+            for path in paths {
+                let file = try ProjectFileAccess.target(path, root: local)
+                if !fileProviderLinks.contains(where: { !$0.isFolder && $0.local == editorResource(file) }) {
+                    fileProviderLinks.append(FileProviderLink(local: editorResource(file), source: link.source, relativePath: path))
+                }
+            }
+            do { try editorSnapshot().validate() } catch { fileProviderLinks = old; throw error }
+            fileProviderMessage = "Đã tìm \(paths.count) đường dẫn văn bản (≤1 MiB). Chọn từng file để đối chiếu; chưa ghi hai bên."
+            _ = flushEditorSession()
+        } catch { fileProviderMessage = error.localizedDescription }
+    }
+
+    func previewFileProvider(_ id: UUID) async {
+        guard !fileProviderBusy, !isApplyingAgentCheckpoint, let link = fileProviderLinks.first(where: { $0.id == id && !$0.isFolder }) else { return }
+        fileProviderBusy = true
+        fileProviderPreview = nil
+        defer { fileProviderBusy = false }
+        let key = editorSessionKey
+        do {
+            let (local, source) = try fileProviderURLs(link)
+            let buffer = fileProviderBuffer(local)
+            let preview = try await Task.detached(priority: .utility) { try FileProviderSyncIO.preview(linkID: id, local: local, external: source, buffer: buffer) }.value
+            guard key == editorSessionKey, fileProviderLinks.contains(link), fileProviderBuffer(local) == buffer else { throw EditorContinuityFailure.stale }
+            fileProviderPreview = preview
+            fileProviderMessage = preview.identical ? "Hai bản giống nhau." : "Hai bản khác nhau. Chọn chiều đồng bộ; không tự gộp hoặc ghi đè."
+        } catch { fileProviderMessage = error.localizedDescription }
+    }
+
+    func applyFileProvider(_ direction: FileProviderDirection) async {
+        guard !fileProviderBusy, !isApplyingAgentCheckpoint, let preview = fileProviderPreview,
+              let link = fileProviderLinks.first(where: { $0.id == preview.linkID && !$0.isFolder }) else { return }
+        fileProviderBusy = true
+        isApplyingAgentCheckpoint = true // Freeze editor writes while coordinated IO is in flight.
+        cancelPendingAutoSaves()
+        defer { fileProviderBusy = false; endAgentCheckpoint() }
+        do {
+            let key = editorSessionKey
+            let (local, source) = try fileProviderURLs(link)
+            let buffer = fileProviderBuffer(local)
+            guard buffer == preview.buffer, flushEditorSession() else { throw EditorContinuityFailure.stale }
+            let backups = continuityStore
+            try await Task.detached(priority: .utility) {
+                try FileProviderSyncIO.apply(preview, direction: direction, local: local, external: source, buffer: buffer, backups: backups)
+            }.value
+            guard key == editorSessionKey, fileProviderLinks.contains(link) else { throw EditorContinuityFailure.stale }
+            if direction == .receive {
+                if let index = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(local) }) {
+                    if let text = preview.external.text {
+                        openTabs[index].content = text
+                        openTabs[index].savedContent = text
+                        openTabs[index].isRecoveredDraft = false
+                        openTabs[index].requiresDiskReview = false
+                        openTabs[index].selectedRangeLocation = min(openTabs[index].selectedRangeLocation, (text as NSString).length)
+                        openTabs[index].selectedRangeLength = 0
+                    } else {
+                        let closedID = openTabs[index].id
+                        openTabs.remove(at: index)
+                        if activeTabID == closedID { activeTabID = openTabs.first?.id }
+                    }
+                }
+                syncReviews.removeAll { $0.operation == .recovery && $0.resource == link.local }
+                reloadTree()
+                recomputeAllFileStatuses()
+                onFileSavedOrChanged?()
+            }
+            fileProviderPreview = nil
+            fileProviderMessage = direction == .send ? "Đã ghi và kiểm tra file gốc. iCloud upload do hệ thống thực hiện; chưa xác nhận đã lên cloud." : "Đã nhận bản Files/iCloud về local. Có bản sao hai bên trong lịch sử khôi phục."
+            _ = flushEditorSession()
+        } catch {
+            fileProviderPreview = nil
+            fileProviderMessage = error.localizedDescription
+        }
     }
 }

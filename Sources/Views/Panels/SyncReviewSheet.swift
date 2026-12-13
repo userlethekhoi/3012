@@ -6,6 +6,7 @@ struct SyncReviewSheet: View {
     @State private var selectedID: UUID?
     @State private var confirmID: UUID?
     @State private var backups: [EditorSyncBackupSummary] = []
+    @State private var showFilesSync = false
 
     private var selected: EditorSyncReview? {
         workspace.syncReviews.first { $0.id == selectedID } ?? workspace.syncReviews.first
@@ -18,6 +19,7 @@ struct SyncReviewSheet: View {
                         .font(.footnote).foregroundColor(.secondary)
                     if let message = workspace.editorRecoveryMessage { Text(message).font(.footnote) }
                     if let error = workspace.syncReviewError { Text(error).foregroundColor(.orange).font(.footnote) }
+                    Button("Đồng bộ Files/iCloud…") { showFilesSync = true }
                     Button("Xuất bản sao trước đồng bộ gần nhất") {
                         if let folder = workspace.exportLastSyncBackup() {
                             workspace.switchWorkspaceFolder(to: folder)
@@ -35,6 +37,7 @@ struct SyncReviewSheet: View {
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(backup.path)
+                                Text(backup.source).font(.caption).foregroundColor(.secondary)
                                 Text(backup.date, style: .date).font(.caption).foregroundColor(.secondary)
                             }
                         }
@@ -60,6 +63,7 @@ struct SyncReviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } } }
             .task { backups = workspace.syncBackupSummaries() }
+            .sheet(isPresented: $showFilesSync, onDismiss: { backups = workspace.syncBackupSummaries() }) { FileProviderSyncSheet(workspace: workspace) }
             .onChange(of: workspace.syncReviews.count) { _ in backups = workspace.syncBackupSummaries() }
             .alert("Áp dụng bản nhận về?", isPresented: Binding(get: { confirmID != nil }, set: { if !$0 { confirmID = nil } })) {
                 Button("Áp dụng", role: .destructive) {

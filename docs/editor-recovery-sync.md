@@ -1,5 +1,7 @@
 # Editor recovery and reviewed sync (5.9)
 
+Version 5.10 adds [reviewed Files/iCloud reconciliation and safe original-file write-back](files-icloud-sync.md). The Files limitations below describe the 5.9 behavior; in 5.10 persisted links can be reopened for a fresh two-sided preview and explicit receive/send.
+
 3012 restores text tabs, unsaved drafts, the selected tab, language override, pin and cursor/selection after restarting. Sessions are stored separately for each project in Application Support, outside project files. Documents paths survive an app-container change. Drafts are not automatically written over changed files.
 
 The journal updates approximately once a second while editing and flushes when the app becomes inactive or enters the background. A sudden termination may lose edits since the last successful write. It cannot recover data after uninstalling the app. Up to 64 text tabs and 512 pending reviews share an 8 MiB budget, with a 1 MiB limit per text file. Errors and limits appear in the recovery banner; save/close tabs or resolve reviews to reduce usage. Binary/archive tabs are not journaled. A damaged journal is retained rather than deleted.

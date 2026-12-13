@@ -88,6 +88,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var showDaemonManagerSheet: Bool = false
     @State private var showPCSyncSheet: Bool = false
     @State private var showSyncReviewSheet = false
+    @State private var showFilesSyncSheet = false
     @State private var showLiveShareSheet: Bool = false
     @State private var showPowerToolsSheet: Bool = false
     @State private var showOpenFolderHubSheet: Bool = false
@@ -412,6 +413,7 @@ public struct MainIDEWorkspaceView: View {
         .sheet(isPresented: $showSyncReviewSheet) {
             SyncReviewSheet(workspace: workspace)
         }
+        .sheet(isPresented: $showFilesSyncSheet) { FileProviderSyncSheet(workspace: workspace) }
         .onChange(of: workspace.fileTree) { updatedTree in
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
         }
@@ -684,7 +686,7 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private var continuityStatusBar: some View {
         Group {
-            if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
+            if !workspace.fileProviderLinks.isEmpty || !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
                 HStack(spacing: 8) {
                     Button {
                         if workspace.syncReviews.isEmpty && pcSyncService.pendingOutboxCount > 0 { showPCSyncSheet = true }
@@ -695,6 +697,9 @@ public struct MainIDEWorkspaceView: View {
                             .font(.system(size: 12, weight: .semibold))
                     }
                     Spacer(minLength: 0)
+                    if !workspace.fileProviderLinks.isEmpty {
+                        Button("Files/iCloud") { showFilesSyncSheet = true }.font(.system(size: 12, weight: .semibold))
+                    }
                     if workspace.syncReviews.isEmpty {
                         Button {
                             workspace.editorRecoveryMessage = nil
@@ -1136,6 +1141,9 @@ public struct MainIDEWorkspaceView: View {
     private func editorSubToolbar(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                Button { showFilesSyncSheet = true } label: {
+                    Image(systemName: "icloud.and.arrow.up").font(.system(size: 13)).frame(width: 36, height: 32)
+                }.accessibilityLabel("Đồng bộ Files/iCloud")
                 // 1. Breadcrumb & Symbol Outline Trigger
                 if preferences.showBreadcrumbs {
                     Button {
