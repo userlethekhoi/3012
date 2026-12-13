@@ -65,7 +65,7 @@ public final class LiveServerService: ObservableObject {
         private let lock = NSLock()
         private var _enabled: Bool = false
         private var _pinCode: String = ""
-        private var _sessionToken: String = Self.makeSessionToken()
+        private var _sessionToken: String = LockedShareBox.makeSessionToken()
         private var _failedAttempts: [String: (count: Int, blockedUntil: Date?)] = [:]
         private var _nonLoopbackConns: [ObjectIdentifier: NWConnection] = [:]
 

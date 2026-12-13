@@ -399,9 +399,13 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func reloadTree() {
-        var remainingBudget = 2500
-        fileTree = buildNodes(at: rootURL, depth: 0, remainingBudget: &remainingBudget)
+        fileTree = buildNodes(at: rootURL)
         recomputeAllFileStatuses()
+    }
+
+    private func buildNodes(at directory: URL) -> [FileNode] {
+        var remainingBudget = 2500
+        return buildNodes(at: directory, depth: 0, remainingBudget: &remainingBudget)
     }
 
     private func buildNodes(at directory: URL, depth: Int, remainingBudget: inout Int) -> [FileNode] {
