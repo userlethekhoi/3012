@@ -67,9 +67,11 @@ jobs:
           test -s "$RUNNER_TEMP/$DYLIB"
           dpkg-deb -I "$RUNNER_TEMP/$DEB"
           dpkg-deb -c "$RUNNER_TEMP/$DEB"
-          # Download must be refused for other devices
+          # Download and status polling must be refused for other/missing devices
           CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "X-Device-ID: someone-else-1234" "http://127.0.0.1:8787/v1/builds/$ID/files/$DEB")
           [ "$CODE" = "403" ]
+          CODE_POLL_MISSING=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8787/v1/builds/$ID")
+          [ "$CODE_POLL_MISSING" = "403" ]
 
       - name: Test CAS Chunked Upload & Incremental .theos Rebuild
         run: |
@@ -238,7 +240,35 @@ jobs:
           assert st2["state"] == "succeeded", (st2, log2)
           assert "Compiling Tweak.x" in log2, log2
           assert "Compiling Helper.c" not in log2, "Expected Helper.c object to be reused from .theos cache!\n" + log2
+          names2 = [f["name"] for f in st2["files"]]
+          assert "CasTest.dylib" in names2, names2
           print("CAS incremental delta + .theos cache verified OK!")
+
+          # Build 2b: Rename TWEAK_NAME on same incremental workspace and verify stale CasTest.dylib is NOT returned
+          makefile_renamed = makefile.replace(b"CasTest", b"CasRenamed")
+          files_v2b = dict(files_v2)
+          files_v2b["Makefile"] = makefile_renamed
+          files_v2b.pop("CasTest.plist", None)
+          files_v2b["CasRenamed.plist"] = plist
+          hashes2b = {p: hashlib.sha256(b).hexdigest() for p, b in files_v2b.items() if b}
+          chk2b = post_json("/v1/cas/check", {"hashes": list(hashes2b.values())})
+          if chk2b["missing"]:
+              by_sha2b = {hashes2b[p]: b for p, b in files_v2b.items() if b and hashes2b[p] in set(chk2b["missing"])}
+              upload_chunks(list(by_sha2b.items()))
+          job2b = post_json("/v1/builds/cas", {
+              "projectName": "CasTestProj",
+              "scheme": "rootless",
+              "clean": False,
+              "files": [
+                  {"path": p, "size": len(b), "chunks": [hashes2b[p]] if b else [], "exec": False}
+                  for p, b in files_v2b.items()
+              ],
+          })
+          st2b, log2b = poll_job(job2b["id"])
+          assert st2b["state"] == "succeeded", (st2b, log2b)
+          names2b = [f["name"] for f in st2b["files"]]
+          assert "CasRenamed.dylib" in names2b and "CasTest.dylib" not in names2b, (names2b, log2b)
+          print("Incremental rename stale-.dylib cleanup verified OK:", names2b)
 
           # Build 3: Universal broken Makefile auto-heal (arbitrary THEOS/THEOS_MAKE_PATH paths, hardcoded include, CRLF, missing TARGET/control/plist, deprecated keyWindow, clean non-ANSI log)
           broken_makefile = (

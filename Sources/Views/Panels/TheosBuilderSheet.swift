@@ -18,6 +18,8 @@ public struct TheosBuilderSheet: View {
     @State private var showSSHQuickSheet: Bool = false
     @State private var templateCreatedNotice: String? = nil
     @State private var makefileSyncNotice: String? = nil
+    @State private var cachedProjectRoot: URL? = nil
+    @State private var cachedHasTheosProject: Bool = false
 
     public init(
         theosService: TheosBuildService,
@@ -34,15 +36,22 @@ public struct TheosBuilderSheet: View {
     }
 
     private var effectiveProjectRoot: URL {
-        theosService.resolveTheosProjectRoot(
+        cachedProjectRoot ?? workspace.rootURL
+    }
+
+    private func refreshTheosProjectDetection() {
+        let resolved = theosService.resolveTheosProjectRoot(
             activeFileURL: workspace.activeTab?.fileURL,
             workspaceRoot: workspace.rootURL
         ) ?? workspace.rootURL
+        cachedProjectRoot = resolved
+        cachedHasTheosProject = theosService.isTheosWorkspace(resolved)
+        theosService.refreshLocalPackages(in: resolved)
     }
 
     public var body: some View {
         let projectRoot = effectiveProjectRoot
-        let hasTheosProject = theosService.isTheosWorkspace(projectRoot)
+        let hasTheosProject = cachedHasTheosProject
 
         CompatibleNavigationContainer {
             Form {
@@ -135,7 +144,7 @@ public struct TheosBuilderSheet: View {
                                     "Đã tạo bộ khung \(tweakNameInput) trong \(workspace.rootURL.lastPathComponent).",
                                     "Created \(tweakNameInput) scaffold in \(workspace.rootURL.lastPathComponent)."
                                 )
-                                theosService.refreshLocalPackages(in: effectiveProjectRoot)
+                                refreshTheosProjectDetection()
                             }
                         } label: {
                             Label(preferences.tr("Khởi Tạo Dự Án Theos 1 Chạm", "1-Tap Scaffold Theos Project"), systemImage: "doc.badge.plus")
@@ -269,6 +278,7 @@ public struct TheosBuilderSheet: View {
                             projectRoot: projectRoot,
                             isEnglish: preferences.appLanguage != .vietnamese
                         )
+                        refreshTheosProjectDetection()
                     } label: {
                         Label(
                             preferences.tr("Tự động quét & điền _FILES vào Makefile", "Auto-Scan & Sync _FILES into Makefile"),
@@ -280,7 +290,7 @@ public struct TheosBuilderSheet: View {
 
                     Button {
                         let fm = FileManager.default
-                        let targetURL = ["Makefile", "GNUmakefile"]
+                        let targetURL = ["GNUmakefile", "Makefile"]
                             .map { projectRoot.appendingPathComponent($0) }
                             .first(where: { fm.fileExists(atPath: $0.path) })
                         if let targetURL {
@@ -373,7 +383,13 @@ public struct TheosBuilderSheet: View {
                 }
             }
             .onAppear {
-                theosService.refreshLocalPackages(in: effectiveProjectRoot)
+                refreshTheosProjectDetection()
+            }
+            .onChange(of: workspace.rootURL) { _ in
+                refreshTheosProjectDetection()
+            }
+            .onChange(of: workspace.activeTabID) { _ in
+                refreshTheosProjectDetection()
             }
             .sheet(isPresented: $showSSHQuickSheet) {
                 SSHQuickTerminalSheet(

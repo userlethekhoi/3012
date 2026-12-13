@@ -33,7 +33,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -566,7 +566,10 @@ class BuildQueue:
             if job.state == "running":
                 should_kill = True
         if should_kill:
-            subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+            try:
+                subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def stats(self):
         with self.cond:
@@ -817,11 +820,74 @@ def _ws_read_message(handler, client: SyncClient):
 
 
 def safe_src_join(src_root: str, rel_path: str) -> str:
-    base = os.path.abspath(src_root)
+    base = os.path.realpath(src_root)
     joined = os.path.abspath(os.path.join(base, *rel_path.split("/")))
     if not joined.startswith(base + os.sep):
         raise ValueError("Path escapes workspace src root")
     return joined
+
+
+def _purge_symlinks_in_tree(root: str) -> None:
+    if os.path.islink(root):
+        os.unlink(root)
+        return
+    if not os.path.isdir(root):
+        return
+    try:
+        st = os.lstat(root)
+        if (st.st_mode & 0o700) != 0o700:
+            os.chmod(root, (st.st_mode & 0o777) | 0o700)
+    except OSError:
+        pass
+    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        try:
+            st = os.lstat(cur_root)
+            if (st.st_mode & 0o700) != 0o700:
+                os.chmod(cur_root, (st.st_mode & 0o777) | 0o700)
+        except OSError:
+            pass
+        keep_dirs = []
+        for d in dirs:
+            dpath = os.path.join(cur_root, d)
+            if os.path.islink(dpath):
+                os.unlink(dpath)
+            else:
+                try:
+                    dst = os.lstat(dpath)
+                    if (dst.st_mode & 0o700) != 0o700:
+                        os.chmod(dpath, (dst.st_mode & 0o777) | 0o700)
+                except OSError:
+                    pass
+                keep_dirs.append(d)
+        dirs[:] = keep_dirs
+        for f in files:
+            fpath = os.path.join(cur_root, f)
+            if os.path.islink(fpath):
+                os.unlink(fpath)
+
+
+def _ensure_clean_dir(path: str, reset: bool = False) -> None:
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+        os.unlink(path)
+    elif reset and os.path.isdir(path):
+        _purge_symlinks_in_tree(path)
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            os.unlink(path)
+    os.makedirs(path, exist_ok=True)
+
+
+def _open_nofollow(path: str, flags: int, mode: int = 0o644):
+    if os.path.islink(path):
+        os.unlink(path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    return os.open(path, flags | nofollow, mode)
+
+
+def _assert_inside_real_root(real_root: str, target_path: str) -> None:
+    resolved = os.path.realpath(target_path)
+    if resolved != real_root and not resolved.startswith(real_root + os.sep):
+        raise ValueError("Resolved path escapes workspace src root")
 
 
 def _container_ids():
@@ -832,23 +898,43 @@ def _container_ids():
     return euid, egid, False
 
 
-def _chown_tree(path: str, uid: int, gid: int) -> None:
+def _chown_no_follow(path: str, uid: int, gid: int) -> None:
+    if os.path.islink(path):
+        return
+    lchown_fn = getattr(os, "lchown", None)
+    if lchown_fn is not None:
+        lchown_fn(path, uid, gid)
+        return
     chown_fn = getattr(os, "chown", None)
-    if chown_fn is None:
+    if chown_fn is not None:
+        chown_fn(path, uid, gid, follow_symlinks=False)
+
+
+def _chown_tree(path: str, uid: int, gid: int) -> None:
+    if getattr(os, "lchown", None) is None and getattr(os, "chown", None) is None:
         return
     try:
-        chown_fn(path, uid, gid)
+        _chown_no_follow(path, uid, gid)
     except OSError:
         return
-    for root, dirs, files in os.walk(path, followlinks=False):
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        keep_dirs = []
         for d in dirs:
+            dpath = os.path.join(root, d)
+            if os.path.islink(dpath):
+                continue
+            keep_dirs.append(d)
             try:
-                chown_fn(os.path.join(root, d), uid, gid)
+                _chown_no_follow(dpath, uid, gid)
             except OSError:
                 pass
+        dirs[:] = keep_dirs
         for f in files:
+            fpath = os.path.join(root, f)
+            if os.path.islink(fpath):
+                continue
             try:
-                chown_fn(os.path.join(root, f), uid, gid)
+                _chown_no_follow(fpath, uid, gid)
             except OSError:
                 pass
 
@@ -859,17 +945,21 @@ def prepare_incremental_workspace(job: Job):
     out_dir = os.path.join(ws_root, "out")
     home_dir = os.path.join(ws_root, "home")
     stg_root = os.path.abspath(stage_dir(job.id))
-    os.makedirs(ws_root, exist_ok=True)
-    os.makedirs(src_root, exist_ok=True)
-    shutil.rmtree(out_dir, ignore_errors=True)
-    os.makedirs(out_dir, exist_ok=True)
-    os.makedirs(home_dir, exist_ok=True)
-    os.makedirs(stg_root, exist_ok=True)
+    _ensure_clean_dir(ws_root, reset=False)
+    _ensure_clean_dir(src_root, reset=False)
+    _ensure_clean_dir(out_dir, reset=True)
+    _ensure_clean_dir(home_dir, reset=False)
+    _ensure_clean_dir(stg_root, reset=True)
 
-    # Touch LRU marker
+    # Security: container mounts /work/{src,out,home}:rw, so purge all symlinks
+    # across ws_root before host user b3012 performs any file delete/replace/chown.
+    _purge_symlinks_in_tree(ws_root)
+    real_src_root = os.path.realpath(src_root)
+
+    # Touch LRU marker safely without following symlinks
     marker = os.path.join(ws_root, ".last_used")
-    with open(marker, "wb"):
-        pass
+    fd = _open_nofollow(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.close(fd)
     try:
         os.utime(marker, None)
     except OSError:
@@ -877,11 +967,15 @@ def prepare_incremental_workspace(job: Job):
 
     manifest_file = os.path.join(ws_root, ".3012-manifest.json")
     prev_files = {}
+    if os.path.islink(manifest_file):
+        os.unlink(manifest_file)
     try:
-        with open(manifest_file, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                prev_files = loaded
+        if os.path.isfile(manifest_file) and os.path.getsize(manifest_file) <= 8 * 1024 * 1024:
+            mfd = os.open(manifest_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(mfd, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    prev_files = loaded
     except (OSError, json.JSONDecodeError):
         prev_files = {}
 
@@ -892,14 +986,19 @@ def prepare_incremental_workspace(job: Job):
     for old_rel in list(prev_files.keys()):
         if old_rel not in new_paths:
             try:
-                old_abs = safe_src_join(src_root, old_rel)
-                if os.path.isdir(old_abs) and not os.path.islink(old_abs):
+                old_abs = safe_src_join(real_src_root, old_rel)
+                old_parent = os.path.dirname(old_abs)
+                if os.path.exists(old_parent):
+                    _assert_inside_real_root(real_src_root, old_parent)
+                if os.path.islink(old_abs):
+                    os.unlink(old_abs)
+                elif os.path.isdir(old_abs):
+                    _assert_inside_real_root(real_src_root, old_abs)
                     shutil.rmtree(old_abs, ignore_errors=True)
                 elif os.path.lexists(old_abs):
                     os.unlink(old_abs)
-                cur = os.path.dirname(old_abs)
-                src_abs = os.path.abspath(src_root)
-                while cur != src_abs and cur.startswith(src_abs + os.sep):
+                cur = old_parent
+                while cur != real_src_root and cur.startswith(real_src_root + os.sep):
                     try:
                         os.rmdir(cur)
                         cur = os.path.dirname(cur)
@@ -911,7 +1010,9 @@ def prepare_incremental_workspace(job: Job):
     new_meta_map = {}
     updated_count = 0
     kept_count = 0
-    sync_tmp = os.path.join(ws_root, ".sync_tmp")
+    sync_tmp = os.path.join(ws_root, f".sync_tmp.{job.id[:12]}")
+    if os.path.islink(sync_tmp):
+        os.unlink(sync_tmp)
 
     for entry in entries:
         rel = entry["path"]
@@ -921,7 +1022,7 @@ def prepare_incremental_workspace(job: Job):
         meta = {"size": size, "chunks": chunks, "exec": is_exec}
         new_meta_map[rel] = meta
 
-        dst = safe_src_join(src_root, rel)
+        dst = safe_src_join(real_src_root, rel)
         prev_meta = prev_files.get(rel)
         if (
             prev_meta == meta
@@ -933,18 +1034,23 @@ def prepare_incremental_workspace(job: Job):
             continue
 
         parent = os.path.dirname(dst)
-        # Ensure no regular file/symlink blocks parent directory creation
+        # Ensure no regular file or symlink blocks parent directory creation
         rel_parts = rel.split("/")[:-1]
-        walk_dir = src_root
+        walk_dir = real_src_root
         for part in rel_parts:
             walk_dir = os.path.join(walk_dir, part)
-            if os.path.lexists(walk_dir) and not os.path.isdir(walk_dir):
+            if os.path.islink(walk_dir) or (os.path.lexists(walk_dir) and not os.path.isdir(walk_dir)):
                 os.unlink(walk_dir)
         os.makedirs(parent, exist_ok=True)
-        if os.path.isdir(dst) and not os.path.islink(dst):
+        _assert_inside_real_root(real_src_root, parent)
+        if os.path.islink(dst):
+            os.unlink(dst)
+        elif os.path.isdir(dst):
+            _assert_inside_real_root(real_src_root, dst)
             shutil.rmtree(dst, ignore_errors=True)
 
-        with open(sync_tmp, "wb") as out_fh:
+        tfd = _open_nofollow(sync_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(tfd, "wb") as out_fh:
             if size > 0 and chunks:
                 for sha in chunks:
                     bpath = CAS_STORE.blob_path(sha)
@@ -957,8 +1063,9 @@ def prepare_incremental_workspace(job: Job):
         os.replace(sync_tmp, dst)
         updated_count += 1
 
-    tmp_manifest = manifest_file + ".tmp"
-    with open(tmp_manifest, "w", encoding="utf-8") as fh:
+    tmp_manifest = manifest_file + f".tmp.{job.id[:12]}"
+    mfd = _open_nofollow(tmp_manifest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(mfd, "w", encoding="utf-8") as fh:
         json.dump(new_meta_map, fh, separators=(",", ":"))
     os.replace(tmp_manifest, manifest_file)
 
@@ -992,8 +1099,13 @@ def docker_command(job: Job, ws_root=None, uid: int = 1000, gid: int = 1000, pas
         "--read-only",
     ]
     if ws_root is not None:
+        # Mount ONLY src/out/home subdirs over an ephemeral /work tmpfs so host metadata
+        # (.3012-manifest.json, .last_used, .sync_tmp.*) is completely isolated from the container.
         cmd += [
-            "-v", f"{ws_root}:/work:rw",
+            "--tmpfs", f"/work:rw,nosuid,nodev,size=16m,uid={uid},gid={gid},mode=0700",
+            "-v", f"{os.path.join(ws_root, 'src')}:/work/src:rw",
+            "-v", f"{os.path.join(ws_root, 'out')}:/work/out:rw",
+            "-v", f"{os.path.join(ws_root, 'home')}:/work/home:rw",
             "--tmpfs", f"/tmp:rw,exec,nosuid,nodev,size=256m,uid={uid},gid={gid},mode=1777",
             "--user", f"{uid}:{gid}",
             "-e", "BUILD_MODE=incremental",
@@ -1113,6 +1225,12 @@ def run_job(job: Job) -> None:
             )
             dcmd = docker_command(job, make_jobs=make_jobs)
 
+        if job.cancel_requested:
+            job.state = "cancelled"
+            remove_queue_file(job.id)
+            job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
+            return
+
         proc = subprocess.Popen(
             dcmd,
             stdin=subprocess.PIPE if not is_cas else subprocess.DEVNULL,
@@ -1173,29 +1291,45 @@ def run_job(job: Job) -> None:
             proc.wait(timeout=CFG["timeout"])
         except subprocess.TimeoutExpired:
             timed_out = True
-            subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
-            proc.wait(timeout=30)
+            try:
+                subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
         for t in threads:
             t.join(timeout=10)
 
         remove_queue_file(job.id)
         job.exit_code = proc.returncode
         files = extracted_files
-        job.files = files
 
         if job.cancel_requested:
             job.state = "cancelled"
+            job.files = []
+            shutil.rmtree(artifact_dir(job.id), ignore_errors=True)
             job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
         elif timed_out:
             job.state = "failed"
             job.error = "timeout"
+            job.files = []
+            shutil.rmtree(artifact_dir(job.id), ignore_errors=True)
             job.append_log(f"\n[3012] Quá thời gian {CFG['timeout']} giây — build đã bị dừng.\n".encode())
         elif proc.returncode == 0 and files:
             job.state = "succeeded"
+            job.files = files
             job.append_log(("\n[3012] Build thành công: " + ", ".join(f["name"] for f in files) + "\n").encode())
         else:
             job.state = "failed"
             job.error = "build_failed" if proc.returncode not in (125, 126, 127) else "runner_error"
+            job.files = []
+            shutil.rmtree(artifact_dir(job.id), ignore_errors=True)
             if proc.returncode == 137:
                 job.append_log(f"\n[3012] Build bị dừng do vượt giới hạn RAM ({CFG['memory']}).\n".encode())
             job.append_log(f"\n[3012] Build thất bại (exit code {proc.returncode}).\n".encode())
@@ -2188,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 return self.error(404, "not_found", "Không tìm thấy build (có thể đã hết hạn).")
             req_dev = self.headers.get("X-Device-ID", "").strip()
-            if req_dev and req_dev != job.device:
+            if req_dev != job.device:
                 return self.error(403, "forbidden", "Không có quyền xem build này.")
             since = 0
             try:
@@ -2199,10 +2333,12 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 5 and parts[:2] == ["v1", "builds"] and parts[3] == "files":
             job = self.find_job(parts[2])
             name = parts[4]
-            if not job or not FILE_RE.match(name) or name not in {f["name"] for f in job.files}:
+            if not job:
                 return self.error(404, "not_found", "Không tìm thấy file.")
-            if self.headers.get("X-Device-ID", "") != job.device:
+            if self.headers.get("X-Device-ID", "").strip() != job.device:
                 return self.error(403, "forbidden", "Không có quyền tải file này.")
+            if not FILE_RE.match(name) or name not in {f["name"] for f in job.files}:
+                return self.error(404, "not_found", "Không tìm thấy file.")
             path = os.path.join(artifact_dir(job.id), name)
             try:
                 fh = open(path, "rb")
@@ -2376,7 +2512,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.error(400, "bad_stream", "Dữ liệu thừa cuối luồng CAS.")
 
-        CAS_STORE.prune()
+        _, protected_blobs = QUEUE.protected_state()
+        CAS_STORE.prune(protected_hashes=protected_blobs)
         return self.send_json(200, {"ok": True, "stored": count, "bytes": total_bytes})
 
     def handle_cas_build(self, device: str):
@@ -2403,6 +2540,7 @@ class Handler(BaseHTTPRequestHandler):
 
         max_proj_bytes = CFG["max_project_mb"] * 1024 * 1024
         seen_paths = set()
+        seen_dir_prefixes = set()
         normalized_files = []
         total_size = 0
         referenced_hashes = []
@@ -2411,8 +2549,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(item, dict):
                 return self.error(400, "bad_manifest", "Mục file không hợp lệ.")
             rel = validate_rel_path(item.get("path"))
-            if not rel or rel in seen_paths:
+            if not rel or rel in seen_paths or rel in seen_dir_prefixes:
                 return self.error(400, "bad_path", "Đường dẫn file không hợp lệ hoặc bị trùng.")
+            parts = rel.split("/")
+            prefix = ""
+            for p in parts[:-1]:
+                prefix = f"{prefix}/{p}" if prefix else p
+                if prefix in seen_paths:
+                    return self.error(400, "bad_path", f"Xung đột đường dẫn file/thư mục tại {prefix}.")
+                seen_dir_prefixes.add(prefix)
             seen_paths.add(rel)
 
             fsize = item.get("size")
@@ -2583,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
         job = self.find_job(parts[2])
         if not job:
             return self.error(404, "not_found", "Không tìm thấy build.")
-        if self.headers.get("X-Device-ID", "") != job.device:
+        if self.headers.get("X-Device-ID", "").strip() != job.device:
             return self.error(403, "forbidden", "Không có quyền huỷ build này.")
         QUEUE.cancel(job)
         return self.send_json(200, {"id": job.id, "state": job.state})

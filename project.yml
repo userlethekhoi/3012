@@ -63,8 +63,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "7.0.0"
-        CURRENT_PROJECT_VERSION: "42"
+        MARKETING_VERSION: "7.0.1"
+        CURRENT_PROJECT_VERSION: "43"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
         GCC_C_LANGUAGE_STANDARD: gnu11

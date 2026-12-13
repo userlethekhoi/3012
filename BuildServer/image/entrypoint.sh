@@ -43,6 +43,10 @@ rm -rf packages
 
 if [ "${BUILD_MODE:-zip}" != "incremental" ] || [ "${CLEAN_BUILD:-0}" = "1" ]; then
     rm -rf .theos
+else
+    # Keep incremental .o/.d cache for speed, but clear prior linked .dylib artifacts
+    # so renamed tweaks or failed links never return stale .dylib files.
+    find . -maxdepth 8 -path '*/.theos/obj/*' -type f -name '*.dylib' -delete 2>/dev/null || true
 fi
 
 # Locate active Makefile and normalize non-destructively (preserving mtime unless broken)
@@ -200,22 +204,33 @@ if [ "$auto_plist" = "1" ]; then
     rm -f Filter.plist
 fi
 
-if [ -d packages ]; then
-    find packages -maxdepth 1 -type f -name '*.deb' -exec cp {} /work/out/ \;
-fi
-if [ -d .theos/obj ]; then
-    for objdir in .theos/obj .theos/obj/rootless .theos/obj/roothide; do
-        if [ -d "$objdir" ]; then
-            find "$objdir" -maxdepth 1 -type f -name '*.dylib' -exec cp -f {} /work/out/ \;
-        fi
-    done
-    for fallbackdir in .theos/obj/debug .theos/obj/rootless/debug .theos/obj/roothide/debug \
-                       .theos/obj/arm64 .theos/obj/arm64e .theos/obj/rootless/arm64 \
-                       .theos/obj/rootless/arm64e .theos/obj/roothide/arm64 .theos/obj/roothide/arm64e; do
-        if [ -d "$fallbackdir" ]; then
-            find "$fallbackdir" -maxdepth 1 -type f -name '*.dylib' -exec cp -n {} /work/out/ \;
-        fi
-    done
+if [ "$code" -eq 0 ]; then
+    if [ -d packages ]; then
+        find packages -maxdepth 1 -type f -name '*.deb' -exec cp {} /work/out/ \;
+    fi
+    if [ -d .theos/obj ]; then
+        for objdir in .theos/obj .theos/obj/rootless .theos/obj/roothide; do
+            if [ -d "$objdir" ]; then
+                find "$objdir" -maxdepth 1 -type f -name '*.dylib' -exec cp -f {} /work/out/ \;
+            fi
+        done
+    fi
+    # Collect merged .dylib outputs from SUBPROJECTS (e.g. PreferenceBundles / helper libs)
+    find . -mindepth 3 -maxdepth 6 -type f -name '*.dylib' \
+        \( -path '*/.theos/obj/*.dylib' -o -path '*/.theos/obj/rootless/*.dylib' -o -path '*/.theos/obj/roothide/*.dylib' \) \
+        ! -path './.theos/*' ! -path '*/arm64/*' ! -path '*/arm64e/*' ! -path '*/armv7/*' ! -path '*/armv7s/*' ! -path '*/debug/*' \
+        -exec cp -n {} /work/out/ \; 2>/dev/null || true
+
+    # Fallback to single-arch or debug .dylib ONLY if no merged .dylib was produced
+    if [ -d .theos/obj ] && [ -z "$(find /work/out -maxdepth 1 -type f -name '*.dylib' -print -quit 2>/dev/null)" ]; then
+        for fallbackdir in .theos/obj/debug .theos/obj/rootless/debug .theos/obj/roothide/debug \
+                           .theos/obj/arm64 .theos/obj/arm64e .theos/obj/rootless/arm64 \
+                           .theos/obj/rootless/arm64e .theos/obj/roothide/arm64 .theos/obj/roothide/arm64e; do
+            if [ -d "$fallbackdir" ]; then
+                find "$fallbackdir" -maxdepth 1 -type f -name '*.dylib' -exec cp -n {} /work/out/ \;
+            fi
+        done
+    fi
 fi
 
 tar -C /work/out -cf - . >&3

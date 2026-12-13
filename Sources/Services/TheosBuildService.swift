@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import CryptoKit
@@ -1375,7 +1376,7 @@ public final class TheosBuildService: ObservableObject {
 
         let schemeEnv = packageScheme == .rootful ? "" : " THEOS_PACKAGE_SCHEME=\(packageScheme.rawValue)"
         let quotedDir = SSHWorkspaceService.shellQuote(remoteDir)
-        let cmd = "cd \(quotedDir) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && ( [ -f Makefile ] || { _mf=$(find . -maxdepth 4 -type f -name Makefile ! -path './.theos/*' | head -n 1); [ -n \"$_mf\" ] && cd \"$(dirname \"$_mf\")\"; } ) && make -j2 package FINALPACKAGE=1\(schemeEnv); __rc=$?; printf '\\n[3012-MAKE-EXIT:%d]\\n' $__rc"
+        let cmd = "cd \(quotedDir) && { if [ -z \"$THEOS\" ]; then for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done; fi; true; } && { if [ ! -f Makefile ] && [ ! -f GNUmakefile ]; then _mf=$(find . -maxdepth 4 -type f \\( -iname Makefile -o -iname GNUmakefile \\) ! -path './.theos/*' | head -n 1); [ -n \"$_mf\" ] && cd \"$(dirname \"$_mf\")\"; fi; } && make -j2 package FINALPACKAGE=1\(schemeEnv); __rc=$?; printf '\\n[3012-MAKE-EXIT:%d]\\n' $__rc"
 
         appendLog("[3012] Đã mở Terminal VPS và chạy make trực tiếp tại \(remoteDir)\n", runner: runner)
         buildStatusText = "Đang chạy make trực tiếp trên Terminal VPS..."
@@ -1422,12 +1423,24 @@ public final class TheosBuildService: ObservableObject {
             [ -d "$_t/makefiles" ] && export THEOS="$_t" && break
           done
         fi
-        cd \(quotedDir) && \
-        if [ ! -f Makefile ]; then _mf=$(find . -maxdepth 4 -type f -name Makefile ! -path './.theos/*' | head -n 1); [ -n "$_mf" ] && cd "$(dirname "$_mf")"; fi && \
+        cd \(quotedDir) || exit 1
+        if [ ! -f Makefile ] && [ ! -f GNUmakefile ]; then
+          _mf=$(find . -maxdepth 4 -type f \\( -iname Makefile -o -iname GNUmakefile \\) ! -path './.theos/*' | head -n 1)
+          if [ -n "$_mf" ]; then cd "$(dirname "$_mf")" || exit 1; fi
+        fi
+        rm -rf packages || exit 1
+        find . -maxdepth 8 -path '*/.theos/obj/*' -type f -name '*.dylib' -delete 2>/dev/null || true
         make -j2 package FINALPACKAGE=1 \(schemeArg) 2>&1
         """
         let vpsOutput = await sshService.executeCommandOnVPS(buildScript)
         appendLog(vpsOutput + "\n", runner: runner)
+
+        if vpsOutput.hasPrefix("[SSH Error]")
+            || vpsOutput.hasPrefix("Chưa kết nối SSH")
+            || vpsOutput.contains("[Process exited with code") {
+            buildStatusText = "Build trên VPS thất bại (kiểm tra log make)"
+            return
+        }
 
         await pullCompiledArtifactsFromVPS(
             remoteProjectDir: remoteDir,
@@ -1565,13 +1578,42 @@ public final class TheosBuildService: ObservableObject {
         }
 
         let quotedDir = SSHWorkspaceService.shellQuote(searchDir)
-        let listOut = await sshService.executeCommandOnVPS(
-            "find \(quotedDir) -type f \\( -name '*.deb' -o -name '*.dylib' \\) ! -path '*/.theos/obj/*' -print 2>/dev/null"
-        )
-        let remoteArtifacts = listOut
+        let findCmd = """
+        cd \(quotedDir) && {
+          find . -maxdepth 5 -type f -name '*.deb' -path '*/packages/*' -print 2>/dev/null;
+          _merged=$(find . -maxdepth 6 -type f -name '*.dylib' \\( -path '*/.theos/obj/*.dylib' -o -path '*/.theos/obj/rootless/*.dylib' -o -path '*/.theos/obj/roothide/*.dylib' \\) ! -path '*/arm64/*' ! -path '*/arm64e/*' ! -path '*/armv7/*' ! -path '*/armv7s/*' ! -path '*/debug/*' -print 2>/dev/null);
+          if [ -n "$_merged" ]; then
+            printf '%s\\n' "$_merged";
+          else
+            find . -maxdepth 7 -type f -name '*.dylib' -path '*/.theos/obj/*' -print 2>/dev/null;
+          fi;
+        }
+        """
+        let listOut = await sshService.executeCommandOnVPS(findCmd)
+        let baseRemote = searchDir.hasSuffix("/") ? String(searchDir.dropLast()) : searchDir
+        var seenNames: Set<String> = []
+        let remoteArtifacts: [String] = listOut
             .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && ($0.hasSuffix(".deb") || $0.hasSuffix(".dylib")) }
+            .compactMap { rawLine -> String? in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      !trimmed.hasPrefix("[SSH Error]"),
+                      !trimmed.hasPrefix("[Process exited"),
+                      trimmed.hasSuffix(".deb") || trimmed.hasSuffix(".dylib") else {
+                    return nil
+                }
+                let fullPath: String
+                if trimmed.hasPrefix("/") {
+                    fullPath = trimmed
+                } else {
+                    let cleanRel = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+                    fullPath = "\(baseRemote)/\(cleanRel)"
+                }
+                let fileName = (fullPath as NSString).lastPathComponent
+                guard !fileName.isEmpty, fileName != ".", fileName != ".." else { return nil }
+                guard seenNames.insert(fileName.lowercased()).inserted else { return nil }
+                return fullPath
+            }
 
         guard !remoteArtifacts.isEmpty else {
             buildStatusText = "Chưa thấy .deb/.dylib trong \(searchDir)"
@@ -1646,7 +1688,7 @@ public final class TheosBuildService: ObservableObject {
     ) -> String {
         let fm = FileManager.default
         let rootURL = (projectRoot ?? workspace.rootURL).standardizedFileURL
-        let makefileURL = ["Makefile", "GNUmakefile"]
+        let makefileURL = ["GNUmakefile", "Makefile"]
             .map { rootURL.appendingPathComponent($0) }
             .first(where: { fm.fileExists(atPath: $0.path) })
 
@@ -1673,12 +1715,15 @@ public final class TheosBuildService: ObservableObject {
         ) {
             for case let url as URL in enumerator {
                 let name = url.lastPathComponent
-                if excludedDirs.contains(name) || name.hasPrefix(".3012") {
-                    enumerator.skipDescendants()
+                if Self.isSymbolicLinkViaLstat(url) {
                     continue
                 }
-                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if isDir { continue }
+                let isRealDir = Self.isNonSymlinkDirectory(url)
+                if excludedDirs.contains(name) || name.hasPrefix(".3012") {
+                    if isRealDir { enumerator.skipDescendants() }
+                    continue
+                }
+                if isRealDir { continue }
 
                 let itemCanon = WorkspaceManager.canonicalPath(url)
                 guard itemCanon.hasPrefix(rootPrefix) else { continue }
@@ -2166,20 +2211,19 @@ public final class TheosBuildService: ObservableObject {
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
             let lowerName = name.lowercased()
+            if isSymbolicLinkViaLstat(url) {
+                continue
+            }
+            let isRealDir = isNonSymlinkDirectory(url)
             if excludedDirs.contains(name)
                 || excludedDirSuffixes.contains(where: { lowerName.hasSuffix($0) })
                 || name.hasPrefix(".3012")
                 || name == ".DS_Store" {
-                enumerator.skipDescendants()
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-            let isDir = rv?.isDirectory ?? false
-            if rv?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
+            let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
 
             let ext = url.pathExtension.lowercased()
             if excludedFileExts.contains(ext) || lowerName.hasSuffix("-theos.zip") {
@@ -2412,6 +2456,18 @@ public final class TheosBuildService: ObservableObject {
         return collapsed.isEmpty ? "project" : String(collapsed.prefix(48))
     }
 
+    nonisolated private static func isSymbolicLinkViaLstat(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    nonisolated private static func isNonSymlinkDirectory(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
+
     nonisolated private static func collectCleanLocalFiles(in workspaceRoot: URL) -> [LocalDeltaFile] {
         let fm = FileManager.default
         let excludedDirs: Set<String> = [
@@ -2435,20 +2491,18 @@ public final class TheosBuildService: ObservableObject {
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
             let lowerName = name.lowercased()
+            if isSymbolicLinkViaLstat(url) {
+                continue
+            }
+            let isRealDir = isNonSymlinkDirectory(url)
             if excludedDirs.contains(name)
                 || excludedDirSuffixes.contains(where: { lowerName.hasSuffix($0) })
                 || name.hasPrefix(".3012")
                 || name == ".DS_Store" {
-                enumerator.skipDescendants()
+                if isRealDir { enumerator.skipDescendants() }
                 continue
             }
-            let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            let isDir = rv?.isDirectory ?? false
-            if rv?.isSymbolicLink == true {
-                if isDir { enumerator.skipDescendants() }
-                continue
-            }
-            if isDir { continue }
+            if isRealDir { continue }
 
             let ext = url.pathExtension.lowercased()
             if excludedFileExts.contains(ext) || lowerName.hasSuffix("-theos.zip") {
@@ -2497,16 +2551,14 @@ public final class TheosBuildService: ObservableObject {
                 for case let url as URL in enumerator {
                     let name = url.lastPathComponent
                     let lowerName = name.lowercased()
+                    if isSymbolicLinkViaLstat(url) {
+                        continue
+                    }
+                    let isDir = isNonSymlinkDirectory(url)
                     if excludedDirs.contains(name)
                         || excludedDirSuffixes.contains(where: { lowerName.hasSuffix($0) })
                         || name.hasPrefix(".3012")
                         || name == ".DS_Store" {
-                        enumerator.skipDescendants()
-                        continue
-                    }
-                    let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    let isDir = rv?.isDirectory ?? false
-                    if rv?.isSymbolicLink == true {
                         if isDir { enumerator.skipDescendants() }
                         continue
                     }
