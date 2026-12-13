@@ -69,7 +69,7 @@ public struct TheosBuilderSheet: View {
                                 .font(.system(size: 14, weight: .bold))
                             Text(theosService.buildStatusText)
                                 .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(.secondary)
+                                .foregroundColor(hasTheosBuildError ? .red : .secondary)
                         }
                     }
                     .padding(.vertical, 4)
@@ -97,6 +97,34 @@ public struct TheosBuilderSheet: View {
                             .font(.body.weight(.bold))
                         }
                         .disabled(!hasTheosProject && theosService.buildMode != .offlineExport)
+
+                        if hasTheosBuildError {
+                            Button {
+                                triggerTheosFixWithAI()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "wand.and.stars")
+                                        .font(.system(size: 13, weight: .bold))
+                                    Text(preferences.tr("Fix with AI — Sửa lỗi Theos & Makefile", "Fix with AI — Diagnose & Repair Theos Build"))
+                                        .font(.system(size: 13.5, weight: .bold))
+                                    Spacer()
+                                    Image(systemName: "wrench.and.screwdriver.fill")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.red.opacity(0.92), Color.orange.opacity(0.88)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 } header: {
                     Text(preferences.tr("Trình Biên Dịch Theos (Không Cần Máy Jailbreak)", "Theos Compiler (No Jailbreak Required)"))
@@ -364,7 +392,33 @@ public struct TheosBuilderSheet: View {
 
                 // MARK: - 5. Live Build Log
                 if !theosService.buildLog.isEmpty {
-                    Section(preferences.tr("Nhật Ký Biên Dịch", "Build Log")) {
+                    Section {
+                        if hasTheosBuildError {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.red)
+                                Text(preferences.tr("Phát hiện lỗi biên dịch Theos", "Theos compiler error detected"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(.red)
+                                Spacer()
+                                Button {
+                                    triggerTheosFixWithAI()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "wand.and.stars")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                        Text(preferences.tr("Fix with AI", "Fix with AI"))
+                                            .font(.system(size: 11, weight: .bold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.accentColor, in: Capsule())
+                                    .foregroundColor(.white)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         ScrollView {
                             Text(theosService.buildLog)
                                 .font(.system(size: 10.5, design: .monospaced))
@@ -372,6 +426,8 @@ public struct TheosBuilderSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .frame(minHeight: 140, maxHeight: 240)
+                    } header: {
+                        Text(preferences.tr("Nhật Ký Biên Dịch", "Build Log"))
                     }
                 }
             }
@@ -446,6 +502,53 @@ public struct TheosBuilderSheet: View {
         )
         if shouldDismissToTerminal {
             dismiss()
+        }
+    }
+
+    private var hasTheosBuildError: Bool {
+        guard !theosService.isBuilding else { return false }
+        let status = theosService.buildStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if status.hasPrefix("Thành công:") || status.localizedCaseInsensitiveContains("succeeded") {
+            return false
+        }
+        let statusFailureMarkers = ["thất bại", "báo lỗi", "lỗi", "failed", "error", "exit "]
+        if statusFailureMarkers.contains(where: { status.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+        let logTail = String(theosService.buildLog.suffix(6_000))
+        guard !logTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let logFailureMarkers = [
+            "error:", "fatal error:", "clang: error", "undefined symbol",
+            "*** [", "No such file or directory", "failed", "mã lỗi", "Build thất bại"
+        ]
+        return logFailureMarkers.contains(where: { logTail.localizedCaseInsensitiveContains($0) })
+    }
+
+    private func triggerTheosFixWithAI() {
+        let projectName = effectiveProjectRoot.lastPathComponent
+        let rawLog = theosService.buildLog.trimmingCharacters(in: .whitespacesAndNewlines)
+        let logSnippet = rawLog.isEmpty
+            ? theosService.buildStatusText
+            : String(rawLog.suffix(4_500))
+        let prompt = """
+        /fix Theos build failed for project `\(projectName)` (scheme: \(theosService.packageScheme.rawValue), status: \(theosService.buildStatusText)).
+        Theos compiler error logs (last 4,500 chars):
+        ```
+        \(logSnippet)
+        ```
+        Diagnose the compiler, Logos, linker, or Makefile error, fix the Tweak/source/Makefile files in the workspace, and re-verify the Theos build.
+        """
+        let workspaceRootPath = workspace.rootURL.path
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NotificationCenter.default.post(
+                name: Notification.Name("3012.fixWithAI"),
+                object: prompt,
+                userInfo: [
+                    "prompt": prompt,
+                    "workspaceRoot": workspaceRootPath
+                ]
+            )
         }
     }
 }

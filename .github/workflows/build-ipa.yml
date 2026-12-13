@@ -98,6 +98,8 @@ jobs:
             Sources/Services/ProjectTestPresets.swift \
             Sources/Services/CodeSnapCore.swift \
             Sources/Services/OnDeviceAgentCore.swift \
+            Sources/Services/LocalAIAuthCore.swift \
+            Sources/Services/AgentEngineV2Core.swift \
             Sources/Services/GitHubPRCore.swift \
             Sources/Services/SQLiteRunnerCore.swift \
             Sources/Services/WebhookInspectorCore.swift \

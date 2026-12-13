@@ -969,21 +969,13 @@ public enum WorkspaceIsolationGuard {
         nextWorkspaceID: String?,
         workspaces: [LocalChatGPTWorkspace]
     ) -> Bool {
+        _ = workspaces
         let prev = previousWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = nextWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPrev = (prev?.isEmpty == false) ? prev : nil
         let normalizedNext = (next?.isEmpty == false) ? next : nil
 
-        if normalizedPrev != normalizedNext {
-            return true
-        }
-        if let id = normalizedPrev,
-           let prevClass = workspaces.first(where: { $0.id == id })?.classification,
-           let nextClass = workspaces.first(where: { $0.id == normalizedNext })?.classification,
-           prevClass != nextClass {
-            return true
-        }
-        return false
+        return normalizedPrev != normalizedNext
     }
 
     public static func describeWorkspaceTransition(

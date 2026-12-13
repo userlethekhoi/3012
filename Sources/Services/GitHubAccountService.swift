@@ -259,13 +259,24 @@ public final class GitHubAccountService: ObservableObject {
     }
 
     private func githubAPIURL(pathSegments: [String], queryItems: [URLQueryItem] = []) -> URL? {
+        guard !pathSegments.isEmpty else { return nil }
+        var validated: [String] = []
+        validated.reserveCapacity(pathSegments.count)
+        for rawSegment in pathSegments {
+            let segment = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !segment.isEmpty,
+                  segment != ".",
+                  segment != "..",
+                  !segment.contains("/"),
+                  !segment.contains("\\") else {
+                return nil
+            }
+            validated.append(segment)
+        }
         var components = URLComponents()
         components.scheme = "https"
         components.host = "api.github.com"
-        let cleaned = pathSegments
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
-            .filter { !$0.isEmpty }
-        components.path = "/" + cleaned.joined(separator: "/")
+        components.path = "/" + validated.joined(separator: "/")
         components.queryItems = queryItems.isEmpty ? nil : queryItems
         return components.url
     }

@@ -173,6 +173,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var toolSteps: [AgentInlineToolStep] = []
     public var executionPlan: AgentExecutionPlan? = nil
     public var messageCheckpointID: UUID? = nil
+    public var messageCheckpointIDs: [UUID] = []
     public var modeRaw: String? = nil
     public let timestamp: Date
 
@@ -190,6 +191,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         toolSteps: [AgentInlineToolStep] = [],
         executionPlan: AgentExecutionPlan? = nil,
         messageCheckpointID: UUID? = nil,
+        messageCheckpointIDs: [UUID]? = nil,
         modeRaw: String? = nil
     ) {
         self.id = id
@@ -205,7 +207,21 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.toolSteps = toolSteps
         self.executionPlan = executionPlan
         self.messageCheckpointID = messageCheckpointID
+        if let explicit = messageCheckpointIDs {
+            self.messageCheckpointIDs = explicit
+        } else if let single = messageCheckpointID {
+            self.messageCheckpointIDs = [single]
+        } else {
+            self.messageCheckpointIDs = []
+        }
         self.modeRaw = modeRaw
+    }
+
+    public mutating func recordCheckpoint(_ id: UUID) {
+        self.messageCheckpointID = id
+        if !self.messageCheckpointIDs.contains(id) {
+            self.messageCheckpointIDs.append(id)
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -213,7 +229,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         case workspacePath, isStreaming, modelLabel, providerBrandID, providerLabel
         case pendingCodexOperationID, pendingCodexProfileID
         case thinkingText, thinkingDurationSec, toolSteps, executionPlan
-        case messageCheckpointID, modeRaw, timestamp
+        case messageCheckpointID, messageCheckpointIDs, modeRaw, timestamp
     }
 
     public init(from decoder: Decoder) throws {
@@ -235,7 +251,10 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.thinkingDurationSec = try c.decodeIfPresent(Double.self, forKey: .thinkingDurationSec)
         self.toolSteps = try c.decodeIfPresent([AgentInlineToolStep].self, forKey: .toolSteps) ?? []
         self.executionPlan = try c.decodeIfPresent(AgentExecutionPlan.self, forKey: .executionPlan)
-        self.messageCheckpointID = try c.decodeIfPresent(UUID.self, forKey: .messageCheckpointID)
+        let singleCP = try c.decodeIfPresent(UUID.self, forKey: .messageCheckpointID)
+        self.messageCheckpointID = singleCP
+        self.messageCheckpointIDs = try c.decodeIfPresent([UUID].self, forKey: .messageCheckpointIDs)
+            ?? (singleCP.map { [$0] } ?? [])
         self.modeRaw = try c.decodeIfPresent(String.self, forKey: .modeRaw)
         self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
@@ -683,8 +702,96 @@ public final class AIAgentService: ObservableObject {
         return result.summary
     }
 
+    private func classifyCodexWorkspace(workspace: CodexWorkspace?, planType: String?) -> WorkspaceClassification {
+        if let kind = workspace?.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !kind.isEmpty {
+            if kind == "personal" { return .personal }
+            if kind.contains("edu") { return .edu }
+            return .business
+        }
+        return WorkspaceClassification.classify(planType: planType)
+    }
+
     public func isProfileBusinessIsolated(_ profile: AIProviderProfile) -> Bool {
-        profile.localWorkspaceKind == WorkspaceClassification.business.rawValue
+        if let stampedKind = profile.localWorkspaceKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !stampedKind.isEmpty {
+            if stampedKind == WorkspaceClassification.business.rawValue
+                || stampedKind == WorkspaceClassification.edu.rawValue {
+                return true
+            }
+        }
+
+        if profile.format == .chatgptLocalOAuth {
+            let trimmedBound = profile.localWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveBoundID = (trimmedBound?.isEmpty == false) ? trimmedBound : nil
+
+            if let accountID = profile.localAccountID,
+               let record = localAuth.account(id: accountID) {
+                if effectiveBoundID == nil && record.workspaces.count > 1 {
+                    return true
+                }
+                let targetWSID = effectiveBoundID ?? record.selectedWorkspaceID
+                if let targetWSID,
+                   let ws = record.workspaces.first(where: { $0.id == targetWSID }) {
+                    return ws.classification == .business || ws.classification == .edu
+                }
+                // Fail-closed: multi-workspace account, any business/edu workspace, or unknown bound workspace
+                if record.workspaces.count > 1
+                    || record.workspaces.contains(where: { $0.classification == .business || $0.classification == .edu })
+                    || effectiveBoundID != nil {
+                    return true
+                }
+                let planClass = WorkspaceClassification.classify(planType: record.planLabel)
+                return planClass == .business || planClass == .edu
+            }
+
+            if let stampedKind = profile.localWorkspaceKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !stampedKind.isEmpty {
+                return stampedKind != WorkspaceClassification.personal.rawValue
+            }
+            return effectiveBoundID != nil
+        }
+
+        if profile.format == .codexAccount {
+            let sameOrUnboundHost = (codexAccount.currentHostKey == nil
+                || profile.codexHostKey == nil
+                || profile.codexHostKey == codexAccount.currentHostKey)
+            if sameOrUnboundHost {
+                let targetWSID = profile.codexWorkspaceID ?? codexAccount.workspaceCatalog?.selectedWorkspaceId
+                if let catalog = codexAccount.workspaceCatalog {
+                    if let targetWSID,
+                       let ws = catalog.workspaces.first(where: { $0.id == targetWSID }) {
+                        let cls = classifyCodexWorkspace(
+                            workspace: ws,
+                            planType: codexAccount.status?.account?.planType
+                        )
+                        if cls == .business || cls == .edu {
+                            return true
+                        }
+                        if let kind = ws.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                           !kind.isEmpty,
+                           kind != "personal" {
+                            return true
+                        }
+                        return false
+                    }
+                    if catalog.workspaces.count > 1 {
+                        return true
+                    }
+                }
+                if let planType = codexAccount.status?.account?.planType {
+                    let planClass = WorkspaceClassification.classify(planType: planType)
+                    if planClass == .business || planClass == .edu {
+                        return true
+                    }
+                }
+            }
+            if let stampedKind = profile.localWorkspaceKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !stampedKind.isEmpty {
+                return stampedKind != WorkspaceClassification.personal.rawValue
+            }
+        }
+
+        return false
     }
 
     public func resolvedProfileForIntent(_ intent: SmartModelRouter.RouteIntent) -> AIProviderProfile? {
@@ -723,6 +830,13 @@ public final class AIAgentService: ObservableObject {
     ) async -> Result<(reviewText: String, modelLabel: String, usedAlternateModel: Bool), AIProviderError> {
         guard let active = activeProfile else {
             return .failure(.unavailable(L10n.tr("Chưa cấu hình AI nào.", "No AI provider configured.")))
+        }
+        if isProfileBusinessIsolated(active) {
+            let wsLabel = active.localWorkspaceName ?? active.name
+            return .failure(.unavailable(L10n.tr(
+                "Đã chặn kiểm duyệt chéo model để bảo vệ cách ly Workspace Business/Edu (\(wsLabel)).",
+                "Cross-model review is blocked by Business/Edu Workspace Isolation (\(wsLabel))."
+            )))
         }
         let target = resolvedProfileForIntent(.crossModelReview) ?? active
         let usedAlternate = (target.id != active.id)
@@ -1155,7 +1269,7 @@ public final class AIAgentService: ObservableObject {
                 previousWorkspaceID: previousWorkspaceID,
                 nextWorkspaceID: effectiveWSID,
                 workspaces: record.workspaces
-            ) || (previousFormat != .chatgptLocalOAuth && targetWS?.classification == .business)
+            ) || (previousFormat != .chatgptLocalOAuth && (targetWS?.classification == .business || targetWS?.classification == .edu))
             if needsFreshThread {
                 flushHistoryToDisk()
                 createNewSession()
@@ -1227,6 +1341,8 @@ public final class AIAgentService: ObservableObject {
             }
             if let key = localAuth.storedAPIKey(forAccountID: accountID) {
                 setAPIKey(key, for: value.id)
+            } else {
+                setAPIKey("", for: value.id)
             }
             setActiveProfile(value.id)
             _ = await refreshModels(for: value.id, announceChanges: false)
@@ -1247,6 +1363,8 @@ public final class AIAgentService: ObservableObject {
             }
             if let key = localAuth.storedAPIKey(forAccountID: accountID) {
                 setAPIKey(key, for: value.id)
+            } else {
+                setAPIKey("", for: value.id)
             }
             setActiveProfile(value.id)
             _ = await refreshModels(for: value.id, announceChanges: false)
@@ -1273,8 +1391,11 @@ public final class AIAgentService: ObservableObject {
             deleteProfile(id: pid)
         }
         if wasActive {
-            flushHistoryToDisk()
-            createNewSession()
+            let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+            if !isAlreadyFreshSession {
+                flushHistoryToDisk()
+                createNewSession()
+            }
         }
     }
 
@@ -1298,6 +1419,13 @@ public final class AIAgentService: ObservableObject {
             value.brandID = "codex"
             value.codexHostKey = host
             value.codexWorkspaceID = workspaceID
+            let selectedCodexWS = codexAccount.workspaceCatalog?.workspaces.first(where: { $0.id == workspaceID })
+            let codexClass = classifyCodexWorkspace(
+                workspace: selectedCodexWS,
+                planType: codexAccount.status?.account?.planType
+            )
+            value.localWorkspaceKind = codexClass.rawValue
+            value.localWorkspaceName = selectedCodexWS?.name ?? codexAccount.status?.account?.workspaceName
             if existing == nil {
                 value.name = "Codex • " + (codexAccount.status?.account?.workspaceName ?? codexAccount.hostLabel)
             }
@@ -1368,7 +1496,7 @@ public final class AIAgentService: ObservableObject {
         profiles.append(profile)
         saveCustomHeaderSecrets(from: profile)
         persistProfiles()
-        activeProfileID = profile.id
+        setActiveProfile(profile.id)
         return profile.id
     }
 
@@ -1381,21 +1509,81 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func deleteProfile(id: UUID) {
-        if let profile = self.profile(id: id) {
+        let deletedProfile = self.profile(id: id)
+        let previousActive = activeProfile
+        let deletedWasActive = (previousActive?.id == id || activeProfileID == id)
+        if let profile = deletedProfile {
             KeychainVault.delete(forKey: profile.keychainAccount)
             KeychainVault.delete(forKey: profile.customHeadersKeychainAccount)
         }
         profiles.removeAll { $0.id == id }
         lastRefreshMessage[id] = nil
         persistProfiles()
-        if activeProfileID == id || !profiles.contains(where: { $0.id == activeProfileID }) {
-            activeProfileID = profiles.first?.id
+        if deletedWasActive || !profiles.contains(where: { $0.id == activeProfileID }) {
+            let nextProfile = profiles.first
+            let prevRef = previousActive ?? deletedProfile
+            let prevIsolated = prevRef.map { isProfileBusinessIsolated($0) } ?? false
+            let nextIsolated = nextProfile.map { isProfileBusinessIsolated($0) } ?? false
+            let prevWS = prevRef?.localWorkspaceID ?? prevRef?.codexWorkspaceID
+            let nextWS = nextProfile?.localWorkspaceID ?? nextProfile?.codexWorkspaceID
+            let crossesBoundary = (prevIsolated != nextIsolated)
+                || (prevIsolated && (prevRef?.id != nextProfile?.id || prevWS != nextWS))
+                || ((prevWS != nextWS) && (prevWS != nil || nextWS != nil))
+            if deletedWasActive {
+                stopGenerating()
+            }
+            if crossesBoundary {
+                let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+                if !isAlreadyFreshSession {
+                    flushHistoryToDisk()
+                    createNewSession()
+                }
+            }
+            if let fallbackID = nextProfile?.id {
+                activeProfileID = nil
+                setActiveProfile(fallbackID)
+            } else {
+                activeProfileID = nil
+            }
         }
     }
 
     public func setActiveProfile(_ id: UUID) {
-        guard profiles.contains(where: { $0.id == id }) else { return }
+        guard let next = profiles.first(where: { $0.id == id }) else { return }
+        let previous = activeProfile
+        if let previous, previous.id != next.id {
+            let prevIsolated = isProfileBusinessIsolated(previous)
+            let nextIsolated = isProfileBusinessIsolated(next)
+            let prevWorkspaceID = previous.localWorkspaceID ?? previous.codexWorkspaceID
+            let nextWorkspaceID = next.localWorkspaceID ?? next.codexWorkspaceID
+            let crossesWorkspace = (prevWorkspaceID != nextWorkspaceID)
+                && (prevWorkspaceID != nil || nextWorkspaceID != nil)
+            let crossesIsolationBoundary = (prevIsolated != nextIsolated)
+                || (prevIsolated && nextIsolated && (previous.id != next.id || prevWorkspaceID != nextWorkspaceID))
+                || crossesWorkspace
+            if crossesIsolationBoundary {
+                stopGenerating()
+                let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+                if !isAlreadyFreshSession {
+                    flushHistoryToDisk()
+                    createNewSession()
+                }
+            }
+        }
+
         activeProfileID = id
+
+        if next.format == .chatgptLocalOAuth,
+           let acctID = next.localAccountID,
+           let wsID = next.localWorkspaceID,
+           !wsID.isEmpty,
+           localAuth.account(id: acctID)?.selectedWorkspaceID != wsID {
+            do {
+                _ = try localAuth.switchChatGPTWorkspace(accountID: acctID, toWorkspaceID: wsID)
+            } catch {
+                localAuth.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     public func selectFixedModel(_ modelID: String, for profileID: UUID) {

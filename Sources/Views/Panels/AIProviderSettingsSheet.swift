@@ -292,11 +292,20 @@ struct AIProviderProfileEditor: View {
             syncRefreshedModelMetadata()
         }
         .onChange(of: aiService.profile(id: profileID)?.fixedModelID) { newFixed in
-            guard let newFixed, var current = draftProfile, current.fixedModelID != newFixed else { return }
+            guard let newFixed, var current = draftProfile,
+                  profileSaveTask == nil,
+                  current.fixedModelID != newFixed else { return }
             current.fixedModelID = newFixed
             if let serviceMode = aiService.profile(id: profileID)?.selectionMode {
                 current.selectionMode = serviceMode
             }
+            draftProfile = current
+        }
+        .onChange(of: aiService.profile(id: profileID)?.selectionMode) { newMode in
+            guard let newMode, var current = draftProfile,
+                  profileSaveTask == nil,
+                  current.selectionMode != newMode else { return }
+            current.selectionMode = newMode
             draftProfile = current
         }
         .onChange(of: showCurlImportSheet) { isPresented in
@@ -455,12 +464,13 @@ struct AIProviderProfileEditor: View {
             if profile.format == .chatgptLocalOAuth {
                 let wsTitle = profile.localWorkspaceName ?? L10n.tr("Mặc định", "Default")
                 let isBiz = profile.localWorkspaceKind == WorkspaceClassification.business.rawValue
+                let isEdu = profile.localWorkspaceKind == WorkspaceClassification.edu.rawValue
                 HStack {
                     Text("Workspace")
                     Spacer()
                     Text(wsTitle)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(isBiz ? .blue : .green)
+                        .foregroundColor(isBiz ? .blue : (isEdu ? .purple : .green))
                         .lineLimit(1)
                 }
                 Text(L10n.tr(
@@ -945,7 +955,12 @@ struct AIProviderProfileEditor: View {
             }
             ForEach(models.prefix(200)) { model in
                 Button {
-                    aiService.selectFixedModel(model.id, for: profileID)
+                    profileSaveTask?.cancel()
+                    profileSaveTask = nil
+                    var updated = p.wrappedValue
+                    updated.selectionMode = .fixed
+                    updated.fixedModelID = model.id
+                    commitProfileImmediately(updated)
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {

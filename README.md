@@ -24,6 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
+    <img src="https://img.shields.io/badge/Version-v8.0.0-2563eb?style=flat-square" alt="Version v8.0.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -36,7 +37,13 @@
 
 ## Tổng quan
 
-**3012 v7.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v8.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+
+### Điểm mới nổi bật trên v8.0.0
+- **Unified AI Agent Chat v2 (`Ask` / `Plan` / `Agent`):** Hợp nhất Chat và On-Device Autonomous Agent với **22 Native Tools** (workspace, QuickJS, SQLite, SSH, Git, Theos, docs fetch), **Thinking / Reasoning Drawer**, bảng duyệt **Per-Hunk Diff** (Accept/Reject từng đoạn), **Time-Travel Restore & Fork**, **Auto-Compaction** quản lý ngữ cảnh dài, **Prompt Caching**, hàng đợi prompt và nút **1-Tap `Fix with AI`** trực tiếp từ Output, Web F12 (JS/Network) và Theos Build Log.
+- **Unified Local AI Account Hub (Zero-VPS OAuth):** Đăng nhập trực tiếp trên thiết bị (`ASWebAuthenticationSession` + PKCE / Device Flow, lưu token trong Keychain) cho OpenAI / ChatGPT, Anthropic Claude, Google Gemini, OpenRouter và GitHub Copilot — hỗ trợ **tách biệt Workspace ChatGPT Personal / Business (SSO)** và tự động chuyển nhà cung cấp dự phòng.
+- **SnapCode Zoom/Resize WYSIWYG Pro:** Xem trước WYSIWYG thời gian thực hỗ trợ **Pinch-to-Zoom & kéo chỉnh kích thước khung trực tiếp**, xuất ảnh mã nguồn Retina `@3x` PNG đúng tỷ lệ.
+- **BuildServer `v2.0.3` Security Hardening & Editor Pro:** Gia cố cách ly sandbox và xác thực trên máy chủ build Theos `v2.0.3`, đồng bộ Agent đa cửa sổ iPadOS, hỗ trợ **Vim Quick Bar** (`ESC`, `0`, `$`, `dd`, `yy`, `p`, `:w`) trên Pro Coding Bar và **3-Finger Swipe** chuyển tab nhanh.
 
 Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh** (cuộn mượt 120Hz ProMotion) cùng **8 phân khu v7 Pro Studios** toàn diện — từ **AI Multi-Agent Swarm & BM25 Semantic Index**, **Sticky Scroll / Split Editor / Jupyter Notebook / Hex & Asset Studio**, **Visual Git Graph / Blame / LAN Live Pair / Gist**, **DAP Debugger / Multi-Framework Test Explorer / Log Tail / CP Stress Tester**, **Docker / VPS / Multi-DB / Cloud Deploy / Net-Crypto Belt**, **Biometric Face ID Vault / Secret Scanner / OSV.dev CVE Auditor / Safe Settings Sync**, **Code Walkthrough / Pomodoro / 30s Tour / iPadOS Multi-Window + Drag & Drop**, cho tới **Self-Hostable AI Gateway & Cloud Linux Sandbox Connectors, Community Marketplace và Project Showcase Card**.
 
@@ -138,10 +145,10 @@ flowchart TB
   - Thực thi JavaScript bằng **QuickJS C VM** có cờ dừng nguyên tử và timeout thật (`LocalDaemonService` chạy Bot Telegram / tác vụ JS cục bộ trong phạm vi vòng đời iOS non-JB).
   - Thực thi truy vấn **`.sql` 100% offline** bằng `libsqlite3` tích hợp sẵn trên iOS kèm xuất bảng ASCII có giới hạn thời gian.
 
-### 4.5. On-Device Autonomous AI Agent, Free AI, Inline `⌘K`, SnapCode, Arena & Skill Hub
-- **On-Device Autonomous AI Agent (`OnDeviceAgentService`):** 10 công cụ thực trên workspace (`list_files`, `read_file`, `search_code`, `patch_file`, `write_file`, `delete_file`, `run_local_js`, `run_ssh_command`, `git_status`, `git_diff`), kiểm soát chặt bằng **Ma trận Cấp quyền 4 mức** (`L0 Read-Only`, `L1 Ask Every Action`, `L2 Workspace Safe Auto`, `L3 Full Auto + Guardrails`), tự tạo **Project Checkpoint** hoàn tác 1 chạm và chặn tuyệt đối file bí mật (`AgentContextSecretGuard`).
-- **AI Miễn Phí & Tự động Dự phòng 429:** Tích hợp sẵn preset **GitHub Models (Free — tự dùng lại GitHub Token đã đăng nhập)**, **OpenRouter `:free`**, **Google Gemini Free Tier**, **Groq**, **Cerebras**, **Mistral**, **Apple On-Device** và **Ollama/LM Studio** kèm cơ chế tự chuyển nhà cung cấp dự phòng khi gặp HTTP 429/503.
-- **Công cụ Lập trình Di động Chuyên sâu:** **Inline AI Edit (`⌘K`)** với Diff preview giữ nguyên Undo, **SnapCode Studio** chụp ảnh code Retina `@3x` PNG, **GitHub PR Diff Review / Approve / Merge & Issues**, **AI Model Arena** so sánh 2 model song song, và **Skill Hub** hỗ trợ thư viện mẫu lẫn `.3012/skills/*.md`.
+### 4.5. Unified AI Agent v2, Local AI Account Hub, Inline `⌘K`, SnapCode Pro, Arena & Skill Hub
+- **Unified AI Agent Chat v2 (`OnDeviceAgentService` + `AgentEngineV2Core`):** Hoạt động thống nhất với 3 chế độ **`Ask` / `Plan` / `Agent`** và **22 Native Tools** (`list_files`, `read_file`, `search_code`, `patch_file`, `write_file`, `delete_file`, `run_local_js`, `run_sqlite`, `run_ssh_command`, `git_status`, `git_diff`, `theos_build`, `fetch_docs`...), tích hợp **Thinking Drawer**, **Per-Hunk Diff**, **Time-Travel Restore/Fork**, **Auto-Compaction**, **Prompt Caching**, **Ma trận Cấp quyền 4 mức** (`L0 Read-Only` → `L3 Full Auto + Guardrails`), **Project Checkpoint** và bảo vệ tệp bí mật (`AgentContextSecretGuard`).
+- **Unified Local AI Account Hub & Tự động Dự phòng 429:** Hỗ trợ OAuth PKCE / Device Flow không cần VPS (kèm tách biệt Workspace **Personal / Business** cho ChatGPT), preset **GitHub Models (Free)**, **OpenRouter `:free`**, **Google Gemini Free Tier**, **Groq**, **Cerebras**, **Mistral**, **Apple On-Device** và **Ollama/LM Studio** kèm tự chuyển nhà cung cấp dự phòng khi gặp HTTP 429/503.
+- **Công cụ Lập trình Di động Chuyên sâu:** **Inline AI Edit (`⌘K`)** với Diff preview giữ nguyên Undo, **SnapCode Zoom/Resize WYSIWYG Pro** chụp ảnh code Retina `@3x` PNG, **1-Tap `Fix with AI`** từ Output / Web F12 / Theos Build Log, **GitHub PR Diff Review / Approve / Merge & Issues**, **AI Model Arena** so sánh 2 model song song, và **Skill Hub** hỗ trợ thư viện mẫu lẫn `.3012/skills/*.md`.
 
 ### 5. Phát triển iOS Trên Máy: `xtool` Studio & Build Theos Tweak (`.deb` / `.dylib`)
 - **xtool Studio (`XtoolBuildService`):**

@@ -203,7 +203,7 @@ public struct BottomConsolePreviewPanel: View {
                                 .font(.system(size: 11, weight: .semibold))
                             Text("F12")
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            if webConsoleLogs.contains(where: { $0.level == "error" }) {
+                            if hasWebDevToolsErrors {
                                 Circle().fill(Color.red).frame(width: 5, height: 5)
                             }
                         }
@@ -392,6 +392,24 @@ public struct BottomConsolePreviewPanel: View {
                     }
                     .buttonStyle(.plain)
                 } else if selectedTab == .output {
+                    if consoleOutputHasError {
+                        Button {
+                            triggerConsoleFixWithAI()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "wand.and.stars")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(preferences.tr("Fix with AI", "Fix with AI"))
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(hex: palette.accent))
+                            .foregroundColor(.white)
+                            .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if runner.canStopExecution {
                         Button { runner.stopExecution() } label: {
                             Label(runner.isStopping ? "Stopping…" : runner.stopActionTitle, systemImage: "stop.fill").font(.system(size: 12)).foregroundColor(.red)
@@ -593,24 +611,24 @@ public struct BottomConsolePreviewPanel: View {
                     .textSelection(.enabled)
             }
 
-            if runner.lastExecutionFailed && !runner.isRunning && !runner.lastErrorSummary.isEmpty {
+            if consoleOutputHasError && !runner.isRunning {
                 Divider().overlay(Color.white.opacity(0.08))
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .font(.system(size: 12))
                         .foregroundColor(.red)
-                    Text(runner.lastErrorSummary)
+                    Text(consoleErrorPreviewLine)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(Color(hex: palette.foreground))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
-                        onFixRawErrorWithAgent(runner.lastErrorSummary)
+                        triggerConsoleFixWithAI()
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "cpu")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(preferences.tr("Sửa lỗi bằng AI Agent", "Fix Error with AI Agent"))
+                            Image(systemName: "wrench.and.screwdriver.fill")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(preferences.tr("Fix with AI", "Fix with AI"))
                                 .font(.system(size: 10.5, weight: .bold))
                         }
                         .padding(.horizontal, 9)
@@ -619,6 +637,7 @@ public struct BottomConsolePreviewPanel: View {
                         .foregroundColor(.white)
                         .cornerRadius(6)
                     }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -724,9 +743,15 @@ public struct BottomConsolePreviewPanel: View {
                                     HStack(spacing: 3) {
                                         Text(tab.rawValue)
                                             .font(.system(size: 10, weight: webDevToolsTab == tab ? .bold : .medium))
+                                        if tab == .console && !webJSErrors.isEmpty {
+                                            Circle().fill(Color.red).frame(width: 5, height: 5)
+                                        }
                                         if tab == .network && !webNetworkLogs.isEmpty {
                                             Text("\(webNetworkLogs.count)")
                                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            if !webNetworkErrors.isEmpty {
+                                                Circle().fill(Color.red).frame(width: 5, height: 5)
+                                            }
                                         }
                                     }
                                     .padding(.horizontal, 6)
@@ -738,27 +763,23 @@ public struct BottomConsolePreviewPanel: View {
                                 .buttonStyle(.plain)
                             }
                             Spacer()
-                            if webDevToolsTab == .console && webConsoleLogs.contains(where: { $0.level == "error" }) {
+                            if (webDevToolsTab == .console || webDevToolsTab == .network) && hasWebDevToolsErrors {
                                 Button {
-                                    let joinedErrors = webConsoleLogs
-                                        .filter { $0.level == "error" }
-                                        .suffix(5)
-                                        .map(\.message)
-                                        .joined(separator: "\n")
-                                    onFixRawErrorWithAgent("Web Console JS Error:\n\(joinedErrors)")
+                                    triggerWebF12FixWithAI()
                                 } label: {
                                     HStack(spacing: 3) {
-                                        Image(systemName: "cpu")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Text(preferences.tr("Sửa lỗi JS (AI)", "Fix JS Error (AI)"))
+                                        Image(systemName: "wand.and.stars")
+                                            .font(.system(size: 10, weight: .bold))
+                                        Text(preferences.tr("Fix with AI", "Fix with AI"))
                                             .font(.system(size: 10, weight: .bold))
                                     }
-                                    .padding(.horizontal, 7)
+                                    .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(Color.red.opacity(0.22))
                                     .foregroundColor(.red)
                                     .cornerRadius(5)
                                 }
+                                .buttonStyle(.plain)
                             } else if webDevToolsTab == .domStorage {
                                 Button {
                                     domSnapshotToken += 1
@@ -989,6 +1010,120 @@ public struct BottomConsolePreviewPanel: View {
             return firstHTML
         }
         return "index.html"
+    }
+
+    // MARK: - 1-Tap Fix with AI (Console Output & Web F12 DevTools)
+
+    private static let nonZeroExitRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:exit(?:\s+code|\s+status)?|exited\s+with(?:\s+code|\s+status)?|return\s+code|code)\s*[:=]?\s*[1-9]\d*\b"#
+    )
+
+    private static let nonZeroFailedRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?<!\b0\s)\bfailed\b"#
+    )
+
+    private var consoleOutputHasError: Bool {
+        if runner.lastExecutionFailed { return true }
+        let output = runner.consoleOutput
+        guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let tail = String(output.suffix(6_000))
+        let directMarkers = [
+            "error:", "Exception", "Traceback", "SyntaxError",
+            "ReferenceError", "TypeError", "fatal"
+        ]
+        if directMarkers.contains(where: { tail.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+        let nsTail = tail as NSString
+        let range = NSRange(location: 0, length: nsTail.length)
+        if let regex = Self.nonZeroFailedRegex, regex.firstMatch(in: tail, range: range) != nil {
+            return true
+        }
+        if let regex = Self.nonZeroExitRegex, regex.firstMatch(in: tail, range: range) != nil {
+            return true
+        }
+        return false
+    }
+
+    private var consoleErrorPreviewLine: String {
+        let summary = runner.lastErrorSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summary.isEmpty { return summary }
+        let lines = runner.consoleOutput
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let markers = ["error:", "Exception", "Traceback", "SyntaxError", "ReferenceError", "TypeError", "fatal", "failed"]
+        if let matched = lines.last(where: { line in
+            markers.contains(where: { line.localizedCaseInsensitiveContains($0) })
+        }) {
+            return matched
+        }
+        return lines.last ?? preferences.tr("Phát hiện lỗi trong Console Output", "Error detected in Console Output")
+    }
+
+    private var webJSErrors: [WebDevToolsLogEntry] {
+        webConsoleLogs.filter { $0.level == "error" }
+    }
+
+    private var webNetworkErrors: [WebDevToolsNetworkEntry] {
+        webNetworkLogs.filter { $0.status >= 400 || $0.status == 0 }
+    }
+
+    private var hasWebDevToolsErrors: Bool {
+        !webJSErrors.isEmpty || !webNetworkErrors.isEmpty
+    }
+
+    private func postFixWithAINotification(prompt: String) {
+        NotificationCenter.default.post(
+            name: Notification.Name("3012.fixWithAI"),
+            object: prompt,
+            userInfo: [
+                "prompt": prompt,
+                "workspaceRoot": workspace.rootURL.path
+            ]
+        )
+    }
+
+    private func triggerConsoleFixWithAI() {
+        let activeFile = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
+            ?? preferences.tr("(không có file đang mở)", "(no active file)")
+        let tailOutput = String(runner.consoleOutput.suffix(4_000))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = """
+        /fix Fix the error in `\(activeFile)`.
+        Console output (last 4,000 chars):
+        ```
+        \(tailOutput)
+        ```
+        Diagnose the root cause, patch the relevant file(s), and verify the fix.
+        """
+        postFixWithAINotification(prompt: prompt)
+    }
+
+    private func triggerWebF12FixWithAI() {
+        let activeFile = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
+            ?? activeHTMLRelativePath()
+        let previewURL = resolvedPreviewURL()?.absoluteString ?? liveServer.serverBaseURLString
+        var sections: [String] = []
+        if !webJSErrors.isEmpty {
+            let jsLines = webJSErrors.suffix(12).map { "- \($0.message)" }.joined(separator: "\n")
+            sections.append("JS Runtime Errors:\n\(jsLines)")
+        }
+        if !webNetworkErrors.isEmpty {
+            let netLines = webNetworkErrors.suffix(12).map { net -> String in
+                let statusLabel = net.status > 0 ? "HTTP \(net.status)" : "NETWORK_ERR"
+                let previewPart = net.preview.isEmpty ? "" : " | \(net.preview.prefix(160))"
+                return "- [\(statusLabel)] \(net.method) \(net.url) (\(net.durationMs)ms)\(previewPart)"
+            }.joined(separator: "\n")
+            sections.append("Failed Network Requests (HTTP >= 400 / Error):\n\(netLines)")
+        }
+        let details = String(sections.joined(separator: "\n\n").suffix(4_000))
+        let prompt = """
+        /fix Fix the Web Preview F12 error(s) for `\(activeFile)` (URL: \(previewURL)).
+        \(details)
+        Inspect the HTML/CSS/JS/API files in the workspace, fix the root cause, and verify.
+        """
+        postFixWithAINotification(prompt: prompt)
     }
 }
 

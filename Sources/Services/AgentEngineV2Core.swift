@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+import CoreFoundation
+#endif
 
 // MARK: - 1. Unified Chat Modes (Ask / Plan / Agent)
 
@@ -109,16 +112,34 @@ public struct AgentNativeToolCall: Identifiable, Codable, Equatable, Sendable {
             for (k, v) in obj {
                 if let s = v as? String {
                     args[k] = s
-                } else if let n = v as? NSNumber {
-                    if type(of: n) == type(of: NSNumber(value: true)) {
-                        args[k] = n.boolValue ? "true" : "false"
-                    } else {
-                        args[k] = n.stringValue
+                } else {
+                    #if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+                    if let n = v as? NSNumber {
+                        if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                            args[k] = n.boolValue ? "true" : "false"
+                        } else {
+                            args[k] = n.stringValue
+                        }
+                    } else if JSONSerialization.isValidJSONObject(v),
+                              let nested = try? JSONSerialization.data(withJSONObject: v, options: []),
+                              let nestedStr = String(data: nested, encoding: .utf8) {
+                        args[k] = nestedStr
                     }
-                } else if JSONSerialization.isValidJSONObject(v),
-                          let nested = try? JSONSerialization.data(withJSONObject: v, options: []),
-                          let nestedStr = String(data: nested, encoding: .utf8) {
-                    args[k] = nestedStr
+                    #else
+                    if let b = v as? Bool {
+                        args[k] = b ? "true" : "false"
+                    } else if let n = v as? NSNumber {
+                        args[k] = n.stringValue
+                    } else if let i = v as? Int {
+                        args[k] = String(i)
+                    } else if let d = v as? Double {
+                        args[k] = String(d)
+                    } else if JSONSerialization.isValidJSONObject(v),
+                              let nested = try? JSONSerialization.data(withJSONObject: v, options: []),
+                              let nestedStr = String(data: nested, encoding: .utf8) {
+                        args[k] = nestedStr
+                    }
+                    #endif
                 }
             }
         }
@@ -996,7 +1017,31 @@ public enum HunkDiffEngine {
         let newSplit = splitLogicalLines(newText)
         let oldLines = oldSplit.lines
         let newLines = newSplit.lines
-        if oldLines == newLines { return [] }
+        if oldLines == newLines {
+            guard oldSplit.hadTrailingNewline != newSplit.hadTrailingNewline, !oldLines.isEmpty else {
+                return []
+            }
+            let lastIdx = oldLines.count - 1
+            let startIdx = max(0, lastIdx - ctx)
+            var hunkLines: [String] = []
+            if startIdx < lastIdx {
+                for i in startIdx..<lastIdx {
+                    hunkLines.append(" " + oldLines[i])
+                }
+            }
+            hunkLines.append("-" + oldLines[lastIdx])
+            hunkLines.append("+" + newLines[lastIdx])
+            let count = oldLines.count - startIdx
+            return [DiffHunk(
+                index: 0,
+                oldStart: startIdx + 1,
+                oldCount: count,
+                newStart: startIdx + 1,
+                newCount: count,
+                lines: hunkLines,
+                decision: .pending
+            )]
+        }
 
         let ops = computeEditOps(oldLines: oldLines, newLines: newLines)
 
@@ -1082,7 +1127,11 @@ public enum HunkDiffEngine {
         return hunks
     }
 
-    public static func apply(hunks: [DiffHunk], to oldText: String) -> String {
+    public static func apply(
+        hunks: [DiffHunk],
+        to oldText: String,
+        targetHadTrailingNewline: Bool? = nil
+    ) -> String {
         let accepted = hunks
             .filter { $0.decision == .accepted }
             .sorted { lhs, rhs in
@@ -1126,7 +1175,15 @@ public enum HunkDiffEngine {
         }
         let newline = oldSplit.usesCRLF ? "\r\n" : "\n"
         var joined = resultLines.joined(separator: newline)
-        if oldSplit.hadTrailingNewline {
+        let shouldAppendTrailingNewline: Bool
+        if oldText.isEmpty, let targetHadTrailingNewline {
+            shouldAppendTrailingNewline = targetHadTrailingNewline
+        } else if let targetHadTrailingNewline, accepted.count == hunks.count {
+            shouldAppendTrailingNewline = targetHadTrailingNewline
+        } else {
+            shouldAppendTrailingNewline = oldSplit.hadTrailingNewline
+        }
+        if shouldAppendTrailingNewline {
             joined.append(newline)
         }
         return joined

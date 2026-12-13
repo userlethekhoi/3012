@@ -55,12 +55,21 @@ private final class WebAuthPresentationAnchor: NSObject, ASWebAuthenticationPres
 private final class LoopbackOAuthServer: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.dev.app3012.oauth.loopback", qos: .userInitiated)
+    private let expectedPath: String
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var startContinuation: CheckedContinuation<UInt16, Error>?
     private var callbackContinuation: CheckedContinuation<URL, Error>?
     private var bufferedResult: Result<URL, Error>?
     private var isStopped = false
+
+    init(expectedPath: String) {
+        let trimmed = expectedPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixed = trimmed.isEmpty ? "/" : (trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)")
+        self.expectedPath = (prefixed.count > 1 && prefixed.hasSuffix("/"))
+            ? String(prefixed.dropLast())
+            : prefixed
+    }
 
     func start(preferredPort: UInt16?) async throws -> UInt16 {
         if let preferredPort, preferredPort > 0 {
@@ -79,8 +88,12 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         listener = nil
         boundPort = 0
         startContinuation = nil
+        callbackContinuation = nil
+        bufferedResult = nil
         isStopped = false
         lock.unlock()
+        oldListener?.stateUpdateHandler = nil
+        oldListener?.newConnectionHandler = nil
         oldListener?.cancel()
     }
 
@@ -99,11 +112,15 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
             lock.unlock()
 
             newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-                guard let self else { return }
+                guard let self, let newListener else { return }
                 switch state {
                 case .ready:
-                    let resolvedPort = newListener?.port?.rawValue ?? 0
+                    let resolvedPort = newListener.port?.rawValue ?? 0
                     self.lock.lock()
+                    guard self.listener === newListener else {
+                        self.lock.unlock()
+                        return
+                    }
                     self.boundPort = resolvedPort
                     let startCont = self.startContinuation
                     self.startContinuation = nil
@@ -115,22 +132,40 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
                     }
                 case .waiting(let nwError):
                     self.lock.lock()
+                    guard self.listener === newListener else {
+                        self.lock.unlock()
+                        return
+                    }
                     let startCont = self.startContinuation
                     self.startContinuation = nil
                     self.lock.unlock()
                     if let startCont {
-                        newListener?.cancel()
+                        newListener.stateUpdateHandler = nil
+                        newListener.newConnectionHandler = nil
+                        newListener.cancel()
                         startCont.resume(throwing: LocalOAuthError.tokenExchangeFailed("Loopback port busy: \(nwError.localizedDescription)"))
                     }
                 case .failed(let nwError):
                     self.lock.lock()
+                    guard self.listener === newListener else {
+                        self.lock.unlock()
+                        return
+                    }
                     let startCont = self.startContinuation
                     self.startContinuation = nil
                     self.lock.unlock()
-                    startCont?.resume(throwing: LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)"))
-                    self.finishCallback(with: .failure(LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)")))
+                    let failure = LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)")
+                    if let startCont {
+                        startCont.resume(throwing: failure)
+                    } else {
+                        self.finishCallback(with: .failure(failure))
+                    }
                 case .cancelled:
                     self.lock.lock()
+                    guard self.listener === newListener else {
+                        self.lock.unlock()
+                        return
+                    }
                     let startCont = self.startContinuation
                     self.startContinuation = nil
                     self.lock.unlock()
@@ -149,31 +184,35 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
     }
 
     func waitForCallback(timeoutSeconds: UInt64 = 180) async throws -> URL {
-        let timeoutTask = Task { [weak self] () -> Void in
-            do {
-                try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
-            } catch {
-                return
+        try await withTaskCancellationHandler {
+            let timeoutTask = Task { [weak self] () -> Void in
+                do {
+                    try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                } catch {
+                    return
+                }
+                self?.cancel(with: LocalOAuthError.tokenExchangeFailed("Quá thời gian chờ đăng nhập OAuth (\(timeoutSeconds)s)."))
             }
-            self?.cancel(with: LocalOAuthError.tokenExchangeFailed("Quá thời gian chờ đăng nhập OAuth (\(timeoutSeconds)s)."))
-        }
-        defer { timeoutTask.cancel() }
+            defer { timeoutTask.cancel() }
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            lock.lock()
-            if let buffered = bufferedResult {
-                bufferedResult = nil
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+                lock.lock()
+                if let buffered = bufferedResult {
+                    bufferedResult = nil
+                    lock.unlock()
+                    continuation.resume(with: buffered)
+                    return
+                }
+                if isStopped || Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: LocalOAuthError.cancelled)
+                    return
+                }
+                callbackContinuation = continuation
                 lock.unlock()
-                continuation.resume(with: buffered)
-                return
             }
-            if isStopped {
-                lock.unlock()
-                continuation.resume(throwing: LocalOAuthError.cancelled)
-                return
-            }
-            callbackContinuation = continuation
-            lock.unlock()
+        } onCancel: {
+            self.cancel(with: LocalOAuthError.cancelled)
         }
     }
 
@@ -253,27 +292,54 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
             return
         }
 
-        let target = String(parts[1])
-        if target == "/favicon.ico" || target.hasPrefix("/favicon.") {
+        let method = parts[0].uppercased()
+        guard method == "GET" else {
             sendResponseAndClose(
-                statusLine: "HTTP/1.1 204 No Content",
-                contentType: "text/plain",
-                body: "",
+                statusLine: "HTTP/1.1 405 Method Not Allowed",
+                contentType: "text/plain; charset=utf-8",
+                body: "Method not allowed.",
                 on: connection
             )
             return
+        }
+
+        let target = String(parts[1])
+        let normalizedTarget: String
+        if let absoluteComps = URLComponents(string: target), absoluteComps.scheme != nil {
+            let pathPart = absoluteComps.percentEncodedPath.isEmpty ? "/" : absoluteComps.percentEncodedPath
+            let queryPart = absoluteComps.percentEncodedQuery.map { "?\($0)" } ?? ""
+            normalizedTarget = pathPart + queryPart
+        } else {
+            normalizedTarget = target.hasPrefix("/") ? target : "/\(target)"
         }
 
         lock.lock()
         let port = boundPort
         lock.unlock()
 
-        let normalizedTarget = target.hasPrefix("/") ? target : "/\(target)"
-        guard let callbackURL = URL(string: "http://127.0.0.1:\(port)\(normalizedTarget)") else {
+        guard let callbackURL = URL(string: "http://127.0.0.1:\(port)\(normalizedTarget)"),
+              let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             sendResponseAndClose(
                 statusLine: "HTTP/1.1 400 Bad Request",
                 contentType: "text/plain; charset=utf-8",
                 body: "Malformed callback URL.",
+                on: connection
+            )
+            return
+        }
+
+        let rawPath = comps.path.isEmpty ? "/" : comps.path
+        let normalizedPath = (rawPath.count > 1 && rawPath.hasSuffix("/"))
+            ? String(rawPath.dropLast())
+            : rawPath
+        if normalizedPath != expectedPath {
+            let isIconProbe = normalizedPath == "/favicon.ico"
+                || normalizedPath.hasPrefix("/favicon.")
+                || normalizedPath.hasPrefix("/apple-touch-icon")
+            sendResponseAndClose(
+                statusLine: isIconProbe ? "HTTP/1.1 204 No Content" : "HTTP/1.1 404 Not Found",
+                contentType: "text/plain; charset=utf-8",
+                body: isIconProbe ? "" : "Not found.",
                 on: connection
             )
             return
@@ -491,7 +557,7 @@ public final class LocalAIAuthService: ObservableObject {
         }
 
         let pkce = PKCEPair.generate()
-        let server = LoopbackOAuthServer()
+        let server = LoopbackOAuthServer(expectedPath: LocalOAuthEndpoints.openAICodexCallbackPath)
         activeLoopbackServer = server
 
         do {
@@ -834,15 +900,31 @@ public final class LocalAIAuthService: ObservableObject {
         let activeWS = mergedWorkspaces.first(where: { $0.id == resolvedWorkspaceID })
         let planLabel = activeWS?.displayTitle ?? (planRaw.isEmpty ? "ChatGPT" : "ChatGPT \(planRaw.capitalized)")
 
-        // Save tokens strictly inside KeychainVault (both account-level and selected-workspace-scoped).
-        KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
-        if let resolvedWorkspaceID {
-            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
-        }
-        if let refreshToken, !refreshToken.isEmpty {
-            KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+        // Save tokens strictly inside KeychainVault.
+        // When re-authenticating a specific workspace (SSO) and account-level credentials already exist,
+        // write ONLY to workspace-scoped keys so shared account-level tokens are never overwritten.
+        let acctAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+        let acctRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+        let cleanPreferredWorkspaceID = preferredWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPreferredWorkspace = (cleanPreferredWorkspaceID?.isEmpty == false)
+        let hasExistingAccountCreds = hasNonEmptyKeychainValue(acctAccessKey) || hasNonEmptyKeychainValue(acctRefreshKey)
+        let workspaceTargetID = (hasPreferredWorkspace ? cleanPreferredWorkspaceID : nil) ?? resolvedWorkspaceID
+
+        if hasPreferredWorkspace && hasExistingAccountCreds, let workspaceTargetID {
+            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: workspaceTargetID))
+            if let refreshToken, !refreshToken.isEmpty {
+                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: workspaceTargetID))
+            }
+        } else {
+            KeychainVault.saveString(accessToken, forKey: acctAccessKey)
             if let resolvedWorkspaceID {
-                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
+                KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
+            }
+            if let refreshToken, !refreshToken.isEmpty {
+                KeychainVault.saveString(refreshToken, forKey: acctRefreshKey)
+                if let resolvedWorkspaceID {
+                    KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
+                }
             }
         }
 
@@ -917,17 +999,34 @@ public final class LocalAIAuthService: ObservableObject {
         }
         let wsAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: workspaceID)
         let acctAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
-        let existingAccess = KeychainVault.loadString(forKey: wsAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? KeychainVault.loadString(forKey: acctAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wsAccess = workspaceID != nil
+            ? KeychainVault.loadString(forKey: wsAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let acctAccess = KeychainVault.loadString(forKey: acctAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingAccess = (wsAccess?.isEmpty == false ? wsAccess : nil)
+            ?? (acctAccess?.isEmpty == false ? acctAccess : nil)
 
-        if !force, let token = existingAccess, !token.isEmpty, !record.isTokenExpiringSoon(leewaySeconds: 120) {
-            return token
+        if !force, let token = existingAccess, !token.isEmpty {
+            let now = Date()
+            let isExpiringSoon: Bool
+            if let jwtExpiresAt = LocalJWTClaims.decodeJWT(token)?.expiresAt {
+                isExpiringSoon = now.addingTimeInterval(120) >= jwtExpiresAt
+            } else {
+                isExpiringSoon = record.isTokenExpiringSoon(now: now, leewaySeconds: 120)
+            }
+            if !isExpiringSoon {
+                return token
+            }
         }
 
         let wsRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: workspaceID)
         let acctRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
-        guard let refreshToken = (KeychainVault.loadString(forKey: wsRefreshKey) ?? KeychainVault.loadString(forKey: acctRefreshKey))?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        let wsRefresh = workspaceID != nil
+            ? KeychainVault.loadString(forKey: wsRefreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let acctRefresh = KeychainVault.loadString(forKey: acctRefreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usedWorkspaceRefresh = (wsRefresh?.isEmpty == false)
+        guard let refreshToken = (usedWorkspaceRefresh ? wsRefresh : acctRefresh),
               !refreshToken.isEmpty else {
             if let token = existingAccess, !token.isEmpty {
                 return token
@@ -965,18 +1064,27 @@ public final class LocalAIAuthService: ObservableObject {
         let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
 
-        KeychainVault.saveString(newAccess, forKey: acctAccessKey)
-        if workspaceID != nil {
+        if usedWorkspaceRefresh && workspaceID != nil {
             KeychainVault.saveString(newAccess, forKey: wsAccessKey)
-        }
-        if let newRefresh, !newRefresh.isEmpty {
-            KeychainVault.saveString(newRefresh, forKey: acctRefreshKey)
-            if workspaceID != nil {
+            if let newRefresh, !newRefresh.isEmpty {
                 KeychainVault.saveString(newRefresh, forKey: wsRefreshKey)
+            }
+        } else {
+            KeychainVault.saveString(newAccess, forKey: acctAccessKey)
+            if workspaceID != nil {
+                KeychainVault.saveString(newAccess, forKey: wsAccessKey)
+            }
+            if let newRefresh, !newRefresh.isEmpty {
+                KeychainVault.saveString(newRefresh, forKey: acctRefreshKey)
+                if workspaceID != nil {
+                    KeychainVault.saveString(newRefresh, forKey: wsRefreshKey)
+                }
             }
         }
 
-        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        if !usedWorkspaceRefresh || record.selectedWorkspaceID == workspaceID {
+            record.tokenExpiresAt = LocalJWTClaims.decodeJWT(newAccess)?.expiresAt ?? Date().addingTimeInterval(expiresIn)
+        }
         record.lastRefreshedAt = Date()
         upsertAccount(record)
         return newAccess
@@ -1389,6 +1497,8 @@ public final class LocalAIAuthService: ObservableObject {
 
         let existing = accounts.first(where: { $0.kind == .googleGemini })
         let accountID = existing?.id ?? UUID()
+        KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+        KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
         KeychainVault.saveString(trimmed, forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
 
         let record = LocalAIAccountRecord(
@@ -1432,7 +1542,7 @@ public final class LocalAIAuthService: ObservableObject {
         }
 
         let pkce = PKCEPair.generate()
-        let server = LoopbackOAuthServer()
+        let server = LoopbackOAuthServer(expectedPath: "/auth/callback")
         activeLoopbackServer = server
 
         do {
@@ -1491,6 +1601,7 @@ public final class LocalAIAuthService: ObservableObject {
 
             let existing = accounts.first(where: { $0.kind == .googleGemini })
             let accountID = existing?.id ?? UUID()
+            KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
             KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
             if let refreshToken, !refreshToken.isEmpty {
                 KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
@@ -1537,6 +1648,8 @@ public final class LocalAIAuthService: ObservableObject {
 
         let existing = accounts.first(where: { $0.kind == .anthropicClaude })
         let accountID = existing?.id ?? UUID()
+        KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+        KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
         KeychainVault.saveString(trimmed, forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
 
         let record = LocalAIAccountRecord(
@@ -1571,7 +1684,7 @@ public final class LocalAIAuthService: ObservableObject {
         }
 
         let pkce = PKCEPair.generate()
-        let server = LoopbackOAuthServer()
+        let server = LoopbackOAuthServer(expectedPath: "/callback")
         activeLoopbackServer = server
 
         do {
@@ -1633,6 +1746,7 @@ public final class LocalAIAuthService: ObservableObject {
 
             let existing = accounts.first(where: { $0.kind == .anthropicClaude })
             let accountID = existing?.id ?? UUID()
+            KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
             KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
             if let refreshToken, !refreshToken.isEmpty {
                 KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
@@ -1696,6 +1810,10 @@ public final class LocalAIAuthService: ObservableObject {
             }
             if record.kind == .googleGemini {
                 let refreshed = try await refreshGoogleOAuthTokenIfNeeded(accountID: accountID)
+                return (refreshed, nil)
+            }
+            if record.kind == .anthropicClaude {
+                let refreshed = try await refreshAnthropicOAuthTokenIfNeeded(accountID: accountID)
                 return (refreshed, nil)
             }
             let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
@@ -1772,6 +1890,59 @@ public final class LocalAIAuthService: ObservableObject {
         return newAccess
     }
 
+    private func refreshAnthropicOAuthTokenIfNeeded(accountID: UUID) async throws -> String {
+        guard var record = account(id: accountID), record.kind == .anthropicClaude else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+        let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
+        let existing = KeychainVault.loadString(forKey: accessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing, !existing.isEmpty, !record.isTokenExpiringSoon(leewaySeconds: 120) {
+            return existing
+        }
+        let refreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
+        guard let refreshToken = KeychainVault.loadString(forKey: refreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !refreshToken.isEmpty,
+              let tokenURL = URL(string: "https://console.anthropic.com/v1/oauth/token") else {
+            if let existing, !existing.isEmpty { return existing }
+            throw LocalOAuthError.refreshFailed(L10n.tr(
+                "Phiên Anthropic Claude OAuth đã hết hạn. Vui lòng đăng nhập lại.",
+                "Anthropic Claude OAuth session expired. Please sign in again."
+            ))
+        }
+
+        var req = URLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": LocalOAuthEndpoints.anthropicOAuthClientID
+        ])
+
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let newAccess = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !newAccess.isEmpty else {
+            let detail = AIProviderClient.extractErrorMessage(data)
+            throw LocalOAuthError.refreshFailed("Anthropic OAuth refresh (HTTP \(status)): \(detail)")
+        }
+
+        let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+        KeychainVault.saveString(newAccess, forKey: accessKey)
+        if let newRefresh, !newRefresh.isEmpty {
+            KeychainVault.saveString(newRefresh, forKey: refreshKey)
+        }
+        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        record.lastRefreshedAt = Date()
+        upsertAccount(record)
+        return newAccess
+    }
+
     // MARK: - Device Flow Control & Sign Out
 
     public func cancelActiveDeviceFlow() {
@@ -1787,9 +1958,14 @@ public final class LocalAIAuthService: ObservableObject {
             KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
             KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
             KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
-            for ws in record.workspaces {
-                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: ws.id))
-                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: ws.id))
+            var workspaceIDs = Set(record.workspaces.map(\.id))
+            if let selectedID = record.selectedWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !selectedID.isEmpty {
+                workspaceIDs.insert(selectedID)
+            }
+            for wsID in workspaceIDs {
+                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: wsID))
+                KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: wsID))
             }
         }
         accounts.removeAll { $0.id == accountID }

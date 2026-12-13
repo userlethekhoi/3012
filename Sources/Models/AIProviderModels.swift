@@ -84,7 +84,12 @@ public struct AICustomHeaderItem: Codable, Identifiable, Hashable {
         let lowVal = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lowVal.contains("{{api_key}}") || lowVal.isEmpty { return false }
         let sensitiveNames = ["authorization", "x-api-key", "api-key", "x-auth-token", "cookie", "set-cookie", "proxy-authorization"]
-        if sensitiveNames.contains(lowKey) || lowKey.contains("secret") || lowKey.contains("token") {
+        if sensitiveNames.contains(lowKey)
+            || lowKey.contains("secret")
+            || lowKey.contains("token")
+            || lowKey.contains("api-key")
+            || lowKey.contains("api_key")
+            || lowKey.contains("apikey") {
             return true
         }
         return lowVal.hasPrefix("bearer ") || lowVal.contains("sk-")

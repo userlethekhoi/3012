@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+import CoreFoundation
+#endif
 
 /// 4-level user-controlled permission matrix for the On-Device Autonomous AI Agent.
 /// The agent never silently acts beyond the level explicitly chosen by the user.
@@ -462,11 +465,28 @@ public enum OnDeviceAgentPolicyEvaluator {
             let v4 = (UInt8(g[6] >> 8), UInt8(g[6] & 0xff), UInt8(g[7] >> 8), UInt8(g[7] & 0xff))
             return isPrivateOrReservedIPv4(v4)
         }
+        // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765)
+        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0xffff && g[5] == 0 {
+            return true
+        }
         // IPv4-compatible ::a.b.c.d
         if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
             let v4 = (UInt8(g[6] >> 8), UInt8(g[6] & 0xff), UInt8(g[7] >> 8), UInt8(g[7] & 0xff))
             return isPrivateOrReservedIPv4(v4)
         }
+        // NAT64 64:ff9b::/96 (RFC 6052 Well-Known Prefix — inspect embedded IPv4 so IPv6-only iOS cellular carriers work!)
+        // and 64:ff9b:1::/48 (RFC 8215 Local-Use NAT64 — always blocked)
+        if g[0] == 0x0064 && g[1] == 0xff9b {
+            if g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+                let v4 = (UInt8(g[6] >> 8), UInt8(g[6] & 0xff), UInt8(g[7] >> 8), UInt8(g[7] & 0xff))
+                return isPrivateOrReservedIPv4(v4)
+            }
+            if g[2] == 0x0001 { return true }
+        }
+        // Teredo 2001:0000::/32
+        if g[0] == 0x2001 && g[1] == 0x0000 { return true }
+        // 6to4 2002::/16
+        if g[0] == 0x2002 { return true }
         // fc00::/7 Unique Local Address (fc00..fdff)
         if (g[0] & 0xfe00) == 0xfc00 { return true }
         // fe80::/10 Link-Local (fe80..febf)
@@ -668,16 +688,34 @@ public enum OnDeviceAgentToolParser {
                     for (k, v) in obj {
                         if let s = v as? String {
                             mergedArgs[k] = s
-                        } else if let n = v as? NSNumber {
-                            if type(of: n) == type(of: NSNumber(value: true)) {
-                                mergedArgs[k] = n.boolValue ? "true" : "false"
-                            } else {
-                                mergedArgs[k] = n.stringValue
+                        } else {
+                            #if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+                            if let n = v as? NSNumber {
+                                if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                                    mergedArgs[k] = n.boolValue ? "true" : "false"
+                                } else {
+                                    mergedArgs[k] = n.stringValue
+                                }
+                            } else if JSONSerialization.isValidJSONObject(v),
+                                      let nestedData = try? JSONSerialization.data(withJSONObject: v, options: []),
+                                      let nestedStr = String(data: nestedData, encoding: .utf8) {
+                                mergedArgs[k] = nestedStr
                             }
-                        } else if JSONSerialization.isValidJSONObject(v),
-                                  let nestedData = try? JSONSerialization.data(withJSONObject: v, options: []),
-                                  let nestedStr = String(data: nestedData, encoding: .utf8) {
-                            mergedArgs[k] = nestedStr
+                            #else
+                            if let b = v as? Bool {
+                                mergedArgs[k] = b ? "true" : "false"
+                            } else if let n = v as? NSNumber {
+                                mergedArgs[k] = n.stringValue
+                            } else if let i = v as? Int {
+                                mergedArgs[k] = String(i)
+                            } else if let d = v as? Double {
+                                mergedArgs[k] = String(d)
+                            } else if JSONSerialization.isValidJSONObject(v),
+                                      let nestedData = try? JSONSerialization.data(withJSONObject: v, options: []),
+                                      let nestedStr = String(data: nestedData, encoding: .utf8) {
+                                mergedArgs[k] = nestedStr
+                            }
+                            #endif
                         }
                     }
                 }

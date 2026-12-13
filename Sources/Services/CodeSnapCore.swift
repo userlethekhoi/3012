@@ -699,7 +699,7 @@ public enum CodeSnapCore {
                     i += 2
                     continue
                 }
-                if ch == "\"" || ch == "'" || ch == "`" {
+                if ch == "\"" || ch == "`" {
                     let quote = ch
                     i += 1
                     while i < n {
@@ -713,6 +713,70 @@ public enum CodeSnapCore {
                         }
                         i += 1
                     }
+                    continue
+                }
+                if ch == "'" {
+                    // Guard against C++ digit separators (`1'000`) and Rust lifetime / loop label
+                    // annotations (`'a`, `'static`, `'_`, `'outer:`) so they never swallow `{`.
+                    let prevChar: Character? = i > 0 ? chars[i - 1] : nil
+                    if prevChar?.isNumber == true && i + 1 < n && chars[i + 1].isNumber {
+                        i += 1
+                        continue
+                    }
+
+                    var closeIdx: Int? = nil
+                    var k = i + 1
+                    while k < n {
+                        if chars[k] == "\\" && k + 1 < n {
+                            k += 2
+                            continue
+                        }
+                        if chars[k] == "'" {
+                            closeIdx = k
+                            break
+                        }
+                        k += 1
+                    }
+                    guard let matchingQuoteIdx = closeIdx else {
+                        i += 1
+                        continue
+                    }
+
+                    if i + 1 < n && (chars[i + 1] == "_" || chars[i + 1].isLetter) {
+                        var j = i + 2
+                        while j < n && (chars[j] == "_" || chars[j].isLetter || chars[j].isNumber) {
+                            j += 1
+                        }
+                        let nextChar: Character? = j < n ? chars[j] : nil
+                        if nextChar != "'" {
+                            var prevNonSpace: Character? = nil
+                            var p = i - 1
+                            while p >= 0 {
+                                if chars[p] != " " && chars[p] != "\t" {
+                                    prevNonSpace = chars[p]
+                                    break
+                                }
+                                p -= 1
+                            }
+                            let ident = String(chars[(i + 1)..<j])
+                            let isRustLabelColon = nextChar == ":"
+                                && (j + 1 == n || chars[j + 1] == " " || chars[j + 1] == "\t")
+                            let isExplicitLifetime = prevChar == "<"
+                                || prevChar == "&"
+                                || nextChar == ">"
+                                || isRustLabelColon
+                                || ((ident == "static" || ident == "_")
+                                    && (prevNonSpace == ":" || prevNonSpace == "+" || prevNonSpace == ","))
+                                || (!seenOpenBrace && prevNonSpace == ","
+                                    && (nextChar == "," || nextChar == ">" || nextChar == ":" || nextChar == "+"))
+                            if isExplicitLifetime {
+                                i = j
+                                continue
+                            }
+                        }
+                    }
+
+                    i = matchingQuoteIdx + 1
                     continue
                 }
                 if ch == "(" {

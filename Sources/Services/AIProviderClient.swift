@@ -811,6 +811,7 @@ public enum AIProviderClient {
         tools: [AgentToolKind],
         extraHeaders: [String: String] = [:],
         allowToolFallbackRetry: Bool = true,
+        allowStreamOptions: Bool = true,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -831,7 +832,8 @@ public enum AIProviderClient {
             payload["tools"] = AgentToolSchemaBuilder.openAIChatTools(for: tools)
             payload["tool_choice"] = "auto"
         }
-        if allowToolFallbackRetry && supportsOpenAIStreamOptionsUsage(base: base) {
+        let includeStreamOptions = allowStreamOptions && supportsOpenAIStreamOptionsUsage(base: base)
+        if includeStreamOptions {
             payload["stream_options"] = ["include_usage": true]
         }
 
@@ -891,17 +893,30 @@ public enum AIProviderClient {
                     }
                     if let tcs = delta["tool_calls"] as? [[String: Any]] {
                         for tc in tcs {
-                            let idx = intValue(tc["index"]) ?? toolBuilders.count
+                            let fn = tc["function"] as? [String: Any]
+                            let tid = (tc["id"] as? String) ?? ""
+                            let fnName = (fn?["name"] as? String) ?? ""
+                            let idx: Int
+                            if let explicitIdx = intValue(tc["index"]) {
+                                idx = explicitIdx
+                            } else if !tid.isEmpty,
+                                      let existingIdx = toolBuilders.first(where: { $0.value.id == tid })?.key {
+                                idx = existingIdx
+                            } else if tid.isEmpty && fnName.isEmpty {
+                                idx = toolBuilders.keys.max() ?? 0
+                            } else {
+                                idx = toolBuilders.keys.max().map { $0 + 1 } ?? 0
+                            }
                             var entry = toolBuilders[idx] ?? (id: "", name: "", args: "")
-                            if let tid = tc["id"] as? String, !tid.isEmpty {
+                            if !tid.isEmpty {
                                 entry.id = tid
                             }
-                            if let fn = tc["function"] as? [String: Any] {
-                                if let n = fn["name"] as? String, !n.isEmpty {
+                            if let fn {
+                                if !fnName.isEmpty {
                                     if entry.name.isEmpty {
-                                        entry.name = n
-                                    } else if n != entry.name {
-                                        entry.name += n
+                                        entry.name = fnName
+                                    } else if fnName != entry.name {
+                                        entry.name += fnName
                                     }
                                 }
                                 if let a = fn["arguments"] as? String, !a.isEmpty {
@@ -964,12 +979,38 @@ public enum AIProviderClient {
                 throw AIProviderError.emptyResponse
             }
         } catch let err as AIProviderError {
-            // Gracefully fall back to XML tool protocol if a provider/model rejects native `tools` parameter
-            if allowToolFallbackRetry && attachTools && !produced,
-               case .http(let code, let detail) = err,
-               (code == 400 || code == 404 || code == 422) {
+            if !produced, case .http(let code, let detail) = err {
                 let low = detail.lowercased()
-                if low.contains("tool") || low.contains("function") || low.contains("unsupported") || low.contains("stream_options") {
+                let isStreamOptionsError = includeStreamOptions
+                    && (code == 400 || code == 422)
+                    && (low.contains("stream_options")
+                        || low.contains("include_usage")
+                        || low.contains("extra_forbidden")
+                        || low.contains("unrecognized")
+                        || low.contains("unknown field")
+                        || low.contains("unknown parameter")
+                        || (!attachTools && low.contains("unsupported")))
+                if isStreamOptionsError {
+                    try await streamOpenAICompatibleEvents(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        tools: tools,
+                        extraHeaders: extraHeaders,
+                        allowToolFallbackRetry: allowToolFallbackRetry,
+                        allowStreamOptions: false,
+                        emit: emit,
+                        emitText: emitText
+                    )
+                    return
+                }
+                // Gracefully fall back to XML tool protocol if a provider/model rejects native `tools` parameter
+                if allowToolFallbackRetry && attachTools && (code == 400 || code == 404 || code == 422),
+                   (low.contains("tool") || low.contains("function") || low.contains("unsupported")) {
                     try await streamOpenAICompatibleEvents(
                         base: base,
                         key: key,
@@ -981,6 +1022,7 @@ public enum AIProviderClient {
                         tools: [],
                         extraHeaders: extraHeaders,
                         allowToolFallbackRetry: false,
+                        allowStreamOptions: false,
                         emit: emit,
                         emitText: emitText
                     )
@@ -1084,10 +1126,14 @@ public enum AIProviderClient {
             let target = (dict["response"] as? [String: Any]) ?? dict
             guard let output = target["output"] as? [[String: Any]] else { return }
             for item in output where (item["type"] as? String) == "function_call" {
-                let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
-                guard emittedItemIDs.insert(itemID).inserted else { continue }
+                let rawItemID = (item["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let rawCallID = (item["call_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let itemID = rawItemID ?? rawCallID ?? UUID().uuidString
+                let callID = rawCallID ?? itemID
+                guard !emittedItemIDs.contains(itemID) && !emittedItemIDs.contains(callID) else { continue }
                 guard let name = item["name"] as? String, !name.isEmpty else { continue }
-                let callID = (item["call_id"] as? String) ?? itemID
+                emittedItemIDs.insert(itemID)
+                emittedItemIDs.insert(callID)
                 let args = (item["arguments"] as? String) ?? "{}"
                 produced = true
                 emit(.toolCall(AgentNativeToolCall(id: callID, name: name, argumentsJSON: args.isEmpty ? "{}" : args)))
@@ -1165,15 +1211,20 @@ public enum AIProviderClient {
                    let item = event["item"] as? [String: Any],
                    (item["type"] as? String) == "function_call" {
                     let outIdx = intValue(event["output_index"])
-                    let itemID = (item["id"] as? String)
+                    let rawItemID = (item["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let rawCallID = (item["call_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let itemID = rawItemID
                         ?? outIdx.flatMap { itemIDByOutputIndex[$0] }
+                        ?? rawCallID
                         ?? UUID().uuidString
                     let accumulated = callsByItemID.removeValue(forKey: itemID)
                     let name = ((item["name"] as? String)?.isEmpty == false ? (item["name"] as? String) : nil) ?? accumulated?.name ?? ""
-                    let callID = ((item["call_id"] as? String)?.isEmpty == false ? (item["call_id"] as? String) : nil) ?? accumulated?.callID ?? itemID
+                    let callID = rawCallID ?? accumulated?.callID ?? itemID
                     let itemArgs = (item["arguments"] as? String) ?? ""
                     let finalArgs = !itemArgs.isEmpty ? itemArgs : (accumulated?.args ?? "{}")
-                    if !name.isEmpty, emittedItemIDs.insert(itemID).inserted {
+                    if !name.isEmpty, !emittedItemIDs.contains(itemID) && !emittedItemIDs.contains(callID) {
+                        emittedItemIDs.insert(itemID)
+                        emittedItemIDs.insert(callID)
                         produced = true
                         emit(.toolCall(AgentNativeToolCall(id: callID, name: name, argumentsJSON: finalArgs.isEmpty ? "{}" : finalArgs)))
                     }
@@ -1213,11 +1264,14 @@ public enum AIProviderClient {
             // Flush any unfinished function_call builders
             for itemID in callOrder {
                 guard let pending = callsByItemID.removeValue(forKey: itemID),
-                      !pending.name.isEmpty,
-                      emittedItemIDs.insert(itemID).inserted else { continue }
+                      !pending.name.isEmpty else { continue }
+                let callID = pending.callID.isEmpty ? itemID : pending.callID
+                guard !emittedItemIDs.contains(itemID) && !emittedItemIDs.contains(callID) else { continue }
+                emittedItemIDs.insert(itemID)
+                emittedItemIDs.insert(callID)
                 produced = true
                 emit(.toolCall(AgentNativeToolCall(
-                    id: pending.callID.isEmpty ? itemID : pending.callID,
+                    id: callID,
                     name: pending.name,
                     argumentsJSON: pending.args.isEmpty ? "{}" : pending.args
                 )))
@@ -1343,7 +1397,7 @@ public enum AIProviderClient {
         var produced = false
         var inputTokens = 0
         var outputTokens = 0
-        var toolBlocks: [Int: (id: String, name: String, args: String)] = [:]
+        var toolBlocks: [Int: (id: String, name: String, args: String, hasInitialInputOnly: Bool)] = [:]
 
         let leftover = try await consumeSSE(req) { event in
             let eventType = (event["type"] as? String) ?? ""
@@ -1367,10 +1421,12 @@ public enum AIProviderClient {
                     let tid = (block["id"] as? String) ?? UUID().uuidString
                     let name = (block["name"] as? String) ?? ""
                     var initialArgs = ""
+                    var hasInitialInputOnly = false
                     if let inputDict = block["input"] as? [String: Any], !inputDict.isEmpty {
                         initialArgs = jsonSerializedString(inputDict, fallback: "")
+                        hasInitialInputOnly = !initialArgs.isEmpty
                     }
-                    toolBlocks[idx] = (id: tid, name: name, args: initialArgs)
+                    toolBlocks[idx] = (id: tid, name: name, args: initialArgs, hasInitialInputOnly: hasInitialInputOnly)
                     produced = true
                 }
             case "content_block_delta":
@@ -1384,8 +1440,13 @@ public enum AIProviderClient {
                     produced = true
                     emit(.thinking(thinking))
                 } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
-                    if var entry = toolBlocks[idx] {
-                        entry.args += partial
+                    if var entry = toolBlocks[idx], !partial.isEmpty {
+                        if entry.hasInitialInputOnly {
+                            entry.args = partial
+                            entry.hasInitialInputOnly = false
+                        } else {
+                            entry.args += partial
+                        }
                         toolBlocks[idx] = entry
                     }
                 }

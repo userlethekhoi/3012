@@ -758,6 +758,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         var wasAtFit: Bool = true
         private var lastReportedPercent: Int = 100
         private var lastReportedAtFit: Bool = true
+        private var isSuppressingZoomDelegate: Bool = false
 
         init(parent: ZoomableSnapStageView) {
             self.parent = parent
@@ -768,6 +769,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            guard !isSuppressingZoomDelegate else { return }
             centerContent(in: scrollView)
             syncZoomState(from: scrollView)
         }
@@ -795,6 +797,10 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
             guard let scrollView = scrollView, let container = contentContainerView else { return }
             let previousScale = scrollView.zoomScale
             lastContentSize = newSize
+
+            let wasSuppressing = isSuppressingZoomDelegate
+            isSuppressingZoomDelegate = true
+            defer { isSuppressingZoomDelegate = wasSuppressing }
 
             // Always reset zoomScale to 1.0 before modifying frame (avoids transform/frame corruption)
             scrollView.zoomScale = 1.0
@@ -851,6 +857,11 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
             guard boundsSize.width > 1 && boundsSize.height > 1 else { return }
             let fitScale = updateMinMaxScales(for: boundsSize, contentSize: lastContentSize, in: scrollView)
             wasAtFit = true
+
+            let wasSuppressing = isSuppressingZoomDelegate
+            isSuppressingZoomDelegate = true
+            defer { isSuppressingZoomDelegate = wasSuppressing }
+
             if animated {
                 UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
                     scrollView.zoomScale = fitScale
@@ -971,6 +982,7 @@ public struct CodeSnapPreviewSheet: View {
         fromSelection: false
     )
     @State private var cachedTokenizedLines: [[CodeSnapToken]] = [[]]
+    @State private var didInitialize: Bool = false
 
     // Interactive stage zoom / height / fullscreen state
     @State private var stageHeight: CGFloat = 310
@@ -1665,6 +1677,8 @@ public struct CodeSnapPreviewSheet: View {
                 }
             }
             .onAppear {
+                guard !didInitialize else { return }
+                didInitialize = true
                 if config.customTitle.isEmpty {
                     config.customTitle = fileName
                 }

@@ -2,6 +2,8 @@ import UIKit
 import Runestone
 
 public final class ProCodingAccessoryBar: UIInputView {
+    public static let vimSaveCommandNotification = Notification.Name("3012.editor.vimSaveCommand")
+
     public weak var targetTextView: TextView?
     public var tabWidthProvider: (() -> Int)?
     public var commentPrefixProvider: (() -> String)?
@@ -10,6 +12,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     public var onTriggerAI: (() -> Void)?
     public var onTriggerFind: (() -> Void)?
     public var onTriggerGoToLine: (() -> Void)?
+    public var onTriggerSave: (() -> Void)?
     public var onAfterProgrammaticEdit: ((TextView) -> Void)?
 
     private var hasActiveCompletion: Bool = false
@@ -32,10 +35,16 @@ public final class ProCodingAccessoryBar: UIInputView {
     private weak var compactToggleButton: UIButton?
     private weak var rowDividerView: UIView?
     private weak var row2ScrollView: UIScrollView?
+    private weak var vimQuickBarStack: UIStackView?
+    private weak var vimQuickBarSpacer: UIView?
     private var isCompactBar: Bool = UserDefaults.standard.bool(forKey: "3012.compactCodingBar")
     private var accumulatedX: CGFloat = 0
     private var accumulatedY: CGFloat = 0
     private let feedback = UIImpactFeedbackGenerator(style: .light)
+
+    private var isVimQuickBarEnabled: Bool {
+        UserDefaults.standard.bool(forKey: EditorProSettingsKeys.enableVimQuickBar)
+    }
 
     public override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: isCompactBar ? 36 : 64)
@@ -59,6 +68,38 @@ public final class ProCodingAccessoryBar: UIInputView {
         super.init(coder: coder)
         self.allowsSelfSizing = true
         setupUI()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow != nil {
+            refreshVimQuickBarVisibility()
+        }
+    }
+
+    private nonisolated func registerDefaultsObserver() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleUserDefaultsDidChange),
+            name: UserDefaults.didChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private nonisolated func handleUserDefaultsDidChange() {
+        Task { @MainActor [weak self] in
+            self?.refreshVimQuickBarVisibility()
+        }
+    }
+
+    private func refreshVimQuickBarVisibility() {
+        let enabled = isVimQuickBarEnabled
+        vimQuickBarStack?.isHidden = !enabled
+        vimQuickBarSpacer?.isHidden = !enabled
     }
 
     private func setupUI() {
@@ -172,7 +213,12 @@ public final class ProCodingAccessoryBar: UIInputView {
 
         applyCompactState(reloadKeyboard: false)
 
-        // MARK: Populate Row 1 — Quick Undo/Redo, Copy/Paste/Cut, Arrows & Trackpad
+        // MARK: Populate Row 1 — Optional Vim Quick-Motion Bar + Undo/Redo, Copy/Paste/Cut, Arrows & Trackpad
+        let vimStack = makeVimQuickBarStack()
+        let vimSpacer = makeGroupSpacer()
+        self.vimQuickBarStack = vimStack
+        self.vimQuickBarSpacer = vimSpacer
+
         let undoBtn = makeActionButton(title: nil, systemIcon: "arrow.uturn.backward", accent: false) { [weak self] in
             self?.triggerQuick(.undo)
         }
@@ -218,9 +264,11 @@ public final class ProCodingAccessoryBar: UIInputView {
         }
         let trackpadView = makeTrackpadPill()
 
-        for v in [undoBtn, redoBtn, makeGroupSpacer(), copyBtn, pasteBtn, cutBtn, makeGroupSpacer(), selBtn, leftArrow, downArrow, upArrow, rightArrow, homeBtn, endBtn, selectAllBtn, makeGroupSpacer(), trackpadView] {
+        for v in [vimStack, vimSpacer, undoBtn, redoBtn, makeGroupSpacer(), copyBtn, pasteBtn, cutBtn, makeGroupSpacer(), selBtn, leftArrow, downArrow, upArrow, rightArrow, homeBtn, endBtn, selectAllBtn, makeGroupSpacer(), trackpadView] {
             row1Stack.addArrangedSubview(v)
         }
+        refreshVimQuickBarVisibility()
+        registerDefaultsObserver()
 
         // MARK: Populate Row 2 — AI, Tab, Flick Symbols, Line Ops, Find
         let aiBtn = makeActionButton(title: nil, systemIcon: "cpu", accent: true) { [weak self] in
@@ -308,6 +356,129 @@ public final class ProCodingAccessoryBar: UIInputView {
             sep.heightAnchor.constraint(equalToConstant: 18)
         ])
         return sep
+    }
+
+    // MARK: - Vim Quick-Motion Keys (EditorProSettingsKeys.enableVimQuickBar)
+
+    private func makeVimQuickBarStack() -> UIStackView {
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.spacing = 4
+        stack.alignment = .center
+
+        let escBtn = makeVimKeyButton(title: "ESC", width: 36) { [weak self] in
+            self?.performVimEscape()
+        }
+        let zeroBtn = makeVimKeyButton(title: "0", width: 28) { [weak self] in
+            self?.triggerQuick(.moveLineStart)
+        }
+        let dollarBtn = makeVimKeyButton(title: "$", width: 28) { [weak self] in
+            self?.triggerQuick(.moveLineEnd)
+        }
+        let ddBtn = makeVimKeyButton(title: "dd", width: 32) { [weak self] in
+            self?.performVimDeleteLine()
+        }
+        let yyBtn = makeVimKeyButton(title: "yy", width: 32) { [weak self] in
+            self?.performVimYankLine()
+        }
+        let pBtn = makeVimKeyButton(title: "p", width: 28) { [weak self] in
+            self?.performVimPut()
+        }
+        let saveBtn = makeVimKeyButton(title: ":w", width: 32) { [weak self] in
+            self?.performVimSave()
+        }
+
+        for btn in [escBtn, zeroBtn, dollarBtn, ddBtn, yyBtn, pBtn, saveBtn] {
+            stack.addArrangedSubview(btn)
+        }
+        return stack
+    }
+
+    private func makeVimKeyButton(title: String, width: CGFloat, action: @escaping () -> Void) -> UIButton {
+        let btn = UIButton(type: .system)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.22)
+        btn.tintColor = .white
+        btn.layer.cornerRadius = 7
+        btn.layer.borderWidth = 0.8
+        btn.layer.borderColor = UIColor.systemTeal.withAlphaComponent(0.55).cgColor
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+        btn.setTitleColor(.white, for: .normal)
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: width),
+            btn.heightAnchor.constraint(equalToConstant: 29)
+        ])
+        btn.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        return btn
+    }
+
+    private func performVimEscape() {
+        feedback.impactOccurred()
+        guard let tv = targetTextView else { return }
+        let maxLen = (tv.text as NSString).length
+        let safeSel = Self.clampRange(tv.selectedRange, maxLength: maxLen)
+        if isSelectionMode || safeSel.length > 0 {
+            isSelectionMode = false
+            tv.selectedRange = NSRange(location: safeSel.location, length: 0)
+        } else {
+            tv.resignFirstResponder()
+        }
+    }
+
+    private func performVimDeleteLine() {
+        guard let tv = targetTextView else { return }
+        let ns = tv.text as NSString
+        if ns.length > 0 {
+            let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
+            let lineRange = ns.lineRange(for: NSRange(location: safeSel.location, length: 0))
+            UIPasteboard.general.string = ns.substring(with: lineRange)
+        }
+        triggerQuick(.deleteLine)
+    }
+
+    private func performVimYankLine() {
+        feedback.impactOccurred()
+        guard let tv = targetTextView else { return }
+        let ns = tv.text as NSString
+        guard ns.length > 0 else { return }
+        let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
+        let lineRange = ns.lineRange(for: NSRange(location: safeSel.location, length: 0))
+        UIPasteboard.general.string = ns.substring(with: lineRange)
+    }
+
+    private func performVimPut() {
+        guard let tv = targetTextView else { return }
+        guard let clip = UIPasteboard.general.string, !clip.isEmpty else { return }
+        let ns = tv.text as NSString
+        let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
+        if clip.hasSuffix("\n") && safeSel.length == 0 {
+            feedback.impactOccurred()
+            let lineRange = ns.lineRange(for: safeSel)
+            let currentLine = ns.substring(with: lineRange)
+            let insertLoc = lineRange.location + lineRange.length
+            let insertionText = currentLine.hasSuffix("\n")
+                ? clip
+                : "\n" + String(clip.dropLast())
+            tv.replace(NSRange(location: insertLoc, length: 0), withText: insertionText)
+            let newLen = (tv.text as NSString).length
+            let cursorLoc = min(currentLine.hasSuffix("\n") ? insertLoc : insertLoc + 1, newLen)
+            tv.selectedRange = NSRange(location: cursorLoc, length: 0)
+            tv.scrollRangeToVisible(tv.selectedRange)
+            onAfterProgrammaticEdit?(tv)
+        } else {
+            triggerQuick(.paste)
+        }
+    }
+
+    private func performVimSave() {
+        feedback.impactOccurred()
+        if let onTriggerSave {
+            onTriggerSave()
+        } else {
+            NotificationCenter.default.post(name: Self.vimSaveCommandNotification, object: nil)
+        }
     }
 
     private func triggerQuick(_ kind: EditorQuickActionKind, haptic: Bool = true) {

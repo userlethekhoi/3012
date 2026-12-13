@@ -72,6 +72,11 @@ private final class AgentCancelFlag: @unchecked Sendable {
     }
 }
 
+private struct SemanticCandidateFile: Sendable {
+    let rel: String
+    let url: URL
+}
+
 private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
@@ -81,7 +86,9 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         guard let targetURL = request.url?.absoluteString,
-              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL) else {
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL),
+              let targetHost = request.url?.host,
+              OnDeviceAgentService.resolveAndValidatePublicHost(targetHost) else {
             completionHandler(nil)
             return
         }
@@ -127,11 +134,27 @@ public final class OnDeviceAgentService: ObservableObject {
     @Published public var activePlan: AgentExecutionPlan? = nil
     @Published public private(set) var currentToolSummary: String = ""
 
+    private struct SemanticIndexCacheKey: Equatable {
+        let workspaceRootPath: String
+        let fileTreeCount: Int
+        let activeTabHash: Int
+        let maxFiles: Int
+    }
+
+    private struct SemanticIndexCacheEntry {
+        let key: SemanticIndexCacheKey
+        let index: CodebaseSemanticIndex
+    }
+
     private var runTask: Task<Void, Never>?
     private var activeRunID = UUID()
     private var approvalContinuation: CheckedContinuation<OnDeviceAgentApprovalChoice, Never>?
     private weak var activeRunner: CodeRunnerService?
     private weak var activeTheosService: TheosBuildService?
+    private var activeAssistantMessageID: UUID?
+    private weak var activeAIService: AIAgentService?
+    private var semanticIndexCache: SemanticIndexCacheEntry?
+    private var semanticIndexMutationEpoch: Int = 0
 
     public init() {
         let defaults = UserDefaults.standard
@@ -169,6 +192,31 @@ public final class OnDeviceAgentService: ObservableObject {
         currentTurn = 0
     }
 
+    private func finalizeActiveStreamingMessage(interrupted: Bool) {
+        guard let msgID = activeAssistantMessageID, let ai = activeAIService else {
+            activeAssistantMessageID = nil
+            activeAIService = nil
+            return
+        }
+        ai.mutateMessage(msgID) { msg in
+            if msg.isStreaming {
+                if interrupted {
+                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        msg.text = "_(Đã dừng)_"
+                    } else if !trimmed.hasSuffix("_(Đã dừng)_") {
+                        msg.text += "\n\n_(Đã dừng)_"
+                    }
+                }
+                msg.isStreaming = false
+            }
+        }
+        ai.bumpStreamRevision()
+        ai.flushHistoryToDisk()
+        activeAssistantMessageID = nil
+        activeAIService = nil
+    }
+
     public func stop() {
         activeRunID = UUID()
         if approvalContinuation != nil {
@@ -180,6 +228,7 @@ public final class OnDeviceAgentService: ObservableObject {
         }
         runTask?.cancel()
         runTask = nil
+        finalizeActiveStreamingMessage(interrupted: true)
         isRunning = false
         pendingApproval = nil
         liveThinkingText = ""
@@ -347,11 +396,12 @@ public final class OnDeviceAgentService: ObservableObject {
         let workspaceRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
             from: WorkspaceRulesLoader.load(from: boundRoot, maxTotalChars: 4000)
         )
-        let semanticContextBlock = buildAutomaticSemanticContext(
+        let semanticContextBlock = await buildAutomaticSemanticContext(
             query: userPrompt,
             workspace: workspace,
             maxTotalChars: 6000
         )
+        guard self.activeRunID == runID, !Task.isCancelled else { return }
 
         let effectivePermission: AgentPermissionLevel = (mode == .agent) ? permissionLevel : .readOnly
         let enabledTools: [AgentToolKind] = (mode == .agent)
@@ -394,6 +444,13 @@ public final class OnDeviceAgentService: ObservableObject {
         placeholder.workspacePath = boundRoot.path
         aiService.appendMessage(placeholder)
         let assistantMessageID = placeholder.id
+        activeAssistantMessageID = assistantMessageID
+        activeAIService = aiService
+        defer {
+            if self.activeRunID == runID && self.activeAssistantMessageID == assistantMessageID {
+                self.finalizeActiveStreamingMessage(interrupted: Task.isCancelled)
+            }
+        }
 
         let effectiveMaxTurns: Int
         switch mode {
@@ -546,7 +603,7 @@ public final class OnDeviceAgentService: ObservableObject {
                     $0.thinkingText = currentThinkingSnapshot.isEmpty ? nil : currentThinkingSnapshot
                     $0.thinkingDurationSec = currentDurationSnapshot > 0 ? currentDurationSnapshot : nil
                     if let extractedPlan { $0.executionPlan = extractedPlan }
-                    if let lastCheckpointID { $0.messageCheckpointID = lastCheckpointID }
+                    if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                 }
                 aiService.bumpStreamRevision()
 
@@ -592,7 +649,7 @@ public final class OnDeviceAgentService: ObservableObject {
                     let scopedEdits = parsedEdits.map { item -> AgentProposedEdit in
                         var copy = item
                         copy.workspacePath = WorkspaceManager.canonicalPath(boundRoot)
-                        copy.checkpointID = lastCheckpointID
+                        copy.checkpointID = nil
                         return copy
                     }
                     let testProposal = AgentTestProposal.extract(from: finalProse)
@@ -608,7 +665,7 @@ public final class OnDeviceAgentService: ObservableObject {
                         $0.proposedTestCommand = testProposal.command
                         $0.thinkingText = fullThinkingNarrative.isEmpty ? nil : fullThinkingNarrative
                         $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
-                        if let lastCheckpointID { $0.messageCheckpointID = lastCheckpointID }
+                        if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                         $0.isStreaming = false
                     }
                     aiService.bumpStreamRevision()
@@ -732,10 +789,12 @@ public final class OnDeviceAgentService: ObservableObject {
 
                     if exec.ok && !exec.mutatedPaths.isEmpty {
                         editedPathsThisRun.formUnion(exec.mutatedPaths)
+                        semanticIndexMutationEpoch &+= 1
+                        semanticIndexCache = nil
                         if let latestCP = projectAgent.checkpoints.first?.id {
                             lastCheckpointID = latestCP
                             aiService.mutateMessage(assistantMessageID) {
-                                $0.messageCheckpointID = latestCP
+                                $0.recordCheckpoint(latestCP)
                             }
                         }
                     }
@@ -967,7 +1026,7 @@ public final class OnDeviceAgentService: ObservableObject {
         }
 
         let preview = buildApprovalPreview(for: invocation)
-        return await withTaskCancellationHandler { @MainActor in
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled || self.activeRunID != runID {
                     continuation.resume(returning: .stopRun)
@@ -1065,13 +1124,13 @@ public final class OnDeviceAgentService: ObservableObject {
         return s.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    private static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+    private nonisolated static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
         var st = Darwin.stat()
         guard Darwin.lstat(path, &st) == 0 else { return false }
         return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
     }
 
-    private static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+    private nonisolated static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
         var current = root
         for part in components {
@@ -1120,26 +1179,106 @@ public final class OnDeviceAgentService: ObservableObject {
         workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL })?.isReadOnlyLargeFile ?? false
     }
 
-    private func buildWorkspaceSemanticIndex(workspace: WorkspaceManager, maxFiles: Int = 180) -> CodebaseSemanticIndex {
-        let idx = CodebaseSemanticIndex()
-        let files = workspace.flattenFiles(in: workspace.fileTree)
-        var entries: [(path: String, content: String)] = []
-        entries.reserveCapacity(min(files.count, maxFiles))
-        for fileURL in files {
-            guard entries.count < maxFiles else { break }
-            let rel = workspace.relativePath(for: fileURL)
-            if AgentContextSecretGuard.isSensitivePath(rel) { continue }
-            if Self.hasSymlinkInRelativeChain(rel, under: workspace.rootURL) { continue }
-            guard let content = readLiveText(url: fileURL, workspace: workspace, maxBytes: 96 * 1024),
-                  !content.isEmpty else { continue }
-            entries.append((path: rel, content: content))
+    private func computeSemanticIndexCacheKey(
+        workspace: WorkspaceManager,
+        fileTreeCount: Int,
+        maxFiles: Int
+    ) -> SemanticIndexCacheKey {
+        var hasher = Hasher()
+        hasher.combine(semanticIndexMutationEpoch)
+        if let active = workspace.activeTab {
+            hasher.combine(active.fileURL.standardizedFileURL.path)
+            hasher.combine(active.content.utf8.count)
+            hasher.combine(active.content.hashValue)
         }
-        idx.index(files: entries)
-        return idx
+        for tab in workspace.openTabs where tab.isDirty {
+            hasher.combine(tab.fileURL.standardizedFileURL.path)
+            hasher.combine(tab.content.utf8.count)
+            hasher.combine(tab.content.hashValue)
+        }
+        return SemanticIndexCacheKey(
+            workspaceRootPath: workspace.rootURL.standardizedFileURL.path,
+            fileTreeCount: fileTreeCount,
+            activeTabHash: hasher.finalize(),
+            maxFiles: maxFiles
+        )
     }
 
-    private func buildAutomaticSemanticContext(query: String, workspace: WorkspaceManager, maxTotalChars: Int) -> String {
-        let index = buildWorkspaceSemanticIndex(workspace: workspace, maxFiles: 120)
+    private func buildWorkspaceSemanticIndex(workspace: WorkspaceManager, maxFiles: Int = 180) async -> CodebaseSemanticIndex {
+        let files = workspace.flattenFiles(in: workspace.fileTree)
+        let cacheKey = computeSemanticIndexCacheKey(
+            workspace: workspace,
+            fileTreeCount: files.count,
+            maxFiles: maxFiles
+        )
+        if let cached = semanticIndexCache,
+           cached.key.workspaceRootPath == cacheKey.workspaceRootPath,
+           cached.key.fileTreeCount == cacheKey.fileTreeCount,
+           cached.key.activeTabHash == cacheKey.activeTabHash,
+           cached.key.maxFiles >= cacheKey.maxFiles {
+            return cached.index
+        }
+
+        let rootURL = workspace.rootURL
+        let startEpoch = semanticIndexMutationEpoch
+        var openTabBuffers: [String: String] = [:]
+        var skippedOpenTabPaths = Set<String>()
+        for tab in workspace.openTabs {
+            let stdPath = tab.fileURL.standardizedFileURL.path
+            if tab.isReadOnlyLargeFile || tab.content.utf8.count > 96 * 1024 {
+                skippedOpenTabPaths.insert(stdPath)
+            } else {
+                openTabBuffers[stdPath] = tab.content
+            }
+        }
+
+        var candidates: [SemanticCandidateFile] = []
+        candidates.reserveCapacity(files.count)
+        for fileURL in files {
+            let rel = workspace.relativePath(for: fileURL)
+            if AgentContextSecretGuard.isSensitivePath(rel) { continue }
+            candidates.append(SemanticCandidateFile(rel: rel, url: fileURL))
+        }
+
+        let buffersSnapshot = openTabBuffers
+        let skippedSnapshot = skippedOpenTabPaths
+        let candidatesSnapshot = candidates
+        let limit = maxFiles
+
+        let builtIndex = await Task.detached(priority: .userInitiated) { () -> CodebaseSemanticIndex in
+            let idx = CodebaseSemanticIndex()
+            var entries: [(path: String, content: String)] = []
+            entries.reserveCapacity(min(candidatesSnapshot.count, limit))
+            for item in candidatesSnapshot {
+                if Task.isCancelled { break }
+                guard entries.count < limit else { break }
+                if OnDeviceAgentService.hasSymlinkInRelativeChain(item.rel, under: rootURL) { continue }
+                let stdPath = item.url.standardizedFileURL.path
+                if skippedSnapshot.contains(stdPath) { continue }
+                let content: String?
+                if let live = buffersSnapshot[stdPath] {
+                    content = live
+                } else {
+                    content = TextFileTransaction.readSnapshot(at: item.url, maxBytes: 96 * 1024)
+                }
+                guard let text = content, !text.isEmpty else { continue }
+                entries.append((path: item.rel, content: text))
+            }
+            if !Task.isCancelled {
+                idx.index(files: entries)
+            }
+            return idx
+        }.value
+
+        if !Task.isCancelled && workspace.rootURL == rootURL && semanticIndexMutationEpoch == startEpoch {
+            semanticIndexCache = SemanticIndexCacheEntry(key: cacheKey, index: builtIndex)
+        }
+        return builtIndex
+    }
+
+    private func buildAutomaticSemanticContext(query: String, workspace: WorkspaceManager, maxTotalChars: Int) async -> String {
+        let index = await buildWorkspaceSemanticIndex(workspace: workspace, maxFiles: 120)
+        guard !Task.isCancelled else { return "" }
         let hits = index.query(query, topK: 4)
         guard !hits.isEmpty else { return "" }
         var remaining = maxTotalChars
@@ -1248,7 +1387,7 @@ public final class OnDeviceAgentService: ObservableObject {
             let query = (invocation.arguments["query"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return (false, "Missing 'query' argument.", []) }
             let topK = max(1, min(15, Int(invocation.arguments["top_k"] ?? "6") ?? 6))
-            let index = buildWorkspaceSemanticIndex(workspace: workspace)
+            let index = await buildWorkspaceSemanticIndex(workspace: workspace)
             let hits = index.query(query, topK: topK)
             guard !hits.isEmpty else {
                 return (true, "No semantic hits for '\(query)' across \(index.indexedFileCount) indexed files.", [])
@@ -1262,7 +1401,7 @@ public final class OnDeviceAgentService: ObservableObject {
         case .findSymbol:
             let sym = (invocation.arguments["symbol"] ?? invocation.arguments["query"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !sym.isEmpty else { return (false, "Missing 'symbol' argument.", []) }
-            let index = buildWorkspaceSemanticIndex(workspace: workspace)
+            let index = await buildWorkspaceSemanticIndex(workspace: workspace)
             let lowSym = sym.lowercased()
             let exactDefs = index.symbolDefinitions.filter { $0.name.lowercased() == lowSym }
             let fuzzyDefs = exactDefs.isEmpty
@@ -1496,7 +1635,7 @@ public final class OnDeviceAgentService: ObservableObject {
             let change = ProjectFileChange(path: target.rel, before: existing, after: nil)
             do {
                 try await projectAgent.applyVPSChanges([change], label: "Agent Delete \(target.rel)", workspace: workspace)
-                return (true, "Deleted \(target.rel) (checkpoint recorded for 1-tap restore).", [])
+                return (true, "Deleted \(target.rel) (checkpoint recorded for 1-tap restore).", [target.rel])
             } catch {
                 return (false, "Delete failed: \(error.localizedDescription)", [])
             }
@@ -1743,7 +1882,73 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
     private func fetchPublicDocs(url: URL) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
+        guard let initialHost = url.host, !initialHost.isEmpty else {
+            return (false, "Blocked URL without a valid host (SSRF guard): \(url.absoluteString)", [])
+        }
+        let dnsAllowed = await Task.detached(priority: .userInitiated) {
+            OnDeviceAgentService.resolveAndValidatePublicHost(initialHost)
+        }.value
+        guard dnsAllowed else {
+            return (false, "Blocked host resolving to non-public or private IP (SSRF DNS guard): \(initialHost)", [])
+        }
+
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 12

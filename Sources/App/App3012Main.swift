@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import SwiftUI
@@ -112,6 +113,8 @@ struct App3012Main: App {
     @StateObject private var liveServer = LiveServerService()
     @StateObject private var runner = CodeRunnerService()
     @StateObject private var aiService = AIAgentService()
+    @StateObject private var onDeviceAgent = OnDeviceAgentService()
+    @StateObject private var projectAgent = ProjectAgentService()
     @StateObject private var gitService = GitService()
     @StateObject private var sshService = SSHWorkspaceService()
     @StateObject private var extStore = ExtensionStoreService()
@@ -131,6 +134,8 @@ struct App3012Main: App {
                     liveServer: liveServer,
                     runner: runner,
                     aiService: aiService,
+                    onDeviceAgent: onDeviceAgent,
+                    projectAgent: projectAgent,
                     gitService: gitService,
                     sshService: sshService,
                     extStore: extStore,
@@ -165,7 +170,8 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var aiService: AIAgentService
-    @StateObject private var projectAgent = ProjectAgentService()
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    @ObservedObject var projectAgent: ProjectAgentService
     @ObservedObject var gitService: GitService
     @ObservedObject var sshService: SSHWorkspaceService
     @ObservedObject var extStore: ExtensionStoreService
@@ -180,6 +186,7 @@ public struct MainIDEWorkspaceView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(EditorProSettingsKeys.enableStickyScroll) private var stickyScrollEnabled: Bool = true
+    @AppStorage(EditorProSettingsKeys.enableThreeFingerTabSwipe) private var enableThreeFingerTabSwipe: Bool = true
 
     @State private var showLeftExplorer: Bool = false
     @State private var showRightAIPanel: Bool = false
@@ -307,6 +314,17 @@ public struct MainIDEWorkspaceView: View {
                             VStack(spacing: 0) {
                                 if let activeTab = workspace.activeTab {
                                     centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
+                                        .background(
+                                            ThreeFingerTabSwipeHost(
+                                                isEnabled: enableThreeFingerTabSwipe
+                                                    && !vaultService.isLocked
+                                                    && workspace.openTabs.count > 1
+                                                    && !showLeftExplorer
+                                                    && !(showRightAIPanel && !isWideLayout),
+                                                onSwipeLeft: { cycleOpenTab(step: 1) },
+                                                onSwipeRight: { cycleOpenTab(step: -1) }
+                                            )
+                                        )
                                 } else {
                                     emptyEditorPlaceholder(palette: palette)
                                 }
@@ -463,6 +481,7 @@ public struct MainIDEWorkspaceView: View {
                             Spacer()
                             AIAgentSidePanel(
                                 aiService: aiService,
+                                onDeviceAgent: onDeviceAgent,
                                 workspace: workspace,
                                 runner: runner,
                                 preferences: preferences,
@@ -470,6 +489,7 @@ public struct MainIDEWorkspaceView: View {
                                 sshService: sshService,
                                 intelligence: intelligence,
                                 gitService: gitService,
+                                theosService: theosService,
                                 onClose: {
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         showRightAIPanel = false
@@ -579,6 +599,10 @@ public struct MainIDEWorkspaceView: View {
                 intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
             }
             .onChange(of: workspace.rootURL) { newRoot in
+                if onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil {
+                    onDeviceAgent.stop()
+                }
+                onDeviceAgent.activePlan = nil
                 rootDropRunID &+= 1
                 rootDropImportTask?.cancel()
                 rootDropImportTask = nil
@@ -614,6 +638,10 @@ public struct MainIDEWorkspaceView: View {
             }
             .onChange(of: vaultService.isLocked) { locked in
                 if locked {
+                    if onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil {
+                        onDeviceAgent.stop()
+                    }
+                    aiService.stopGenerating()
                     stickyScopeRunID &+= 1
                     stickyScopeUpdateTask?.cancel()
                     stickyScopeUpdateTask = nil
@@ -649,6 +677,10 @@ public struct MainIDEWorkspaceView: View {
             }
             .onOpenURL { url in
                 guard !vaultService.isLocked else { return }
+                if url.scheme?.lowercased() == LocalOAuthEndpoints.customURLScheme {
+                    // OAuth callback handled by ASWebAuthenticationSession / loopback; ignore cleanly.
+                    return
+                }
                 if githubAuth.handleIncomingURL(url) {
                     githubSheetInitialTab = 0
                     showGitHubSheet = true
@@ -662,6 +694,23 @@ public struct MainIDEWorkspaceView: View {
                 }
                 workspace.handleIncomingURL(url)
                 liveServer.updateRootDirectory(workspace.rootURL)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("3012.fixWithAI")).receive(on: DispatchQueue.main)) { note in
+                guard !vaultService.isLocked else { return }
+                if let targetRoot = note.userInfo?["workspaceRoot"] as? String, !targetRoot.isEmpty {
+                    let currentRoot = workspace.rootURL.path
+                    if targetRoot != currentRoot
+                        && WorkspaceManager.canonicalPath(URL(fileURLWithPath: targetRoot)) != WorkspaceManager.canonicalPath(workspace.rootURL) {
+                        return
+                    }
+                }
+                let prompt = ((note.userInfo?["prompt"] as? String) ?? (note.object as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                dispatchFixWithAIPrompt(prompt)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ProCodingAccessoryBar.vimSaveCommandNotification).receive(on: DispatchQueue.main)) { _ in
+                guard !vaultService.isLocked else { return }
+                saveActiveTabWithCheckpoint()
             }
     }
 
@@ -1203,6 +1252,7 @@ public struct MainIDEWorkspaceView: View {
         )
         AIAgentSidePanel(
             aiService: aiService,
+            onDeviceAgent: onDeviceAgent,
             workspace: workspace,
             runner: runner,
             preferences: preferences,
@@ -1210,6 +1260,7 @@ public struct MainIDEWorkspaceView: View {
             sshService: sshService,
             intelligence: intelligence,
             gitService: gitService,
+            theosService: theosService,
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showRightAIPanel = false
@@ -2303,6 +2354,13 @@ public struct MainIDEWorkspaceView: View {
                     }
                 },
                 onOpenServerKiosk: { showServerKioskSheet = true },
+                onOpenAIAgentChat: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isFullScreenZenMode = false
+                        showRightAIPanel = true
+                    }
+                },
+                onOpenLocalAIAccountHub: { showAIConfigSheet = true },
                 onOpenAIArena: { showAIArenaSheet = true },
                 onOpenSkillHub: { showSkillHubSheet = true },
                 onOpenGitHubPRs: {
@@ -2693,6 +2751,10 @@ public struct MainIDEWorkspaceView: View {
                 }
             }
             .keyboardShortcut("k", modifiers: .command)
+            Button("") { cycleOpenTab(step: -1) }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+            Button("") { cycleOpenTab(step: 1) }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
         }
         .frame(width: 0, height: 0)
         .opacity(0)
@@ -2935,6 +2997,18 @@ public struct MainIDEWorkspaceView: View {
     private func triggerQuickAction(_ kind: EditorQuickActionKind) {
         let nextToken = (quickActionRequest?.token ?? 0) + 1
         quickActionRequest = EditorQuickActionRequest(token: nextToken, kind: kind)
+    }
+
+    private func cycleOpenTab(step: Int) {
+        guard !vaultService.isLocked else { return }
+        let tabs = workspace.openTabs
+        guard tabs.count > 1 else { return }
+        let currentIndex = workspace.activeTabID.flatMap { id in
+            tabs.firstIndex(where: { $0.id == id })
+        } ?? 0
+        let nextIndex = (currentIndex + step + tabs.count) % tabs.count
+        workspace.activeTabID = tabs[nextIndex].id
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func cursorLineAndColumn(in text: String, location: Int) -> (line: Int, column: Int) {
@@ -3270,70 +3344,86 @@ public struct MainIDEWorkspaceView: View {
         return TextFileTransaction.readSnapshot(at: url, maxBytes: 256 * 1024)
     }
 
-    private func fixDiagnosticWithAgent(_ diag: EditorDiagnostic) {
-        guard let active = workspace.activeTab else { return }
+    private func dispatchFixWithAIPrompt(_ rawPrompt: String) {
+        guard !vaultService.isLocked else { return }
+        let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            isFullScreenZenMode = false
             showRightAIPanel = true
         }
-        let relPath = workspace.relativePath(for: active.fileURL)
-        let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa bằng <file_patch> hoặc <file_edit>."
-        let diags = currentDiagnosticsSummary()
-        let gitDiff = currentGitDiffSummary()
-        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
-        let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
-        let safeActiveContent = AgentContextSecretGuard.isSensitivePath(relPath) ? nil : active.content
-        Task {
-            await aiService.sendPrompt(
+        guard !prompt.isEmpty else { return }
+        aiService.activeChatMode = .agent
+        if onDeviceAgent.isRunning || aiService.isThinking {
+            aiService.enqueuePrompt(prompt, mode: .agent)
+            return
+        }
+        if aiService.activeProfile?.format == .codexAccount {
+            let active = workspace.activeTab
+            let relPath = active.map { workspace.relativePath(for: $0.fileURL) }
+            let diags = currentDiagnosticsSummary()
+            let gitDiff = currentGitDiffSummary()
+            let generationRoot = workspace.rootURL
+            let rootPath = WorkspaceManager.canonicalPath(generationRoot)
+            let memoryCtx = projectAgent.memory.context(maxCharacters: 10_000)
+            let safeActiveContent: String? = {
+                guard let active, let relPath, !active.isReadOnlyLargeFile,
+                      !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
+                return active.content
+            }()
+            let snippet = workspace.selectedSnippetInActiveTab()
+            let tree = workspace.workspaceSummaryTree()
+            let consoleOut = runner.consoleOutput
+            Task {
+                await projectAgent.activate(generationRoot)
+                guard workspace.rootURL == generationRoot else { return }
+                await aiService.sendPrompt(
+                    userPrompt: prompt,
+                    workspaceTree: tree,
+                    activeFilePath: relPath,
+                    activeFileContent: safeActiveContent,
+                    selectedSnippet: snippet,
+                    lastConsoleOutput: consoleOut,
+                    diagnosticsSummary: diags,
+                    gitDiffSummary: gitDiff,
+                    workspaceRootPath: rootPath,
+                    projectMemoryContext: memoryCtx,
+                    existingFileReader: { rel in
+                        agentExistingFileReader(rel)
+                    }
+                )
+            }
+        } else {
+            onDeviceAgent.runUnifiedTurn(
                 userPrompt: prompt,
-                workspaceTree: workspace.workspaceSummaryTree(),
-                activeFilePath: relPath,
-                activeFileContent: safeActiveContent,
-                selectedSnippet: workspace.selectedSnippetInActiveTab(),
+                mode: .agent,
+                attachedImages: [],
+                aiService: aiService,
+                workspace: workspace,
+                runner: runner,
+                projectAgent: projectAgent,
+                sshService: sshService,
+                gitService: gitService,
+                intelligence: intelligence,
+                theosService: theosService,
                 lastConsoleOutput: runner.consoleOutput,
-                diagnosticsSummary: diags,
-                gitDiffSummary: gitDiff,
-                workspaceRootPath: rootPath,
-                projectMemoryContext: memoryCtx,
-                existingFileReader: { rel in
-                    agentExistingFileReader(rel)
-                }
+                diagnosticsSummary: currentDiagnosticsSummary()
             )
         }
+    }
+
+    private func fixDiagnosticWithAgent(_ diag: EditorDiagnostic) {
+        guard let active = workspace.activeTab else { return }
+        let relPath = workspace.relativePath(for: active.fileURL)
+        let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa bằng <file_patch> hoặc <file_edit>."
+        dispatchFixWithAIPrompt(prompt)
     }
 
     private func fixRawErrorWithAgent(_ rawError: String) {
         let active = workspace.activeTab
         let relPath = active.map { workspace.relativePath(for: $0.fileURL) }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-            showRightAIPanel = true
-        }
         let targetNote = relPath.map { "File hiện tại: \($0)\n" } ?? ""
         let prompt = "/fix \(targetNote)Hãy phân tích lỗi bên dưới, tìm nguyên nhân gốc rễ và sửa hoàn chỉnh bằng <file_patch> hoặc <file_edit>:\n```\n\(rawError)\n```"
-        let diags = currentDiagnosticsSummary()
-        let gitDiff = currentGitDiffSummary()
-        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
-        let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
-        let safeActiveContent: String? = {
-            guard let relPath, !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
-            return active?.content
-        }()
-        Task {
-            await aiService.sendPrompt(
-                userPrompt: prompt,
-                workspaceTree: workspace.workspaceSummaryTree(),
-                activeFilePath: relPath,
-                activeFileContent: safeActiveContent,
-                selectedSnippet: workspace.selectedSnippetInActiveTab(),
-                lastConsoleOutput: runner.consoleOutput,
-                diagnosticsSummary: diags,
-                gitDiffSummary: gitDiff,
-                workspaceRootPath: rootPath,
-                projectMemoryContext: memoryCtx,
-                existingFileReader: { rel in
-                    agentExistingFileReader(rel)
-                }
-            )
-        }
+        dispatchFixWithAIPrompt(prompt)
     }
 
     private func runSelectionAIAction(slashCommand: String, instruction: String) {
@@ -3682,6 +3772,18 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Đóng/mở Coding Agent Panel (Cmd+I)", "Toggle Coding Agent Panel (Cmd+I)"), "cpu", {
                 withAnimation { showRightAIPanel.toggle() }
             }),
+            (preferences.tr("AI Agent Chat v2 (Ask / Plan / Agent • 22 Tools)", "AI Agent Chat v2 (Ask / Plan / Agent • 22 Tools)"), "sparkles", {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    isFullScreenZenMode = false
+                    showRightAIPanel = true
+                }
+            }),
+            (preferences.tr("Cấu hình tài khoản AI Local (OAuth / API Key / Workspace)", "Local AI Account Hub (OAuth / API Keys / Workspaces)"), "person.badge.key.fill", {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                    guard !vaultService.isLocked else { return }
+                    showAIConfigSheet = true
+                }
+            }),
             (preferences.tr("Ngôn ngữ Giao diện & Thông tin Tác giả (\(IDEAuthorInfo.telegramHandle))", "Interface Language & Author Info (\(IDEAuthorInfo.telegramHandle))"), "globe", {
                 showSettingsSheet = true
             }),
@@ -3809,7 +3911,12 @@ public struct MainIDEWorkspaceView: View {
                 workspace: workspace,
                 projectAgent: projectAgent,
                 liveServer: liveServer,
-                preferences: preferences
+                preferences: preferences,
+                onJumpToLocation: { url, line in
+                    guard !vaultService.isLocked else { return }
+                    guard let rel = workspace.relativePathIfInsideRoot(url) else { return }
+                    safeJumpToLocation(relativePath: rel, line: line)
+                }
             )
         case .editorProTools(let initialTab):
             EditorProToolsSheet(
@@ -4381,6 +4488,8 @@ private struct HeaderToolsMenuView: View, Equatable {
     let onOpenCodeSnap: () -> Void
     let onOpenInlineAIEdit: () -> Void
     let onOpenServerKiosk: () -> Void
+    let onOpenAIAgentChat: () -> Void
+    let onOpenLocalAIAccountHub: () -> Void
     let onOpenAIArena: () -> Void
     let onOpenSkillHub: () -> Void
     let onOpenGitHubPRs: () -> Void
@@ -4647,6 +4756,12 @@ private struct HeaderToolsMenuView: View, Equatable {
                     )
                 }
                 Divider()
+                Button(action: onOpenAIAgentChat) {
+                    Label(tr("AI Agent Chat v2 (Ask / Plan / Agent)", "AI Agent Chat v2 (Ask / Plan / Agent)", nil, nil, nil, nil, nil), systemImage: "sparkles")
+                }
+                Button(action: onOpenLocalAIAccountHub) {
+                    Label(tr("Cấu hình tài khoản AI Local", "Local AI Account Hub", nil, nil, nil, nil, nil), systemImage: "person.badge.key.fill")
+                }
                 Button(action: onOpenAIArena) {
                     Label(tr("AI Model Arena (So sánh 2 Model)", "AI Model Arena (Compare 2 Models)", nil, nil, nil, nil, nil), systemImage: "bolt.horizontal.circle")
                 }
@@ -4736,6 +4851,143 @@ private struct HeaderToolsMenuView: View, Equatable {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(liveServerRunning ? .green : Color(hex: foregroundHex))
                 .frame(width: 28, height: 30)
+        }
+    }
+}
+
+private struct ThreeFingerTabSwipeHost: UIViewRepresentable {
+    let isEnabled: Bool
+    let onSwipeLeft: () -> Void
+    let onSwipeRight: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled, onSwipeLeft: onSwipeLeft, onSwipeRight: onSwipeRight)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowChanged = { [weak coord = context.coordinator] anchor, window in
+            coord?.attach(hostView: anchor, to: window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onSwipeLeft = onSwipeLeft
+        context.coordinator.onSwipeRight = onSwipeRight
+        context.coordinator.attach(hostView: uiView, to: uiView.window)
+        context.coordinator.updateEnabledState()
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        uiView.onWindowChanged = nil
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChanged: ((AnchorView, UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?(self, window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled: Bool
+        var onSwipeLeft: () -> Void
+        var onSwipeRight: () -> Void
+        private weak var hostView: UIView?
+        private weak var attachedWindow: UIWindow?
+        private var leftSwipe: UISwipeGestureRecognizer?
+        private var rightSwipe: UISwipeGestureRecognizer?
+
+        init(isEnabled: Bool, onSwipeLeft: @escaping () -> Void, onSwipeRight: @escaping () -> Void) {
+            self.isEnabled = isEnabled
+            self.onSwipeLeft = onSwipeLeft
+            self.onSwipeRight = onSwipeRight
+            super.init()
+        }
+
+        func attach(hostView: UIView, to window: UIWindow?) {
+            self.hostView = hostView
+            guard attachedWindow !== window else {
+                updateEnabledState()
+                return
+            }
+            detach()
+            guard let window else { return }
+
+            let left = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
+            left.direction = .left
+            left.numberOfTouchesRequired = 3
+            left.cancelsTouchesInView = false
+            left.delaysTouchesBegan = false
+            left.delegate = self
+
+            let right = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
+            right.direction = .right
+            right.numberOfTouchesRequired = 3
+            right.cancelsTouchesInView = false
+            right.delaysTouchesBegan = false
+            right.delegate = self
+
+            window.addGestureRecognizer(left)
+            window.addGestureRecognizer(right)
+            attachedWindow = window
+            leftSwipe = left
+            rightSwipe = right
+            updateEnabledState()
+        }
+
+        func updateEnabledState() {
+            leftSwipe?.isEnabled = isEnabled
+            rightSwipe?.isEnabled = isEnabled
+        }
+
+        func detach() {
+            if let left = leftSwipe {
+                left.view?.removeGestureRecognizer(left)
+            }
+            if let right = rightSwipe {
+                right.view?.removeGestureRecognizer(right)
+            }
+            leftSwipe = nil
+            rightSwipe = nil
+            attachedWindow = nil
+        }
+
+        @objc private func handleSwipe(_ recognizer: UISwipeGestureRecognizer) {
+            guard isEnabled, recognizer.state == .ended else { return }
+            if recognizer.direction == .left {
+                onSwipeLeft()
+            } else if recognizer.direction == .right {
+                onSwipeRight()
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled,
+                  let host = hostView,
+                  let window = host.window,
+                  !host.isHidden,
+                  host.alpha > 0.01,
+                  window.rootViewController?.presentedViewController == nil else {
+                return false
+            }
+            let point = gestureRecognizer.location(in: host)
+            return host.bounds.contains(point)
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
     }
 }
