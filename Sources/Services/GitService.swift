@@ -1323,6 +1323,9 @@ public final class GitService: ObservableObject {
     }
 
     private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL, baseline: [String: String], workspace: WorkspaceManager?) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
+        guard workspace?.isApplyingAgentCheckpoint != true else {
+            throw ProjectAgentFailure.recovery("Đang áp dụng checkpoint/Files sync. Chờ hoàn tất rồi Pull lại; chưa thay file từ archive.")
+        }
         let fm = FileManager.default
         let rootPath = WorkspaceManager.canonicalPath(extractedRoot)
         let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"

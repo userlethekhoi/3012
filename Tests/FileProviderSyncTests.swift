@@ -92,6 +92,13 @@ enum FileProviderSyncTests {
             }
         }
         precondition(tryText(source) == "changed during backup")
+        // Swift String equality normalizes Unicode; file/buffer safety must compare bytes.
+        try write("\u{00e9}", local)
+        try write("e\u{0301}", source)
+        let unicode = try preview("\u{00e9}")
+        precondition(!unicode.identical)
+        precondition(FileProviderPreview.sameBuffer("\u{00e9}", "e\u{0301}") == false)
+        expectFailure { try FileProviderSyncCore.apply(unicode, direction: .send, local: local, external: source, buffer: "e\u{0301}", backups: store) }
         // Link metadata survives a journal restart; no preview/permission success is presumed.
         var state = EditorContinuityTests.state()
         let resource = EditorResource(documentsPath: nil, externalURL: source.absoluteString, bookmark: Data([1, 2, 3]))

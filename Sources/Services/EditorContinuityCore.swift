@@ -211,8 +211,15 @@ struct FileProviderPreview: Equatable, Sendable {
     var external: EditorDiskSnapshot
     var buffer: String?
     var localText: String? { buffer ?? local.text }
-    var hasUnsavedBuffer: Bool { buffer != nil && buffer != local.text }
-    var identical: Bool { localText == external.text && local.missing == external.missing }
+    var hasUnsavedBuffer: Bool { buffer != nil && !Self.sameBuffer(buffer, local.text) }
+    var identical: Bool { !hasUnsavedBuffer && local == external }
+    static func sameBuffer(_ a: String?, _ b: String?) -> Bool {
+        a.map { Data($0.utf8) } == b.map { Data($0.utf8) }
+    }
+    static func == (a: Self, b: Self) -> Bool {
+        a.linkID == b.linkID && a.localPath == b.localPath && a.externalPath == b.externalPath
+            && a.local == b.local && a.external == b.external && sameBuffer(a.buffer, b.buffer)
+    }
 }
 
 enum FileProviderDirection: String, Sendable { case receive, send }

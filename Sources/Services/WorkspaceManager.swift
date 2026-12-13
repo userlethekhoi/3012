@@ -2418,7 +2418,7 @@ extension WorkspaceManager {
         let snapshot = EditorSessionSnapshot(key: editorSessionKey, root: editorResource(rootURL),
             mirror: externalMirroredFolderURL.map { editorResource($0) }, tabs: tabs,
             activeIndex: textTabs.firstIndex(where: { $0.id == activeTabID }), reviews: syncReviews,
-            externalReconnectRequired: continuityExternalReconnect || externalMirroredFolderURL != nil || !externalSingleFileURLs.isEmpty,
+            externalReconnectRequired: continuityExternalReconnect,
             fileProviderLinks: fileProviderLinks)
         try snapshot.validate()
         return snapshot
@@ -2826,7 +2826,7 @@ extension WorkspaceManager {
             let (local, source) = try fileProviderURLs(link)
             let buffer = fileProviderBuffer(local)
             let preview = try await Task.detached(priority: .utility) { try FileProviderSyncIO.preview(linkID: id, local: local, external: source, buffer: buffer) }.value
-            guard key == editorSessionKey, fileProviderLinks.contains(link), fileProviderBuffer(local) == buffer else { throw EditorContinuityFailure.stale }
+            guard key == editorSessionKey, fileProviderLinks.contains(link), FileProviderPreview.sameBuffer(fileProviderBuffer(local), buffer) else { throw EditorContinuityFailure.stale }
             fileProviderPreview = preview
             fileProviderMessage = preview.identical ? "Hai bản giống nhau." : "Hai bản khác nhau. Chọn chiều đồng bộ; không tự gộp hoặc ghi đè."
         } catch { fileProviderMessage = error.localizedDescription }
@@ -2843,7 +2843,7 @@ extension WorkspaceManager {
             let key = editorSessionKey
             let (local, source) = try fileProviderURLs(link)
             let buffer = fileProviderBuffer(local)
-            guard buffer == preview.buffer, flushEditorSession() else { throw EditorContinuityFailure.stale }
+            guard FileProviderPreview.sameBuffer(buffer, preview.buffer), flushEditorSession() else { throw EditorContinuityFailure.stale }
             let backups = continuityStore
             try await Task.detached(priority: .utility) {
                 try FileProviderSyncIO.apply(preview, direction: direction, local: local, external: source, buffer: buffer, backups: backups)
