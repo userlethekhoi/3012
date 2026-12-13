@@ -1,0 +1,75 @@
+{
+  "repository": "https://github.com/bellard/quickjs",
+  "commit": "1cbb32a0b5d235b04cfffb55889958b4ea147fed",
+  "patch": "Limit BigInt to 32768 bits to bound native arithmetic between interrupt polls.",
+  "files": {
+    "quickjs.c": {
+      "upstreamSHA256": "48bdaf2a02a7d24550a95edfd5ae9a5dc0ae1f722d527a26550e4d80eddb8885",
+      "vendoredSHA256": "3646c1a49220549353673f25a167fa18361150074e7c8e0999cf6f5e66391b38"
+    },
+    "dtoa.c": {
+      "upstreamSHA256": "af5abd68fa9806d1a19bdd5f2daef00d5fd0990ae56311382dfed4700343f074",
+      "vendoredSHA256": "af5abd68fa9806d1a19bdd5f2daef00d5fd0990ae56311382dfed4700343f074"
+    },
+    "libregexp.c": {
+      "upstreamSHA256": "f106a5b856218550ceda995833c25f095cc25c7782466ee733e0405b975aca90",
+      "vendoredSHA256": "f106a5b856218550ceda995833c25f095cc25c7782466ee733e0405b975aca90"
+    },
+    "libunicode.c": {
+      "upstreamSHA256": "ccfed51868dae0ee619d474d36bd2f7f084bf08220a580d4e566500473d24245",
+      "vendoredSHA256": "ccfed51868dae0ee619d474d36bd2f7f084bf08220a580d4e566500473d24245"
+    },
+    "cutils.c": {
+      "upstreamSHA256": "b73a403a59da30726257ddbdf5e399298941c1def997782ee0d4d33f796a80a2",
+      "vendoredSHA256": "b73a403a59da30726257ddbdf5e399298941c1def997782ee0d4d33f796a80a2"
+    },
+    "LICENSE": {
+      "upstreamSHA256": "598fd7fc928e4350abce36e337ba5a1346923c5c692f5be92c3d8e29ddd7c18d",
+      "vendoredSHA256": "598fd7fc928e4350abce36e337ba5a1346923c5c692f5be92c3d8e29ddd7c18d"
+    },
+    "VERSION": {
+      "upstreamSHA256": "234057c4079458cba9862d4bbb6f8a059ac2e4a194947673da0ad38ca16a37fd",
+      "vendoredSHA256": "234057c4079458cba9862d4bbb6f8a059ac2e4a194947673da0ad38ca16a37fd"
+    },
+    "cutils.h": {
+      "upstreamSHA256": "d2da6d06a75b9e6c116c82b7a41df6bcc170c8b1779f374fa953ecf688eda647",
+      "vendoredSHA256": "d2da6d06a75b9e6c116c82b7a41df6bcc170c8b1779f374fa953ecf688eda647"
+    },
+    "dtoa.h": {
+      "upstreamSHA256": "462070f7678a894b9f3612422f280f4dce412eb360a5cc585a513f407fc23114",
+      "vendoredSHA256": "462070f7678a894b9f3612422f280f4dce412eb360a5cc585a513f407fc23114"
+    },
+    "libregexp-opcode.h": {
+      "upstreamSHA256": "2a98d646089f3a72f25480116297c5fdb5b28fd9f815447273951f4ade4a115e",
+      "vendoredSHA256": "2a98d646089f3a72f25480116297c5fdb5b28fd9f815447273951f4ade4a115e"
+    },
+    "libregexp.h": {
+      "upstreamSHA256": "f5c5ef1899f224dcc718422a22c789ef9d8b5b837b622818fcfaf681ae793446",
+      "vendoredSHA256": "f5c5ef1899f224dcc718422a22c789ef9d8b5b837b622818fcfaf681ae793446"
+    },
+    "libunicode-table.h": {
+      "upstreamSHA256": "7fb4fbeffc7bc3e12c837ce602cd9f5a7e9e2b06a9bba95e23d61cdb8b6bc409",
+      "vendoredSHA256": "7fb4fbeffc7bc3e12c837ce602cd9f5a7e9e2b06a9bba95e23d61cdb8b6bc409"
+    },
+    "libunicode.h": {
+      "upstreamSHA256": "645fd5fc7f7268da025b717653a37b1b1dfe1d917f8f2ed270397db771cbf3da",
+      "vendoredSHA256": "645fd5fc7f7268da025b717653a37b1b1dfe1d917f8f2ed270397db771cbf3da"
+    },
+    "list.h": {
+      "upstreamSHA256": "181c6b25d9d0e4853315d36a6e6fab3b2c3554271693d898a439384ba0f67c2b",
+      "vendoredSHA256": "181c6b25d9d0e4853315d36a6e6fab3b2c3554271693d898a439384ba0f67c2b"
+    },
+    "quickjs-atom.h": {
+      "upstreamSHA256": "9dff5d3f6c91c4782fa76c42bb43fcd4afb81ad205da33d2207805e41561efc8",
+      "vendoredSHA256": "9dff5d3f6c91c4782fa76c42bb43fcd4afb81ad205da33d2207805e41561efc8"
+    },
+    "quickjs-opcode.h": {
+      "upstreamSHA256": "a67d4798afe0a35a61c91c87e978b703791d6a7803afe610e4660c10a142140e",
+      "vendoredSHA256": "a67d4798afe0a35a61c91c87e978b703791d6a7803afe610e4660c10a142140e"
+    },
+    "quickjs.h": {
+      "upstreamSHA256": "3f55ed069c022f8454513259852ccbb0955c44fd7edb86a3bac760890c88e711",
+      "vendoredSHA256": "3f55ed069c022f8454513259852ccbb0955c44fd7edb86a3bac760890c88e711"
+    }
+  }
+}

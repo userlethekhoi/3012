@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+python3 Tests/verify_quickjs_vendor.py
+mkdir -p build/js-interrupt
+for file in quickjs dtoa libregexp libunicode cutils; do
+  cc -O2 -std=gnu11 -D_GNU_SOURCE -DCONFIG_VERSION='"2026-06-04"' -I Vendor/QuickJS -c "Vendor/QuickJS/$file.c" -o "build/js-interrupt/$file.o"
+done
+cc -O2 -std=gnu11 -I Vendor/QuickJS -c Sources/Runtime/AppJavaScript.c -o build/js-interrupt/AppJavaScript.o
+swiftc -swift-version 5 -warnings-as-errors -import-objc-header Sources/Runtime/AppJavaScript.h \
+  Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift \
+  Sources/Services/CommonJSModuleResolver.swift Sources/Services/InterruptibleJavaScriptRuntime.swift \
+  Tests/JavaScriptInterruptTests.swift build/js-interrupt/*.o -o build/js-interrupt/tests
+python3 -c 'import subprocess; subprocess.run(["build/js-interrupt/tests"],check=True,timeout=40)'

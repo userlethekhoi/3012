@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import AVFoundation
 import Network
-import JavaScriptCore
 
 public struct LocalDaemonJob: Identifiable, Equatable {
     public let id: UUID
@@ -109,12 +108,13 @@ public final class LocalDaemonService: ObservableObject {
 
     private let observerBag = ObserverBag()
 
-    private final class JobRuntimeHandle {
+    @MainActor private final class JobRuntimeHandle {
         let pid: Int
         let fileURL: URL?
         let inlineCode: String?
         let workspaceRoot: URL
-        var context: JSContext?
+        var context: InterruptibleJavaScriptRuntime?
+        var outputTask: Task<Void, Never>?
         var timerTasks: [Int: Task<Void, Never>] = [:]
         var cancelledTimerIDs: Set<Int> = []
         var fetchTasks: [Int: Task<Void, Never>] = [:]
@@ -131,7 +131,9 @@ public final class LocalDaemonService: ObservableObject {
         func teardown() {
             cancelled = true
             cancelledTimerIDs.removeAll()
-            _ = context?.evaluateScript("if (typeof __teardownAll === 'function') __teardownAll();")
+            context?.close()
+            outputTask?.cancel()
+            outputTask = nil
             for (_, task) in timerTasks { task.cancel() }
             timerTasks.removeAll()
             for (_, task) in fetchTasks { task.cancel() }
@@ -389,26 +391,44 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     public func stopJob(pid: Int) {
-        if let handle = runtimes[pid] {
-            handle.teardown()
-            runtimes.removeValue(forKey: pid)
+        guard let handle = runtimes[pid] else { return }
+        let runtime = handle.context
+        handle.teardown()
+        appendLog(pid: pid, line: "[PID \(pid)] Stopping JavaScript...")
+        let finish: @Sendable () -> Void = { [weak self, weak handle] in
+            Task { @MainActor in
+                guard let self, let handle, self.runtimes[pid] === handle else { return }
+                if let output = runtime?.drainOutput(), !output.isEmpty { self.appendLog(pid: pid, line: output) }
+                self.runtimes.removeValue(forKey: pid)
+                self.statusSnapshot.removePID(pid)
+                if let idx = self.jobs.firstIndex(where: { $0.pid == pid }) { self.jobs[idx].isRunning = false }
+                self.appendLog(pid: pid, line: "[PID \(pid)] Stopped — VM released.")
+                self.syncKeepAliveState()
+            }
         }
-        statusSnapshot.removePID(pid)
-        if let idx = jobs.firstIndex(where: { $0.pid == pid }) {
-            jobs[idx].isRunning = false
-        }
-        appendLog(pid: pid, line: "[PID \(pid)] Stopped cleanly.")
-        syncKeepAliveState()
+        if let runtime { runtime.close(finish) } else { finish() }
     }
 
     public func stopAllJobs() {
-        let activePIDs = jobs.filter(\.isRunning).map(\.pid)
+        let activePIDs = Set(jobs.filter(\.isRunning).map(\.pid)).union(runtimes.keys)
         for pid in activePIDs {
             stopJob(pid: pid)
         }
     }
 
     public func restartJob(pid: Int, workspaceRoot: URL) {
+        if let handle = runtimes[pid], handle.cancelled { return }
+        if let handle = runtimes[pid], let runtime = handle.context {
+            handle.teardown()
+            runtime.close { [weak self, weak handle] in
+                Task { @MainActor in
+                    guard let self, let handle, self.runtimes[pid] === handle else { return }
+                    self.runtimes.removeValue(forKey: pid)
+                    self.restartJob(pid: pid, workspaceRoot: workspaceRoot)
+                }
+            }
+            return
+        }
         guard let existing = jobs.first(where: { $0.pid == pid }) else { return }
         let existingHandle = runtimes[pid]
         let savedSource = jobSources[pid]
@@ -468,14 +488,18 @@ public final class LocalDaemonService: ObservableObject {
 
     public func appendLog(pid: Int, line: String) {
         let stamp = Self.logDateFormatter.string(from: Date())
-        let formatted = "[\(stamp)] \(line)"
+        let clipped = String(line.prefix(8192)) + (line.count > 8192 ? "\n[Daemon output batch truncated]" : "")
+        let formatted = "[\(stamp)] \(clipped)"
         if let idx = jobs.firstIndex(where: { $0.pid == pid }) {
-            jobs[idx].logs.append(formatted)
-            if jobs[idx].logs.count > 400 {
-                jobs[idx].logs.removeFirst(jobs[idx].logs.count - 400)
+            var kept: [String] = []
+            var bytes = 0
+            for entry in (jobs[idx].logs + [formatted]).reversed() {
+                guard kept.count < 400, bytes + entry.utf8.count <= 256 * 1024 else { break }
+                kept.append(entry); bytes += entry.utf8.count
             }
+            jobs[idx].logs = Array(kept.reversed())
         }
-        onTerminalOutput?("[\(pid)] \(line)\r\n")
+        onTerminalOutput?("[\(pid)] \(clipped)\r\n")
     }
 
     // MARK: - Telegram Bot 1-Tap Scaffolder
@@ -562,233 +586,151 @@ public final class LocalDaemonService: ObservableObject {
         return botURL
     }
 
-    // MARK: - JavaScriptCore Persistent Runtime Bridge
+    // MARK: - Interruptible Persistent Runtime (all JS executes on its VM queue)
     private func launchJSRuntime(handle: JobRuntimeHandle, source: String) {
-        guard let ctx = JSContext() else {
-            appendLog(pid: handle.pid, line: "[Error] Failed to create JSContext.")
-            if let idx = jobs.firstIndex(where: { $0.pid == handle.pid }) {
-                jobs[idx].isRunning = false
-            }
-            return
-        }
-        handle.context = ctx
         let pid = handle.pid
         let root = handle.workspaceRoot
-
-        ctx.exceptionHandler = { [weak self, weak handle] _, exception in
-            guard let self, let exc = exception else { return }
-            let msg = "[JS Error] \(exc)"
+        let env = Self.loadDotEnv(in: root)
+        let snapshot = statusSnapshot
+        let runtime = InterruptibleJavaScriptRuntime(root: root) { [weak self, weak handle] operation, args in
+            func string(_ index: Int) -> String { args.indices.contains(index) ? (args[index] as? String ?? "") : "" }
+            if operation == "status" { return InterruptibleJavaScriptRuntime.json(snapshot.readStatus(forPID: pid)) }
+            if ["read", "write", "append", "exists"].contains(operation) {
+                do {
+                    let target = try ProjectFileAccess.target(string(0), root: root)
+                    if operation == "exists" { return InterruptibleJavaScriptRuntime.json(FileManager.default.fileExists(atPath: target.path)) }
+                    if operation == "read" { return InterruptibleJavaScriptRuntime.json(TextFileTransaction.readSnapshot(at: target, maxBytes: 1_048_576) as Any? ?? NSNull()) }
+                    let content = string(1)
+                    var prefix = ""
+                    if operation == "append", FileManager.default.fileExists(atPath: target.path) {
+                        guard let existing = TextFileTransaction.readSnapshot(at: target, maxBytes: 1_048_576) else { return "false" }
+                        prefix = existing
+                    }
+                    guard prefix.utf8.count + content.utf8.count <= 1_048_576 else { return "false" }
+                    try TextFileTransaction.write(prefix + content, to: target)
+                    return "true"
+                } catch { return operation == "read" ? "null" : "false" }
+            }
+            Task { @MainActor [weak self, weak handle] in
+                guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle else { return }
+                if operation == "timer", args.count == 3, let id = args[0] as? Int, let delay = args[1] as? Double, let repeats = args[2] as? Bool {
+                    if handle.cancelledTimerIDs.remove(id) != nil { return }
+                    guard handle.timerTasks.count < 256 else { self.stopJob(pid: pid); return }
+                    let safe = delay.isFinite ? min(max(delay, 1), 86_400_000) : 1000
+                    handle.timerTasks[id] = Task { @MainActor [weak self, weak handle] in
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(nanoseconds: UInt64(safe * 1_000_000)) } catch { break }
+                            guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle else { break }
+                            handle.context?.evaluate("__fireTimer(\(id), \(repeats ? "true" : "false"));")
+                            if !repeats { handle.timerTasks.removeValue(forKey: id); break }
+                        }
+                    }
+                } else if operation == "cancel", let id = args.first as? Int {
+                    if let timer = handle.timerTasks.removeValue(forKey: id) { timer.cancel() }
+                    else if handle.cancelledTimerIDs.count < 256 { handle.cancelledTimerIDs.insert(id) }
+                } else if operation == "fetch", args.count == 5 {
+                    self.fetchForRuntime(handle: handle, args: args)
+                }
+            }
+            return "null"
+        }
+        handle.context = runtime
+        runtime.onTerminal = { [weak self, weak handle, weak runtime] result in
             Task { @MainActor in
-                self.appendLog(pid: pid, line: msg)
-                let currentRestartCount = self.jobs.first(where: { $0.pid == pid })?.restartCount ?? 0
-                if self.autoRestartOnError,
-                   let handle,
-                   !handle.cancelled,
-                   !handle.restartScheduled,
-                   currentRestartCount < 5 {
+                guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle else { return }
+                if let output = runtime?.drainOutput(), !output.isEmpty { self.appendLog(pid: pid, line: output) }
+                self.appendLog(pid: pid, line: result.message + " VM released.")
+                handle.teardown()
+                self.statusSnapshot.removePID(pid)
+                if let index = self.jobs.firstIndex(where: { $0.pid == pid }) { self.jobs[index].isRunning = false }
+                self.syncKeepAliveState()
+                let count = self.jobs.first(where: { $0.pid == pid })?.restartCount ?? 0
+                if result.code == 1, self.autoRestartOnError, count < 5 {
+                    handle.cancelled = false
                     handle.restartScheduled = true
-                    self.appendLog(pid: pid, line: "[Auto-Restart] Bot encountered an error; restarting in 3s...")
                     Task { @MainActor [weak self, weak handle] in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        guard let self,
-                              let handle,
-                              !Task.isCancelled,
-                              self.autoRestartOnError,
-                              self.jobs.first(where: { $0.pid == pid })?.isRunning == true,
-                              let activeHandle = self.runtimes[pid],
-                              activeHandle === handle,
-                              !activeHandle.cancelled else { return }
+                        do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                        guard let self, let handle, self.runtimes[pid] === handle else { return }
+                        guard !handle.cancelled, self.autoRestartOnError else { self.runtimes.removeValue(forKey: pid); return }
+                        self.runtimes.removeValue(forKey: pid)
                         self.restartJob(pid: pid, workspaceRoot: root)
                     }
-                }
+                } else { self.runtimes.removeValue(forKey: pid) }
             }
         }
-
-        // 1. Console logging bridge
-        let makeLogBlock: (String) -> @convention(block) () -> Void = { [weak self] prefix in
-            return {
-                let args = JSContext.currentArguments() ?? []
-                let text = args.map { "\($0)" }.joined(separator: " ")
-                let line = prefix.isEmpty ? text : "\(prefix) \(text)"
-                Task { @MainActor [weak self] in
-                    self?.appendLog(pid: pid, line: line)
-                }
+        handle.outputTask = Task { @MainActor [weak self, weak handle, weak runtime] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 100_000_000) } catch { break }
+                guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle, let runtime else { break }
+                let output = runtime.drainOutput()
+                if !output.isEmpty { self.appendLog(pid: pid, line: output) }
             }
         }
-        if let consoleObj = JSValue(newObjectIn: ctx) {
-            consoleObj.setObject(makeLogBlock(""), forKeyedSubscript: "log" as NSString)
-            consoleObj.setObject(makeLogBlock(""), forKeyedSubscript: "info" as NSString)
-            consoleObj.setObject(makeLogBlock("[WARN]"), forKeyedSubscript: "warn" as NSString)
-            consoleObj.setObject(makeLogBlock("[ERROR]"), forKeyedSubscript: "error" as NSString)
-            ctx.setObject(consoleObj, forKeyedSubscript: "console" as NSString)
-        }
-
-        // 2. Async Timer Bridge (setTimeout / setInterval)
-        let scheduleTimer: @convention(block) (Int, Double, Bool) -> Void = { [weak self, weak handle] timerID, delayMs, repeats in
-            Task { @MainActor [weak self, weak handle] in
-                guard let self, let handle, !handle.cancelled else { return }
-                if handle.cancelledTimerIDs.remove(timerID) != nil {
-                    return
-                }
-                let safeMs = delayMs.isFinite ? min(max(delayMs, 1.0), 86_400_000.0) : 1000.0
-                let clampedNs = UInt64(safeMs * 1_000_000)
-                let task = Task { @MainActor [weak self, weak handle] in
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: clampedNs)
-                        guard !Task.isCancelled, let handle, !handle.cancelled, let ctx = handle.context else { break }
-                        _ = ctx.evaluateScript("__fireTimer(\(timerID), \(repeats ? "true" : "false"));")
-                        if !repeats {
-                            handle.timerTasks.removeValue(forKey: timerID)
-                            break
-                        }
-                    }
-                    _ = self
-                }
-                handle.timerTasks[timerID] = task
-            }
-        }
-        let cancelTimer: @convention(block) (Int) -> Void = { [weak handle] timerID in
-            Task { @MainActor [weak handle] in
-                guard let handle else { return }
-                if let activeTask = handle.timerTasks.removeValue(forKey: timerID) {
-                    activeTask.cancel()
-                } else {
-                    handle.cancelledTimerIDs.insert(timerID)
-                }
-            }
-        }
-        ctx.setObject(scheduleTimer, forKeyedSubscript: "_nativeScheduleTimer" as NSString)
-        ctx.setObject(cancelTimer, forKeyedSubscript: "_nativeCancelTimer" as NSString)
-
-        // 3. Native URLSession Async Fetch Bridge
-        let nativeFetch: @convention(block) (Int, String, String, String, String) -> Void = { [weak handle] fetchID, urlStr, method, headersJSON, bodyStr in
-            Task { @MainActor [weak handle] in
-                guard let handle, !handle.cancelled else { return }
-                let task = Task { [weak handle] in
-                    guard let url = URL(string: urlStr) else {
-                        await MainActor.run { [weak handle] in
-                            guard let handle, !handle.cancelled, let ctx = handle.context else { return }
-                            let errArg = Self.jsStringLiteral("Invalid URL: \(urlStr)")
-                            _ = ctx.evaluateScript("__rejectFetch(\(fetchID), \(errArg));")
-                            handle.fetchTasks.removeValue(forKey: fetchID)
-                        }
-                        return
-                    }
-
-                    var req = URLRequest(url: url)
-                    req.httpMethod = method.uppercased()
-                    req.timeoutInterval = 35
-                    if let hData = headersJSON.data(using: .utf8),
-                       let headers = try? JSONSerialization.jsonObject(with: hData) as? [String: Any] {
-                        for (k, v) in headers where !(v is NSNull) {
-                            req.setValue("\(v)", forHTTPHeaderField: k)
-                        }
-                    }
-                    if !bodyStr.isEmpty && req.httpMethod != "GET" && req.httpMethod != "HEAD" {
-                        req.httpBody = Data(bodyStr.utf8)
-                    }
-
-                    do {
-                        let (data, resp) = try await URLSession.shared.data(for: req)
-                        let http = resp as? HTTPURLResponse
-                        let status = http?.statusCode ?? 200
-                        let ok = (200...299).contains(status)
-                        let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
-                        let text = String(data: data, encoding: .utf8) ?? ""
-
-                        await MainActor.run { [weak handle] in
-                            guard let handle, !handle.cancelled, let ctx = handle.context else { return }
-                            let stArg = Self.jsStringLiteral(statusText)
-                            let bodyArg = Self.jsStringLiteral(text)
-                            _ = ctx.evaluateScript("__resolveFetch(\(fetchID), \(ok ? "true" : "false"), \(status), \(stArg), \(bodyArg));")
-                            handle.fetchTasks.removeValue(forKey: fetchID)
-                        }
-                    } catch {
-                        await MainActor.run { [weak handle] in
-                            guard let handle, !handle.cancelled, let ctx = handle.context else { return }
-                            let errArg = Self.jsStringLiteral(error.localizedDescription)
-                            _ = ctx.evaluateScript("__rejectFetch(\(fetchID), \(errArg));")
-                            handle.fetchTasks.removeValue(forKey: fetchID)
-                        }
-                    }
-                }
-                handle.fetchTasks[fetchID] = task
-            }
-        }
-        ctx.setObject(nativeFetch, forKeyedSubscript: "_nativeFetch" as NSString)
-
-        // 4. Scoped Local Filesystem (`fs`) Bridge
-        let rootCanon = WorkspaceManager.canonicalPath(root)
-        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        let resolveScopedURL: (String) -> URL? = { rel in
-            let clean = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let rawTarget = clean.isEmpty ? root : root.appendingPathComponent(clean)
-            let targetCanon = WorkspaceManager.canonicalPath(rawTarget)
-            guard targetCanon == rootCanon || targetCanon.hasPrefix(rootPrefix) else { return nil }
-            return URL(fileURLWithPath: targetCanon)
-        }
-        if let fsObj = JSValue(newObjectIn: ctx) {
-            let readFile: @convention(block) (String) -> String? = { rel in
-                guard let target = resolveScopedURL(rel) else { return nil }
-                return try? String(contentsOf: target, encoding: .utf8)
-            }
-            let writeFile: @convention(block) (String, String) -> Bool = { rel, content in
-                guard let target = resolveScopedURL(rel) else { return false }
-                do {
-                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try content.write(to: target, atomically: true, encoding: .utf8)
-                    return true
-                } catch {
-                    return false
-                }
-            }
-            let appendFile: @convention(block) (String, String) -> Bool = { rel, content in
-                guard let target = resolveScopedURL(rel) else { return false }
-                let existing = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
-                return writeFile(rel, existing + content)
-            }
-            let existsFile: @convention(block) (String) -> Bool = { rel in
-                guard let target = resolveScopedURL(rel) else { return false }
-                return FileManager.default.fileExists(atPath: target.path)
-            }
-            fsObj.setObject(readFile, forKeyedSubscript: "readFileSync" as NSString)
-            fsObj.setObject(writeFile, forKeyedSubscript: "writeFileSync" as NSString)
-            fsObj.setObject(appendFile, forKeyedSubscript: "appendFileSync" as NSString)
-            fsObj.setObject(existsFile, forKeyedSubscript: "existsSync" as NSString)
-            ctx.setObject(fsObj, forKeyedSubscript: "fs" as NSString)
-        }
-
-        // 5. `process.env` (.env parser) + `process.deviceStatus()`
-        let envDict = Self.loadDotEnv(in: root)
-        if let processObj = JSValue(newObjectIn: ctx) {
-            processObj.setObject(envDict, forKeyedSubscript: "env" as NSString)
-            let snapshotBox = self.statusSnapshot
-            let jobPID = handle.pid
-            let deviceStatusBlock: @convention(block) () -> [String: Any] = {
-                snapshotBox.readStatus(forPID: jobPID)
-            }
-            processObj.setObject(deviceStatusBlock, forKeyedSubscript: "deviceStatus" as NSString)
-            ctx.setObject(processObj, forKeyedSubscript: "process" as NSString)
-        }
-
-        // 6. Bootstrap Runtime (Promise fetch, setTimeout/setInterval, TelegramBot class)
-        _ = ctx.evaluateScript(Self.jsBootstrapRuntime)
-        let resolver = CommonJSModuleResolver(root: root)
-        let bridge: @convention(block) (String, String) -> String = { name, parent in
-            do { return String(decoding: try JSONEncoder().encode(resolver.resolve(name, from: parent)), as: UTF8.self) }
-            catch { return String(decoding: (try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription])) ?? Data("{}".utf8), as: UTF8.self) }
-        }
-        ctx.setObject(bridge, forKeyedSubscript: "__3012ResolveModule" as NSString)
-        guard let url = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
+        let bindings = """
+        globalThis._nativeScheduleTimer = (id, ms, repeat) => __native('timer', [id,ms,repeat]);
+        globalThis._nativeCancelTimer = id => __native('cancel', [id]);
+        globalThis._nativeFetch = (id,url,method,headers,body) => __native('fetch', [id,url,method,headers,body]);
+        globalThis.fs = {
+          readFileSync: p => __native('read', [String(p)]),
+          writeFileSync: (p,s) => __native('write', [String(p),String(s)]),
+          appendFileSync: (p,s) => __native('append', [String(p),String(s)]),
+          existsSync: p => __native('exists', [String(p)])
+        };
+        globalThis.process = {env: \(InterruptibleJavaScriptRuntime.json(env)), deviceStatus: () => __native('status', [])};
+        """
+        guard source.utf8.count <= 1_048_576,
+              let url = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
               let loader = try? String(contentsOf: url, encoding: .utf8) else {
-            _ = ctx.evaluateScript("throw new Error('CommonJS loader missing')")
+            appendLog(pid: pid, line: "[Runtime Error] Script exceeds 1 MiB or CommonJS loader missing.")
+            stopJob(pid: pid)
             return
         }
-        _ = ctx.evaluateScript(loader)
         let prefix = root.standardizedFileURL.path + "/"
         let full = handle.fileURL?.standardizedFileURL.path ?? ""
         let entry = full.hasPrefix(prefix) ? String(full.dropFirst(prefix.count)) : "inline.js"
-        _ = ctx.objectForKeyedSubscript("__3012RunCommonJS")?.call(withArguments: [source, entry])
+        runtime.evaluate(InterruptibleJavaScriptRuntime.bootstrap)
+        runtime.evaluate(bindings)
+        runtime.evaluate(Self.jsBootstrapRuntime)
+        runtime.evaluate(loader)
+        runtime.evaluate("__3012RunCommonJS(" + InterruptibleJavaScriptRuntime.literal(source) + "," + InterruptibleJavaScriptRuntime.literal(entry) + ");")
+    }
+
+    private func fetchForRuntime(handle: JobRuntimeHandle, args: [Any]) {
+        guard let id = args[0] as? Int else { return }
+        guard let rawURL = args[1] as? String, let url = URL(string: rawURL),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? "") else {
+            handle.context?.evaluate("__rejectFetch(\(id), 'Invalid HTTP URL');")
+            return
+        }
+        guard handle.fetchTasks.count < 16 else {
+            handle.context?.evaluate("__rejectFetch(\(id), 'Too many fetch requests (16)');")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = (args[2] as? String ?? "GET").uppercased()
+        request.timeoutInterval = 35
+        if let raw = args[3] as? String, let headers = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
+            for (key, value) in headers where !(value is NSNull) { request.setValue("\(value)", forHTTPHeaderField: key) }
+        }
+        if let body = args[4] as? String, !["GET", "HEAD"].contains(request.httpMethod ?? "GET") { request.httpBody = Data(body.utf8) }
+        handle.fetchTasks[id] = Task { @MainActor [weak self, weak handle] in
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let self, let handle, !handle.cancelled, self.runtimes[handle.pid] === handle else { return }
+                defer { handle.fetchTasks.removeValue(forKey: id) }
+                guard data.count <= 1_048_576 else {
+                    handle.context?.evaluate("__rejectFetch(\(id), 'Response exceeds 1 MiB');")
+                    return
+                }
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+                let text = String(data: data, encoding: .utf8) ?? ""
+                handle.context?.evaluate("__resolveFetch(\(id), \((200...299).contains(status) ? "true" : "false"), \(status), '', \(Self.jsStringLiteral(text)));")
+            } catch {
+                guard let self, let handle, !handle.cancelled, self.runtimes[handle.pid] === handle else { return }
+                handle.fetchTasks.removeValue(forKey: id)
+                handle.context?.evaluate("__rejectFetch(\(id), \(Self.jsStringLiteral(error.localizedDescription)));")
+            }
+        }
     }
 
     public static func savedTelegramToken(in root: URL) -> String {
@@ -814,7 +756,7 @@ public final class LocalDaemonService: ObservableObject {
 
     private static func loadDotEnv(in root: URL) -> [String: String] {
         let envURL = root.appendingPathComponent(".env")
-        guard let raw = try? String(contentsOf: envURL, encoding: .utf8) else { return [:] }
+        guard let raw = TextFileTransaction.readSnapshot(at: envURL, maxBytes: 65_536) else { return [:] }
         var dict: [String: String] = [:]
         for line in raw.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)

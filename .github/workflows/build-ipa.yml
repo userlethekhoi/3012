@@ -52,6 +52,9 @@ jobs:
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
 
+      - name: Test real JavaScript interruption and VM cleanup
+        run: bash Tests/run_js_interrupt_tests.sh
+
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
     needs: runtime-linux
@@ -112,6 +115,9 @@ jobs:
           build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
+
+      - name: Test real JavaScript interruption and VM cleanup
+        run: bash Tests/run_js_interrupt_tests.sh
 
       - name: Prepare Citadel Local Package for iOS 15.0+
         run: |

@@ -1,5 +1,4 @@
 import Foundation
-import JavaScriptCore
 import CryptoKit
 
 @MainActor
@@ -35,7 +34,8 @@ public final class CodeRunnerService: ObservableObject {
         let timestamp: Date
     }
     private var executionCache: [String: CachedExecutionResult] = [:]
-    private static var localJavaScriptExecuting = false
+    private var localJavaScript: InterruptibleJavaScriptRuntime?
+    @Published public private(set) var canStopLocalJavaScript = false
 
     public init() {
         self.vpsEndpointURL = UserDefaults.standard.string(forKey: "3012.vpsEndpointURL") ?? ""
@@ -115,11 +115,11 @@ public final class CodeRunnerService: ObservableObject {
             return (result.output, result.exitCode != 0, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
         }
 
-        // 1. Local JavaScriptCore for plain JS (off MainActor)
+        // 1. Interruptible local JavaScript (off MainActor)
         if language == .javascript {
             let jsResult = await executeJavaScriptOffMainActor(code, root: projectRoot, entry: entryPath ?? fileName)
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
-            return (jsResult.output, jsResult.failed, elapsed, "Local JavaScriptCore")
+            return (jsResult.output, jsResult.failed, elapsed, "Local QuickJS")
         }
 
         // 2. Private VPS Runner URL
@@ -273,106 +273,28 @@ public final class CodeRunnerService: ObservableObject {
         }
     }
 
-    private func executeJavaScriptOffMainActor(_ script: String, root: URL?, entry: String) async -> (output: String, failed: Bool) {
-        guard !Self.localJavaScriptExecuting else {
-            return ("[Local JavaScript Busy] The previous engine is still executing. Use SSH/VPS for cancellable or long-running code; another local engine was not started.", true)
-        }
-        Self.localJavaScriptExecuting = true
-        let rawTuple: (String, Bool) = await withCheckedContinuation { continuation in
-            let resumeOnce = RunnerOnceFlag()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let res = Self.executeJavaScriptSynchronously(script, root: root, entry: entry)
-                Task { @MainActor in
-                    Self.localJavaScriptExecuting = false
-                    if resumeOnce.claim() {
-                        continuation.resume(returning: res)
-                    }
-                }
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10.0) {
-                if resumeOnce.claim() {
-                    continuation.resume(returning: ("[JavaScript Timeout] Stopped waiting after 10s. The in-process engine may still be executing; further local runs are blocked until it finishes. Use SSH/VPS for cancellable code. Restart the app if the local script never finishes.", true))
-                }
-            }
-        }
-        return (rawTuple.0, rawTuple.1)
+    public func stopLocalJavaScript() {
+        guard let localJavaScript else { return }
+        localJavaScript.close()
+        // isRunning stays true until the worker confirms the VM is freed.
     }
 
-    nonisolated private static func executeJavaScriptSynchronously(_ script: String, root: URL?, entry: String) -> (String, Bool) {
-        guard let context = JSContext() else {
-            return ("Failed to initialize JavaScriptCore context.", true)
+    private func executeJavaScriptOffMainActor(_ script: String, root: URL?, entry: String) async -> (output: String, failed: Bool) {
+        guard localJavaScript == nil else { return ("[Local JavaScript Busy] Wait for the current VM to finish stopping.", true) }
+        guard script.utf8.count <= 1_048_576,
+              let loaderURL = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
+              let loader = try? String(contentsOf: loaderURL, encoding: .utf8) else {
+            return ("[Runtime Error] Script exceeds 1 MiB or CommonJS loader is missing.", true)
         }
-        let maxBytes = 128 * 1024
-        var totalBytes = 0
-        var truncated = false
-        var logs: [String] = []
-        var hadError = false
-
-        func appendCapturedLine(_ line: String) {
-            guard !truncated else { return }
-            let byteCount = line.utf8.count + (logs.isEmpty ? 0 : 1)
-            if totalBytes + byteCount > maxBytes {
-                let remaining = max(0, maxBytes - totalBytes)
-                if remaining > 0 {
-                    logs.append(String(line.prefix(remaining)))
-                }
-                logs.append("... [Output truncated at 128 KB]")
-                truncated = true
-                totalBytes = maxBytes
-            } else {
-                logs.append(line)
-                totalBytes += byteCount
-            }
-        }
-
-        let logBlock: @convention(block) () -> Void = {
-            let args = JSContext.currentArguments() ?? []
-            let line = args.map { "\($0)" }.joined(separator: " ")
-            appendCapturedLine(line)
-        }
-        let errorBlock: @convention(block) () -> Void = {
-            hadError = true
-            let args = JSContext.currentArguments() ?? []
-            let line = args.map { "\($0)" }.joined(separator: " ")
-            appendCapturedLine("[Error] " + line)
-        }
-
-        context.exceptionHandler = { _, exception in
-            hadError = true
-            if let exc = exception {
-                appendCapturedLine("[JS Exception] \(exc)")
-            }
-        }
-
-        if let consoleObj = JSValue(newObjectIn: context) {
-            consoleObj.setObject(logBlock, forKeyedSubscript: "log" as NSString)
-            consoleObj.setObject(logBlock, forKeyedSubscript: "info" as NSString)
-            consoleObj.setObject(logBlock, forKeyedSubscript: "warn" as NSString)
-            consoleObj.setObject(errorBlock, forKeyedSubscript: "error" as NSString)
-            context.setObject(consoleObj, forKeyedSubscript: "console" as NSString)
-        }
-
-        let resolver = root.map { CommonJSModuleResolver(root: $0) }
-        let resolveBlock: @convention(block) (String, String) -> String = { name, parent in
-            do {
-                guard let resolver else { throw ProjectAgentFailure.recovery("Open this script in a project to use require(). Node built-ins require Node.js on an SSH VPS.") }
-                let source = try resolver.resolve(name, from: parent)
-                return String(decoding: try JSONEncoder().encode(source), as: UTF8.self)
-            } catch {
-                let value = ["error": error.localizedDescription]
-                return String(decoding: (try? JSONSerialization.data(withJSONObject: value)) ?? Data("{}".utf8), as: UTF8.self)
-            }
-        }
-        context.setObject(resolveBlock, forKeyedSubscript: "__3012ResolveModule" as NSString)
-        guard let loaderURL = Bundle.main.url(forResource: "commonjs_loader", withExtension: "js"),
-              let loader = try? String(contentsOf: loaderURL, encoding: .utf8) else { return ("CommonJS loader resource is missing", true) }
-        context.evaluateScript(loader)
-        let result = context.objectForKeyedSubscript("__3012RunCommonJS")?.call(withArguments: [script, entry])
-        if logs.isEmpty, let res = result, !res.isUndefined {
-            appendCapturedLine("→ \(res)")
-        }
-        let output = logs.isEmpty ? "(No console output)" : logs.joined(separator: "\n")
-        return (output, hadError)
+        let runtime = InterruptibleJavaScriptRuntime(root: root)
+        localJavaScript = runtime
+        canStopLocalJavaScript = true
+        defer { localJavaScript = nil; canStopLocalJavaScript = false }
+        let invoke = "__3012RunCommonJS(" + InterruptibleJavaScriptRuntime.literal(script) + "," + InterruptibleJavaScriptRuntime.literal(entry) + ");"
+        let result = await runtime.execute([InterruptibleJavaScriptRuntime.bootstrap, loader, invoke])
+        let output = runtime.drainOutput()
+        let combined = [output, result.message].filter { !$0.isEmpty }.joined(separator: "\n")
+        return (combined.isEmpty ? "(No console output)" : combined, result.failed || runtime.hadConsoleError)
     }
 
     private func wandboxCompiler(for language: CodeLanguage) -> String? {
@@ -560,18 +482,5 @@ public final class CodeRunnerService: ObservableObject {
         default:
             shellHistory.append("Command '\(cmd)' not found in local sandbox. Type 'help' or connect VPS SSH in Phase 3 for full Linux bash.")
         }
-    }
-}
-
-private final class RunnerOnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var claimed = false
-
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !claimed else { return false }
-        claimed = true
-        return true
     }
 }

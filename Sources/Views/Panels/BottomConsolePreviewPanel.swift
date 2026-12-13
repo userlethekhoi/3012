@@ -370,6 +370,11 @@ public struct BottomConsolePreviewPanel: View {
                     }
                     .buttonStyle(.plain)
                 } else if selectedTab == .output {
+                    if runner.canStopLocalJavaScript {
+                        Button { runner.stopLocalJavaScript() } label: {
+                            Label("Stop JavaScript", systemImage: "stop.fill").font(.system(size: 12)).foregroundColor(.red)
+                        }
+                    }
                     Button {
                         runner.consoleOutput = ""
                     } label: {
