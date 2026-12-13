@@ -831,6 +831,10 @@ public struct EcosystemMarketplaceSheet: View {
                 handleWorkspaceChanged()
             }
             .onChange(of: gatewayBaseURL) { _ in
+                gatewayFetchTask?.cancel()
+                gatewayFetchTask = nil
+                gatewayFetchRunID &+= 1
+                isCheckingGateway = false
                 gatewayQuota = nil
                 gatewayModels = []
             }

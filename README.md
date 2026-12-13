@@ -36,9 +36,14 @@
 
 ## Tổng quan
 
-**3012** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc của **VS Code** và **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v7.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh**, đảm bảo cuộn mượt 120Hz ProMotion, tích hợp sẵn **On-Device Autonomous AI Agent** (ma trận cấp quyền 4 mức + 10 công cụ thực có Checkpoint hoàn tác), **AI Miễn Phí** (GitHub Models / OpenRouter `:free` / Gemini / Groq / Cerebras + tự động chuyển dự phòng 429), **Inline AI Edit (`⌘K`)**, **SnapCode Studio (`@3x` PNG)**, **AI Model Arena**, **Skill Hub**, **GitHub PR Review/Merge & Actions CI**, trình chạy offline **QuickJS + SQLite3**, **Live Server `:5500` + Web F12 Pro (`Console`/`Network`/`DOM`) + Webhook Inspector + iPhone Server Kiosk**, `SwiftTerm` (`xterm-256color`), `SSH/SFTP` (`Citadel`), **Theos Builder** và **xtool Studio**.
+Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh** (cuộn mượt 120Hz ProMotion) cùng **8 phân khu v7 Pro Studios** toàn diện — từ **AI Multi-Agent Swarm & BM25 Semantic Index**, **Sticky Scroll / Split Editor / Jupyter Notebook / Hex & Asset Studio**, **Visual Git Graph / Blame / LAN Live Pair / Gist**, **DAP Debugger / Multi-Framework Test Explorer / Log Tail / CP Stress Tester**, **Docker / VPS / Multi-DB / Cloud Deploy / Net-Crypto Belt**, **Biometric Face ID Vault / Secret Scanner / OSV.dev CVE Auditor / Safe Settings Sync**, **Code Walkthrough / Pomodoro / 30s Tour / iPadOS Multi-Window + Drag & Drop**, cho tới **Self-Hostable AI Gateway & Cloud Linux Sandbox Connectors, Community Marketplace và Project Showcase Card**.
+
+> **Minh bạch Kiến trúc (Zero Embedded Secrets):** 3012 tách biệt rõ 3 lớp thực thi:
+> 1. **100% Offline trên thiết bị:** Tree-sitter AST, QuickJS C VM, SQLite3, BM25 Semantic Index, Hex/SVG/Jupyter Parser, Secret Scanner, Net/Crypto Belt, Biometric Vault & Privacy Blur.
+> 2. **Qua SSH VPS của chính bạn (`Citadel`):** Docker & Compose, Systemd/PM2 Ops, Multi-DB (`psql`/`mysql`/`redis-cli`/`mongosh`), Git Graph/Blame/Stash, DAP Debugger, Test Runner & CP Stress Tester.
+> 3. **Connector HTTPS tự host / BYO Token:** AI Providers & AI Gateway, Cloud Linux Sandbox Broker, Cloud Deploy (Vercel/Cloudflare/Railway/Render/Fly.io), OSV.dev CVE Audit và GitHub REST API — không cài cắm khóa nhà phát triển hay máy chủ theo dõi ẩn.
 
 ---
 
@@ -64,35 +69,37 @@ Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Action
 
 ```mermaid
 flowchart TB
-    subgraph UI["Presentation & Gesture Layer (SwiftUI + UIKit 120Hz)"]
-        Editor["Runestone Code Editor + Ghost Text + Pro Coding Bar + Cmd+K + SnapCode"]
+    subgraph UI["Presentation, Security & Multi-Window Layer (SwiftUI + UIKit 120Hz)"]
+        Vault["Biometric Face ID Vault & App-Switcher Privacy Blur Shield"]
+        Editor["Runestone 120Hz + Sticky Scroll + Pro Bar + Cmd+K + Split / Notebook / Hex"]
         Explorer["Activity Sidebar (Explorer • Search • Git • SSH/SFTP • Open VSX)"]
         Console["Resizable Bottom Panel (SwiftTerm • Output • Problems • Live Preview F12 Pro)"]
-        AgentUI["Side/Drawer AI Agent (Chat • Auto Agent 4-Level Permissions • Arena • Skill Hub)"]
+        Studios["v7 Pro Studios (AI Swarm • Git Pro • Debug/Test • DevOps • Security • Tour • Ecosystem)"]
     end
 
-    subgraph Intelligence["Language, Build & Packaging Engine"]
-        TS["48 Native Tree-sitter AST Parsers (64 Languages + VS Code File Icons)"]
-        IntelliSense["Fuzzy / CamelCase / Member Trigger / Emmet / Signature Help"]
-        Formatter["CodeFormatterService (Format-on-Save + Remote Formatters)"]
+    subgraph Intelligence["Language, AI & Build Engine"]
+        TS["48 Native Tree-sitter AST Parsers (64 Languages + VS Code Seti Icons)"]
+        IntelliSense["Fuzzy / CamelCase / Member Trigger / Emmet / BM25 Semantic Index"]
+        Formatter["CodeFormatterService + Project-Wide Regex Replace (Checkpoint-Safe)"]
         MobileBuild["Theos Builder (.deb/.dylib) & xtool Studio (SwiftPM .ipa + Mach-O .dylib Injector)"]
     end
 
-    subgraph Runtime["Offline Native Runtimes, Kiosk Server & Remote SSH"]
-        LiveSrv["Network.framework HTTP Server (:5500) + Webhook Inspector + Kiosk Mode"]
-        LocalJS["Interruptible QuickJS C VM + Native SQLite3 Runner + On-Device JS Bots"]
-        ZeroCfg["Zero-Config Cloud Sandbox & Real Multi-Language SSH Supervisor"]
-        SSH["Citadel NIOSSH + SFTP Mirroring + Local Linux VM (UTM SE/iSH/LAN) Presets"]
+    subgraph Runtime["Offline Native Runtimes, SSH VPS Ops & BYO HTTPS Connectors"]
+        LiveSrv["Network.framework HTTP Server (:5500) + LAN Pair Coding + Webhook Inspector + Kiosk"]
+        LocalJS["Interruptible QuickJS C VM + Native SQLite3 Runner + Offline Net/Crypto Belt"]
+        SSH["Citadel NIOSSH + SFTP/chmod/ProxyJump + Docker/VPS/Multi-DB/DAP/Tests/Stress"]
+        Connectors["BYO HTTPS Connectors (AI Gateway • Cloud Linux Broker • Cloud Deploy • OSV.dev)"]
     end
 
+    Vault --> Editor
     Editor --> TS
     Editor --> IntelliSense
     Editor --> Formatter
     Explorer --> MobileBuild
     Console --> LiveSrv
     Console --> LocalJS
-    Console --> ZeroCfg
-    Console --> SSH
+    Studios --> SSH
+    Studios --> Connectors
 ```
 
 ---
@@ -155,6 +162,19 @@ flowchart TB
 - **AI Coding Agent linh hoạt:** Kết nối trực tiếp qua API Key cá nhân tới OpenAI, Anthropic Claude, Google Gemini, DeepSeek, OpenRouter, xAI Grok, Groq, Mistral, Qwen, Z.ai GLM, Ollama / LM Studio (mạng LAN) hoặc **Apple On-Device** (iOS 26+), hỗ trợ streaming SSE, tự cập nhật danh sách model qua `/models` và áp dụng thay đổi qua bảng **Diff Review (`Accept & Save` / `Reject`)**.
 - **Theme Studio & Open VSX (`.vsix`):** Tích hợp sẵn 14+ bảng màu sáng/tối, trình tự phối màu cú pháp, và cài đặt thêm Color Themes / Snippets trực tiếp từ **Open VSX**.
 - **Giao diện Đa ngôn ngữ:** Hỗ trợ chuyển đổi tức thì 7 ngôn ngữ bên trong ứng dụng (`Tiếng Việt`, `English`, `简体中文`, `日本語`, `한국어`, `Русский`, `Español`).
+
+### 8. 8 Phân khu `v7.0.0 Pro Studios` (Mở từ Menu `•••` → `v7 Pro Studios` hoặc `Cmd + P`)
+
+| Phân khu Studio | Tính năng nổi bật | Chế độ thực thi |
+| :--- | :--- | :--- |
+| **1. AI Pro Intelligence** | **Multi-Agent Pipeline** (Architect → Coder → Reviewer), **Background Task Queue**, **Local BM25 Semantic Search & Call Graph**, **Next-Edit Predictor**, **Workspace Rules** (`.3012rules` / `.cursorrules`), **Visual Design-to-Code 2-Pass Loop**, **Token & USD Quota Telemetry**. | Offline (BM25 / Call Graph / Rules / Telemetry) + BYO AI Provider |
+| **2. Editor Pro & File Inspectors** | **Live Sticky Scroll Scope Header** ngay trên Editor, **Code Folding & Rainbow Brackets**, **Inline Color/Image Inspector**, **Project-Wide Regex Search & Replace** (Diff Preview + Checkpoint), **Bookmarks & TODO/FIXME Explorer**, **Vim Quick Motions**, **Dual-File Split Editor**, **Jupyter Notebook (`.ipynb`) Runner**, **Hex & Asset Studio** (Binary Hex Dump, PNG/JPEG/SVG Converter). | 100% Offline trên máy (+ SSH/Local Runner cho cell `.ipynb`) |
+| **3. Git Pro & Collaboration** | **Visual Swim-Lane Commit Graph**, **Interactive Git Blame & Timeline Diff Compare**, **Git Stash Manager & `.gitignore` Generator**, **LAN Live Pair Coding** (Read/Write Invite trên Live Server), **GitHub Gist Publish & Import**. | Offline / LAN Live Server / SSH Git / GitHub REST API |
+| **4. Debug, Test & Competitive Ops** | **DAP Breakpoints & Stack/Variable Inspector** (`pdb`/`gdb`/`lldb` + Offline Trace), **Multi-Framework Test Explorer & LCOV Coverage** (`pytest`, `jest`/`vitest`, `swift test`, `go test`, `cargo test`), **Live Structured Log Tail** (Docker / Journald / PM2 / JSON), **CP Stress Tester** (`main` vs `brute` vs `gen`). | Offline Parser / Trace + SSH VPS Execution |
+| **5. DevOps, Cloud & Net/Crypto Belt** | **Docker & Compose Manager**, **VPS Systemd / PM2 / Disk / RAM Ops**, **Multi-DB Explorer** (PostgreSQL / MySQL / Redis / MongoDB + SQLite3 offline), **Cloud Deploy Trigger** (Vercel / Cloudflare / Railway / Render / Fly.io), **SFTP File Manager + `chmod` + SSH `ProxyJump` Generator**, **Offline Net/Crypto Belt** (TCP Probe, JWT Decoder, Cron Explainer, Base64/Hex/SHA-256/UUID/QR). | Offline (Net/Crypto/SQLite3/ProxyJump) + SSH VPS + BYO HTTPS Deploy Token |
+| **6. Security Vault, Secret Scanner, CVE & Sync** | **Biometric Face ID / Touch ID / Passcode App Lock & App-Switcher Privacy Blur**, **Pre-Commit Secret Scanner** (Entropy + Regex), **Dependency CVE Auditor** (`OSV.dev` cho `package.json`, `requirements.txt`, `Cargo.toml`, `Package.resolved`, `go.mod`), **Cross-Device Safe Settings Sync** (tự động loại bỏ toàn bộ secret khi xuất/nhập JSON). | 100% Offline (Vault / Blur / Secret Scan / Sync) + Public `api.osv.dev` |
+| **7. Productivity, Walkthroughs, 30s Tour & iPadOS Pro** | **Code Walkthrough Slide Deck** (`.3012/walkthrough.json`), **Pomodoro Focus Timer & Coding Analytics**, **Interactive 30-Second Onboarding Tour**, **iPadOS Multi-Window (`UIApplicationSupportsMultipleScenes`) + Kéo-Thả tệp từ Files.app** trực tiếp vào Workspace (kèm kiểm tra symlink/kích thước/bí mật). | 100% Offline trên thiết bị |
+| **8. Open-Core Ecosystem & Showcase** | **Self-Hostable AI Gateway Connector** (Quota + `/models`), **Self-Hostable Cloud Linux Sandbox Broker Connector**, **Community Marketplace** (Theme / Skill / Template từ JSON công khai có xem trước), **Project Showcase Card Generator** (xuất ảnh PNG thống kê ngôn ngữ). | Offline (Showcase PNG) + BYO Self-Hosted HTTPS Endpoints |
 
 ---
 
@@ -255,15 +275,27 @@ zip -qry 3012-Unsigned.ipa Payload
 │   ├── Services/
 │   │   ├── AIAgentService.swift        # Quản lý hồ sơ AI, CLI agent trong Terminal & luồng áp dụng Diff
 │   │   ├── AIProviderClient.swift      # Khám phá model & streaming SSE (OpenAI, Claude, Gemini, Apple On-Device)
+│   │   ├── AIWorkspaceIndexCore.swift  # Local BM25 Semantic Index, Call Graph, Next-Edit, Rules & Token Telemetry
+│   │   ├── BiometricVaultService.swift # Khóa Face ID / Touch ID / Passcode & lớp phủ Privacy Blur khi chuyển app
 │   │   ├── CodeFormatterService.swift  # Bộ định dạng mã nguồn theo ngôn ngữ (Offline + SSH VPS)
 │   │   ├── CodeIntelligenceService.swift # Smart IntelliSense, Ghost Text, Emmet & Inline Diagnostics
 │   │   ├── CodeRunnerService.swift     # Bộ định tuyến thực thi Zero-Config cho hơn 30 ngôn ngữ
+│   │   ├── DebugAndTestingCore.swift   # Lõi phân tích DAP, Test/LCOV, Structured Log Tail & CP Stress Tester
+│   │   ├── DevOpsAndNetCore.swift      # Lõi Docker, VPS Ops, Multi-DB, Cloud Deploy, SFTP/ProxyJump & Net/Crypto
+│   │   ├── EcosystemMarketplaceCore.swift # Lõi AI Gateway, Cloud Sandbox Broker, Marketplace & Showcase Card
+│   │   ├── EditorProToolsCore.swift    # Lõi Folding, Sticky Scroll, Regex Replace, Notebook (.ipynb), Hex & Vim
 │   │   ├── ExtensionStoreService.swift # Tích hợp Open VSX API & giải nén gói .vsix (ZIPFoundation)
 │   │   ├── FileTimelineAndArchiveService.swift # Lưu 20 mốc lịch sử tệp & nhập/xuất dự án .zip
+│   │   ├── GitHubGistAndCollabService.swift # LAN Live Pair Coding & GitHub Gist Publish/Import
+│   │   ├── GitProCore.swift            # Lõi Swim-Lane Commit Graph, Blame, Stash & .gitignore Generator
 │   │   ├── GitService.swift            # Quản lý phiên bản cục bộ, GitHub REST Clone/Push & Remote Git
 │   │   ├── KeychainVault.swift         # Lưu trữ Keychain + Fallback cho TrollStore & sinh khóa Ed25519
 │   │   ├── LiveServerService.swift     # Máy chủ HTTP + WebSocket (:5500) & Hot-Reload
-│   │   ├── LocalDaemonService.swift    # Bộ chạy ngầm 24/7 trên máy, Keep-Alive & Telegram Bot Adapter
+│   │   ├── LocalDaemonService.swift    # Bộ chạy ngầm cục bộ, Keep-Alive & Telegram Bot Adapter
+│   │   ├── MultiAgentOrchestratorService.swift # Điều phối Multi-Agent Pipeline, Task Queue & Visual Design Loop
+│   │   ├── OnDeviceAgentService.swift  # On-Device Autonomous AI Agent (10 công cụ + ma trận 4 mức quyền)
+│   │   ├── ProductivityAndWalkthroughCore.swift # Lõi Walkthrough Slides, Pomodoro, Tour 30s & Drop Import Policy
+│   │   ├── SecurityAndSyncCore.swift   # Lõi Secret Scanner, OSV.dev CVE Auditor & Secret-Safe Settings Sync
 │   │   ├── SSHWorkspaceService.swift   # Kết nối Citadel SSH/SFTP, cài đặt Toolchain & Port Forwarding
 │   │   ├── TheosBuildService.swift     # Khởi tạo & biên dịch dự án Theos Tweak / Mod Menu (.deb / .dylib)
 │   │   ├── WorkspaceManager.swift      # Quản lý cây tệp, mở file/thư mục ngoài, đa tab, ghim tab & tìm kiếm
@@ -275,11 +307,20 @@ zip -qry 3012-Unsigned.ipa Payload
 │       │   └── RunestoneEditorView.swift   # Cầu nối UIKit TextView 120Hz, Ghost Text & HighlightedRange
 │       ├── Panels/
 │       │   ├── AIAgentSidePanel.swift      # Khung hội thoại Agent streaming realtime & bảng duyệt Diff
+│       │   ├── AIProIntelligenceSheet.swift # Studio AI Pro: Multi-Agent Swarm, Queue, BM25 Index & Token/$
 │       │   ├── AIProviderSettingsSheet.swift # Quản lý nhà cung cấp AI, API Key & danh sách model
 │       │   ├── BottomConsolePreviewPanel.swift # Khung Terminal, Output, Problems & Live Preview DevTools
 │       │   ├── CommandPaletteSheet.swift   # Bảng điều khiển lệnh nhanh & mở tệp tức thì
-│       │   ├── LocalDaemonManagerSheet.swift # Giao diện quản lý tiến trình 24/7 & Bot Telegram trên máy
+│       │   ├── DebugTestOpsSheet.swift     # Studio DAP Debugger, Test Explorer, Live Log Tail & CP Stress
+│       │   ├── DevOpsCloudStudioSheet.swift # Studio Docker, VPS Ops, Multi-DB, Cloud Deploy, SFTP & Net/Crypto
+│       │   ├── EcosystemMarketplaceSheet.swift # Studio AI Gateway, Cloud Linux Broker, Marketplace & Showcase
+│       │   ├── EditorProToolsSheet.swift   # Studio Project Search/Replace, Bookmarks/TODOs, Fold/Colors/Vim
+│       │   ├── FileInspectorsView.swift    # Dual-File Split Editor, Jupyter Notebook (.ipynb) & Hex/Asset Studio
+│       │   ├── GitProStudioSheet.swift     # Studio Git Commit Graph, Blame, Stash/.gitignore, Pair & Gist
+│       │   ├── LocalDaemonManagerSheet.swift # Giao diện quản lý tiến trình JS cục bộ & Bot Telegram trên máy
 │       │   ├── MarkdownMermaidPreviewView.swift # Trình kết xuất Markdown & sơ đồ Mermaid trực tiếp
+│       │   ├── ProductivityAndTourSheet.swift # Studio Walkthrough, Pomodoro, Tour 30s & iPadOS Drop Importer
+│       │   ├── SecurityVaultSyncSheet.swift # Studio Biometric Vault, Secret Scanner, CVE Audit & Settings Sync
 │       │   ├── SwiftTermTerminalContainer.swift # Thiết bị đầu cuối Xterm-256color, SSH PTY & Local Shell
 │       │   ├── SymbolAndTimelineSheets.swift # Danh sách hàm, lịch sử tệp, Theme Studio & chọn ngôn ngữ
 │       │   ├── TheosBuilderSheet.swift     # Giao diện tạo & build dự án Theos (.deb / .dylib)
