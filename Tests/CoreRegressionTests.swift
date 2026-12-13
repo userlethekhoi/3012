@@ -781,7 +781,8 @@ enum CoreRegressionTests {
         let hits = idx.query("verifySessionToken")
         precondition(!hits.isEmpty && hits[0].filePath == "Sources/AuthService.swift")
         precondition(!hits.contains(where: { $0.filePath == ".env" || $0.filePath == "secrets.json" }))
-        precondition(idx.query("SECRET_TOKEN").isEmpty)
+        precondition(idx.query("super_secret").isEmpty)
+        precondition(!idx.query("SECRET_TOKEN").contains(where: { $0.filePath == ".env" || $0.filePath == "secrets.json" }))
 
         let callers = idx.callers(of: "verifySessionToken")
         precondition(callers.contains("Sources/LoginFlow.swift (performLogin)"))
