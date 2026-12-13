@@ -54,6 +54,7 @@ targets:
         buildPhase: resources
       - path: Vendor/QuickJS
         excludes: ["*.h", "LICENSE", "VERSION", "provenance.json"]
+        compilerFlags: "-Wno-shorten-64-to-32"
     settings:
       base:
         PRODUCT_NAME: "3012"
@@ -64,7 +65,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
         GCC_C_LANGUAGE_STANDARD: gnu11
-        GCC_PREPROCESSOR_DEFINITIONS: ['$(inherited)', '_GNU_SOURCE', 'CONFIG_VERSION="2026-06-04"']
+        OTHER_CFLAGS: ['$(inherited)', '-include', '$(SRCROOT)/Sources/Runtime/AppJavaScriptConfig.h']
         SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"

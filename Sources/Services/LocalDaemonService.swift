@@ -593,23 +593,9 @@ public final class LocalDaemonService: ObservableObject {
         let env = Self.loadDotEnv(in: root)
         let snapshot = statusSnapshot
         let runtime = InterruptibleJavaScriptRuntime(root: root) { [weak self, weak handle] operation, args in
-            func string(_ index: Int) -> String { args.indices.contains(index) ? (args[index] as? String ?? "") : "" }
             if operation == "status" { return InterruptibleJavaScriptRuntime.json(snapshot.readStatus(forPID: pid)) }
             if ["read", "write", "append", "exists"].contains(operation) {
-                do {
-                    let target = try ProjectFileAccess.target(string(0), root: root)
-                    if operation == "exists" { return InterruptibleJavaScriptRuntime.json(FileManager.default.fileExists(atPath: target.path)) }
-                    if operation == "read" { return InterruptibleJavaScriptRuntime.json(TextFileTransaction.readSnapshot(at: target, maxBytes: 1_048_576) as Any? ?? NSNull()) }
-                    let content = string(1)
-                    var prefix = ""
-                    if operation == "append", FileManager.default.fileExists(atPath: target.path) {
-                        guard let existing = TextFileTransaction.readSnapshot(at: target, maxBytes: 1_048_576) else { return "false" }
-                        prefix = existing
-                    }
-                    guard prefix.utf8.count + content.utf8.count <= 1_048_576 else { return "false" }
-                    try TextFileTransaction.write(prefix + content, to: target)
-                    return "true"
-                } catch { return operation == "read" ? "null" : "false" }
+                return JavaScriptFileBridge.call(operation, arguments: args, root: root)
             }
             Task { @MainActor [weak self, weak handle] in
                 guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle else { return }

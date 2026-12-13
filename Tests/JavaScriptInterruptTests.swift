@@ -86,6 +86,15 @@ enum JavaScriptInterruptTests {
         let module = InterruptibleJavaScriptRuntime(root: root)
         let outcome = await module.execute([InterruptibleJavaScriptRuntime.bootstrap, loader, invocation("console.log(require('./lib').n); console.log(require('./lib') === require('./lib')); ")])
         precondition(!outcome.failed && module.drainOutput() == "Tiếng Việt 🙂\ntrue")
+        precondition(JavaScriptFileBridge.call("write", arguments: ["./fs.txt", "data"], root: root) == "true")
+        precondition(JavaScriptFileBridge.call("append", arguments: ["./fs.txt", "!"], root: root) == "true")
+        precondition(JavaScriptFileBridge.call("read", arguments: ["./fs.txt"], root: root) == "\"data!\"")
+        precondition(JavaScriptFileBridge.call("write", arguments: ["../escape.txt", "must not write"], root: root) == "false")
+        let big = root.appendingPathComponent("big.txt")
+        try Data(repeating: 65, count: 1_048_577).write(to: big)
+        precondition(JavaScriptFileBridge.call("append", arguments: ["big.txt", "!"], root: root) == "false")
+        let size = try FileManager.default.attributesOfItem(atPath: big.path)[.size] as! NSNumber
+        precondition(size.intValue == 1_048_577)
         print("Interruptible JS passed: real loop/regex/microtask timeouts; Stop and Task cancellation; 12 stop/rerun cycles; persistent callback; memory/stack/BigInt/Atomics bounds; CommonJS/JSON/Unicode; zero live VMs after acknowledgment.")
     }
 }

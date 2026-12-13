@@ -1,0 +1,7 @@
+#ifndef APP3012_JAVASCRIPT_CONFIG_H
+#define APP3012_JAVASCRIPT_CONFIG_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#define CONFIG_VERSION "2026-06-04"
+#endif

@@ -119,7 +119,16 @@ jobs:
       - name: Test real JavaScript interruption and VM cleanup
         run: bash Tests/run_js_interrupt_tests.sh
 
-      - name: Prepare Citadel Local Package for iOS 15.0+
+      - name: Check interpreter sources with iOS SDK
+        # Use the same config header as the app, catching SDK errors before the full build.
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=15.0 \
+            -std=gnu11 -include Sources/Runtime/AppJavaScriptConfig.h -I Vendor/QuickJS -fsyntax-only \
+            Sources/Runtime/AppJavaScript.c Vendor/QuickJS/quickjs.c Vendor/QuickJS/dtoa.c \
+            Vendor/QuickJS/libregexp.c Vendor/QuickJS/libunicode.c Vendor/QuickJS/cutils.c
+
+      - name: Prepare Citadel Local Package for iOS 15.0+ (dependency)
         run: |
           rm -rf VendorPackages/Citadel
           mkdir -p VendorPackages
@@ -210,7 +219,7 @@ jobs:
           if os.path.exists(log_path):
               workspace = os.getcwd()
               seen = set()
-              pattern = re.compile(r'^(?P<file>.+?\.swift):(?P<line>\d+):(?P<col>\d+):\s*(?P<kind>error|warning):\s*(?P<msg>.+)$')
+              pattern = re.compile(r'^(?P<file>.+?\.(?:swift|c|h)):(?P<line>\d+):(?P<col>\d+):\s*(?P<kind>error|warning):\s*(?P<msg>.+)$')
               with open(log_path, "r", encoding="utf-8", errors="replace") as f:
                   lines = f.readlines()
               for raw in lines:
