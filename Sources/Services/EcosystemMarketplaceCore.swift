@@ -178,17 +178,35 @@ public func ecosystemIsSafePublicHTTPSURL(_ raw: String) -> Bool {
 
     let afterScheme = raw[schemeRange.upperBound...]
     let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
-    let authority = afterScheme[..<authorityEnd]
-    guard !authority.isEmpty, !authority.contains("@") else {
+    let authority = String(afterScheme[..<authorityEnd])
+    guard !authority.isEmpty,
+          !authority.contains("@"),
+          !authority.contains("["),
+          !authority.contains("]") else {
         return false
+    }
+
+    let authorityHost: String
+    if let colonIdx = authority.firstIndex(of: ":") {
+        let afterColon = authority[authority.index(after: colonIdx)...]
+        guard !afterColon.isEmpty,
+              !afterColon.contains(":"),
+              afterColon.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let parsedPort = Int(afterColon),
+              (1...65535).contains(parsedPort) else {
+            return false
+        }
+        authorityHost = String(authority[..<colonIdx])
+    } else {
+        authorityHost = authority
     }
 
     guard let comps = URLComponents(string: raw),
           comps.scheme?.lowercased() == "https",
           comps.user == nil,
           comps.password == nil,
-          let rawHost = comps.host,
-          !rawHost.isEmpty else {
+          let parsedHost = comps.host,
+          !parsedHost.isEmpty else {
         return false
     }
 
@@ -196,7 +214,9 @@ public func ecosystemIsSafePublicHTTPSURL(_ raw: String) -> Bool {
         return false
     }
 
-    guard ecosystemIsStrictPublicHost(rawHost, requireLowercase: false) else {
+    // Validate ASCII authorityHost directly so macOS 15 / iOS 18 IDNA-decoded `comps.host`
+    // does not falsely reject valid ASCII Punycode domains (`xn--...`).
+    guard ecosystemIsStrictPublicHost(authorityHost, requireLowercase: false) else {
         return false
     }
 
