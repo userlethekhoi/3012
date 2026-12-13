@@ -214,6 +214,8 @@ public final class AIAgentService: ObservableObject {
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
     private static let autoFallbackKey = "3012.ai.enableAutoFallback.v1"
+    public static let tokenUsageStorageKey = "3012.ai.tokenUsageRecords.v1"
+    public static let tokenUsageRecordedNotification = Notification.Name("3012.ai.tokenUsageRecorded")
     /// How often the model catalogue is re-fetched to pick up newly released models.
     private static let modelRefreshInterval: TimeInterval = 6 * 3600
 
@@ -249,6 +251,7 @@ public final class AIAgentService: ObservableObject {
     private var sessionCheckpointTask: Task<Void, Never>?
     private let sessionIOQueue = DispatchQueue(label: "com.dev.app3012.ai-history", qos: .utility)
     @Published public private(set) var historySaveError: String?
+    public var onTokenUsageRecorded: ((AIUsageRecord) -> Void)?
 
     public var allSkills: [AgentSkill] {
         AgentSkill.builtInSkills + customSkills
@@ -966,6 +969,12 @@ public final class AIAgentService: ObservableObject {
         }
         let activeSkillInstructions = resolveActiveSkills(in: userText)
         let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: snapshotReader)
+        let workspaceRulesBlock: String = {
+            guard let workspaceRootPath, !workspaceRootPath.isEmpty else { return "" }
+            let rootURL = URL(fileURLWithPath: workspaceRootPath, isDirectory: true)
+            let ruleDocs = WorkspaceRulesLoader.load(from: rootURL, maxTotalChars: 4000)
+            return WorkspaceRulesLoader.mergedPromptBlock(from: ruleDocs)
+        }()
 
         isThinking = true
         let generationID = UUID()
@@ -980,7 +989,8 @@ public final class AIAgentService: ObservableObject {
             gitDiffSummary: gitDiffSummary,
             mentionedFilesBlock: mentionedFilesBlock,
             activeSkillInstructions: activeSkillInstructions,
-            projectMemoryContext: projectMemoryContext
+            projectMemoryContext: projectMemoryContext,
+            workspaceRulesBlock: workspaceRulesBlock
         )
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -1188,6 +1198,9 @@ public final class AIAgentService: ObservableObject {
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
         messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
 
+        let cliRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
+            from: WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 3000)
+        )
         let cliContext = PromptContext(
             workspaceTree: scannedTree,
             activeFilePath: workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) },
@@ -1197,7 +1210,8 @@ public final class AIAgentService: ObservableObject {
             diagnosticsSummary: "",
             gitDiffSummary: "",
             mentionedFilesBlock: "",
-            activeSkillInstructions: resolveActiveSkills(in: promptText)
+            activeSkillInstructions: resolveActiveSkills(in: promptText),
+            workspaceRulesBlock: cliRulesBlock
         )
         let systemPrompt = hydratedActive.format == .appleOnDevice
             ? buildCompactSystemPrompt(cliContext)
@@ -1273,6 +1287,13 @@ public final class AIAgentService: ObservableObject {
                     onPrint("\n")
                 }
                 self.messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: model))
+                self.recordTokenTelemetry(
+                    projectPath: workspace.rootURL.path,
+                    providerName: hydratedActive.name,
+                    modelID: displayModel,
+                    promptText: systemPrompt + "\n" + promptText,
+                    outputText: accumulated
+                )
                 self.persistSessions()
             } catch {
                 if Task.isCancelled || error is CancellationError {
@@ -1410,6 +1431,7 @@ public final class AIAgentService: ObservableObject {
         let mentionedFilesBlock: String
         let activeSkillInstructions: String
         var projectMemoryContext: String = ""
+        var workspaceRulesBlock: String = ""
     }
 
     private func runGeneration(
@@ -1509,6 +1531,14 @@ public final class AIAgentService: ObservableObject {
                     $0.pendingCodexOperationID = nil
                     $0.pendingCodexProfileID = nil
                 }
+                let historyPromptText = history.map(\.text).joined(separator: "\n")
+                recordTokenTelemetry(
+                    projectPath: workspaceRootPath,
+                    providerName: profile.name,
+                    modelID: displayModel,
+                    promptText: systemPrompt + "\n" + historyPromptText,
+                    outputText: accumulated
+                )
             }
         } catch {
             guard self.activeGenerationID == generationID else { return }
@@ -1560,6 +1590,14 @@ public final class AIAgentService: ObservableObject {
                             $0.proposedEdits = edits
                             $0.isStreaming = false
                         }
+                        let historyPromptText = history.map(\.text).joined(separator: "\n")
+                        recordTokenTelemetry(
+                            projectPath: workspaceRootPath,
+                            providerName: backupReq.profileName,
+                            modelID: backupReq.modelLabel,
+                            promptText: systemPrompt + "\n" + historyPromptText,
+                            outputText: fallbackAccumulated
+                        )
                     } catch {
                         guard self.activeGenerationID == generationID else { return }
                         if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -1790,6 +1828,7 @@ public final class AIAgentService: ObservableObject {
             """
         ]
 
+        if !ctx.workspaceRulesBlock.isEmpty { sections.append(ctx.workspaceRulesBlock) }
         if !ctx.projectMemoryContext.isEmpty { sections.append(ctx.projectMemoryContext) }
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
@@ -1817,10 +1856,11 @@ public final class AIAgentService: ObservableObject {
     /// The on-device model has a small context window, so the context is trimmed aggressively.
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
         let file = ctx.activeFileContent.map { String($0.prefix(4000)) } ?? "(No open file)"
+        let rulesLine = ctx.workspaceRulesBlock.isEmpty ? "" : "Rules:\n\(String(ctx.workspaceRulesBlock.prefix(1200)))\n"
         return """
         You are a concise coding assistant inside the 3012 iOS code editor. Reply in the user's language.
         To change a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
-        Active file: \(ctx.activeFilePath ?? "None")
+        \(rulesLine)Active file: \(ctx.activeFilePath ?? "None")
         \(ctx.selectedSnippet.map { "Selection:\n\(String($0.prefix(1200)))\n" } ?? "")
         File content:
         \(file)
@@ -1900,9 +1940,44 @@ public final class AIAgentService: ObservableObject {
         return [profile]
     }
 
+    // MARK: - Token Telemetry (#6)
+
+    private func recordTokenTelemetry(
+        projectPath: String?,
+        providerName: String,
+        modelID: String,
+        promptText: String,
+        outputText: String
+    ) {
+        let trimmedOutput = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOutput.isEmpty else { return }
+
+        let inputTokens = AITokenUsageStore.estimateTokens(for: promptText)
+        let outputTokens = AITokenUsageStore.estimateTokens(for: trimmedOutput)
+        let resolvedPath = projectPath ?? currentProjectPath
+        let projectName = resolvedPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Workspace"
+
+        let store = AITokenUsageStore()
+        if let existingData = UserDefaults.standard.data(forKey: Self.tokenUsageStorageKey) {
+            _ = store.decodeJSON(existingData)
+        }
+        let rec = store.record(
+            projectName: projectName.isEmpty ? "Workspace" : projectName,
+            providerName: providerName,
+            modelID: modelID,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens
+        )
+        if let encoded = store.encodeJSON() {
+            UserDefaults.standard.set(encoded, forKey: Self.tokenUsageStorageKey)
+        }
+        NotificationCenter.default.post(name: Self.tokenUsageRecordedNotification, object: rec)
+        onTokenUsageRecorded?(rec)
+    }
+
     // MARK: - File Edit Extraction
 
-    private static func extractFileEdits(
+    public static func extractFileEdits(
         from rawText: String,
         existingFileReader: (String) -> String?
     ) -> (String, [AgentProposedEdit]) {

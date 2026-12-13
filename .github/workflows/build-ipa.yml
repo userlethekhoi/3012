@@ -102,6 +102,7 @@ jobs:
             Sources/Services/SQLiteRunnerCore.swift \
             Sources/Services/WebhookInspectorCore.swift \
             Sources/Services/SkillHubCore.swift \
+            Sources/Services/AIWorkspaceIndexCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests

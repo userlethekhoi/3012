@@ -22,10 +22,11 @@ enum CoreRegressionTests {
         testSQLiteRunnerCore()
         testWebhookInspectorCore()
         testSkillHubCore()
+        try testAIWorkspaceIndexCore()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector and SkillHub.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub and AIWorkspaceIndexCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -726,5 +727,202 @@ enum CoreRegressionTests {
         let reparsed = SkillHubCore.parseWorkspaceSkillMarkdown(fileName: "swiftui.md", content: md)
         precondition(reparsed != nil && reparsed?.slashCommand == sample.slashCommand && reparsed?.title == sample.title)
         precondition(reparsed?.sourceLabel == ".3012/skills/swiftui.md")
+    }
+
+    static func testAIWorkspaceIndexCore() throws {
+        // 1. Semantic BM25 index + Call Graph + SecretGuard exclusion
+        let idx = CodebaseSemanticIndex()
+        idx.index(files: [
+            (
+                path: "Sources/AuthService.swift",
+                content: """
+                public final class AuthService {
+                    public func verifySessionToken(raw: String) -> Bool {
+                        return raw.hasPrefix("tok_")
+                    }
+                }
+                """
+            ),
+            (
+                path: "Sources/LoginFlow.swift",
+                content: """
+                func performLogin(token: String) -> Bool {
+                    let svc = AuthService()
+                    return svc.verifySessionToken(raw: token)
+                }
+                """
+            ),
+            (
+                path: "Sources/MathUtils.swift",
+                content: """
+                func computeSum(a: Int, b: Int) -> Int {
+                    return a + b
+                }
+                """
+            ),
+            (
+                path: ".env",
+                content: "SECRET_TOKEN=verifySessionToken_super_secret"
+            ),
+            (
+                path: "secrets.json",
+                content: "{\"token\": \"verifySessionToken\"}"
+            )
+        ])
+
+        precondition(idx.indexedFileCount == 3)
+        let hits = idx.query("verifySessionToken")
+        precondition(!hits.isEmpty && hits[0].filePath == "Sources/AuthService.swift")
+        precondition(!hits.contains(where: { $0.filePath == ".env" || $0.filePath == "secrets.json" }))
+        precondition(idx.query("SECRET_TOKEN").isEmpty)
+
+        let callers = idx.callers(of: "verifySessionToken")
+        precondition(callers.contains("Sources/LoginFlow.swift (performLogin)"))
+        precondition(!callers.contains(where: { $0.hasPrefix("Sources/AuthService.swift") }))
+        precondition(idx.callGraph["verifySessionToken"]?.contains("Sources/LoginFlow.swift (performLogin)") == true)
+
+        // 2. Next-Edit Predictor (identifier rename + parameter count change + SecretGuard)
+        let oldRename = """
+        func fetchProfile(id: String) -> String {
+            return id
+        }
+        """
+        let newRename = """
+        func loadUserProfile(id: String) -> String {
+            return id
+        }
+        """
+        let renameSuggestions = NextEditPredictorCore.predictFollowUpEdits(
+            oldText: oldRename,
+            newText: newRename,
+            targetFiles: [
+                (path: "Sources/ProfileView.swift", content: "let p = fetchProfile(id: \"42\")\nprint(p)"),
+                (path: ".env", content: "fetchProfile=secret_value")
+            ]
+        )
+        precondition(renameSuggestions.count == 1)
+        precondition(renameSuggestions[0].filePath == "Sources/ProfileView.swift")
+        precondition(renameSuggestions[0].lineNumber == 1)
+        precondition(renameSuggestions[0].suggestedLine == "let p = loadUserProfile(id: \"42\")")
+
+        let sigSuggestions = NextEditPredictorCore.predictFollowUpEdits(
+            oldText: "func sendPing(host: String) {}",
+            newText: "func sendPing(host: String, timeout: Int) {}",
+            targetFiles: [
+                (path: "Sources/Net.swift", content: "sendPing(host: \"1.1.1.1\")")
+            ]
+        )
+        precondition(sigSuggestions.count == 1 && sigSuggestions[0].suggestedLine.contains("timeout"))
+
+        // 3. WorkspaceRulesLoader priority order + escaping symlink rejection
+        let root = try fixture()
+        let outside = try fixture()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let fm = FileManager.default
+        try "Always enforce iOS 15 compatibility.".write(
+            to: root.appendingPathComponent(".3012rules"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "Never commit secrets.".write(
+            to: root.appendingPathComponent("AGENTS.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let outsideSecretFile = outside.appendingPathComponent("escaped_rules.txt")
+        try "ESCAPED_OUTSIDE_SECRET".write(to: outsideSecretFile, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(
+            at: root.appendingPathComponent(".cursorrules"),
+            withDestinationURL: outsideSecretFile
+        )
+        let outsideGitHubDir = outside.appendingPathComponent("gh_escape", isDirectory: true)
+        try fm.createDirectory(at: outsideGitHubDir, withIntermediateDirectories: true)
+        try "ESCAPED_DIR_SECRET".write(
+            to: outsideGitHubDir.appendingPathComponent("copilot-instructions.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try fm.createSymbolicLink(
+            at: root.appendingPathComponent(".github"),
+            withDestinationURL: outsideGitHubDir
+        )
+        let inWorkspaceEnv = root.appendingPathComponent(".env")
+        try "IN_WORKSPACE_ENV_SECRET=super_secret_key".write(to: inWorkspaceEnv, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(
+            at: root.appendingPathComponent("CLAUDE.md"),
+            withDestinationURL: inWorkspaceEnv
+        )
+
+        let ruleDocs = WorkspaceRulesLoader.load(from: root, maxTotalChars: 6000)
+        precondition(ruleDocs.map(\.fileName) == [".3012rules", "AGENTS.md"])
+        let mergedRules = WorkspaceRulesLoader.mergedPromptBlock(from: ruleDocs)
+        precondition(mergedRules.contains("Always enforce iOS 15 compatibility."))
+        precondition(mergedRules.contains("Never commit secrets."))
+        precondition(!mergedRules.contains("ESCAPED_OUTSIDE_SECRET"))
+        precondition(!mergedRules.contains("ESCAPED_DIR_SECRET"))
+        precondition(!mergedRules.contains("IN_WORKSPACE_ENV_SECRET"))
+
+        // 4. AITokenUsageStore estimation, pricing tiers, daily budget alert & JSON round-trip
+        precondition(AITokenUsageStore.estimateTokens(for: "") == 1)
+        precondition(AITokenUsageStore.estimateTokens(for: "12345678") == 3)
+        precondition(AITokenUsageStore.estimateCostUSD(modelID: "deepseek/deepseek-r1:free", inputTokens: 10_000, outputTokens: 5_000) == 0.0)
+        precondition(AITokenUsageStore.estimateCostUSD(modelID: "gpt-4o", inputTokens: 10_000, outputTokens: 5_000, providerName: "GitHub Models (Free)") == 0.0)
+        precondition(AITokenUsageStore.estimateCostUSD(modelID: "apple-on-device", inputTokens: 10_000, outputTokens: 5_000) == 0.0)
+        precondition(AITokenUsageStore.estimateCostUSD(modelID: "qwen2.5", inputTokens: 10_000, outputTokens: 5_000, providerName: "Ollama (LAN)") == 0.0)
+        precondition(AITokenUsageStore.estimateCostUSD(modelID: "llama-3", inputTokens: 10_000, outputTokens: 5_000, providerName: "LM Studio (LAN)") == 0.0)
+
+        let miniCost = AITokenUsageStore.estimateCostUSD(modelID: "gpt-4o-mini", inputTokens: 100_000, outputTokens: 50_000)
+        let flagshipCost = AITokenUsageStore.estimateCostUSD(modelID: "claude-sonnet-4-5", inputTokens: 100_000, outputTokens: 50_000)
+        precondition(miniCost > 0.0 && flagshipCost > miniCost)
+
+        let now = Date()
+        let yesterday = now.addingTimeInterval(-86_400 * 2)
+        let usageStore = AITokenUsageStore(maxRecords: 500)
+        usageStore.record(projectName: "Demo", providerName: "OpenAI", modelID: "gpt-4o", inputTokens: 200_000, outputTokens: 100_000, timestamp: now)
+        usageStore.record(projectName: "Demo", providerName: "OpenRouter", modelID: "qwen:free", inputTokens: 50_000, outputTokens: 10_000, timestamp: now)
+        usageStore.record(projectName: "Demo", providerName: "OpenAI", modelID: "gpt-4o-mini", inputTokens: 100_000, outputTokens: 50_000, timestamp: yesterday)
+
+        let summary = usageStore.summarize(now: now)
+        precondition(summary.todayTokens == 360_000)
+        precondition(summary.totalTokens == 510_000)
+        precondition(summary.todayUSD > 1.0 && summary.totalUSD > summary.todayUSD)
+        precondition(summary.exceedsDailyBudget(limitUSD: 1.0))
+        precondition(!summary.exceedsDailyBudget(limitUSD: 10.0))
+        precondition(summary.byModel.count == 3)
+
+        guard let encodedUsage = usageStore.encodeJSON() else {
+            fatalError("Expected usageStore JSON encoding to succeed")
+        }
+        let restoredUsage = AITokenUsageStore(maxRecords: 500)
+        precondition(restoredUsage.decodeJSON(encodedUsage))
+        precondition(restoredUsage.allRecords().count == 3)
+        precondition(restoredUsage.summarize(now: now).totalTokens == 510_000)
+
+        // 5. AgentTaskQueueEngine transitions
+        var queue: [AgentQueuedTask] = []
+        precondition(AgentTaskQueueEngine.enqueue("   ", into: &queue) == nil)
+        precondition(AgentTaskQueueEngine.enqueue("Add tests", into: &queue) != nil)
+        precondition(AgentTaskQueueEngine.enqueue("Audit auth", into: &queue) != nil)
+        precondition(AgentTaskQueueEngine.enqueue("Refactor UI", into: &queue) != nil)
+        precondition(AgentTaskQueueEngine.nextPendingIndex(in: queue) == 0)
+
+        AgentTaskQueueEngine.markRunning(at: 0, in: &queue, modelLabel: "gpt-4o")
+        precondition(queue[0].status == .running && queue[0].modelLabel == "gpt-4o")
+        precondition(AgentTaskQueueEngine.nextPendingIndex(in: queue) == nil)
+
+        AgentTaskQueueEngine.markFinished(at: 0, in: &queue, succeeded: true, report: "All tests green")
+        precondition(queue[0].status == .succeeded && queue[0].completedAt != nil)
+        precondition(AgentTaskQueueEngine.nextPendingIndex(in: queue) == 1)
+
+        AgentTaskQueueEngine.markRunning(at: 1, in: &queue, modelLabel: "gpt-4o")
+        AgentTaskQueueEngine.cancelPending(in: &queue)
+        precondition(queue[0].status == .succeeded)
+        precondition(queue[1].status == .cancelled && queue[2].status == .cancelled)
+
+        AgentTaskQueueEngine.clearCompleted(in: &queue)
+        precondition(queue.isEmpty)
     }
 }
