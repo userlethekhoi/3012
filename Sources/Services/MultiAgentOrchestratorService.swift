@@ -1263,7 +1263,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
     // MARK: - Workspace File & Stream Helpers
 
-    private static func normalizedRelativePath(_ raw: String) -> String {
+    private nonisolated static func normalizedRelativePath(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
     }
