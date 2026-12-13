@@ -9,6 +9,7 @@ enum JavaScriptInterruptTests {
         }
         let samples = [
             "while(true) {}",
+            "while(true) console.log('')",
             "eval('while(true){}')",
             "new Function('while(true){}')()",
             "for(;;) { try { while(true) {} } catch(e) {} }",
@@ -95,6 +96,10 @@ enum JavaScriptInterruptTests {
         precondition(JavaScriptFileBridge.call("append", arguments: ["big.txt", "!"], root: root) == "false")
         let size = try FileManager.default.attributesOfItem(atPath: big.path)[.size] as! NSNumber
         precondition(size.intValue == 1_048_577)
+        let noisy = InterruptibleJavaScriptRuntime(root: nil)
+        let noisyResult = await noisy.execute([InterruptibleJavaScriptRuntime.bootstrap, "for(let i=0;i<10000;i++) console.log('')"])
+        let noisyOutput = noisy.drainOutput()
+        precondition(!noisyResult.failed && noisyOutput.contains("truncated") && noisyOutput.utf8.count < 4096)
         print("Interruptible JS passed: real loop/regex/microtask timeouts; Stop and Task cancellation; 12 stop/rerun cycles; persistent callback; memory/stack/BigInt/Atomics bounds; CommonJS/JSON/Unicode; zero live VMs after acknowledgment.")
     }
 }

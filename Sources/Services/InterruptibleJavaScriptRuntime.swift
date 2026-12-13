@@ -40,11 +40,12 @@ final class InterruptibleJavaScriptRuntime: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !closing else { return }
         let line = String(text.prefix(8192))
-        guard bytes + line.utf8.count <= 128 * 1024 else {
+        let cost = line.utf8.count + 1 // Empty log lines still consume array slots and separators.
+        guard lines.count < 2048, bytes + cost <= 128 * 1024 else {
             if !truncated { lines.append("[Output truncated at 128 KiB]"); truncated = true }
             return
         }
-        lines.append(line); bytes += line.utf8.count
+        lines.append(line); bytes += cost
     }
     func drainOutput() -> String {
         lock.lock(); defer { lock.unlock() }
