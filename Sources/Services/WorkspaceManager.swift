@@ -2392,9 +2392,15 @@ extension WorkspaceManager {
             if root {
                 directScopedRootURL = url
                 directRootHasSecurityScope = scoped
+            } else if scoped {
+                // A new picker/bookmark can carry a renewed grant for the same path.
+                if let previous = externalSingleFileURLs[key], previous.hasScope {
+                    previous.url.stopAccessingSecurityScopedResource()
+                }
+                externalSingleFileURLs[key] = (url, true)
             } else if externalSingleFileURLs[key] == nil {
-                externalSingleFileURLs[key] = (url, scoped)
-            } else if scoped { url.stopAccessingSecurityScopedResource() }
+                externalSingleFileURLs[key] = (url, false)
+            }
             resourceCache[url.standardizedFileURL] = value
             return url
         }
@@ -2713,6 +2719,7 @@ extension WorkspaceManager {
             if let index = fileProviderLinks.firstIndex(where: { $0.local == editorResource(local) && $0.isFolder == folder }) {
                 let oldSource = fileProviderLinks[index].source
                 fileProviderLinks[index].source = resource
+                fileProviderLinks[index].relativePath = nil // Picker selected this item itself, not a child of its former folder.
                 if folder {
                     for child in fileProviderLinks.indices where fileProviderLinks[child].source == oldSource && fileProviderLinks[child].relativePath != nil {
                         fileProviderLinks[child].source = resource
