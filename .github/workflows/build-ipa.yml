@@ -55,6 +55,9 @@ jobs:
       - name: Test real JavaScript interruption and VM cleanup
         run: bash Tests/run_js_interrupt_tests.sh
 
+      - name: Test real process Stop and rerun
+        run: bash Tests/run_stop_tests.sh --require-all
+
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
     needs: runtime-linux
@@ -118,6 +121,9 @@ jobs:
 
       - name: Test real JavaScript interruption and VM cleanup
         run: bash Tests/run_js_interrupt_tests.sh
+
+      - name: Test process supervisor and foreground cancellation
+        run: bash Tests/run_stop_tests.sh
 
       - name: Check interpreter sources with iOS SDK
         # Use the same config header as the app, catching SDK errors before the full build.

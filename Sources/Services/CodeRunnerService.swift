@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Combine
 
 @MainActor
 public final class CodeRunnerService: ObservableObject {
@@ -36,6 +37,10 @@ public final class CodeRunnerService: ObservableObject {
     private var executionCache: [String: CachedExecutionResult] = [:]
     private var localJavaScript: InterruptibleJavaScriptRuntime?
     @Published public private(set) var canStopLocalJavaScript = false
+    @Published public private(set) var isStopping = false
+    @Published public private(set) var stopActionTitle = "Stop"
+    private var foregroundTask: Task<(output: String, failed: Bool, durationMs: Int, backend: String), Never>?
+    public var canStopExecution: Bool { foregroundTask != nil || canStopLocalJavaScript }
 
     public init() {
         self.vpsEndpointURL = UserDefaults.standard.string(forKey: "3012.vpsEndpointURL") ?? ""
@@ -73,10 +78,13 @@ public final class CodeRunnerService: ObservableObject {
         lastErrorSummary = ""
 
         defer {
+            foregroundTask = nil
+            isStopping = false
             isRunning = false
         }
 
-        let res = await executeCodeSnapshot(
+        stopActionTitle = (sshService?.isConnected == true || language == .javascript) ? "Stop" : "Cancel request"
+        let task = Task { @MainActor in await self.executeCodeSnapshot(
             code: code,
             language: language,
             fileName: fileName,
@@ -85,7 +93,9 @@ public final class CodeRunnerService: ObservableObject {
             projectRoot: projectRoot,
             entryPath: entryPath,
             bypassCache: bypassCache
-        )
+        ) }
+        foregroundTask = task
+        let res = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
         let elapsed = max(res.durationMs, Int(Date().timeIntervalSince(startTime) * 1000))
         lastExecutionFailed = res.failed
         lastErrorSummary = res.failed ? String(res.output.prefix(600)) : ""
@@ -104,6 +114,8 @@ public final class CodeRunnerService: ObservableObject {
     ) async -> (output: String, failed: Bool, durationMs: Int, backend: String) {
         let startTime = Date()
 
+        let cancelled = (output: "[Request cancelled — remote HTTP execution cannot be confirmed stopped. No fallback started.]", failed: true, durationMs: 0, backend: "Cancelled")
+        guard !Task.isCancelled else { return ("[Cancelled before execution]", true, 0, "Cancelled") }
         // 0. SSH VPS if connected
         if let reason = RuntimeRunPlan.unsupportedPythonDocument(entryPath ?? fileName) {
             return ("[Runtime Error] " + reason, true, 0, "Unsupported document")
@@ -126,6 +138,7 @@ public final class CodeRunnerService: ObservableObject {
         let trimmedVPS = vpsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedVPS.isEmpty {
             let vpsResult = await executeOnCustomVPS(endpoint: trimmedVPS, code: code, language: language, fileName: fileName, stdin: stdin)
+            guard !Task.isCancelled else { return cancelled }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             return (vpsResult.output, vpsResult.failed, elapsed, "Remote VPS")
         }
@@ -138,14 +151,17 @@ public final class CodeRunnerService: ObservableObject {
 
         // 4. Tier A: Fast Godbolt Compiler Explorer (~1.3s Python, ~2.0s C++20 -O1, zero pid1 bug)
         if let fastResult = await executeViaFastGodbolt(language: language, code: code, stdin: stdin) {
+            guard !Task.isCancelled else { return cancelled }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
-            storeCache(key: cacheKey, output: fastResult.output, backend: fastResult.backend, failed: fastResult.failed)
+            if !fastResult.failed { storeCache(key: cacheKey, output: fastResult.output, backend: fastResult.backend, failed: false) }
             return (fastResult.output, fastResult.failed, elapsed, fastResult.backend)
         }
 
+        guard !Task.isCancelled else { return cancelled }
         // 5. Tier B: Wandbox Pinned Stable Compilers (zero broken '-head' images)
         if let compilerName = wandboxCompiler(for: language) {
             let result = await executeViaZeroConfigSandbox(compiler: compilerName, code: code, stdin: stdin)
+            guard !Task.isCancelled else { return cancelled }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
             if !result.output.hasPrefix("[Network Error]") {
                 storeCache(key: cacheKey, output: result.output, backend: "Zero-Config: \(compilerName)", failed: result.failed)
@@ -228,11 +244,12 @@ public final class CodeRunnerService: ObservableObject {
         req.setValue("3012-Mobile-IDE/5.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
+        let unconfirmed = (output: "[Execution unconfirmed] Compiler request failed or timed out. No fallback started; the server may still be executing.", failed: true, backend: "Fast Engine (\(compilerID))")
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
+                return unconfirmed
             }
 
             func flattenText(_ items: [[String: Any]]?) -> String {
@@ -244,11 +261,11 @@ public final class CodeRunnerService: ObservableObject {
             let compErr = flattenText(buildRes?["stderr"] as? [[String: Any]])
             let execStdout = flattenText(json["stdout"] as? [[String: Any]])
             let execStderr = flattenText(json["stderr"] as? [[String: Any]])
-            guard let exitCode = RunnerResponse.code(json["code"]) else { return nil }
+            guard let exitCode = RunnerResponse.code(json["code"]) else { return unconfirmed }
 
             // Check that execution actually ran if required
             if let didExecute = json["didExecute"] as? Bool, !didExecute, buildCode == 0 {
-                return nil
+                return unconfirmed
             }
 
             var pieces: [String] = []
@@ -269,8 +286,16 @@ public final class CodeRunnerService: ObservableObject {
             let failed = (buildCode != 0 || exitCode != 0 || json["timedOut"] as? Bool == true)
             return (outText, failed, "Fast Engine (\(compilerID))")
         } catch {
-            return nil
+            return unconfirmed
         }
+    }
+
+    public func stopExecution() {
+        guard canStopExecution, !isStopping else { return }
+        isStopping = true
+        foregroundTask?.cancel()
+        localJavaScript?.close()
+        // Keep isRunning until SSH cleanup acknowledgment / local VM disposal.
     }
 
     public func stopLocalJavaScript() {
@@ -289,7 +314,7 @@ public final class CodeRunnerService: ObservableObject {
         let runtime = InterruptibleJavaScriptRuntime(root: root)
         localJavaScript = runtime
         canStopLocalJavaScript = true
-        defer { localJavaScript = nil; canStopLocalJavaScript = false }
+        defer { localJavaScript = nil; canStopLocalJavaScript = false; if foregroundTask == nil { isStopping = false } }
         let invoke = "__3012RunCommonJS(" + InterruptibleJavaScriptRuntime.literal(script) + "," + InterruptibleJavaScriptRuntime.literal(entry) + ");"
         let result = await runtime.execute([InterruptibleJavaScriptRuntime.bootstrap, loader, invoke])
         let output = runtime.drainOutput()

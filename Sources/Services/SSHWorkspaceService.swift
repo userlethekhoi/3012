@@ -172,6 +172,8 @@ public final class SSHWorkspaceService: ObservableObject {
     public private(set) var ptyScrollbackBuffer: [UInt8] = []
 
     private var sshClient: SSHClient?
+    // An uncertain Stop must not silently allow another run on the same VPS.
+    private var pendingForegroundRuns: [UUID: String] = [:]
     private var sftpClient: SFTPClient?
     private var ptyTask: Task<Void, Never>?
     private var ptyStdinWriter: TTYStdinWriter?
@@ -920,14 +922,67 @@ public final class SSHWorkspaceService: ObservableObject {
 
     /// All executable languages receive the same bounded saved project snapshot.
     /// A real exit code is returned; stderr text is not a substitute for process status.
+    private func executeRunCommand(_ command: String) async throws -> (exitCode: Int, output: String) {
+        guard let client = sshClient else { throw ProjectAgentFailure.recovery("SSH is disconnected") }
+        let epoch = connectionEpoch
+        let marker = "__3012_CTL_" + UUID().uuidString + ":"
+        let wrapped = "(\n\(command)\n)\nrc=$?; printf '\\n\(marker)%s\\n' \"$rc\""
+        var data = ByteBuffer()
+        // Short control commands use their own exec channel. Cancelling the stream closes
+        // that channel; it never sends Ctrl-C to an unrelated interactive terminal.
+        try await client.withExec("sh -c " + AgentTestScript.quote(wrapped)) { input, _ in
+            data = try await withThrowingTaskGroup(of: ByteBuffer.self) { group in
+                group.addTask {
+                    var buffer = ByteBuffer()
+                    for try await part in input {
+                        try Task.checkCancellation()
+                        switch part {
+                        case .stdout(let bytes), .stderr(let bytes):
+                            guard buffer.readableBytes + bytes.readableBytes <= 2 * 1024 * 1024 else {
+                                throw ProjectAgentFailure.recovery("Run control response too large")
+                            }
+                            buffer.writeImmutableBuffer(bytes)
+                        }
+                    }
+                    try Task.checkCancellation()
+                    return buffer
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    throw ProjectAgentFailure.recovery("Run control SSH response timed out")
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            }
+        }
+        guard epoch == connectionEpoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+        let (code, output) = try AgentTestScript.parse(String(buffer: data), marker: marker)
+        return (code, output)
+    }
+
     public func executeProjectSnapshot(code: String, language: CodeLanguage, root: URL?, entry: String,
                                        stdin: String) async -> (output: String, exitCode: Int) {
         let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("3012-run-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: snapshot) }
         let epoch = connectionEpoch
+        let profileID = connectedProfile?.id
         var remote: String?
+        var launched = false
         do {
+            try Task.checkCancellation()
+            if let profileID, let previous = pendingForegroundRuns[profileID] {
+                let reply = try await executeRunCommand(RemoteRunProtocol.poll(previous, cancel: true))
+                guard reply.exitCode == 0, try RemoteRunProtocol.status(reply.output).state == "finished" else {
+                    throw ProjectAgentFailure.recovery("Previous VPS run has not acknowledged Stop. Retry after reconnect/cleanup; no new program was started.")
+                }
+                _ = try? await executeRunCommand("rm -rf -- " + AgentTestScript.quote(previous))
+                pendingForegroundRuns[profileID] = nil
+            }
             let plan = try RuntimeRunPlan.make(language: language.rawValue, entry: entry, code: code)
+            guard let worker = Bundle.main.url(forResource: "run_supervisor", withExtension: "py") else {
+                throw ProjectAgentFailure.recovery("Run supervisor resource is missing")
+            }
             let files: [String]
             if let root {
                 files = try await Task.detached(priority: .utility) { try AgentTestSnapshot.create(root: root, destination: snapshot) }.value
@@ -935,48 +990,98 @@ public final class SSHWorkspaceService: ObservableObject {
                 try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
                 files = [entry]
             }
+            try Task.checkCancellation()
             let target = try ProjectFileAccess.target(entry, root: snapshot)
             if root != nil, !files.contains(entry) { throw ProjectAgentFailure.invalidPath(entry) }
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try code.write(to: target, atomically: true, encoding: .utf8)
             guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-            let created = try await executeAgentCommand("umask 077; command -v timeout >/dev/null && mktemp -d /tmp/3012-run.XXXXXXXXXX")
+            let created = try await executeRunCommand("umask 077; command -v python3 >/dev/null && mktemp -d /tmp/3012-run.XXXXXXXXXX")
             let directory = created.output.trimmingCharacters(in: .whitespacesAndNewlines)
             guard created.exitCode == 0, directory.range(of: #"^/tmp/3012-run\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil else {
-                throw ProjectAgentFailure.recovery("GNU timeout is required on VPS. Install the coreutils package first.")
+                throw ProjectAgentFailure.recovery("Python 3.8+ is required for the VPS Run supervisor.")
             }
             remote = directory
+            try Task.checkCancellation()
+            let project = directory + "/project"
+            let made = try await executeRunCommand("mkdir -p -- " + AgentTestScript.quote(project))
+            guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
             for relative in files {
+                try Task.checkCancellation()
                 guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                 let parent = (relative as NSString).deletingLastPathComponent
                 if !parent.isEmpty {
-                    let made = try await executeAgentCommand("mkdir -p -- " + AgentTestScript.quote(directory + "/" + parent))
+                    let made = try await executeRunCommand("mkdir -p -- " + AgentTestScript.quote(project + "/" + parent))
                     guard made.exitCode == 0 else { throw ProjectAgentFailure.recovery(made.output) }
                 }
                 let file = try ProjectFileAccess.target(relative, root: snapshot)
                 let data = try await Task.detached(priority: .utility) { try Data(contentsOf: file) }.value
+                try Task.checkCancellation()
                 guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-                try await uploadDataViaSFTP(data: data, remotePath: directory + "/" + relative)
+                try await uploadDataViaSFTP(data: data, remotePath: project + "/" + relative)
                 if let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber, mode.intValue & 0o100 != 0 {
-                    let chmod = try await executeAgentCommand("chmod u+x -- " + AgentTestScript.quote(directory + "/" + relative))
+                    let chmod = try await executeRunCommand("chmod u+x -- " + AgentTestScript.quote(project + "/" + relative))
                     guard chmod.exitCode == 0 else { throw ProjectAgentFailure.recovery(chmod.output) }
                 }
             }
-            // The input file lives outside the project's copied paths, so source cannot overwrite it accidentally.
-            let input = directory + "/.3012-run-stdin-" + UUID().uuidString
+            for (name, data) in [("supervisor.py", try Data(contentsOf: worker)),
+                                  ("request.json", try RemoteRunProtocol.request(command: plan.command)),
+                                  ("stdin", Data(stdin.utf8))] {
+                try Task.checkCancellation()
+                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                try await uploadDataViaSFTP(data: data, remotePath: directory + "/" + name)
+            }
+            try Task.checkCancellation()
             guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-            try await uploadDataViaSFTP(data: Data(stdin.utf8), remotePath: input)
-            let marker = "__3012_RUN_" + UUID().uuidString + ":"
-            guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
-            let execution = try await executeAgentCommand(AgentTestScript.command(directory: directory,
-                command: "(\n" + plan.command + "\n) < " + AgentTestScript.quote(input), marker: marker))
-            guard connectionEpoch == epoch, execution.exitCode == 0 else { throw ProjectAgentFailure.recovery(execution.output) }
-            let (exitCode, output) = try AgentTestScript.parse(execution.output, marker: marker)
-            _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(directory))
-            return (output + (exitCode == 0 ? "" : "\n[Exit code: \(exitCode)]\nProject dependencies must be installed on the VPS or through a reviewed Agent install/test command."), exitCode)
+            // Mark before launch: an uncertain SSH response may still have started the worker.
+            launched = true
+            if let profileID { pendingForegroundRuns[profileID] = directory }
+            let started = try await executeRunCommand(RemoteRunProtocol.launch(directory))
+            guard started.exitCode == 0 else { throw ProjectAgentFailure.recovery(started.output) }
+            let controlDeadline = Date().addingTimeInterval(135)
+            while true {
+                try Task.checkCancellation()
+                guard Date() < controlDeadline else { throw ProjectAgentFailure.recovery("Supervisor did not acknowledge completion before the control deadline") }
+                guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
+                let reply = try await executeRunCommand(RemoteRunProtocol.poll(directory))
+                guard reply.exitCode == 0 else { throw ProjectAgentFailure.recovery(reply.output) }
+                let status = try RemoteRunProtocol.status(reply.output)
+                if status.state == "finished" {
+                    if let profileID { pendingForegroundRuns[profileID] = nil }
+                    _ = try? await executeRunCommand("rm -rf -- " + AgentTestScript.quote(directory))
+                    let code = status.exitCode ?? 1
+                    let note = status.reason == "timeout" ? "\n[Timeout — processes terminated]" : ""
+                    return ((status.output ?? "") + note + (code == 0 ? "" : "\n[Exit code: \(code)]"), code)
+                }
+                try await Task.sleep(nanoseconds: 150_000_000)
+            }
         } catch {
-            if let remote, connectionEpoch == epoch { _ = try? await executeAgentCommand("rm -rf -- " + AgentTestScript.quote(remote)) }
-            return ("[Runtime Error] \(error.localizedDescription)", 1)
+            let cancelled = Task.isCancelled
+            // Unstructured cleanup is intentionally not cancelled with the caller's task.
+            let acknowledged = await Task { @MainActor () -> Bool in
+                guard let remote, self.connectionEpoch == epoch else { return false }
+                if launched {
+                    let until = Date().addingTimeInterval(8)
+                    repeat {
+                        guard self.connectionEpoch == epoch else { return false }
+                        guard let reply = try? await self.executeRunCommand(RemoteRunProtocol.poll(remote, cancel: true)),
+                              reply.exitCode == 0, let status = try? RemoteRunProtocol.status(reply.output) else { return false }
+                        if status.state == "finished" {
+                            if let profileID { self.pendingForegroundRuns[profileID] = nil }
+                            _ = try? await self.executeRunCommand("rm -rf -- " + AgentTestScript.quote(remote))
+                            return true
+                        }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    } while Date() < until
+                    return false
+                }
+                _ = try? await self.executeRunCommand("rm -rf -- " + AgentTestScript.quote(remote))
+                return true
+            }.value
+            if cancelled {
+                return (acknowledged || remote == nil ? "[Stopped — no run processes remain]" : "[Stop unconfirmed — SSH unavailable. Supervisor stops on lease expiry (20s) or execution deadline (120s).]", 130)
+            }
+            return ("[Runtime Error] \(error.localizedDescription)" + (launched && !acknowledged ? "\nRemote cleanup unconfirmed; supervisor lease/deadline remains active." : ""), 1)
         }
     }
 

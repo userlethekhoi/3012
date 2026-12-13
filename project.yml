@@ -44,11 +44,14 @@ targets:
           - Resources/AgentWorker
           - Resources/JavaScript
           - Resources/CodexBridge
+          - Resources/Runtime
       - path: Sources/Resources/AgentWorker/agent_worker.py
         buildPhase: resources
       - path: Sources/Resources/JavaScript/commonjs_loader.js
         buildPhase: resources
       - path: Sources/Resources/CodexBridge/codex_bridge.py
+        buildPhase: resources
+      - path: Sources/Resources/Runtime/run_supervisor.py
         buildPhase: resources
       - path: Tools/vscode-3012-sync/sync_review.js
         buildPhase: resources
@@ -60,8 +63,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "5.11.0"
-        CURRENT_PROJECT_VERSION: "37"
+        MARKETING_VERSION: "5.12.0"
+        CURRENT_PROJECT_VERSION: "38"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
         GCC_C_LANGUAGE_STANDARD: gnu11

@@ -1801,7 +1801,7 @@ public struct MainIDEWorkspaceView: View {
                 triggerSmartRun()
             } label: {
                 HStack(spacing: 3) {
-                    if runner.canStopLocalJavaScript {
+                    if runner.canStopExecution {
                         Image(systemName: "stop.fill").font(.system(size: 10.5, weight: .bold))
                     } else if runner.isRunning {
                         ProgressView().scaleEffect(0.65)
@@ -1809,7 +1809,7 @@ public struct MainIDEWorkspaceView: View {
                         Image(systemName: "play.fill")
                             .font(.system(size: 10.5, weight: .bold))
                     }
-                    Text(runner.canStopLocalJavaScript ? "Stop" : "Run")
+                    Text(runner.isStopping ? "Stopping…" : runner.canStopExecution ? runner.stopActionTitle : "Run")
                         .font(.system(size: 11, weight: .bold))
                 }
                 .padding(.horizontal, isCompactPhone ? 7 : 8)
@@ -2902,7 +2902,7 @@ public struct MainIDEWorkspaceView: View {
 
     private func triggerSmartRun() {
         guard !workspace.isApplyingAgentCheckpoint else { return }
-        if runner.canStopLocalJavaScript { runner.stopLocalJavaScript(); return }
+        if runner.canStopExecution { runner.stopExecution(); return }
         guard !runner.isRunning else {
             bottomTab = .output
             withAnimation { showBottomPanel = true }
