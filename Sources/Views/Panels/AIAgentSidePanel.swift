@@ -30,6 +30,9 @@ private enum AgentPanelSheet: Identifiable {
     case aiArena
     case hunkDiff(messageID: UUID, edits: [AgentProposedEdit])
     case imagePreview(AIAttachmentImage)
+    case imageAnnotator(AIAttachmentImage)
+    case codeCanvas(language: String, code: String)
+    case memoryManager
 
     var id: String {
         switch self {
@@ -48,6 +51,12 @@ private enum AgentPanelSheet: Identifiable {
             return "hunkDiff-\(messageID.uuidString)-\(firstID)-\(edits.count)"
         case .imagePreview(let img):
             return "imagePreview-\(img.id.uuidString)"
+        case .imageAnnotator(let img):
+            return "imageAnnotator-\(img.id.uuidString)"
+        case .codeCanvas(let language, let code):
+            return "codeCanvas-\(language)-\(code.count)-\(code.hashValue)"
+        case .memoryManager:
+            return "memoryManager"
         }
     }
 }
@@ -63,6 +72,7 @@ private enum AgentPanelAlert: Identifiable {
         target: CodexWorkspace,
         sourceLabel: String
     )
+    case confirmQuotaFallbackCrossBoundary(AIQuotaFallbackRecommendation)
     case confirmTimeTravel(
         messageID: UUID,
         checkpointIDs: [UUID],
@@ -76,6 +86,8 @@ private enum AgentPanelAlert: Identifiable {
             return "ws-local-\(accountID.uuidString)-\(target.id)"
         case .confirmCodexWorkspaceSwitch(let target, _):
             return "ws-codex-\(target.id)"
+        case .confirmQuotaFallbackCrossBoundary(let rec):
+            return "quota-fallback-cross-\(rec.targetProfileID.uuidString)"
         case .confirmTimeTravel(let messageID, _, _):
             return "timetravel-\(messageID.uuidString)"
         case .notice(let title, let message):
@@ -755,10 +767,12 @@ private struct StudioAutoVerifyMenuButton: View {
     }
 }
 
-/// Decoupled host bridging `onDeviceAgent` permission/step settings & `aiService` reasoningEffort into `AIChatComposerView`.
+/// Decoupled host bridging `onDeviceAgent` permission/step settings, `aiService` reasoningEffort,
+/// and `AISpeechService` hands-free state into `AIChatComposerView` without invalidating parent timeline.
 private struct StudioComposerHostView: View {
     @ObservedObject var aiService: AIAgentService
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    @ObservedObject private var speechService = AISpeechService.shared
     let isSubmittingPrompt: Bool
     let palette: IDEColorPalette
     let isVietnamese: Bool
@@ -768,11 +782,13 @@ private struct StudioComposerHostView: View {
     let activeTabRelativePath: String?
     let hasSelectionSnippet: Bool
     @Binding var editDraftText: String?
+    @Binding var annotatedImageUpdate: AIAnnotatedImageUpdate?
 
     let onCaptureLivePreview: (() async -> Data?)?
     let onOpenSkillCreator: () -> Void
     let onCompact: () -> Void
     let onPreviewImage: (AIAttachmentImage) -> Void
+    let onAnnotateImage: (AIAttachmentImage) -> Void
     let onSubmitPrompt: (String, [AIAttachmentImage]) -> Void
     let onEnqueuePrompt: (String) -> Void
     let onStopGeneration: () -> Void
@@ -796,6 +812,10 @@ private struct StudioComposerHostView: View {
             activeTabRelativePath: activeTabRelativePath,
             hasSelectionSnippet: hasSelectionSnippet,
             editDraftText: $editDraftText,
+            sessionID: aiService.activeSessionID,
+            autonomousFixLoopEnabled: onDeviceAgent.autonomousFixLoopEnabled,
+            handsFreeAutoSpeak: speechService.handsFreeAutoSpeak,
+            annotatedImageUpdate: $annotatedImageUpdate,
             onCaptureLivePreview: onCaptureLivePreview,
             onChangeMode: { mode in
                 aiService.activeChatMode = mode
@@ -820,7 +840,26 @@ private struct StudioComposerHostView: View {
             onPreviewImage: onPreviewImage,
             onSubmitPrompt: onSubmitPrompt,
             onEnqueuePrompt: onEnqueuePrompt,
-            onStopGeneration: onStopGeneration
+            onStopGeneration: onStopGeneration,
+            onLoadDraft: { sessionID in
+                (
+                    text: aiService.draftText(for: sessionID),
+                    images: aiService.draftImages(for: sessionID)
+                )
+            },
+            onSaveDraft: { sessionID, text, images in
+                aiService.saveDraft(text: text, images: images, for: sessionID)
+            },
+            onToggleAutonomousFixLoop: {
+                onDeviceAgent.autonomousFixLoopEnabled.toggle()
+            },
+            onToggleHandsFreeAutoSpeak: {
+                speechService.handsFreeAutoSpeak.toggle()
+                if !speechService.handsFreeAutoSpeak {
+                    speechService.stop()
+                }
+            },
+            onAnnotateImage: onAnnotateImage
         )
     }
 }
@@ -850,6 +889,7 @@ public struct AIAgentSidePanel: View {
     // UI & cached state (NEVER observes streamState, quotaTracker, or mid-run onDeviceAgent updates!)
     @State private var showHistoryDrawer: Bool = false
     @State private var editDraftText: String? = nil
+    @State private var annotatedImageUpdate: AIAnnotatedImageUpdate? = nil
     @State private var statusNotice: String? = nil
     @State private var activeSheet: AgentPanelSheet? = nil
     @State private var activeAlert: AgentPanelAlert? = nil
@@ -861,6 +901,7 @@ public struct AIAgentSidePanel: View {
     @State private var cachedRelativeFilePaths: [String] = []
     @State private var cachedContextUsage: AgentContextUsage = AgentContextUsage(usedTokens: 0, windowTokens: 128_000)
     @State private var autoFollowBottom: Bool = true
+    @State private var forceScrollToBottomNonce: Int = 0
     @State private var lastBottomAnchorMaxY: CGFloat = 0
     @State private var lastViewportHeight: CGFloat = 0
     @State private var isAgentRunning: Bool = false
@@ -868,7 +909,10 @@ public struct AIAgentSidePanel: View {
     @State private var isReviewingAlternateModel: Bool = false
     @State private var isRollingBackLastRun: Bool = false
     @State private var isCapturingEmptyStatePreview: Bool = false
+    @State private var isRunningCodeSnippet: Bool = false
     @State private var suppressNextQueueDrain: Bool = false
+    @State private var wasBusyForAutoSpeak: Bool = false
+    @State private var lastAutoSpokenMessageID: UUID? = nil
 
     public init(
         aiService: AIAgentService,
@@ -953,6 +997,11 @@ public struct AIAgentSidePanel: View {
             return preferences.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
         case .confirmCodexWorkspaceSwitch:
             return preferences.tr("Chuyển Workspace Codex?", "Switch Codex Workspace?")
+        case .confirmQuotaFallbackCrossBoundary:
+            return preferences.tr(
+                "Xác nhận đổi ranh giới Personal ↔ Business?",
+                "Confirm Personal ↔ Business Switch?"
+            )
         case .confirmTimeTravel:
             return preferences.tr("Quay lại mốc hội thoại này?", "Time-Travel to This Message?")
         case .notice(let title, _):
@@ -976,6 +1025,7 @@ public struct AIAgentSidePanel: View {
                     isAgentRunning: $isAgentRunning
                 ) {
                     refreshContextBudget()
+                    handleBusyTransition()
                     drainQueuedPromptIfIdle()
                 }
 
@@ -983,6 +1033,7 @@ public struct AIAgentSidePanel: View {
                     Color.black.opacity(theme.isDark ? 0.46 : 0.30)
                         .ignoresSafeArea()
                         .onTapGesture {
+                            dismissKeyboard()
                             withAnimation(.easeOut(duration: 0.2)) {
                                 showHistoryDrawer = false
                             }
@@ -997,6 +1048,7 @@ public struct AIAgentSidePanel: View {
                         palette: palette,
                         isVietnamese: isVN,
                         onSelectSession: { sessionID in
+                            dismissKeyboard()
                             aiService.switchSession(to: sessionID)
                             onDeviceAgent.activePlan = nil
                             onDeviceAgent.clearLastRunSummary()
@@ -1014,21 +1066,35 @@ public struct AIAgentSidePanel: View {
                             refreshContextBudget()
                         },
                         onOpenQuotaUsage: {
+                            dismissKeyboard()
                             activeSheet = .quotaUsage
                         },
                         onOpenAISettings: {
+                            dismissKeyboard()
                             activeSheet = .config
                         },
                         onOpenProjectTools: {
+                            dismissKeyboard()
                             activeSheet = .projectTools(initialCommand: nil)
                         },
                         onOpenAIArena: {
+                            dismissKeyboard()
                             activeSheet = .aiArena
                         },
                         onOpenSkillCreator: {
+                            dismissKeyboard()
                             activeSheet = .skillCreator
                         },
+                        onOpenMemoryManager: {
+                            dismissKeyboard()
+                            activeSheet = .memoryManager
+                        },
+                        onExportSessionMarkdown: { sessionID in
+                            dismissKeyboard()
+                            exportSessionToMarkdown(sessionID: sessionID)
+                        },
                         onDismiss: {
+                            dismissKeyboard()
                             withAnimation(.easeOut(duration: 0.2)) {
                                 showHistoryDrawer = false
                             }
@@ -1054,6 +1120,7 @@ public struct AIAgentSidePanel: View {
         .background(theme.canvas)
         .onAppear {
             isAgentRunning = onDeviceAgent.isRunning
+            wasBusyForAutoSpeak = isBusy
             refreshWorkspaceCache()
             refreshContextBudget()
             aiService.prewarmActiveProviderConnection()
@@ -1062,8 +1129,16 @@ public struct AIAgentSidePanel: View {
                 drainQueuedPromptIfIdle()
             }
         }
+        .onDisappear {
+            AISpeechService.shared.stop()
+        }
         .task {
             await aiService.refreshStaleModelsIfNeeded()
+        }
+        .onChange(of: activeSheet?.id) { newID in
+            if newID != nil {
+                dismissKeyboard()
+            }
         }
         .onChange(of: workspace.fileTree) { _ in
             refreshWorkspaceCache()
@@ -1083,9 +1158,11 @@ public struct AIAgentSidePanel: View {
         }
         .onChange(of: aiService.isThinking) { _ in
             refreshContextBudget()
+            handleBusyTransition()
             drainQueuedPromptIfIdle()
         }
         .onChange(of: aiService.activeProfileID) { _ in
+            dismissKeyboard()
             if onDeviceAgent.isRunning {
                 onDeviceAgent.stop()
             }
@@ -1150,6 +1227,73 @@ public struct AIAgentSidePanel: View {
                     isVietnamese: isVN,
                     onDismiss: { activeSheet = nil }
                 )
+
+            case .imageAnnotator(let img):
+                AIImageAnnotatorSheet(
+                    attachment: img,
+                    isVietnamese: isVN,
+                    onSave: { updatedImage in
+                        annotatedImageUpdate = AIAnnotatedImageUpdate(
+                            targetID: img.id,
+                            replacement: updatedImage
+                        )
+                        activeSheet = nil
+                    },
+                    onCancel: {
+                        activeSheet = nil
+                    }
+                )
+
+            case .codeCanvas(let language, let code):
+                AICodeCanvasSheet(
+                    language: language,
+                    code: code,
+                    activeFileName: workspace.activeTab?.title,
+                    palette: palette,
+                    isVietnamese: isVN,
+                    onInsertInEditor: { editedCode in
+                        activeSheet = nil
+                        if let insert = onInsertCodeInEditor {
+                            insert(editedCode)
+                            statusNotice = preferences.tr(
+                                "Đã chèn code từ Canvas vào trình soạn thảo.",
+                                "Inserted code from Canvas into editor."
+                            )
+                        } else {
+                            UIPasteboard.general.string = editedCode
+                            statusNotice = preferences.tr(
+                                "Đã sao chép code từ Canvas vào bộ nhớ tạm.",
+                                "Copied code from Canvas to clipboard."
+                            )
+                        }
+                    },
+                    onSmartApply: { targetLanguage, editedCode in
+                        activeSheet = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            handleSmartApplyCode(language: targetLanguage, code: editedCode)
+                        }
+                    },
+                    onRunCode: { targetLanguage, editedCode in
+                        activeSheet = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            handleRunCodeSnippet(language: targetLanguage, code: editedCode)
+                        }
+                    },
+                    onDismiss: {
+                        activeSheet = nil
+                    }
+                )
+
+            case .memoryManager:
+                AIMemoryManagerSheet(
+                    workspaceRoot: workspace.rootURL,
+                    palette: palette,
+                    isVietnamese: isVN,
+                    onDismiss: {
+                        activeSheet = nil
+                        refreshContextBudget()
+                    }
+                )
             }
         }
         .alert(
@@ -1176,6 +1320,20 @@ public struct AIAgentSidePanel: View {
                     Task {
                         await aiService.switchCodexWorkspace(to: target.id)
                     }
+                }
+                Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+            case .confirmQuotaFallbackCrossBoundary(let rec):
+                let safeTargetName = AIChatBrandingHelper.sanitizedName(rec.targetDisplayName)
+                Button(preferences.tr("Đổi sang \(safeTargetName)", "Switch to \(safeTargetName)")) {
+                    dismissKeyboard()
+                    stopActiveGeneration()
+                    aiService.setActiveProfile(rec.targetProfileID)
+                    aiService.dismissQuotaFallbackRecommendation()
+                    statusNotice = preferences.tr(
+                        "Đã chuyển sang \(safeTargetName) trong phiên cô lập mới.",
+                        "Switched to \(safeTargetName) in a fresh isolated session."
+                    )
                 }
                 Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
 
@@ -1206,6 +1364,12 @@ public struct AIAgentSidePanel: View {
                 Text(preferences.tr(
                     "\(sourceLabel) → \(target.label)\n\nChuyển ranh giới Personal ↔ Business trên Codex sẽ mở phiên chat cô lập mới để tránh rò rỉ dữ liệu.",
                     "\(sourceLabel) → \(target.label)\n\nSwitching Personal ↔ Business workspaces on Codex starts a fresh isolated chat thread to prevent data cross-leak."
+                ))
+
+            case .confirmQuotaFallbackCrossBoundary(let rec):
+                Text(preferences.tr(
+                    "\(rec.reason)\n\nThao tác này chuyển qua ranh giới Personal ↔ Business. Hệ thống sẽ mở phiên chat cô lập mới để ngữ cảnh và mã nguồn không rò rỉ chéo.",
+                    "\(rec.reason)\n\nThis switch crosses the Personal ↔ Business boundary. A fresh isolated chat thread will start so code and context never cross-leak."
                 ))
 
             case .confirmTimeTravel(_, let checkpointIDs, let preview):
@@ -1316,6 +1480,11 @@ public struct AIAgentSidePanel: View {
             // Transient Status / Error Notices
             statusBannersSection(theme: theme)
 
+            // Quota-Aware Smart Fallback Micro-Banner (30pt, Personal <-> Business Boundary Safe)
+            if let recommendation = aiService.quotaFallbackRecommendation {
+                quotaFallbackMicroBanner(recommendation, theme: theme)
+            }
+
             // Isolated Studio Floating Pill Composer
             let activeRel = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
             StudioComposerHostView(
@@ -1330,15 +1499,22 @@ public struct AIAgentSidePanel: View {
                 activeTabRelativePath: activeRel,
                 hasSelectionSnippet: workspace.selectedSnippetInActiveTab() != nil,
                 editDraftText: $editDraftText,
+                annotatedImageUpdate: $annotatedImageUpdate,
                 onCaptureLivePreview: onCaptureLivePreview,
                 onOpenSkillCreator: {
+                    dismissKeyboard()
                     activeSheet = .skillCreator
                 },
                 onCompact: {
                     performCompactConversation()
                 },
                 onPreviewImage: { img in
+                    dismissKeyboard()
                     activeSheet = .imagePreview(img)
+                },
+                onAnnotateImage: { img in
+                    dismissKeyboard()
+                    activeSheet = .imageAnnotator(img)
                 },
                 onSubmitPrompt: { text, images in
                     statusNotice = nil
@@ -1455,6 +1631,7 @@ public struct AIAgentSidePanel: View {
                 Section(preferences.tr("Nhà cung cấp", "Providers")) {
                     ForEach(aiService.profiles) { profile in
                         Button {
+                            dismissKeyboard()
                             if aiService.activeProfile?.id != profile.id {
                                 stopActiveGeneration()
                             }
@@ -1483,6 +1660,7 @@ public struct AIAgentSidePanel: View {
                     Section(preferences.tr("Chọn nhanh Model", "Quick Switch Model")) {
                         ForEach(Array(candidates.prefix(8))) { model in
                             Button {
+                                dismissKeyboard()
                                 aiService.selectFixedModel(model.id, for: active.id)
                             } label: {
                                 if active.resolvedModelID == model.id {
@@ -1532,6 +1710,17 @@ public struct AIAgentSidePanel: View {
                 .disabled(isBusy)
 
                 Button {
+                    dismissKeyboard()
+                    activeSheet = .memoryManager
+                } label: {
+                    Label(
+                        preferences.tr("Bộ nhớ AI (Global / Project)", "AI Memory (Global / Project)"),
+                        systemImage: "bookmark"
+                    )
+                }
+
+                Button {
+                    dismissKeyboard()
                     activeSheet = .projectTools(initialCommand: nil)
                 } label: {
                     Label(
@@ -1599,6 +1788,18 @@ public struct AIAgentSidePanel: View {
 
             if !aiService.messages.isEmpty {
                 Divider()
+                Button {
+                    dismissKeyboard()
+                    if let activeID = aiService.activeSessionID {
+                        exportSessionToMarkdown(sessionID: activeID)
+                    }
+                } label: {
+                    Label(
+                        preferences.tr("Xuất đoạn chat (.md)", "Export Chat (.md)"),
+                        systemImage: "square.and.arrow.up"
+                    )
+                }
+                .disabled(aiService.activeSessionID == nil)
                 Button(role: .destructive) {
                     aiService.clearConversation()
                     onDeviceAgent.activePlan = nil
@@ -1899,7 +2100,7 @@ public struct AIAgentSidePanel: View {
             return rel
         }()
 
-        let chips: [EmptyActionChip] = [
+        var chips: [EmptyActionChip] = [
             EmptyActionChip(
                 id: "explain",
                 icon: "doc.text",
@@ -2005,6 +2206,28 @@ public struct AIAgentSidePanel: View {
             )
         ]
 
+        if aiService.activeChatMode == .agent {
+            chips.insert(
+                EmptyActionChip(
+                    id: "fix-until-green",
+                    icon: "checkmark.seal",
+                    title: preferences.tr("Tự sửa đến xanh", "Fix Until Green"),
+                    action: {
+                        executePrompt(
+                            preferences.tr(
+                                "Kiểm tra toàn bộ lỗi biên dịch, chẩn đoán và test trong dự án, tự sửa từng lỗi và chạy kiểm tra lại cho đến khi tất cả đều xanh.",
+                                "Inspect all compiler, diagnostic, and test failures in this project, fix them iteratively, and re-verify until everything passes green."
+                            ),
+                            mode: .agent,
+                            images: [],
+                            forceAutonomousFixLoop: true
+                        )
+                    }
+                ),
+                at: 0
+            )
+        }
+
         return ScrollView {
             VStack(spacing: 24) {
                 Spacer(minLength: 56)
@@ -2091,6 +2314,7 @@ public struct AIAgentSidePanel: View {
             .frame(maxWidth: .infinity)
         }
         .compatibleInteractiveKeyboardDismiss()
+        .studioTapToDismissKeyboard()
     }
 
     private func triggerEmptyStatePreviewFix() {
@@ -2206,6 +2430,25 @@ public struct AIAgentSidePanel: View {
                                                     safeExistingFileReader(relPath, expectedRoot: generationRoot)
                                                 }
                                             }
+                                        },
+                                        onOpenCodeCanvas: { language, code in
+                                            dismissKeyboard()
+                                            activeSheet = .codeCanvas(language: language, code: code)
+                                        },
+                                        onSmartApplyCode: { language, code in
+                                            dismissKeyboard()
+                                            handleSmartApplyCode(language: language, code: code)
+                                        },
+                                        onRunCodeSnippet: { language, code in
+                                            dismissKeyboard()
+                                            handleRunCodeSnippet(language: language, code: code)
+                                        },
+                                        onRetryErrorMessage: {
+                                            handleRegenerate(assistantMessage: msg)
+                                        },
+                                        onOpenModelSwitcherForError: {
+                                            dismissKeyboard()
+                                            activeSheet = .config
                                         }
                                     )
                                     .id(msg.id)
@@ -2278,6 +2521,12 @@ public struct AIAgentSidePanel: View {
                             }
                         }
                     }
+                    .onChange(of: forceScrollToBottomNonce) { _ in
+                        autoFollowBottom = true
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            proxy.scrollTo("agent-chat-bottom", anchor: .bottom)
+                        }
+                    }
 
                     // Isolated leaf observers for throttled stream + agent step auto-scroll
                     StreamAutoScrollTriggerView(
@@ -2313,6 +2562,7 @@ public struct AIAgentSidePanel: View {
                         .padding(.bottom, 10)
                     }
                 }
+                .studioTapToDismissKeyboard()
             }
         }
     }
@@ -2547,6 +2797,88 @@ public struct AIAgentSidePanel: View {
         .padding(.top, 4)
     }
 
+    private func quotaFallbackMicroBanner(
+        _ rec: AIQuotaFallbackRecommendation,
+        theme: StudioAIChatTheme
+    ) -> some View {
+        let targetIsBusiness: Bool = {
+            guard let targetProfile = aiService.profile(id: rec.targetProfileID) else {
+                return rec.crossesBusinessBoundary ? !isActiveProfileBusinessIsolated() : isActiveProfileBusinessIsolated()
+            }
+            return aiService.isProfileBusinessIsolated(targetProfile)
+        }()
+        let crossesBoundary = rec.crossesBusinessBoundary || (isActiveProfileBusinessIsolated() != targetIsBusiness)
+        let bannerTint = crossesBoundary ? theme.warning : theme.accent
+        let safeTargetName = AIChatBrandingHelper.sanitizedName(rec.targetDisplayName)
+        let shortTargetName: String = {
+            if safeTargetName.count <= 14 { return safeTargetName }
+            return String(safeTargetName.prefix(13)) + "…"
+        }()
+
+        return HStack(spacing: 6) {
+            Image(systemName: crossesBoundary ? "lock.shield.fill" : "bolt.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(bannerTint)
+
+            Text(rec.reason)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            StudioMicroPillButton(
+                title: preferences.tr("Đổi: \(shortTargetName)", "Switch: \(shortTargetName)"),
+                icon: crossesBoundary ? "lock.shield" : "arrow.triangle.2.circlepath",
+                tone: crossesBoundary ? .warning : .solidAccent,
+                theme: theme,
+                height: 24,
+                horizontalPadding: 8
+            ) {
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                dismissKeyboard()
+                if crossesBoundary {
+                    activeAlert = .confirmQuotaFallbackCrossBoundary(rec)
+                } else {
+                    stopActiveGeneration()
+                    aiService.setActiveProfile(rec.targetProfileID)
+                    aiService.dismissQuotaFallbackRecommendation()
+                    statusNotice = preferences.tr(
+                        "Đã chuyển sang \(safeTargetName).",
+                        "Switched to \(safeTargetName)."
+                    )
+                }
+            }
+            .lineLimit(1)
+            .accessibilityLabel(preferences.tr("Đổi sang \(safeTargetName)", "Switch to \(safeTargetName)"))
+
+            StudioIconChipButton(
+                systemImage: "xmark",
+                theme: theme,
+                size: 22,
+                iconSize: 9.5,
+                weight: .bold,
+                tint: theme.textSecondary,
+                fill: theme.elevatedChip,
+                accessibilityLabel: preferences.tr("Ẩn gợi ý chuyển model", "Dismiss Fallback Suggestion")
+            ) {
+                aiService.dismissQuotaFallbackRecommendation()
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .frame(height: 30)
+        .background(theme.surface)
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(bannerTint.opacity(0.36), lineWidth: 0.5)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+    }
+
     // MARK: - 6. Context Inspector Panel (Cached Budget, Zero Per-Frame Recalculation)
 
     private func computeEstimatedContextChars() -> Int {
@@ -2715,10 +3047,11 @@ public struct AIAgentSidePanel: View {
     // MARK: - 8. Actions, Dispatch, Session Controls & Safety Guards
 
     private func dismissKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        StudioKeyboardDismiss.dismiss()
     }
 
     private func startFreshChat() {
+        dismissKeyboard()
         stopActiveGeneration()
         aiService.createNewSession()
         onDeviceAgent.activePlan = nil
@@ -2738,12 +3071,34 @@ public struct AIAgentSidePanel: View {
 
     private func stopActiveGeneration() {
         suppressNextQueueDrain = true
+        AISpeechService.shared.stop()
         if onDeviceAgent.isRunning {
             onDeviceAgent.stop()
         }
         if aiService.isThinking {
             aiService.stopGenerating()
         }
+    }
+
+    private func handleBusyTransition() {
+        let currentlyBusy = isBusy
+        defer { wasBusyForAutoSpeak = currentlyBusy }
+        guard wasBusyForAutoSpeak && !currentlyBusy else { return }
+        guard AISpeechService.shared.handsFreeAutoSpeak else { return }
+        guard let latestAssistant = aiService.messages.last,
+              latestAssistant.role == .assistant,
+              !latestAssistant.isStreaming,
+              latestAssistant.id != lastAutoSpokenMessageID else {
+            return
+        }
+        let trimmed = latestAssistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastAutoSpokenMessageID = latestAssistant.id
+        AISpeechService.shared.speak(
+            messageID: latestAssistant.id,
+            text: trimmed,
+            isVietnamese: isVN
+        )
     }
 
     private func drainQueuedPromptIfIdle() {
@@ -2880,7 +3235,12 @@ public struct AIAgentSidePanel: View {
         executePrompt(executionPrompt, mode: .agent, images: [])
     }
 
-    private func executePrompt(_ rawText: String, mode: AgentChatMode, images: [AIAttachmentImage]) {
+    private func executePrompt(
+        _ rawText: String,
+        mode: AgentChatMode,
+        images: [AIAttachmentImage],
+        forceAutonomousFixLoop: Bool = false
+    ) {
         guard !isSubmittingPrompt else { return }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2888,14 +3248,22 @@ public struct AIAgentSidePanel: View {
         if images.isEmpty {
             let low = trimmed.lowercased()
             if low == "/config" || low == "/model" {
+                dismissKeyboard()
                 activeSheet = .config
                 return
             }
             if low == "/quota" || low == "/usage" {
+                dismissKeyboard()
                 activeSheet = .quotaUsage
                 return
             }
-            if low == "/memory" || low == "/checkpoints" || low == "/sshtest" {
+            if low == "/memory" {
+                dismissKeyboard()
+                activeSheet = .memoryManager
+                return
+            }
+            if low == "/checkpoints" || low == "/sshtest" {
+                dismissKeyboard()
                 activeSheet = .projectTools(initialCommand: nil)
                 return
             }
@@ -2906,8 +3274,10 @@ public struct AIAgentSidePanel: View {
         }
 
         guard !trimmed.isEmpty || !images.isEmpty else { return }
+        AISpeechService.shared.stop()
         isSubmittingPrompt = true
         autoFollowBottom = true
+        forceScrollToBottomNonce &+= 1
 
         let usesCodexBridge = (aiService.activeProfile?.format == .codexAccount)
 
@@ -2927,7 +3297,8 @@ public struct AIAgentSidePanel: View {
                 intelligence: intelligence,
                 theosService: theosService,
                 lastConsoleOutput: lastOut,
-                diagnosticsSummary: diagSummary
+                diagnosticsSummary: diagSummary,
+                forceAutonomousFixLoop: forceAutonomousFixLoop
             )
             isSubmittingPrompt = false
         } else {
@@ -3049,14 +3420,17 @@ public struct AIAgentSidePanel: View {
         messageID: UUID
     ) {
         guard !pairs.isEmpty, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
-        guard let targetMsg = aiService.messages.first(where: { $0.id == messageID }) else { return }
+        let targetMsg = aiService.messages.first(where: { $0.id == messageID })
+        let canonicalRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
 
         var resolvedPairs: [(originalEditID: UUID, resolvedEdit: AgentProposedEdit)] = []
         for pair in pairs {
             var updated = pair.resolvedEdit
-            if let existing = targetMsg.proposedEdits.first(where: { $0.id == pair.originalEditID }),
+            if let existing = targetMsg?.proposedEdits.first(where: { $0.id == pair.originalEditID }),
                updated.workspacePath == nil {
                 updated.workspacePath = existing.workspacePath
+            } else if updated.workspacePath == nil {
+                updated.workspacePath = canonicalRoot
             }
             resolvedPairs.append((originalEditID: pair.originalEditID, resolvedEdit: updated))
         }
@@ -3071,19 +3445,290 @@ public struct AIAgentSidePanel: View {
                let latestCP = projectAgent.checkpoints.first,
                latestCP.id != priorCheckpointID,
                latestCP.state == .applied {
-                aiService.mutateMessage(messageID) { msg in
-                    msg.recordCheckpoint(latestCP.id)
-                    for pair in resolvedPairs {
-                        var appliedEdit = pair.resolvedEdit
-                        appliedEdit.state = .applied
-                        appliedEdit.checkpointID = latestCP.id
-                        if let idx = msg.proposedEdits.firstIndex(where: { $0.id == pair.originalEditID }) {
-                            msg.proposedEdits[idx] = appliedEdit
+                if targetMsg != nil {
+                    aiService.mutateMessage(messageID) { msg in
+                        msg.recordCheckpoint(latestCP.id)
+                        for pair in resolvedPairs {
+                            var appliedEdit = pair.resolvedEdit
+                            appliedEdit.state = .applied
+                            appliedEdit.checkpointID = latestCP.id
+                            if let idx = msg.proposedEdits.firstIndex(where: { $0.id == pair.originalEditID }) {
+                                msg.proposedEdits[idx] = appliedEdit
+                            }
                         }
                     }
+                } else {
+                    let fileLabel = editsToApply.map(\.relativePath).joined(separator: ", ")
+                    statusNotice = preferences.tr(
+                        "Đã áp dụng vào \(fileLabel) kèm Checkpoint hoàn tác.",
+                        "Applied changes to \(fileLabel) with rollback Checkpoint."
+                    )
                 }
             }
         }
+    }
+
+    // MARK: - 10. Smart Apply, Code Snippet Runner & Markdown Export
+
+    private func handleSmartApplyCode(language: String, code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let tab = workspace.activeTab, !tab.isReadOnlyLargeFile {
+            let activeRel = workspace.relativePath(for: tab.fileURL)
+            guard !AgentContextSecretGuard.isSensitivePath(activeRel) else {
+                statusNotice = preferences.tr(
+                    "Từ chối áp dụng tự động vào file nhạy cảm (\(activeRel)).",
+                    "Refused Smart Apply on protected sensitive file (\(activeRel))."
+                )
+                return
+            }
+
+            if tab.content == code {
+                statusNotice = preferences.tr(
+                    "Nội dung đoạn mã đã giống file đang mở (\(activeRel)).",
+                    "Code snippet already matches the active file (\(activeRel))."
+                )
+                return
+            }
+
+            var proposed = AgentProposedEdit(
+                relativePath: activeRel,
+                oldContent: tab.content,
+                newContent: code
+            )
+            proposed.workspacePath = WorkspaceManager.canonicalPath(workspace.rootURL)
+            activeSheet = .hunkDiff(messageID: UUID(), edits: [proposed])
+            return
+        }
+
+        if isBusy {
+            statusNotice = preferences.tr(
+                "Đang có phiên AI chạy — mở file mục tiêu hoặc chờ xong để Smart Apply.",
+                "An AI turn is currently running — open a target file or wait to Smart Apply."
+            )
+            return
+        }
+
+        let cleanLang = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        let langTag = cleanLang.isEmpty ? "" : cleanLang
+        let prompt = preferences.tr(
+            "Hãy áp dụng an toàn đoạn mã dưới đây vào đúng file phù hợp trong dự án (dùng công cụ sửa file có Checkpoint):\n\n```\(langTag)\n\(code)\n```",
+            "Safely apply the following code snippet to the appropriate file in this workspace using checkpointed file edits:\n\n```\(langTag)\n\(code)\n```"
+        )
+        aiService.activeChatMode = .agent
+        executePrompt(prompt, mode: .agent, images: [])
+    }
+
+    private func resolvedCodeLanguage(from fenceLanguage: String, code: String) -> CodeLanguage? {
+        let key = fenceLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "js", "javascript", "mjs", "cjs", "node":
+            return .javascript
+        case "ts", "typescript":
+            return .typescript
+        case "sql", "sqlite", "sqlite3":
+            return .sql
+        case "py", "python", "python3":
+            return .python
+        case "c":
+            return .c
+        case "cpp", "c++", "cc", "cxx", "hpp":
+            return .cpp
+        case "swift":
+            return .swift
+        case "rs", "rust":
+            return .rust
+        case "go", "golang":
+            return .go
+        case "rb", "ruby":
+            return .ruby
+        case "php":
+            return .php
+        case "lua":
+            return .lua
+        case "java":
+            return .java
+        case "kt", "kotlin":
+            return .kotlin
+        case "cs", "csharp", "c#":
+            return .csharp
+        case "sh", "bash", "zsh", "shell":
+            return .shell
+        case "dart":
+            return .dart
+        case "perl", "pl":
+            return .perl
+        case "r":
+            return .r
+        default:
+            return CodeLanguage.sniffContentLanguage(code)
+        }
+    }
+
+    private func handleRunCodeSnippet(language: String, code: String) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !isRunningCodeSnippet else {
+            statusNotice = preferences.tr(
+                "Đang chạy một đoạn mã khác — vui lòng đợi giây lát.",
+                "Another code snippet is already running — please wait."
+            )
+            return
+        }
+
+        let lowerLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerLang == "sql" || lowerLang == "sqlite" || lowerLang == "sqlite3" {
+            isRunningCodeSnippet = true
+            statusNotice = preferences.tr("Đang chạy SQLite (:memory:)…", "Running SQLite (:memory:)…")
+            Task {
+                defer { isRunningCodeSnippet = false }
+                let result = await Task.detached(priority: .userInitiated) {
+                    SQLiteRunnerCore.execute(sql: code, databasePath: ":memory:")
+                }.value
+                let cleanOut = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                let previewLine = cleanOut.components(separatedBy: .newlines).first ?? cleanOut
+                statusNotice = "SQLite: \(String(previewLine.prefix(120)))"
+                activeAlert = .notice(
+                    title: result.failed
+                        ? preferences.tr("SQLite lỗi", "SQLite Error")
+                        : preferences.tr("Kết quả SQLite (:memory:)", "SQLite Result (:memory:)"),
+                    message: String(cleanOut.prefix(2400))
+                )
+            }
+            return
+        }
+
+        guard let resolvedLang = resolvedCodeLanguage(from: language, code: code),
+              resolvedLang != .html,
+              resolvedLang != .css,
+              resolvedLang != .scss,
+              resolvedLang != .json,
+              resolvedLang != .json5,
+              resolvedLang != .yaml,
+              resolvedLang != .toml,
+              resolvedLang != .xml,
+              resolvedLang != .markdown,
+              resolvedLang != .plainText else {
+            if lowerLang == "html" || lowerLang == "css" || lowerLang == "scss" {
+                statusNotice = preferences.tr(
+                    "Dùng Chèn hoặc Smart Apply rồi mở Live Preview để xem trực tiếp HTML/CSS.",
+                    "Use Insert or Smart Apply, then open Live Preview to render HTML/CSS."
+                )
+            } else {
+                statusNotice = preferences.tr(
+                    "Ngôn ngữ này không chạy trực tiếp dạng snippet — hãy dùng Chèn hoặc Áp dụng vào file.",
+                    "This language isn't directly runnable as a snippet — use Insert or Smart Apply instead."
+                )
+            }
+            return
+        }
+
+        isRunningCodeSnippet = true
+        statusNotice = preferences.tr(
+            "Đang chạy đoạn mã \(resolvedLang.shortBadgeName)…",
+            "Running \(resolvedLang.shortBadgeName) snippet…"
+        )
+
+        let rootSnapshot = workspace.rootURL
+        Task {
+            defer { isRunningCodeSnippet = false }
+            let result = await runner.executeCodeSnapshot(
+                code: code,
+                language: resolvedLang,
+                fileName: "snippet.\(resolvedLang.defaultExtension)",
+                stdin: "",
+                sshService: sshService,
+                projectRoot: rootSnapshot,
+                entryPath: nil,
+                bypassCache: true
+            )
+            let cleanOut = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayOutput = cleanOut.isEmpty
+                ? preferences.tr("(Không có đầu ra)", "(No output)")
+                : cleanOut
+            let firstLine = displayOutput.components(separatedBy: .newlines).first ?? displayOutput
+            statusNotice = "\(resolvedLang.shortBadgeName) (\(result.durationMs)ms): \(String(firstLine.prefix(110)))"
+            activeAlert = .notice(
+                title: "\(resolvedLang.shortBadgeName) · \(result.backend) (\(result.durationMs)ms)",
+                message: String(displayOutput.prefix(2400))
+            )
+        }
+    }
+
+    private func exportSessionToMarkdown(sessionID: UUID) {
+        guard let exported = aiService.exportSessionMarkdown(sessionID: sessionID) else {
+            statusNotice = preferences.tr(
+                "Không tìm thấy nội dung đoạn chat để xuất Markdown.",
+                "No chat content found to export as Markdown."
+            )
+            return
+        }
+
+        let exportsDir = workspace.rootURL.appendingPathComponent("exports", isDirectory: true)
+        let targetURL = uniqueExportURL(in: exportsDir, filename: exported.filename)
+
+        do {
+            try TextFileTransaction.write(exported.markdown, to: targetURL)
+            workspace.reloadTree()
+            UIPasteboard.general.string = exported.markdown
+            let relPath = workspace.relativePath(for: targetURL)
+            statusNotice = preferences.tr(
+                "Đã xuất \(relPath) và sao chép Markdown vào bộ nhớ tạm.",
+                "Exported \(relPath) and copied Markdown to clipboard."
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                presentMarkdownShareSheet(fileURL: targetURL)
+            }
+        } catch {
+            UIPasteboard.general.string = exported.markdown
+            statusNotice = preferences.tr(
+                "Đã sao chép Markdown vào bộ nhớ tạm (không ghi được file: \(error.localizedDescription)).",
+                "Copied Markdown to clipboard (could not write file: \(error.localizedDescription))."
+            )
+        }
+    }
+
+    private func uniqueExportURL(in directory: URL, filename: String) -> URL {
+        let fm = FileManager.default
+        let initialURL = directory.appendingPathComponent(filename)
+        guard fm.fileExists(atPath: initialURL.path) else {
+            return initialURL
+        }
+        let baseName = initialURL.deletingPathExtension().lastPathComponent
+        let ext = initialURL.pathExtension.isEmpty ? "md" : initialURL.pathExtension
+        for suffix in 2...999 {
+            let candidate = directory.appendingPathComponent("\(baseName)-\(suffix).\(ext)")
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return directory.appendingPathComponent("\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+    }
+
+    private func presentMarkdownShareSheet(fileURL: URL) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        guard let rootVC = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
+            ?? activeScene?.windows.first?.rootViewController else {
+            return
+        }
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = topVC.view
+            popover.sourceRect = CGRect(
+                x: topVC.view.bounds.midX,
+                y: topVC.view.bounds.midY,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        topVC.present(activityVC, animated: true)
     }
 
     private func undoAppliedEdit(messageID: UUID, edit: AgentProposedEdit) {

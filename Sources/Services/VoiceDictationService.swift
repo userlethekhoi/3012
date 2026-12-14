@@ -60,6 +60,7 @@ public final class VoiceDictationService: ObservableObject {
             return
         }
 
+        AISpeechService.shared.stop()
         AudioKeepAliveCoordinator.shared.pauseForMicrophoneCapture()
         didPauseKeepAlive = true
 

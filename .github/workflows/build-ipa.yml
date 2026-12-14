@@ -119,6 +119,7 @@ jobs:
             Sources/Services/AIStreamPerformanceCore.swift \
             Sources/Services/AgentToolkitV3Core.swift \
             Sources/Services/AIQuotaAndUsageCore.swift \
+            Sources/Services/AIWebSearchAndMemoryCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests

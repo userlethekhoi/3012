@@ -178,6 +178,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var messageCheckpointID: UUID? = nil
     public var messageCheckpointIDs: [UUID] = []
     public var modeRaw: String? = nil
+    public var webCitations: [AIWebSearchResult] = []
+    public var isErrorReply: Bool = false
     public let timestamp: Date
 
     public init(
@@ -195,7 +197,9 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         executionPlan: AgentExecutionPlan? = nil,
         messageCheckpointID: UUID? = nil,
         messageCheckpointIDs: [UUID]? = nil,
-        modeRaw: String? = nil
+        modeRaw: String? = nil,
+        webCitations: [AIWebSearchResult] = [],
+        isErrorReply: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -218,6 +222,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
             self.messageCheckpointIDs = []
         }
         self.modeRaw = modeRaw
+        self.webCitations = webCitations
+        self.isErrorReply = isErrorReply
     }
 
     public mutating func recordCheckpoint(_ id: UUID) {
@@ -232,7 +238,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         case workspacePath, isStreaming, modelLabel, providerBrandID, providerLabel
         case pendingCodexOperationID, pendingCodexProfileID
         case thinkingText, thinkingDurationSec, toolSteps, executionPlan
-        case messageCheckpointID, messageCheckpointIDs, modeRaw, timestamp
+        case messageCheckpointID, messageCheckpointIDs, modeRaw, webCitations, isErrorReply, timestamp
     }
 
     public init(from decoder: Decoder) throws {
@@ -259,6 +265,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.messageCheckpointIDs = try c.decodeIfPresent([UUID].self, forKey: .messageCheckpointIDs)
             ?? (singleCP.map { [$0] } ?? [])
         self.modeRaw = try c.decodeIfPresent(String.self, forKey: .modeRaw)
+        self.webCitations = try c.decodeIfPresent([AIWebSearchResult].self, forKey: .webCitations) ?? []
+        self.isErrorReply = try c.decodeIfPresent(Bool.self, forKey: .isErrorReply) ?? false
         self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
 }
@@ -486,9 +494,12 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var freeLLMUpdatedAt: String = ""
     @Published public private(set) var isRefreshingFreeLLMDirectory: Bool = false
     @Published public private(set) var freeLLMDirectoryError: String? = nil
+    @Published public var quotaFallbackRecommendation: AIQuotaFallbackRecommendation? = nil
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
     @Published public private(set) var streamRevision: Int = 0
 
+    private var sessionDraftTexts: [UUID: String] = [:]
+    private var sessionDraftImages: [UUID: [AIAttachmentImage]] = [:]
     private var generationTask: Task<Void, Never>?
     private var activeGenerationID = UUID()
     private var isLoadingSession = false
@@ -753,8 +764,45 @@ public final class AIAgentService: ObservableObject {
 
     public func clearProjectSessions() {
         stopGenerating()
+        let removedIDs = sessions
+            .filter { $0.workspacePath == currentProjectPath || $0.workspacePath == nil }
+            .map(\.id)
+        for id in removedIDs {
+            clearDraft(for: id)
+        }
         sessions.removeAll { $0.workspacePath == currentProjectPath || $0.workspacePath == nil }
         createNewSession()
+    }
+
+    // MARK: - Per-Session Composer Draft Preservation
+
+    public func draftText(for sessionID: UUID) -> String {
+        sessionDraftTexts[sessionID] ?? ""
+    }
+
+    public func draftImages(for sessionID: UUID) -> [AIAttachmentImage] {
+        sessionDraftImages[sessionID] ?? []
+    }
+
+    public func saveDraft(text: String, images: [AIAttachmentImage], for sessionID: UUID) {
+        guard sessions.contains(where: { $0.id == sessionID }) || activeSessionID == sessionID else {
+            return
+        }
+        if text.isEmpty {
+            sessionDraftTexts.removeValue(forKey: sessionID)
+        } else {
+            sessionDraftTexts[sessionID] = text
+        }
+        if images.isEmpty {
+            sessionDraftImages.removeValue(forKey: sessionID)
+        } else {
+            sessionDraftImages[sessionID] = images
+        }
+    }
+
+    public func clearDraft(for sessionID: UUID) {
+        sessionDraftTexts.removeValue(forKey: sessionID)
+        sessionDraftImages.removeValue(forKey: sessionID)
     }
 
     public func togglePinSession(id: UUID) {
@@ -784,11 +832,16 @@ public final class AIAgentService: ObservableObject {
             matched = scoped
         } else {
             matched = scoped.filter { session in
-                if session.title.localizedCaseInsensitiveContains(trimmedQuery) {
+                if session.title.localizedCaseInsensitiveContains(trimmedQuery)
+                    || AIChatHistorySearchCore.makeExcerpt(text: session.title, query: trimmedQuery) != nil {
                     return true
                 }
-                return session.messages.contains { msg in
-                    msg.role != .system && msg.text.localizedCaseInsensitiveContains(trimmedQuery)
+                let sessionMessages = (session.id == activeSessionID) ? messages : session.messages
+                return sessionMessages.contains { msg in
+                    msg.role != .system && (
+                        msg.text.localizedCaseInsensitiveContains(trimmedQuery)
+                            || AIChatHistorySearchCore.makeExcerpt(text: msg.text, query: trimmedQuery) != nil
+                    )
                 }
             }
         }
@@ -796,6 +849,42 @@ public final class AIAgentService: ObservableObject {
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
             return lhs.updatedAt > rhs.updatedAt
         }
+    }
+
+    public func searchExcerpt(for session: AIChatSession, query: String) -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let sourceMessages = (session.id == activeSessionID) ? messages : session.messages
+        for msg in sourceMessages.reversed() where msg.role != .system {
+            if let excerpt = AIChatHistorySearchCore.makeExcerpt(text: msg.text, query: trimmed) {
+                return excerpt
+            }
+        }
+        return nil
+    }
+
+    public func exportSessionMarkdown(sessionID: UUID) -> (filename: String, markdown: String)? {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return nil }
+        let sourceMessages = (session.id == activeSessionID) ? messages : session.messages
+        let exportMessages: [AIChatExportMessage] = sourceMessages
+            .filter { $0.role != .system }
+            .map { msg in
+                AIChatExportMessage(
+                    role: msg.role.rawValue,
+                    text: msg.text,
+                    timestamp: msg.timestamp,
+                    modelLabel: msg.modelLabel,
+                    citations: msg.webCitations
+                )
+            }
+        let resolvedModel = sourceMessages.reversed().compactMap(\.modelLabel).first ?? activeProfile?.resolvedModelID
+        let markdown = AIChatHistorySearchCore.exportSessionMarkdown(
+            title: session.title,
+            modelName: resolvedModel,
+            messages: exportMessages
+        )
+        let filename = AIChatHistorySearchCore.safeExportFilename(title: session.title)
+        return (filename, markdown)
     }
 
     public func prepareEditAndResend(messageID: UUID) -> String? {
@@ -925,6 +1014,7 @@ public final class AIAgentService: ObservableObject {
 
     public func deleteSession(id: UUID) {
         stopGenerating()
+        clearDraft(for: id)
         sessions.removeAll { $0.id == id }
         if sessions.isEmpty {
             createNewSession()
@@ -1321,6 +1411,92 @@ public final class AIAgentService: ObservableObject {
             return !key.isEmpty
         }
         return !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: - Smart Quota Fallback Recommendation
+
+    public func isProfileReadyForFallback(_ profile: AIProviderProfile) -> Bool {
+        isProfileReadyForRequest(profile)
+    }
+
+    private func isProfileFreeTier(_ profile: AIProviderProfile) -> Bool {
+        let presetLower = profile.presetID.lowercased()
+        let modelLower = profile.resolvedModelID.lowercased()
+        let nameLower = profile.name.lowercased()
+        return profile.allowKeylessAccess
+            || profile.isLocal
+            || profile.format == .appleOnDevice
+            || presetLower.contains("free")
+            || presetLower == "builtin_free_ai"
+            || presetLower == "ai_horde_free"
+            || presetLower == "github_models"
+            || modelLower.contains(":free")
+            || nameLower.contains("(free")
+            || nameLower.contains("miễn phí")
+    }
+
+    private func effectiveQuotaUsedFraction(for profile: AIProviderProfile) -> Double {
+        let status = AIQuotaTrackerService.shared.status(for: profile, localAccounts: localAuth.accounts)
+        if status.policy.isUnlimitedLocal {
+            return 0.0
+        }
+        return max(status.primarySummary.usedFraction ?? 0.0, status.weeklySummary.usedFraction ?? 0.0)
+    }
+
+    private func isolationBoundaryID(for profile: AIProviderProfile, isBusiness: Bool) -> String? {
+        guard isBusiness else { return nil }
+        if let localWS = profile.localWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines), !localWS.isEmpty {
+            return localWS
+        }
+        if let codexWS = profile.codexWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines), !codexWS.isEmpty {
+            return codexWS
+        }
+        return profile.id.uuidString
+    }
+
+    public func evaluateQuotaFallback(errorText: String? = nil) {
+        guard let active = activeProfile else {
+            quotaFallbackRecommendation = nil
+            return
+        }
+        let activeUsedFraction = effectiveQuotaUsedFraction(for: active)
+        let activeIsBusiness = isProfileBusinessIsolated(active)
+        let activeBoundaryID = isolationBoundaryID(for: active, isBusiness: activeIsBusiness)
+        let candidates: [AIQuotaFallbackCandidate] = profiles.map { profile in
+            let usedFraction = effectiveQuotaUsedFraction(for: profile)
+            let resolvedModel = profile.resolvedModelID.isEmpty ? profile.name : profile.resolvedModelID
+            let candidateIsBusiness = isProfileBusinessIsolated(profile)
+            return AIQuotaFallbackCandidate(
+                profileID: profile.id,
+                displayName: profile.name,
+                modelID: resolvedModel,
+                isBusiness: candidateIsBusiness,
+                isFreeTier: isProfileFreeTier(profile),
+                usedFraction: usedFraction,
+                isReady: isProfileReadyForFallback(profile),
+                isolationBoundaryID: isolationBoundaryID(for: profile, isBusiness: candidateIsBusiness)
+            )
+        }
+        let isVI = (AppLanguage.current == .vietnamese)
+        quotaFallbackRecommendation = AIQuotaFallbackCore.recommendFallback(
+            activeProfileID: active.id,
+            activeIsBusiness: activeIsBusiness,
+            activeUsedFraction: activeUsedFraction,
+            errorText: errorText,
+            candidates: candidates,
+            isVietnamese: isVI,
+            activeIsolationBoundaryID: activeBoundaryID
+        )
+    }
+
+    public func dismissQuotaFallbackRecommendation() {
+        quotaFallbackRecommendation = nil
+    }
+
+    private func quotaErrorContext(for error: Error, fallbackText: String) -> String {
+        let statusCode = (error as? AIProviderError)?.statusCode
+        let codeHint = (statusCode == 429) ? " HTTP 429 rate limit" : ""
+        return "\(error.localizedDescription)\(codeHint)\n\(fallbackText)"
     }
 
     private func resolveOutboundAuth(for profile: AIProviderProfile) async throws -> (apiKey: String, extraHeaders: [String: String]) {
@@ -2088,6 +2264,7 @@ public final class AIAgentService: ObservableObject {
         }
 
         activeProfileID = id
+        quotaFallbackRecommendation = nil
 
         if next.format == .chatgptLocalOAuth,
            let acctID = next.localAccountID,
@@ -2345,7 +2522,8 @@ public final class AIAgentService: ObservableObject {
         guard let profile = resolvedProfileForIntent(routeIntent) ?? activeProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
-                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
+                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn.",
+                isErrorReply: true
             ))
             return
         }
@@ -2357,7 +2535,8 @@ public final class AIAgentService: ObservableObject {
             if !localAuth.hasCredentials(for: profile) {
                 messages.append(AIChatMessage(
                     role: .assistant,
-                    text: "Tài khoản **\(profile.name)** chưa được đăng nhập trên iPhone. Mở **Cấu hình AI** để đăng nhập trực tiếp (không cần VPS)."
+                    text: "Tài khoản **\(profile.name)** chưa được đăng nhập trên iPhone. Mở **Cấu hình AI** để đăng nhập trực tiếp (không cần VPS).",
+                    isErrorReply: true
                 ))
                 return
             }
@@ -2365,7 +2544,7 @@ public final class AIAgentService: ObservableObject {
             let msg = profile.presetID == "github_models"
                 ? "Cấu hình **GitHub Models (Free)** cần bạn đăng nhập GitHub trong 3012 (menu GitHub) hoặc nhập GitHub PAT vào **Cấu hình AI**."
                 : "Cấu hình **\(profile.name)** chưa có API Key. Mở **Cấu hình AI** để nhập key (được lưu an toàn trong iOS Keychain)."
-            messages.append(AIChatMessage(role: .assistant, text: msg))
+            messages.append(AIChatMessage(role: .assistant, text: msg, isErrorReply: true))
             return
         }
 
@@ -2401,10 +2580,16 @@ public final class AIAgentService: ObservableObject {
         }
 
         let allowCodeEdits = (activeChatMode == .agent) || !activeSkillInstructions.isEmpty
+        let memoryRootURL = workspaceRootPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let savedMemoryBlock = AIMemoryService.shared.memoryPromptContext(workspaceRoot: isPlainChatMode ? nil : memoryRootURL)
         let workspaceRulesBlock: String = {
             guard !isPlainChatMode, let workspaceRootPath, !workspaceRootPath.isEmpty else { return "" }
             let rootURL = URL(fileURLWithPath: workspaceRootPath, isDirectory: true)
-            let ruleDocs = WorkspaceRulesLoader.load(from: rootURL, maxTotalChars: 4000)
+            let rawDocs = WorkspaceRulesLoader.load(from: rootURL, maxTotalChars: 4000)
+            let ruleDocs: [WorkspaceRuleDocument] = savedMemoryBlock.isEmpty ? rawDocs : rawDocs.compactMap { doc in
+                let stripped = AIMemoryCore.stripManagedRulesBlock(doc.content)
+                return stripped.isEmpty ? nil : WorkspaceRuleDocument(fileName: doc.fileName, content: stripped)
+            }
             return WorkspaceRulesLoader.mergedPromptBlock(from: ruleDocs)
         }()
 
@@ -2423,6 +2608,7 @@ public final class AIAgentService: ObservableObject {
             activeSkillInstructions: activeSkillInstructions,
             projectMemoryContext: projectMemoryContext,
             workspaceRulesBlock: workspaceRulesBlock,
+            savedMemoryContext: savedMemoryBlock,
             isPlainChatMode: isPlainChatMode,
             allowCodeEdits: allowCodeEdits
         )
@@ -2664,9 +2850,13 @@ public final class AIAgentService: ObservableObject {
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
         messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
 
-        let cliRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
-            from: WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 3000)
-        )
+        let cliSavedMemoryBlock = AIMemoryService.shared.memoryPromptContext(workspaceRoot: workspace.rootURL)
+        let cliRawRuleDocs = WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 3000)
+        let cliRuleDocs: [WorkspaceRuleDocument] = cliSavedMemoryBlock.isEmpty ? cliRawRuleDocs : cliRawRuleDocs.compactMap { doc in
+            let stripped = AIMemoryCore.stripManagedRulesBlock(doc.content)
+            return stripped.isEmpty ? nil : WorkspaceRuleDocument(fileName: doc.fileName, content: stripped)
+        }
+        let cliRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(from: cliRuleDocs)
         let activeTabInfo: (relPath: String?, contentAppend: String) = {
             guard let tab = workspace.activeTab else { return (nil, "") }
             let rel = workspace.relativePath(for: tab.fileURL)
@@ -2685,7 +2875,8 @@ public final class AIAgentService: ObservableObject {
             gitDiffSummary: "",
             mentionedFilesBlock: "",
             activeSkillInstructions: resolveActiveSkills(in: promptText),
-            workspaceRulesBlock: cliRulesBlock
+            workspaceRulesBlock: cliRulesBlock,
+            savedMemoryContext: cliSavedMemoryBlock
         )
         let systemPrompt = hydratedActive.format == .appleOnDevice
             ? buildCompactSystemPrompt(cliContext)
@@ -2919,6 +3110,7 @@ public final class AIAgentService: ObservableObject {
         let activeSkillInstructions: String
         var projectMemoryContext: String = ""
         var workspaceRulesBlock: String = ""
+        var savedMemoryContext: String = ""
         var isPlainChatMode: Bool = false
         var allowCodeEdits: Bool = true
     }
@@ -2986,6 +3178,7 @@ public final class AIAgentService: ObservableObject {
             let detail = lastRefreshMessage[profileID].map { "\n\n\($0)" } ?? ""
             updateMessage(messageID) {
                 $0.text = "Chưa xác định được model cho **\(profile.name)**. Mở **Cấu hình AI** để làm mới danh sách model hoặc nhập tay model ID.\(detail)"
+                $0.isErrorReply = true
                 $0.isStreaming = false
                 $0.pendingCodexOperationID = nil
                 $0.pendingCodexProfileID = nil
@@ -3066,8 +3259,10 @@ public final class AIAgentService: ObservableObject {
                     } catch {
                         updateMessage(messageID) {
                             $0.text = error.localizedDescription
+                            $0.isErrorReply = true
                             $0.isStreaming = false
                         }
+                        evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: error.localizedDescription))
                         streamState.finish()
                         streamRevision &+= 1
                         return
@@ -3266,8 +3461,10 @@ public final class AIAgentService: ObservableObject {
                             let errorText = friendlyErrorText(error, profile: backupProfile ?? profile, model: backupReq.modelLabel)
                             updateMessage(messageID) {
                                 $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
+                                $0.isErrorReply = true
                                 $0.isStreaming = false
                             }
+                            evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
                             streamState.finish()
                         }
                     }
@@ -3276,16 +3473,20 @@ public final class AIAgentService: ObservableObject {
                     let errorText = friendlyErrorText(error, profile: profile, model: model)
                     updateMessage(messageID) {
                         $0.text = errorText
+                        $0.isErrorReply = true
                         $0.isStreaming = false
                     }
+                    evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
                     streamState.finish()
                 }
             } else {
                 let errorText = friendlyErrorText(error, profile: profile, model: model)
                 updateMessage(messageID) {
                     $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
+                    $0.isErrorReply = true
                     $0.isStreaming = false
                 }
+                evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
                 streamState.finish()
             }
         }
@@ -3376,8 +3577,10 @@ public final class AIAgentService: ObservableObject {
                     self.updateMessage(messageID) {
                         if !accumulated.isEmpty { $0.text = accumulated }
                         $0.text += "\n\n_(Khôi phục Codex thất bại: \(errMsg))_"
+                        $0.isErrorReply = true
                         $0.isStreaming = false
                     }
+                    self.evaluateQuotaFallback(errorText: self.quotaErrorContext(for: error, fallbackText: errMsg))
                     self.streamState.finish()
                 }
             }
@@ -3513,13 +3716,20 @@ public final class AIAgentService: ObservableObject {
 
     private func buildSystemPrompt(_ ctx: PromptContext) -> String {
         let userInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedMemory = ctx.savedMemoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if ctx.isPlainChatMode {
-            return userInstructions
+            var plainParts: [String] = []
+            if !userInstructions.isEmpty { plainParts.append(userInstructions) }
+            if !savedMemory.isEmpty { plainParts.append(savedMemory) }
+            return plainParts.joined(separator: "\n\n")
         }
 
         var sections: [String] = []
         if !userInstructions.isEmpty {
             sections.append(userInstructions)
+        }
+        if !savedMemory.isEmpty {
+            sections.append(savedMemory)
         }
         sections.append("Workspace context attached below. Reply in the user's language and keep explanations concise.")
 
@@ -3542,7 +3752,10 @@ public final class AIAgentService: ObservableObject {
             """)
         }
 
-        if !ctx.workspaceRulesBlock.isEmpty { sections.append(ctx.workspaceRulesBlock) }
+        let effectiveWorkspaceRules = savedMemory.isEmpty
+            ? ctx.workspaceRulesBlock
+            : AIMemoryCore.stripManagedRulesBlock(ctx.workspaceRulesBlock)
+        if !effectiveWorkspaceRules.isEmpty { sections.append(effectiveWorkspaceRules) }
         sections.append(activeChatMode.systemInstruction)
         if !ctx.projectMemoryContext.isEmpty { sections.append(ctx.projectMemoryContext) }
         if !ctx.activeSkillInstructions.isEmpty {
@@ -3580,13 +3793,20 @@ public final class AIAgentService: ObservableObject {
     /// The on-device model has a small context window, so the context is trimmed aggressively.
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
         let userInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedMemory = ctx.savedMemoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
         if ctx.isPlainChatMode {
-            return String(userInstructions.prefix(1500))
+            var plainParts: [String] = []
+            if !userInstructions.isEmpty { plainParts.append(String(userInstructions.prefix(1500))) }
+            if !savedMemory.isEmpty { plainParts.append(String(savedMemory.prefix(1200))) }
+            return plainParts.joined(separator: "\n\n")
         }
 
         var parts: [String] = []
         if !userInstructions.isEmpty {
             parts.append(String(userInstructions.prefix(1000)))
+        }
+        if !savedMemory.isEmpty {
+            parts.append(String(savedMemory.prefix(1200)))
         }
         parts.append("Workspace context attached below. Reply concisely in the user's language.")
         if ctx.allowCodeEdits {
@@ -3595,8 +3815,11 @@ public final class AIAgentService: ObservableObject {
             To propose an SSH test for approval: <test_command>shell command</test_command>. Never claim it ran without evidence.
             """)
         }
-        if !ctx.workspaceRulesBlock.isEmpty {
-            parts.append("Rules:\n\(String(ctx.workspaceRulesBlock.prefix(1200)))")
+        let effectiveWorkspaceRules = savedMemory.isEmpty
+            ? ctx.workspaceRulesBlock
+            : AIMemoryCore.stripManagedRulesBlock(ctx.workspaceRulesBlock)
+        if !effectiveWorkspaceRules.isEmpty {
+            parts.append("Rules:\n\(String(effectiveWorkspaceRules.prefix(1200)))")
         }
         if let activePath = ctx.activeFilePath, !activePath.isEmpty {
             parts.append("Active file: \(activePath)")
@@ -3743,6 +3966,9 @@ public final class AIAgentService: ObservableObject {
                 inputTokens: inputTokens,
                 outputTokens: outputTokens
             )
+        }
+        if let active = activeProfile, effectiveQuotaUsedFraction(for: active) >= 0.95 {
+            evaluateQuotaFallback(errorText: nil)
         }
         NotificationCenter.default.post(name: Self.tokenUsageRecordedNotification, object: rec)
         onTokenUsageRecorded?(rec)

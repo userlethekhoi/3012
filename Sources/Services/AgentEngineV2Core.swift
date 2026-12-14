@@ -573,6 +573,17 @@ public enum AgentToolSchemaBuilder {
                     required: ["url"]
                 )
             )
+        case .webSearch:
+            return (
+                "Search public web documentation, SDK references, or error messages (never include secrets).",
+                schema(
+                    properties: [
+                        "query": strProp("Search query for docs, SDKs, or error messages (never include secrets)"),
+                        "max_results": intProp("Max results (1-5, default 5)")
+                    ],
+                    required: ["query"]
+                )
+            )
         case .runHTTPRequest:
             return (
                 "Send an HTTP/HTTPS request to public HTTPS APIs or the local Live Server (SSRF-guarded, 12s timeout).",

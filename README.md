@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.0.0-2563eb?style=flat-square" alt="Version v9.0.0" />
+    <img src="https://img.shields.io/badge/Version-v9.5.0-2563eb?style=flat-square" alt="Version v9.5.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,18 @@
 
 ## Tổng quan
 
-**3012 v9.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.5.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.0.0
+### Điểm mới nổi bật trên v9.5.0
+- **Tìm kiếm Web thời gian thực & Thẻ trích dẫn (`web_search` + Citations):** Cho phép AI Coding Agent tra cứu tài liệu web công khai theo thời gian thực với hàng rào chặn bí mật (`SecretGuard`) và chống SSRF nghiêm ngặt, hiển thị thẻ trích dẫn nguồn có thể chạm mở trực tiếp.
+- **Vision Image Annotator:** Khoanh vùng, vẽ mũi tên và ghi chú trực tiếp lên ảnh chụp màn hình hoặc ảnh chụp Live Preview trước khi gửi cho Vision AI phân tích lỗi giao diện.
+- **Code Canvas & Smart Apply:** Mở khối mã nguồn từ phản hồi AI dưới dạng bảng Canvas toàn khung và áp dụng thông minh (Smart Apply) vào tệp đang mở kèm kiểm tra an toàn.
+- **Bộ nhớ AI tùy chỉnh & Đồng bộ `.3012rules` (Editable AI Memory):** Quản lý các quy tắc ghi nhớ cấp Toàn cục & Dự án (tự động từ chối dữ liệu bí mật) và đồng bộ hai chiều an toàn vào khối quản lý của `.3012rules` mà vẫn giữ nguyên quy tắc người dùng tự viết.
+- **Autonomous Fix Loop & Quota-Aware Smart Fallback:** Hỗ trợ vòng lặp tự kiểm tra và sửa lỗi có kiểm soát, cùng gợi ý chuyển hồ sơ AI thông minh khi hạn mức đạt ≥95% hoặc gặp HTTP 429 (ưu tiên giữ ranh giới Workspace Business/Personal).
+- **Tìm kiếm sâu lịch sử Chat, Xuất `.md` & TTS Read Aloud:** Tìm kiếm toàn văn tiếng Việt không phân biệt dấu (`đ`/`Đ`) kèm trích đoạn, xuất phiên hội thoại sang Markdown (`.md`) đầy đủ khối code + nguồn trích dẫn và đọc to phản hồi trên thiết bị.
+- **Trải nghiệm Di động iOS 15–27 (`Tap-to-Dismiss Keyboard` & 1-Tap Git Push Connect):** Chạm vùng trống để ẩn bàn phím mượt mà không cản nút bấm trong AI Chat, Explorer (Git/Search/SSH) và Settings; bấm `Push` tự động mở ngay luồng kết nối tài khoản GitHub hoặc Publish repository mới chỉ với 1 chạm, kèm tách nhánh quan sát `OnDeviceAgent` giúp Editor không phải vẽ lại toàn cục khi Agent chạy ngầm.
+
+### Điểm nổi bật từ v9.0.0
 - **Studio AI Mobile UI:** Thiết kế lại trải nghiệm AI Chat di động tối giản, sắc nét theo phong cách Studio với **Live Process Capsule** gọn gàng, danh sách kiểm tra tác vụ (`Agent Checklist`) trực tiếp và kiểm soát hoàn toàn bố cục từ màn hình nhỏ iPhone đến iPad.
 - **Background AI Agent, Thông báo iOS & Floating Agent Pill:** Cho phép AI Coding Agent tiếp tục chạy ngầm an toàn khi rời ứng dụng hoặc thu gọn bảng chat, gửi thông báo cục bộ iOS khi hoàn tất/cần duyệt thao tác (chạm mở thẳng AI Chat), kèm **Floating Background Agent Pill** nổi tinh gọn trên Editor với nút `[Mở]` và dừng nhanh `[■]`.
 - **35+ Agent Tools & Dynamic Tool Pruning:** Nâng cấp bộ công cụ Agent cục bộ lên hơn **35 công cụ chuyên sâu** (`grep_regex`, `get_file_outline` đa ngôn ngữ Swift/TS/Python/Logos, `apply_unified_diff` nguyên tử, `batch_replace_in_project`, `inspect_live_preview` F12, `inspect_build_errors`, `run_http_request` kèm hàng rào chống SSRF chặt chẽ, `resolve_merge_conflict`, `update_agent_todo`...) cùng cơ chế **Dynamic Tool Pruning** chỉ gửi schema công cụ phù hợp ngữ cảnh.

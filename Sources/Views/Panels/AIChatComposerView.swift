@@ -25,6 +25,11 @@ struct AIChatComposerView: View {
     let hasSelectionSnippet: Bool
     @Binding var editDraftText: String?
 
+    let sessionID: UUID?
+    let autonomousFixLoopEnabled: Bool
+    let handsFreeAutoSpeak: Bool
+    @Binding var annotatedImageUpdate: AIAnnotatedImageUpdate?
+
     let onCaptureLivePreview: (() async -> Data?)?
     let onChangeMode: (AgentChatMode) -> Void
     let onChangeReasoningEffort: (AIReasoningEffort) -> Void
@@ -38,6 +43,14 @@ struct AIChatComposerView: View {
     let onSubmitPrompt: (String, [AIAttachmentImage]) -> Void
     let onEnqueuePrompt: (String) -> Void
     let onStopGeneration: () -> Void
+    let onLoadDraft: (UUID) -> (text: String, images: [AIAttachmentImage])
+    let onSaveDraft: (UUID, String, [AIAttachmentImage]) -> Void
+    let onToggleAutonomousFixLoop: () -> Void
+    let onToggleHandsFreeAutoSpeak: () -> Void
+    let onAnnotateImage: (AIAttachmentImage) -> Void
+
+    @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var isPromptFocused: Bool
 
     @State private var promptInput: String = ""
     @State private var voiceBasePrompt: String = ""
@@ -46,6 +59,92 @@ struct AIChatComposerView: View {
     @State private var inFlightImageAttachments: Int = 0
     @State private var isCapturingLivePreview: Bool = false
     @State private var attachmentNotice: String? = nil
+    @State private var trackedSessionID: UUID?
+    @State private var sessionGeneration: Int = 0
+    @State private var hasClipboardImage: Bool = false
+
+    init(
+        activeChatMode: AgentChatMode,
+        reasoningEffort: AIReasoningEffort,
+        permissionLevel: AgentPermissionLevel,
+        maxSteps: Int,
+        autoVerifyAfterEdit: Bool,
+        hasSessionToolGrants: Bool,
+        isBusy: Bool,
+        isSubmittingPrompt: Bool,
+        palette: IDEColorPalette,
+        isVietnamese: Bool,
+        workspaceRootPath: String,
+        skills: [AgentSkill],
+        relativeFilePaths: [String],
+        activeTabTitle: String?,
+        activeTabRelativePath: String?,
+        hasSelectionSnippet: Bool,
+        editDraftText: Binding<String?>,
+        sessionID: UUID? = nil,
+        autonomousFixLoopEnabled: Bool = false,
+        handsFreeAutoSpeak: Bool = false,
+        annotatedImageUpdate: Binding<AIAnnotatedImageUpdate?> = .constant(nil),
+        onCaptureLivePreview: (() async -> Data?)?,
+        onChangeMode: @escaping (AgentChatMode) -> Void,
+        onChangeReasoningEffort: @escaping (AIReasoningEffort) -> Void,
+        onChangePermission: @escaping (AgentPermissionLevel) -> Void,
+        onChangeMaxSteps: @escaping (Int) -> Void,
+        onToggleAutoVerify: @escaping () -> Void,
+        onRevokeSessionGrants: @escaping () -> Void,
+        onOpenSkillCreator: @escaping () -> Void,
+        onCompact: @escaping () -> Void,
+        onPreviewImage: @escaping (AIAttachmentImage) -> Void,
+        onSubmitPrompt: @escaping (String, [AIAttachmentImage]) -> Void,
+        onEnqueuePrompt: @escaping (String) -> Void,
+        onStopGeneration: @escaping () -> Void,
+        onLoadDraft: @escaping (UUID) -> (text: String, images: [AIAttachmentImage]) = { _ in ("", []) },
+        onSaveDraft: @escaping (UUID, String, [AIAttachmentImage]) -> Void = { _, _, _ in },
+        onToggleAutonomousFixLoop: @escaping () -> Void = {},
+        onToggleHandsFreeAutoSpeak: @escaping () -> Void = {},
+        onAnnotateImage: @escaping (AIAttachmentImage) -> Void = { _ in }
+    ) {
+        self.activeChatMode = activeChatMode
+        self.reasoningEffort = reasoningEffort
+        self.permissionLevel = permissionLevel
+        self.maxSteps = maxSteps
+        self.autoVerifyAfterEdit = autoVerifyAfterEdit
+        self.hasSessionToolGrants = hasSessionToolGrants
+        self.isBusy = isBusy
+        self.isSubmittingPrompt = isSubmittingPrompt
+        self.palette = palette
+        self.isVietnamese = isVietnamese
+        self.workspaceRootPath = workspaceRootPath
+        self.skills = skills
+        self.relativeFilePaths = relativeFilePaths
+        self.activeTabTitle = activeTabTitle
+        self.activeTabRelativePath = activeTabRelativePath
+        self.hasSelectionSnippet = hasSelectionSnippet
+        self._editDraftText = editDraftText
+        self.sessionID = sessionID
+        self._trackedSessionID = State(initialValue: sessionID)
+        self.autonomousFixLoopEnabled = autonomousFixLoopEnabled
+        self.handsFreeAutoSpeak = handsFreeAutoSpeak
+        self._annotatedImageUpdate = annotatedImageUpdate
+        self.onCaptureLivePreview = onCaptureLivePreview
+        self.onChangeMode = onChangeMode
+        self.onChangeReasoningEffort = onChangeReasoningEffort
+        self.onChangePermission = onChangePermission
+        self.onChangeMaxSteps = onChangeMaxSteps
+        self.onToggleAutoVerify = onToggleAutoVerify
+        self.onRevokeSessionGrants = onRevokeSessionGrants
+        self.onOpenSkillCreator = onOpenSkillCreator
+        self.onCompact = onCompact
+        self.onPreviewImage = onPreviewImage
+        self.onSubmitPrompt = onSubmitPrompt
+        self.onEnqueuePrompt = onEnqueuePrompt
+        self.onStopGeneration = onStopGeneration
+        self.onLoadDraft = onLoadDraft
+        self.onSaveDraft = onSaveDraft
+        self.onToggleAutonomousFixLoop = onToggleAutonomousFixLoop
+        self.onToggleHandsFreeAutoSpeak = onToggleHandsFreeAutoSpeak
+        self.onAnnotateImage = onAnnotateImage
+    }
 
     private var theme: StudioAIChatTheme {
         StudioAIChatTheme.resolve(for: palette)
@@ -146,27 +245,60 @@ struct AIChatComposerView: View {
                 .padding(.horizontal, 12)
             }
 
+            if hasClipboardImage && (pendingImages.count + inFlightImageAttachments) < Self.maxPendingImages {
+                HStack(spacing: 6) {
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Dán ảnh Clipboard" : "Paste Image",
+                        icon: "doc.on.clipboard",
+                        tone: .accent,
+                        theme: theme,
+                        height: 26,
+                        horizontalPadding: 10
+                    ) {
+                        pasteClipboardImage()
+                    }
+                    .accessibilityLabel(isVietnamese ? "Dán ảnh từ Clipboard" : "Paste Image from Clipboard")
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+            }
+
             // Studio AI Floating Pill Composer (cornerRadius: 22, 0.5pt hairline + busy glow)
             VStack(alignment: .leading, spacing: 8) {
                 if !pendingImages.isEmpty || inFlightImageAttachments > 0 || isCapturingLivePreview {
                     pendingImagesStrip
                 }
 
-                // Auto-growing multi-line text input (1-5 lines on iOS 16+, clean TextField on iOS 15)
+                // Auto-growing multi-line text input (1-5 lines on iOS 16+ with Return newline; single-line on iOS 15)
                 Group {
                     if #available(iOS 16.0, *) {
                         TextField(placeholderText, text: $promptInput, axis: .vertical)
                             .lineLimit(1...5)
+                            .focused($isPromptFocused)
+                            .studioKeyboardDismissToolbar(
+                                isVietnamese: isVietnamese,
+                                isVisible: isPromptFocused,
+                                onInsertMention: isPromptFocused ? { insertAtEnd("@") } : nil,
+                                onInsertSlash: isPromptFocused ? { insertAtEnd("/") } : nil
+                            )
                     } else {
                         TextField(placeholderText, text: $promptInput)
+                            .focused($isPromptFocused)
+                            .submitLabel(.send)
+                            .onSubmit {
+                                handlePrimaryAction()
+                            }
+                            .studioKeyboardDismissToolbar(
+                                isVietnamese: isVietnamese,
+                                isVisible: isPromptFocused,
+                                onInsertMention: isPromptFocused ? { insertAtEnd("@") } : nil,
+                                onInsertSlash: isPromptFocused ? { insertAtEnd("/") } : nil
+                            )
                     }
                 }
                 .font(.system(size: 14.5))
                 .foregroundColor(theme.textPrimary)
-                .submitLabel(.send)
-                .onSubmit {
-                    handlePrimaryAction()
-                }
                 .padding(.horizontal, 5)
                 .padding(.top, 2)
 
@@ -180,6 +312,35 @@ struct AIChatComposerView: View {
                             reasoningEffortMenu
                             if activeChatMode == .agent {
                                 permissionBadgeMenu
+                                if autonomousFixLoopEnabled {
+                                    StudioMicroPillButton(
+                                        title: "Fix Loop",
+                                        icon: "arrow.triangle.2.circlepath",
+                                        tone: .positive,
+                                        theme: theme,
+                                        height: 26,
+                                        horizontalPadding: 8
+                                    ) {
+                                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                        onToggleAutonomousFixLoop()
+                                    }
+                                    .accessibilityLabel(isVietnamese ? "Tắt vòng lặp tự sửa" : "Disable Autonomous Fix Loop")
+                                }
+                            }
+                            if handsFreeAutoSpeak {
+                                StudioIconChipButton(
+                                    systemImage: "speaker.wave.2.fill",
+                                    theme: theme,
+                                    size: 26,
+                                    iconSize: 11,
+                                    tint: theme.accent,
+                                    fill: theme.accent.opacity(theme.isDark ? 0.16 : 0.11),
+                                    borderColor: theme.accent.opacity(0.30),
+                                    accessibilityLabel: isVietnamese ? "Tắt tự đọc phản hồi" : "Disable Auto-Speak Replies"
+                                ) {
+                                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                    onToggleHandsFreeAutoSpeak()
+                                }
                             }
                         }
                     }
@@ -241,6 +402,7 @@ struct AIChatComposerView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!sendEnabled)
+                        .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityLabel(isVietnamese ? "Gửi tin nhắn" : "Send Message")
                     }
                 }
@@ -265,16 +427,74 @@ struct AIChatComposerView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
+        .onAppear {
+            trackedSessionID = sessionID
+            if let activeID = sessionID, promptInput.isEmpty && pendingImages.isEmpty {
+                let restored = onLoadDraft(activeID)
+                if !restored.text.isEmpty || !restored.images.isEmpty {
+                    promptInput = restored.text
+                    pendingImages = restored.images
+                }
+            }
+            refreshClipboardImageAvailability()
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                refreshClipboardImageAvailability()
+            }
+        }
+        .onChange(of: sessionID) { newSessionID in
+            if let previousID = trackedSessionID, previousID != newSessionID {
+                onSaveDraft(previousID, promptInput, pendingImages)
+            }
+            trackedSessionID = newSessionID
+            sessionGeneration += 1
+            if let newSessionID {
+                let restored = onLoadDraft(newSessionID)
+                promptInput = restored.text
+                pendingImages = restored.images
+            } else {
+                promptInput = ""
+                pendingImages = []
+            }
+        }
+        .onChange(of: promptInput) { newText in
+            if let activeID = trackedSessionID ?? sessionID {
+                onSaveDraft(activeID, newText, pendingImages)
+            }
+        }
+        .onChange(of: pendingImages) { newImages in
+            if let activeID = trackedSessionID ?? sessionID {
+                onSaveDraft(activeID, promptInput, newImages)
+            }
+        }
+        .onChange(of: annotatedImageUpdate) { update in
+            guard let update else { return }
+            if let idx = pendingImages.firstIndex(where: { $0.id == update.targetID }) {
+                pendingImages[idx] = update.replacement
+            }
+            annotatedImageUpdate = nil
+            if let activeID = trackedSessionID ?? sessionID {
+                onSaveDraft(activeID, promptInput, pendingImages)
+            }
+        }
         .onChange(of: editDraftText) { newDraft in
             guard let draft = newDraft else { return }
             promptInput = draft
             editDraftText = nil
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                isPromptFocused = true
+            }
         }
         .onChange(of: workspaceRootPath) { _ in
             voiceDictation.stop()
             attachmentNotice = nil
         }
         .onDisappear {
+            if let activeID = trackedSessionID ?? sessionID {
+                onSaveDraft(activeID, promptInput, pendingImages)
+            }
             voiceDictation.stop()
         }
     }
@@ -285,9 +505,10 @@ struct AIChatComposerView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(pendingImages) { img in
-                    ZStack(alignment: .topTrailing) {
+                    ZStack {
                         if let uiImg = AIChatImageCache.image(for: img) {
                             Button {
+                                dismissKeyboard()
                                 onPreviewImage(img)
                             } label: {
                                 Image(uiImage: uiImg)
@@ -302,6 +523,28 @@ struct AIChatComposerView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                    }
+                    .frame(width: 52, height: 52)
+                    .overlay(
+                        Button {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            dismissKeyboard()
+                            onAnnotateImage(img)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 18, height: 18)
+                                .background(theme.accent)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isVietnamese ? "Chú thích ảnh" : "Annotate Image")
+                        .offset(x: -3, y: 3),
+                        alignment: .bottomLeading
+                    )
+                    .overlay(
                         Button {
                             pendingImages.removeAll { $0.id == img.id }
                         } label: {
@@ -311,10 +554,14 @@ struct AIChatComposerView: View {
                                 .background(Color.black.opacity(0.75).clipShape(Circle()))
                         }
                         .buttonStyle(.plain)
-                        .offset(x: 4, y: -4)
-                    }
+                        .accessibilityLabel(isVietnamese ? "Xoá ảnh" : "Remove Image")
+                        .offset(x: 4, y: -4),
+                        alignment: .topTrailing
+                    )
                     .padding(.top, 4)
+                    .padding(.leading, 4)
                     .padding(.trailing, 4)
+                    .padding(.bottom, 4)
                 }
 
                 if inFlightImageAttachments > 0 || isCapturingLivePreview {
@@ -347,6 +594,7 @@ struct AIChatComposerView: View {
         Menu {
             Section(isVietnamese ? "Hình ảnh & Giao diện" : "Images & Visuals") {
                 Button {
+                    dismissKeyboard()
                     let remaining = max(1, Self.maxPendingImages - (pendingImages.count + inFlightImageAttachments))
                     NativeDocumentPickerPresenter.shared.presentPhotoLibraryPicker(maxCount: remaining) { images in
                         for image in images {
@@ -358,6 +606,7 @@ struct AIChatComposerView: View {
                 }
 
                 Button {
+                    dismissKeyboard()
                     NativeDocumentPickerPresenter.shared.presentCameraPicker { image in
                         attachUIImage(image)
                     }
@@ -366,19 +615,14 @@ struct AIChatComposerView: View {
                 }
 
                 Button {
-                    if let clipImg = UIPasteboard.general.image {
-                        attachUIImage(clipImg)
-                    } else {
-                        attachmentNotice = isVietnamese
-                            ? "Clipboard hiện chưa có hình ảnh."
-                            : "No image found in clipboard."
-                    }
+                    pasteClipboardImage()
                 } label: {
                     Label(isVietnamese ? "Dán ảnh Clipboard" : "Paste Image from Clipboard", systemImage: "doc.on.clipboard")
                 }
 
                 if onCaptureLivePreview != nil {
                     Button {
+                        dismissKeyboard()
                         captureLivePreviewImage()
                     } label: {
                         Label(
@@ -442,9 +686,38 @@ struct AIChatComposerView: View {
                 }
             }
 
+            Section(isVietnamese ? "Tự động & Giọng nói" : "Automation & Voice") {
+                Button {
+                    dismissKeyboard()
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onToggleAutonomousFixLoop()
+                } label: {
+                    let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
+                    if autonomousFixLoopEnabled {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Label(label, systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+
+                Button {
+                    dismissKeyboard()
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onToggleHandsFreeAutoSpeak()
+                } label: {
+                    let label = isVietnamese ? "Tự đọc phản hồi (TTS)" : "Auto-Speak Replies (TTS)"
+                    if handsFreeAutoSpeak {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Label(label, systemImage: "speaker.wave.2")
+                    }
+                }
+            }
+
             Divider()
 
             Button {
+                dismissKeyboard()
                 onCompact()
             } label: {
                 Label(
@@ -473,6 +746,7 @@ struct AIChatComposerView: View {
         return Menu {
             ForEach(AgentChatMode.allCases) { mode in
                 Button {
+                    dismissKeyboard()
                     AgentBackgroundCoordinator.shared.triggerLightHaptic()
                     onChangeMode(mode)
                 } label: {
@@ -518,6 +792,7 @@ struct AIChatComposerView: View {
             Section(isVietnamese ? "Mức suy luận (Reasoning Effort)" : "Reasoning Effort") {
                 ForEach(AIReasoningEffort.allCases) { effort in
                     Button {
+                        dismissKeyboard()
                         AgentBackgroundCoordinator.shared.triggerLightHaptic()
                         onChangeReasoningEffort(effort)
                     } label: {
@@ -557,6 +832,7 @@ struct AIChatComposerView: View {
             Section(isVietnamese ? "Cấp quyền thao tác (L0–L3)" : "Action Permissions (L0–L3)") {
                 ForEach(AgentPermissionLevel.allCases) { level in
                     Button {
+                        dismissKeyboard()
                         AgentBackgroundCoordinator.shared.triggerLightHaptic()
                         onChangePermission(level)
                     } label: {
@@ -593,6 +869,18 @@ struct AIChatComposerView: View {
                         Label(label, systemImage: "checkmark")
                     } else {
                         Text(label)
+                    }
+                }
+
+                Button {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onToggleAutonomousFixLoop()
+                } label: {
+                    let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
+                    if autonomousFixLoopEnabled {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Label(label, systemImage: "arrow.triangle.2.circlepath")
                     }
                 }
             }
@@ -633,6 +921,7 @@ struct AIChatComposerView: View {
             if voiceDictation.isRecording {
                 voiceDictation.stop()
             } else {
+                dismissKeyboard()
                 voiceBasePrompt = promptInput
                 let localeID = isVietnamese ? "vi-VN" : "en-US"
                 voiceDictation.toggle(localeIdentifier: localeID) { spoken in
@@ -732,6 +1021,7 @@ struct AIChatComposerView: View {
                         theme: theme,
                         height: 28
                     ) {
+                        dismissKeyboard()
                         onOpenSkillCreator()
                     }
 
@@ -796,11 +1086,17 @@ struct AIChatComposerView: View {
                 : "Maximum \(Self.maxPendingImages) attached images per message."
             return
         }
+        let originSession = trackedSessionID ?? sessionID
+        let originGeneration = sessionGeneration
         isCapturingLivePreview = true
         attachmentNotice = nil
-        Task {
+        Task { @MainActor in
             let capturedData = await capture()
             isCapturingLivePreview = false
+            guard sessionGeneration == originGeneration,
+                  (trackedSessionID ?? sessionID) == originSession else {
+                return
+            }
             if let capturedData, let image = UIImage(data: capturedData) {
                 attachUIImage(image)
             } else {
@@ -819,14 +1115,20 @@ struct AIChatComposerView: View {
                 : "Maximum \(Self.maxPendingImages) attached images per message."
             return
         }
+        let originSession = trackedSessionID ?? sessionID
+        let originGeneration = sessionGeneration
         inFlightImageAttachments += 1
         attachmentNotice = nil
 
-        Task {
+        Task { @MainActor in
             let compressed = await Task.detached(priority: .userInitiated) {
                 NativeDocumentPickerPresenter.downscaleAndCompress(image)
             }.value
             inFlightImageAttachments = max(0, inFlightImageAttachments - 1)
+            guard sessionGeneration == originGeneration,
+                  (trackedSessionID ?? sessionID) == originSession else {
+                return
+            }
             guard let compressed else { return }
             guard pendingImages.count < Self.maxPendingImages else {
                 attachmentNotice = isVietnamese
@@ -842,27 +1144,59 @@ struct AIChatComposerView: View {
         }
     }
 
+    private func dismissKeyboard() {
+        isPromptFocused = false
+        StudioKeyboardDismiss.dismiss()
+    }
+
+    private func refreshClipboardImageAvailability() {
+        hasClipboardImage = UIPasteboard.general.hasImages
+    }
+
+    private func pasteClipboardImage() {
+        if let clipImg = UIPasteboard.general.image {
+            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            attachUIImage(clipImg)
+            hasClipboardImage = false
+        } else {
+            hasClipboardImage = false
+            attachmentNotice = isVietnamese
+                ? "Clipboard hiện chưa có hình ảnh."
+                : "No image found in clipboard."
+        }
+    }
+
     private func handlePrimaryAction() {
         voiceDictation.stop()
+        dismissKeyboard()
         if isBusy {
             enqueueCurrentPrompt()
             return
         }
         guard canSend, !isSubmittingPrompt else { return }
         AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        let targetSession = trackedSessionID ?? sessionID
         let textToSend = promptInput
         let imagesToSend = pendingImages
         promptInput = ""
         pendingImages = []
         attachmentNotice = nil
+        if let targetSession {
+            onSaveDraft(targetSession, "", [])
+        }
         onSubmitPrompt(textToSend, imagesToSend)
     }
 
     private func enqueueCurrentPrompt() {
+        dismissKeyboard()
         let trimmed = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        let targetSession = trackedSessionID ?? sessionID
         promptInput = ""
+        if let targetSession {
+            onSaveDraft(targetSession, "", pendingImages)
+        }
         onEnqueuePrompt(trimmed)
     }
 }

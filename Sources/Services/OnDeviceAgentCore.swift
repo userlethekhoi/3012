@@ -111,6 +111,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
     case triggerTheosBuild = "trigger_theos_build"
     case gitCommit = "git_commit"
     case webFetchDocs = "web_fetch_docs"
+    case webSearch = "web_search"
     case runHTTPRequest = "run_http_request"
     case mcpTool = "mcp_tool"
 
@@ -126,7 +127,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
              .writeFile, .renameMoveFile, .deleteFile, .undoLastCheckpoint, .resolveMergeConflict,
              .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests,
-             .triggerTheosBuild, .gitCommit, .webFetchDocs, .runHTTPRequest, .mcpTool:
+             .triggerTheosBuild, .gitCommit, .webFetchDocs, .webSearch, .runHTTPRequest, .mcpTool:
             return false
         }
     }
@@ -195,6 +196,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .triggerTheosBuild: return "hammer"
         case .gitCommit: return "checkmark.seal"
         case .webFetchDocs: return "globe"
+        case .webSearch: return "globe"
         case .runHTTPRequest: return "network"
         case .mcpTool: return "puzzlepiece.extension"
         }
@@ -240,8 +242,40 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .triggerTheosBuild: return isVietnamese ? "Build Theos (.deb/.dylib)" : "Trigger Theos Build"
         case .gitCommit: return isVietnamese ? "Commit Git" : "Git Commit"
         case .webFetchDocs: return isVietnamese ? "Tải tài liệu HTTPS" : "Fetch HTTPS Docs"
+        case .webSearch: return isVietnamese ? "Tìm kiếm Web" : "Web Search"
         case .runHTTPRequest: return isVietnamese ? "Gửi yêu cầu HTTP" : "Run HTTP Request"
         case .mcpTool: return "MCP Tool"
+        }
+    }
+
+    public var riskSummary: String {
+        switch self {
+        case .webSearch:
+            return "Search public web documentation & references"
+        case .webFetchDocs:
+            return "Fetch a public HTTPS documentation page"
+        case .runHTTPRequest:
+            return "Send an HTTP/HTTPS request to public APIs or Live Server"
+        case .mcpTool:
+            return "Invoke an external tool on an enabled MCP server"
+        case .deleteFile:
+            return "Delete a workspace file (checkpointed)"
+        case .renameMoveFile:
+            return "Rename or move a workspace file (checkpointed)"
+        case .gitCommit:
+            return "Create a Git commit in the workspace"
+        case .runSSHCommand, .runTests, .runProjectTests, .triggerTheosBuild:
+            return "Execute build or test commands"
+        case .runLocalJS, .runLocalSQL:
+            return "Execute code locally inside the sandboxed VM"
+        case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
+             .writeFile, .undoLastCheckpoint, .resolveMergeConflict:
+            return "Modify workspace files with automatic checkpoint"
+        case .listFiles, .readFile, .readMultipleFiles, .searchCode, .grepRegex,
+             .semanticSearch, .findSymbol, .getFileOutline,
+             .getDiagnostics, .getConsoleLogs, .inspectLivePreview, .inspectBuildErrors,
+             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo:
+            return "Read-only workspace inspection"
         }
     }
 }
@@ -325,6 +359,9 @@ public struct AgentToolInvocation: Identifiable, Codable, Equatable, Sendable {
         }
         if tool == .updateAgentTodo {
             return "Agent Checklist"
+        }
+        if tool == .webSearch, let query = arguments["query"], !query.isEmpty {
+            return "\"\(String(query.prefix(70)))\""
         }
         if let path = arguments["path"], !path.isEmpty {
             return path
@@ -831,6 +868,33 @@ public enum OnDeviceAgentPolicyEvaluator {
             }
         }
 
+        if invocation.tool == .webSearch {
+            let rawQuery = (invocation.arguments["query"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawQuery.isEmpty {
+                return .deny(reason: "web_search requires a non-empty 'query' argument.")
+            }
+            if AIWebSearchCore.containsSecretLikeToken(rawQuery) {
+                return .deny(reason: "Web search query appears to contain a secret or credential.")
+            }
+            switch level {
+            case .readOnly:
+                return .deny(reason: "Web search is disabled at Level 0 (Read-Only).")
+            case .askEveryAction:
+                if sessionAllowedTools.contains(.webSearch) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Level 1 requires confirmation for web search '\(invocation.targetSummary)'.")
+            case .workspaceSafeAuto:
+                if sessionAllowedTools.contains(.webSearch) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Web search '\(invocation.targetSummary)' requires approval at Level 2.")
+            case .fullAutoGuardrailed:
+                return .allow
+            }
+        }
+
         if invocation.tool == .runHTTPRequest {
             let rawURL = invocation.arguments["url"] ?? ""
             if !AgentToolkitV3Core.isAllowedAgentHTTPURL(rawURL, allowedLiveServerPort: allowedLiveServerPort) {
@@ -1087,6 +1151,8 @@ public enum OnDeviceAgentToolParser {
                 mergedArgs["command"] = unwrappedBody
             } else if (toolKind == .runTests || toolKind == .runProjectTests) && mergedArgs["command"] == nil && mergedArgs["path"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["command"] = unwrappedBody
+            } else if toolKind == .webSearch && mergedArgs["query"] == nil && !unwrappedBody.isEmpty {
+                mergedArgs["query"] = unwrappedBody
             }
 
             invocations.append(AgentToolInvocation(tool: toolKind, arguments: mergedArgs, rawBody: unwrappedBody))

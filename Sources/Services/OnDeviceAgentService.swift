@@ -191,7 +191,7 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
 }
 
 /// Real On-Device Autonomous AI Agent v3 execution engine with native tool calling streaming,
-/// 35 workspace/runtime/web power tools, dynamic tool pruning, 4-level permission matrix,
+/// 37 workspace/runtime/web power tools, dynamic tool pruning, 4-level permission matrix,
 /// zero-delay send pipeline, background execution keep-alive, automatic Checkpoint protection,
 /// SecretGuard + symlink + SSRF defenses, autonomous post-edit verification, and unified chat history.
 @MainActor
@@ -204,6 +204,7 @@ public final class OnDeviceAgentService: ObservableObject {
     private static let permissionLevelKey = "3012.onDeviceAgent.permissionLevel"
     private static let maxStepsKey = "3012.onDeviceAgent.maxSteps"
     private static let autoVerifyKey = "3012.onDeviceAgent.autoVerifyAfterEdit"
+    private static let autonomousFixLoopKey = "3012.onDeviceAgent.autonomousFixLoopEnabled"
 
     @Published public var permissionLevel: AgentPermissionLevel {
         didSet { UserDefaults.standard.set(permissionLevel.rawValue, forKey: Self.permissionLevelKey) }
@@ -217,6 +218,9 @@ public final class OnDeviceAgentService: ObservableObject {
     }
     @Published public var autoVerifyAfterEdit: Bool {
         didSet { UserDefaults.standard.set(autoVerifyAfterEdit, forKey: Self.autoVerifyKey) }
+    }
+    @Published public var autonomousFixLoopEnabled: Bool = false {
+        didSet { UserDefaults.standard.set(autonomousFixLoopEnabled, forKey: Self.autonomousFixLoopKey) }
     }
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var currentTurn: Int = 0
@@ -275,6 +279,7 @@ public final class OnDeviceAgentService: ObservableObject {
     private var semanticIndexCache: SemanticIndexCacheEntry?
     private var semanticIndexMutationEpoch: Int = 0
     private var semanticPrewarmTask: Task<Void, Never>? = nil
+    private var turnWebCitations: [AIWebSearchResult] = []
 
     public init() {
         let defaults = UserDefaults.standard
@@ -287,6 +292,7 @@ public final class OnDeviceAgentService: ObservableObject {
         } else {
             self.autoVerifyAfterEdit = true
         }
+        self.autonomousFixLoopEnabled = defaults.bool(forKey: Self.autonomousFixLoopKey)
     }
 
     public func resolvePendingApproval(_ choice: OnDeviceAgentApprovalChoice) {
@@ -314,6 +320,7 @@ public final class OnDeviceAgentService: ObservableObject {
         activePlan = nil
         statusBanner = nil
         currentTurn = 0
+        turnWebCitations = []
     }
 
     public func clearLastRunSummary() {
@@ -409,6 +416,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let activeStreamID = ai.streamState.activeMessageID
         let liveText = ai.streamState.streamingText
         let liveReasoning = ai.streamState.streamingReasoning
+        let currentCitations = turnWebCitations
         ai.mutateMessage(msgID) { msg in
             if msg.isStreaming {
                 if msg.id == activeStreamID {
@@ -426,6 +434,9 @@ public final class OnDeviceAgentService: ObservableObject {
                     } else if !trimmed.hasSuffix("_(Đã dừng)_") {
                         msg.text += "\n\n_(Đã dừng)_"
                     }
+                }
+                if !currentCitations.isEmpty {
+                    msg.webCitations = currentCitations
                 }
                 msg.isStreaming = false
             }
@@ -459,6 +470,7 @@ public final class OnDeviceAgentService: ObservableObject {
         liveStreamingText = ""
         currentToolSummary = ""
         liveActivityLabel = ""
+        turnWebCitations = []
         statusBanner = L10n.tr("Đã dừng On-Device Agent.", "On-Device Agent stopped.")
     }
 
@@ -509,7 +521,8 @@ public final class OnDeviceAgentService: ObservableObject {
         intelligence: CodeIntelligenceService? = nil,
         theosService: TheosBuildService? = nil,
         lastConsoleOutput: String = "",
-        diagnosticsSummary: String = ""
+        diagnosticsSummary: String = "",
+        forceAutonomousFixLoop: Bool = false
     ) {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!prompt.isEmpty || !attachedImages.isEmpty), !isRunning else { return }
@@ -527,6 +540,7 @@ public final class OnDeviceAgentService: ObservableObject {
         liveTodoItems = []
         lastRunModifiedFiles = []
         lastRunCheckpointIDs = []
+        turnWebCitations = []
         if mode == .plan {
             activePlan = nil
         }
@@ -550,7 +564,7 @@ public final class OnDeviceAgentService: ObservableObject {
             statusBanner = msg
             assistantNarrative = msg
             liveActivityLabel = ""
-            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
+            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue, isErrorReply: true))
             return
         }
 
@@ -562,7 +576,7 @@ public final class OnDeviceAgentService: ObservableObject {
             statusBanner = msg
             assistantNarrative = msg
             liveActivityLabel = ""
-            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
+            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue, isErrorReply: true))
             return
         }
 
@@ -634,7 +648,8 @@ public final class OnDeviceAgentService: ObservableObject {
                 intelligence: intelligence,
                 theosService: theosService,
                 lastConsoleOutput: lastConsoleOutput.isEmpty ? runner.consoleOutput : lastConsoleOutput,
-                diagnosticsSummary: diagnosticsSummary
+                diagnosticsSummary: diagnosticsSummary,
+                forceAutonomousFixLoop: forceAutonomousFixLoop
             )
         }
     }
@@ -658,7 +673,8 @@ public final class OnDeviceAgentService: ObservableObject {
         intelligence: CodeIntelligenceService?,
         theosService: TheosBuildService?,
         lastConsoleOutput: String,
-        diagnosticsSummary: String
+        diagnosticsSummary: String,
+        forceAutonomousFixLoop: Bool = false
     ) async {
         defer {
             if self.activeRunID == runID && self.activeAssistantMessageID == assistantMessageID {
@@ -669,9 +685,7 @@ public final class OnDeviceAgentService: ObservableObject {
         await projectAgent.activate(boundRoot)
         guard self.activeRunID == runID, !Task.isCancelled else { return }
 
-        let workspaceRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
-            from: WorkspaceRulesLoader.load(from: boundRoot, maxTotalChars: 4000)
-        )
+        let rawWorkspaceRuleDocs = WorkspaceRulesLoader.load(from: boundRoot, maxTotalChars: 4000)
 
         // Zero-stall semantic retrieval: use warm in-memory index (<2ms) if ready; otherwise prewarm in background without blocking Turn 1!
         let semanticContextBlock: String
@@ -712,6 +726,15 @@ public final class OnDeviceAgentService: ObservableObject {
             ? []
             : MCPClientService.shared.allEnabledTools
 
+        let isAutonomousFixLoopActive = (mode == .agent) && (autonomousFixLoopEnabled || forceAutonomousFixLoop)
+        let effectiveAutoVerify = autoVerifyAfterEdit || isAutonomousFixLoopActive
+        let savedUserMemoryBlock = AIMemoryService.shared.memoryPromptContext(workspaceRoot: boundRoot)
+        let filteredRuleDocs: [WorkspaceRuleDocument] = savedUserMemoryBlock.isEmpty ? rawWorkspaceRuleDocs : rawWorkspaceRuleDocs.compactMap { doc in
+            let stripped = AIMemoryCore.stripManagedRulesBlock(doc.content)
+            return stripped.isEmpty ? nil : WorkspaceRuleDocument(fileName: doc.fileName, content: stripped)
+        }
+        let workspaceRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(from: filteredRuleDocs)
+
         let systemPrompt = buildUnifiedSystemPrompt(
             mode: mode,
             workspaceTree: workspace.workspaceSummaryTree(),
@@ -721,12 +744,14 @@ public final class OnDeviceAgentService: ObservableObject {
             theosAvailable: isTheosProject,
             enabledTools: enabledTools,
             memoryContext: projectAgent.memory.context(maxCharacters: 3000),
+            savedMemoryContext: savedUserMemoryBlock,
             workspaceRulesBlock: workspaceRulesBlock,
             customUserInstructions: aiService.customUserInstructions,
             semanticContextBlock: semanticContextBlock,
             diagnosticsSummary: diagnosticsSummary,
             lastConsoleOutput: lastConsoleOutput,
-            mcpTools: enabledMCPTools
+            mcpTools: enabledMCPTools,
+            autonomousFixLoopActive: isAutonomousFixLoopActive
         )
 
         // Auto-compact long multi-turn threads before building history
@@ -745,7 +770,7 @@ public final class OnDeviceAgentService: ObservableObject {
         switch mode {
         case .ask: effectiveMaxTurns = min(3, maxSteps)
         case .plan: effectiveMaxTurns = min(4, maxSteps)
-        case .agent: effectiveMaxTurns = maxSteps
+        case .agent: effectiveMaxTurns = isAutonomousFixLoopActive ? max(maxSteps, 10) : maxSteps
         }
 
         var executedTools = 0
@@ -807,6 +832,7 @@ public final class OnDeviceAgentService: ObservableObject {
             switch streamOutcome {
             case .failure(let err):
                 let errText = err.localizedDescription
+                let statusHint = (err.statusCode == 429) ? " (HTTP 429 rate limit)" : ""
                 statusBanner = errText
                 if fullVisibleNarrative.isEmpty {
                     fullVisibleNarrative = errText
@@ -814,12 +840,16 @@ public final class OnDeviceAgentService: ObservableObject {
                     fullVisibleNarrative += "\n\n**Error:** \(errText)"
                 }
                 assistantNarrative = fullVisibleNarrative
+                let currentCitations = turnWebCitations
                 aiService.mutateMessage(assistantMessageID) {
                     $0.text = fullVisibleNarrative
                     $0.thinkingText = fullThinkingNarrative.isEmpty ? nil : fullThinkingNarrative
                     $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
+                    if !currentCitations.isEmpty { $0.webCitations = currentCitations }
+                    $0.isErrorReply = true
                     $0.isStreaming = false
                 }
+                aiService.evaluateQuotaFallback(errorText: errText + statusHint)
                 aiService.streamState.finish()
                 aiService.bumpStreamRevision()
                 return
@@ -960,6 +990,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 let currentTextSnapshot = fullVisibleNarrative
                 let currentThinkingSnapshot = fullThinkingNarrative
                 let currentDurationSnapshot = totalThinkingSec
+                let liveCitationsSnapshot = turnWebCitations
                 aiService.mutateMessage(assistantMessageID) {
                     $0.modelLabel = turnOutput.modelLabel
                     $0.providerLabel = turnOutput.displayProviderLabel
@@ -967,6 +998,7 @@ public final class OnDeviceAgentService: ObservableObject {
                     $0.text = currentTextSnapshot
                     $0.thinkingText = currentThinkingSnapshot.isEmpty ? nil : currentThinkingSnapshot
                     $0.thinkingDurationSec = currentDurationSnapshot > 0 ? currentDurationSnapshot : nil
+                    if !liveCitationsSnapshot.isEmpty { $0.webCitations = liveCitationsSnapshot }
                     if let extractedPlan { $0.executionPlan = extractedPlan }
                     if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                 }
@@ -976,7 +1008,8 @@ public final class OnDeviceAgentService: ObservableObject {
 
                 // If the model emitted no tool calls: run optional autonomous post-edit verification before finishing
                 if plannedCalls.isEmpty {
-                    if mode == .agent && autoVerifyAfterEdit && !editedPathsThisRun.isEmpty && selfHealCycles < 2 && turn < effectiveMaxTurns {
+                    let maxSelfHealCycles = isAutonomousFixLoopActive ? max(4, effectiveMaxTurns - 2) : 2
+                    if mode == .agent && effectiveAutoVerify && !editedPathsThisRun.isEmpty && selfHealCycles < maxSelfHealCycles && turn < effectiveMaxTurns {
                         let verifyErrors = runPostEditVerification(editedPaths: Array(editedPathsThisRun).sorted(), workspace: workspace)
                         editedPathsThisRun.removeAll()
                         if !verifyErrors.isEmpty {
@@ -1026,6 +1059,7 @@ public final class OnDeviceAgentService: ObservableObject {
                             : (scopedEdits.isEmpty ? L10n.tr("Đã hoàn tất.", "Completed.") : L10n.tr("(Xem đề xuất bên dưới)", "(Review proposals below)")))
                         : testProposal.text
 
+                    let finalCitations = turnWebCitations
                     aiService.mutateMessage(assistantMessageID) {
                         $0.modelLabel = turnOutput.modelLabel
                         $0.providerLabel = turnOutput.displayProviderLabel
@@ -1035,6 +1069,7 @@ public final class OnDeviceAgentService: ObservableObject {
                         $0.proposedTestCommand = testProposal.command
                         $0.thinkingText = fullThinkingNarrative.isEmpty ? nil : fullThinkingNarrative
                         $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
+                        $0.webCitations = finalCitations
                         if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                         $0.isStreaming = false
                     }
@@ -1061,9 +1096,15 @@ public final class OnDeviceAgentService: ObservableObject {
                 // Execute tool invocations (up to 6 per turn), parallelizing batches of 2+ read-only tools up to 4 concurrent tasks
                 let batch = Array(plannedCalls.prefix(6))
                 var toolFeedbackBlocks: [String] = []
-                let allBatchReadOnly = batch.count >= 2 && batch.allSatisfy { isParallelReadOnlyEligible($0) }
                 let turnLiveTelemetry = Self.livePreviewTelemetryProvider?()
                 let activeLiveServerPort = (turnLiveTelemetry?.isRunning == true) ? turnLiveTelemetry?.port : nil
+                let allBatchReadOnly = batch.count >= 2 && batch.allSatisfy {
+                    isParallelReadOnlyEligible(
+                        $0,
+                        effectivePermission: effectivePermission,
+                        activeLiveServerPort: activeLiveServerPort
+                    )
+                }
 
                 if allBatchReadOnly {
                     var stepIDByIndex: [Int: UUID] = [:]
@@ -1390,6 +1431,7 @@ public final class OnDeviceAgentService: ObservableObject {
             )
             statusBanner = budgetBanner
             let resolvedMeta = lastResolvedTurnMetadata
+            let finalCitations = turnWebCitations
             aiService.mutateMessage(assistantMessageID) {
                 if let meta = resolvedMeta {
                     $0.modelLabel = meta.modelLabel
@@ -1399,6 +1441,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 $0.text = fullVisibleNarrative.isEmpty ? budgetBanner : fullVisibleNarrative + "\n\n_\(budgetBanner)_"
                 $0.thinkingText = fullThinkingNarrative.isEmpty ? nil : fullThinkingNarrative
                 $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
+                if !finalCitations.isEmpty { $0.webCitations = finalCitations }
                 $0.isStreaming = false
             }
             aiService.streamState.finish()
@@ -1424,6 +1467,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let activeStreamID = aiService.streamState.activeMessageID
         let liveText = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingText : ""
         let liveReasoning = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingReasoning : ""
+        let currentCitations = turnWebCitations
         aiService.mutateMessage(assistantMessageID) {
             if let meta = resolvedMetadata {
                 $0.modelLabel = meta.modelLabel
@@ -1449,15 +1493,31 @@ public final class OnDeviceAgentService: ObservableObject {
             if thinkingDurationSec > 0 {
                 $0.thinkingDurationSec = thinkingDurationSec
             }
+            if !currentCitations.isEmpty {
+                $0.webCitations = currentCitations
+            }
             $0.isStreaming = false
         }
         aiService.streamState.finish()
         aiService.bumpStreamRevision()
     }
 
-    private func isParallelReadOnlyEligible(_ planned: PlannedToolCall) -> Bool {
+    private func isParallelReadOnlyEligible(
+        _ planned: PlannedToolCall,
+        effectivePermission: AgentPermissionLevel,
+        activeLiveServerPort: Int?
+    ) -> Bool {
         if planned.invocation.tool == .mcpTool {
             return planned.mcpDescriptor?.readOnlyHint == true
+        }
+        if planned.invocation.tool == .webSearch {
+            let decision = OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: planned.invocation,
+                level: effectivePermission,
+                sessionAllowedTools: sessionAllowedTools,
+                allowedLiveServerPort: activeLiveServerPort
+            )
+            return decision == .allow
         }
         return Self.parallelSafeLocalReadTools.contains(planned.invocation.tool)
     }
@@ -1746,6 +1806,8 @@ public final class OnDeviceAgentService: ObservableObject {
             return L10n.tr("Đang kiểm tra Live Preview…", "Inspecting Live Preview…")
         case .runHTTPRequest, .webFetchDocs:
             return L10n.tr("Đang gửi yêu cầu HTTP…", "Sending HTTP request…")
+        case .webSearch:
+            return L10n.tr("Đang tìm kiếm Web…", "Searching web…")
         case .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .gitCommit:
             return L10n.tr("Đang kiểm tra Git…", "Inspecting Git…")
         case .getDiagnostics, .getConsoleLogs, .inspectBuildErrors:
@@ -1819,6 +1881,9 @@ public final class OnDeviceAgentService: ObservableObject {
             return "git commit -m \"\(msg)\""
         case .webFetchDocs:
             return "HTTPS GET: \(invocation.arguments["url"] ?? "")"
+        case .webSearch:
+            let q = invocation.arguments["query"] ?? invocation.rawBody
+            return "Web Search: \(String(q.prefix(200)))"
         case .runHTTPRequest:
             let method = (invocation.arguments["method"] ?? "GET").uppercased()
             let url = invocation.arguments["url"] ?? ""
@@ -2666,6 +2731,12 @@ public final class OnDeviceAgentService: ObservableObject {
             }
             return await fetchPublicDocs(url: url)
 
+        case .webSearch:
+            let rawQuery = invocation.arguments["query"] ?? invocation.rawBody
+            let maxResults = max(1, min(5, Int(invocation.arguments["max_results"] ?? "5") ?? 5))
+            let result = await executeWebSearch(query: rawQuery, maxResults: maxResults)
+            return (result.ok, result.summary, [])
+
         case .grepRegex:
             let pattern = (invocation.arguments["pattern"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !pattern.isEmpty else {
@@ -3456,6 +3527,131 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    private func appendUniqueTurnWebCitations(_ citations: [AIWebSearchResult]) {
+        guard !citations.isEmpty else { return }
+        var seenURLs = Set(turnWebCitations.map { $0.url.lowercased() })
+        for item in citations {
+            let key = item.url.lowercased()
+            if !key.isEmpty && seenURLs.insert(key).inserted {
+                turnWebCitations.append(item)
+            }
+        }
+    }
+
+    public func executeWebSearch(
+        query rawQuery: String,
+        maxResults: Int = 5
+    ) async -> (ok: Bool, summary: String, citations: [AIWebSearchResult]) {
+        if AIWebSearchCore.containsSecretLikeToken(rawQuery) {
+            return (false, "Web search query appears to contain a secret or credential.", [])
+        }
+        let cleanQuery = AIWebSearchCore.sanitizeQuery(rawQuery)
+        guard !cleanQuery.isEmpty else {
+            return (false, "Web search requires a non-empty query.", [])
+        }
+        if AIWebSearchCore.containsSecretLikeToken(cleanQuery) {
+            return (false, "Web search query appears to contain a secret or credential.", [])
+        }
+
+        let capturedRunID = activeRunID
+        let clampedMax = max(1, min(5, maxResults))
+        let endpoints = [
+            "https://html.duckduckgo.com/html/",
+            "https://lite.duckduckgo.com/lite/"
+        ]
+
+        var lastErrorDescription: String? = nil
+        for endpointBase in endpoints {
+            guard var comps = URLComponents(string: endpointBase) else { continue }
+            comps.queryItems = [URLQueryItem(name: "q", value: cleanQuery)]
+            guard let url = comps.url,
+                  let host = url.host?.lowercased(),
+                  !host.isEmpty else {
+                continue
+            }
+
+            let dnsAllowed = await Task.detached(priority: .userInitiated) {
+                OnDeviceAgentService.resolveAndValidatePublicHost(host)
+            }.value
+            guard dnsAllowed else {
+                lastErrorDescription = "Blocked host resolving to non-public or private IP: \(host)"
+                continue
+            }
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 12
+            cfg.timeoutIntervalForResource = 12
+            cfg.httpShouldSetCookies = false
+            cfg.httpCookieAcceptPolicy = .never
+            let delegate = SafeAgentHTTPRedirectDelegate(
+                allowedLiveServerPort: nil,
+                originalURL: url,
+                initialWasLocalhost: false
+            )
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 12
+            req.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                forHTTPHeaderField: "User-Agent"
+            )
+            req.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            req.setValue("en-US,en;q=0.9,vi;q=0.8", forHTTPHeaderField: "Accept-Language")
+
+            do {
+                let (bytes, response) = try await session.bytes(for: req)
+                if delegate.didBlockUnsafeRedirect {
+                    lastErrorDescription = "Blocked unsafe redirect during web search."
+                    continue
+                }
+                if let finalURL = response.url?.absoluteString,
+                   !AgentToolkitV3Core.isAllowedAgentHTTPURL(finalURL, allowedLiveServerPort: nil) {
+                    lastErrorDescription = "Blocked redirect to unsafe destination: \(finalURL)"
+                    continue
+                }
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard statusCode == 200 else {
+                    lastErrorDescription = "HTTP \(statusCode) while searching \(host)"
+                    continue
+                }
+
+                let maxBytes = 512 * 1024
+                var data = Data()
+                data.reserveCapacity(32 * 1024)
+                for try await byte in bytes {
+                    try Task.checkCancellation()
+                    data.append(byte)
+                    if data.count >= maxBytes { break }
+                }
+
+                let html = String(decoding: data, as: UTF8.self)
+                let results = AIWebSearchCore.parseDuckDuckGoHTML(html, maxResults: clampedMax)
+                if !results.isEmpty {
+                    if self.activeRunID == capturedRunID {
+                        appendUniqueTurnWebCitations(results)
+                    }
+                    let formatted = AIWebSearchCore.formatSearchResultsForAgent(query: cleanQuery, results: results)
+                    return (true, formatted, results)
+                }
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    return (false, "Web search cancelled.", [])
+                }
+                lastErrorDescription = error.localizedDescription
+            }
+        }
+
+        if let lastErrorDescription, !lastErrorDescription.isEmpty {
+            let emptySummary = AIWebSearchCore.formatSearchResultsForAgent(query: cleanQuery, results: [])
+            return (false, "\(emptySummary)\n(\(lastErrorDescription))", [])
+        }
+        let emptySummary = AIWebSearchCore.formatSearchResultsForAgent(query: cleanQuery, results: [])
+        return (true, emptySummary, [])
+    }
+
     private func fetchPublicDocs(url: URL) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
         guard let initialHost = url.host, !initialHost.isEmpty else {
             return (false, "Blocked URL without a valid host (SSRF guard): \(url.absoluteString)", [])
@@ -3558,12 +3754,14 @@ public final class OnDeviceAgentService: ObservableObject {
         theosAvailable: Bool,
         enabledTools: [AgentToolKind],
         memoryContext: String,
+        savedMemoryContext: String = "",
         workspaceRulesBlock: String,
         customUserInstructions: String,
         semanticContextBlock: String,
         diagnosticsSummary: String,
         lastConsoleOutput: String,
-        mcpTools: [MCPToolDescriptor] = []
+        mcpTools: [MCPToolDescriptor] = [],
+        autonomousFixLoopActive: Bool = false
     ) -> String {
         let mcpSummaryBlock: String
         if mcpTools.isEmpty {
@@ -3618,12 +3816,23 @@ public final class OnDeviceAgentService: ObservableObject {
             """
         ]
 
+        if autonomousFixLoopActive {
+            sections.append("Autonomous Fix Loop enabled: after every code edit, verify via inspect_build_errors / inspect_live_preview / run_project_tests, patch any remaining errors using apply_unified_diff, and repeat until clean or stopped.")
+        }
+
         let trimmedCustomInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedCustomInstructions.isEmpty {
             sections.append("Custom User Instructions:\n\(String(trimmedCustomInstructions.prefix(2000)))")
         }
-        if !workspaceRulesBlock.isEmpty {
-            sections.append(workspaceRulesBlock)
+        let trimmedSavedMemory = savedMemoryContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSavedMemory.isEmpty {
+            sections.append(trimmedSavedMemory)
+        }
+        let effectiveWorkspaceRules = trimmedSavedMemory.isEmpty
+            ? workspaceRulesBlock
+            : AIMemoryCore.stripManagedRulesBlock(workspaceRulesBlock)
+        if !effectiveWorkspaceRules.isEmpty {
+            sections.append(effectiveWorkspaceRules)
         }
         if !memoryContext.isEmpty {
             sections.append("Project Memory:\n\(memoryContext)")

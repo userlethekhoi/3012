@@ -91,6 +91,7 @@ public struct LeftExplorerDrawer: View {
     @State private var showNewRemoteFolderAlert: Bool = false
     @State private var remoteNewName: String = ""
     @State private var tunnelPortString: String = "3000"
+    @FocusState private var isTunnelPortFocused: Bool
     @State private var isProvisioningVPS: Bool = false
     @State private var provisionOutputText: String? = nil
     @State private var cachedSSHPublicKey: String = ""
@@ -949,6 +950,7 @@ public struct LeftExplorerDrawer: View {
                 }
                 .padding(.horizontal, 10)
             }
+            .studioTapToDismissKeyboard()
         }
     }
 
@@ -1157,6 +1159,7 @@ public struct LeftExplorerDrawer: View {
 
                     HStack(spacing: 5) {
                         Button {
+                            StudioKeyboardDismiss.dismiss()
                             let msg = commitMessageInput
                             commitMessageInput = ""
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
@@ -1224,11 +1227,12 @@ public struct LeftExplorerDrawer: View {
                         .opacity(gitService.isBusy ? 0.55 : 1.0)
 
                         Button {
+                            StudioKeyboardDismiss.dismiss()
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
-                            guard workspace.saveAllTabs() else { return }
-                            Task {
-                                if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
+                            if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
+                                guard workspace.saveAllTabs() else { return }
+                                Task {
                                     let escapedDir = boundRemote.replacingOccurrences(of: "'", with: "'\"'\"'")
                                     let trimmedMsg = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if !trimmedMsg.isEmpty {
@@ -1247,7 +1251,26 @@ public struct LeftExplorerDrawer: View {
                                     )
                                     gitService.statusBanner = res.output
                                     await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-                                } else {
+                                }
+                            } else {
+                                if gitService.resolvedGitHubToken.isEmpty {
+                                    gitService.statusBanner = preferences.tr(
+                                        "Kết nối tài khoản GitHub để Push trực tiếp lên repository của bạn.",
+                                        "Connect your GitHub account to push directly to your repository."
+                                    )
+                                    onOpenGitHubSheet(0)
+                                    return
+                                }
+                                if gitService.remoteOriginURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    gitService.statusBanner = preferences.tr(
+                                        "Workspace chưa gắn GitHub repository — hãy Publish lên GitHub.",
+                                        "This workspace has no GitHub remote yet — publish it to GitHub."
+                                    )
+                                    onOpenGitHubSheet(2)
+                                    return
+                                }
+                                guard workspace.saveAllTabs() else { return }
+                                Task {
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: workspace.rootURL, commitMessage: msg)
                                     if ok {
                                         if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1505,6 +1528,7 @@ public struct LeftExplorerDrawer: View {
             }
             .padding(10)
         }
+        .studioTapToDismissKeyboard()
     }
 
     // MARK: - 4. Remote SSH, SFTP & Port Tunneling Section (Phase 3)
@@ -1620,11 +1644,16 @@ public struct LeftExplorerDrawer: View {
                         HStack(spacing: 6) {
                             TextField("Cổng (vd: 3000)", text: $tunnelPortString)
                                 .keyboardType(.numberPad)
+                                .focused($isTunnelPortFocused)
                                 .font(.system(size: 12, design: .monospaced))
                                 .padding(6)
                                 .background(Color(hex: palette.editorBackground))
                                 .foregroundColor(Color(hex: palette.foreground))
                                 .cornerRadius(6)
+                                .studioKeyboardDismissToolbar(
+                                    isVietnamese: preferences.appLanguage == .vietnamese,
+                                    isVisible: isTunnelPortFocused
+                                )
 
                             Button("Forward") {
                                 if let p = UInt16(tunnelPortString) {
@@ -1755,6 +1784,7 @@ public struct LeftExplorerDrawer: View {
             }
             .padding(10)
         }
+        .studioTapToDismissKeyboard()
     }
 
     // MARK: - 5. Open VSX Extensions & Snippets Section (Phase 4)
@@ -1923,6 +1953,8 @@ public struct LeftExplorerDrawer: View {
                     }
                 }
             }
+            .studioTapToDismissKeyboard()
+            .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle("Thêm Kết Nối VPS")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

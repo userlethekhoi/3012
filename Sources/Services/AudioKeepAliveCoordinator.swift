@@ -13,10 +13,15 @@ public final class AudioKeepAliveCoordinator {
     private var daemonRequested = false
     private var aiAgentRequested = false
     private var pausedForMicrophone = false
+    private var speechPlaybackActive = false
     private var silentAudioPlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
 
     public private(set) var isActive: Bool = false
+
+    public var isPausedForMicrophone: Bool {
+        pausedForMicrophone
+    }
 
     public var isAIAgentKeepAliveRequested: Bool {
         aiAgentRequested
@@ -50,6 +55,13 @@ public final class AudioKeepAliveCoordinator {
         syncAudioState()
     }
 
+    /// Tracks active TTS playback so silent keep-alive teardown never deactivates the shared audio session mid-utterance.
+    public func setSpeechPlaybackActive(_ active: Bool) {
+        guard speechPlaybackActive != active else { return }
+        speechPlaybackActive = active
+        syncAudioState()
+    }
+
     /// Temporarily yields `AVAudioSession` so speech recognition / microphone recording can use `.record`.
     public func pauseForMicrophoneCapture() {
         pausedForMicrophone = true
@@ -74,7 +86,11 @@ public final class AudioKeepAliveCoordinator {
             if let existing = silentAudioPlayer {
                 if !existing.isPlaying {
                     let session = AVAudioSession.sharedInstance()
-                    try? session.setCategory(.playback, options: [.mixWithOthers])
+                    try? session.setCategory(
+                        .playback,
+                        mode: speechPlaybackActive ? .spokenAudio : .default,
+                        options: speechPlaybackActive ? [.mixWithOthers, .duckOthers] : [.mixWithOthers]
+                    )
                     var didActivate = false
                     do {
                         try session.setActive(true)
@@ -82,7 +98,7 @@ public final class AudioKeepAliveCoordinator {
                     } catch {
                         didActivate = false
                     }
-                    if !existing.play(), didActivate {
+                    if !existing.play(), didActivate, !speechPlaybackActive, !pausedForMicrophone {
                         try? session.setActive(false, options: .notifyOthersOnDeactivation)
                     }
                 }
@@ -92,7 +108,11 @@ public final class AudioKeepAliveCoordinator {
             var activatedSession = false
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, options: [.mixWithOthers])
+                try session.setCategory(
+                    .playback,
+                    mode: speechPlaybackActive ? .spokenAudio : .default,
+                    options: speechPlaybackActive ? [.mixWithOthers, .duckOthers] : [.mixWithOthers]
+                )
                 try session.setActive(true)
                 activatedSession = true
                 let player = try AVAudioPlayer(data: Self.makeSilentWAVData())
@@ -104,12 +124,14 @@ public final class AudioKeepAliveCoordinator {
                     silentAudioPlayer = player
                     isActive = true
                 } else {
-                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    if !speechPlaybackActive && !pausedForMicrophone {
+                        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    }
                     silentAudioPlayer = nil
                     isActive = false
                 }
             } catch {
-                if activatedSession {
+                if activatedSession && !speechPlaybackActive && !pausedForMicrophone {
                     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 }
                 isActive = false
@@ -118,10 +140,11 @@ public final class AudioKeepAliveCoordinator {
             silentAudioPlayer?.stop()
             silentAudioPlayer = nil
             removeInterruptionObserver()
-            if isActive {
+            let wasActive = isActive
+            isActive = false
+            if wasActive && !speechPlaybackActive && !pausedForMicrophone {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
-            isActive = false
         }
     }
 

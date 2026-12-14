@@ -42,6 +42,8 @@ struct AIChatHistoryDrawer: View {
     let onOpenProjectTools: () -> Void
     let onOpenAIArena: () -> Void
     let onOpenSkillCreator: () -> Void
+    var onOpenMemoryManager: () -> Void = {}
+    var onExportSessionMarkdown: (UUID) -> Void = { _ in }
     let onDismiss: () -> Void
 
     @State private var searchText: String = ""
@@ -81,6 +83,7 @@ struct AIChatHistoryDrawer: View {
             footerActionsSection
         }
         .background(theme.drawerBackground)
+        .studioTapToDismissKeyboard()
     }
 
     // MARK: - Slim 32pt Search Field + New Chat Button
@@ -131,6 +134,7 @@ struct AIChatHistoryDrawer: View {
                 accessibilityLabel: isVietnamese ? "Chat mới" : "New Chat"
             ) {
                 AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                StudioKeyboardDismiss.dismiss()
                 renamingSessionID = nil
                 onCreateNewSession()
                 onDismiss()
@@ -324,7 +328,13 @@ struct AIChatHistoryDrawer: View {
             )
         } else {
             HStack(spacing: 7) {
+                let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let searchExcerpt: String? = trimmedSearch.isEmpty
+                    ? nil
+                    : aiService.searchExcerpt(for: session, query: trimmedSearch)
+
                 Button {
+                    StudioKeyboardDismiss.dismiss()
                     onSelectSession(session.id)
                     onDismiss()
                 } label: {
@@ -335,11 +345,18 @@ struct AIChatHistoryDrawer: View {
                                 .foregroundColor(theme.warning)
                         }
 
-                        VStack(alignment: .leading, spacing: 1.5) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(session.title.isEmpty ? (isVietnamese ? "Phiên mới" : "New Chat") : session.title)
                                 .font(.system(size: 13, weight: isActive ? .semibold : .regular))
                                 .foregroundColor(theme.textPrimary)
                                 .lineLimit(1)
+
+                            if let searchExcerpt, !searchExcerpt.isEmpty {
+                                Text(searchExcerpt)
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundColor(theme.accent.opacity(theme.isDark ? 0.90 : 0.85))
+                                    .lineLimit(2)
+                            }
 
                             let msgCount = session.messages.filter { $0.role != .system }.count
                             let dateLabel = AIChatSessionDateFormatter.string(for: session.updatedAt, isVietnamese: isVietnamese)
@@ -409,6 +426,17 @@ struct AIChatHistoryDrawer: View {
             Label(isVietnamese ? "Đổi tên" : "Rename", systemImage: "pencil")
         }
 
+        Button {
+            StudioKeyboardDismiss.dismiss()
+            onDismiss()
+            onExportSessionMarkdown(session.id)
+        } label: {
+            Label(
+                isVietnamese ? "Xuất Markdown (.md)" : "Export Markdown (.md)",
+                systemImage: "square.and.arrow.up"
+            )
+        }
+
         Divider()
 
         Button(role: .destructive) {
@@ -424,12 +452,39 @@ struct AIChatHistoryDrawer: View {
     // MARK: - Footer Quick Access Rows
 
     private var footerActionsSection: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 1.5) {
+            drawerFooterButton(
+                title: isVietnamese ? "Bộ nhớ AI" : "AI Memory",
+                icon: "bookmark",
+                iconTint: theme.accent
+            ) {
+                StudioKeyboardDismiss.dismiss()
+                onDismiss()
+                onOpenMemoryManager()
+            }
+
+            drawerFooterButton(
+                title: isVietnamese ? "Xuất đoạn chat (.md)" : "Export Current Chat",
+                icon: "square.and.arrow.up",
+                iconTint: theme.textSecondary
+            ) {
+                StudioKeyboardDismiss.dismiss()
+                if let activeID = aiService.activeSessionID {
+                    onDismiss()
+                    onExportSessionMarkdown(activeID)
+                } else {
+                    onDismiss()
+                }
+            }
+            .disabled(aiService.activeSessionID == nil)
+            .opacity(aiService.activeSessionID == nil ? 0.45 : 1.0)
+
             drawerFooterButton(
                 title: isVietnamese ? "Token & Hạn mức (Giờ / Tuần)" : "Tokens & Quotas (Hourly / Weekly)",
                 icon: "chart.bar.xaxis",
                 iconTint: theme.accent
             ) {
+                StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenQuotaUsage()
             }
@@ -439,6 +494,7 @@ struct AIChatHistoryDrawer: View {
                 icon: "slider.horizontal.3",
                 iconTint: theme.textSecondary
             ) {
+                StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenAISettings()
             }
@@ -448,6 +504,7 @@ struct AIChatHistoryDrawer: View {
                 icon: "square.stack.3d.up",
                 iconTint: theme.textSecondary
             ) {
+                StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenProjectTools()
             }
@@ -457,6 +514,7 @@ struct AIChatHistoryDrawer: View {
                 icon: "square.split.2x1",
                 iconTint: theme.textSecondary
             ) {
+                StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenAIArena()
             }
@@ -466,12 +524,13 @@ struct AIChatHistoryDrawer: View {
                 icon: "slash.circle",
                 iconTint: theme.textSecondary
             ) {
+                StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenSkillCreator()
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
     }
 
     private func drawerFooterButton(
@@ -483,17 +542,17 @@ struct AIChatHistoryDrawer: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(iconTint)
                     .frame(width: 20)
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 9)
-            .frame(height: 34)
+            .frame(height: 31)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

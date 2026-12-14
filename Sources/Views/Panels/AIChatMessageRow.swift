@@ -308,7 +308,7 @@ struct AIImageLightboxSheet: View {
     }
 }
 
-// MARK: - Styled Code Block View (24-26pt Copy & Insert Micro-Pills)
+// MARK: - Styled Code Block View (24pt Canvas, Run, Apply, Insert & Copy Micro-Pills)
 
 private struct AIChatCodeBlockView: View {
     let language: String
@@ -316,9 +316,124 @@ private struct AIChatCodeBlockView: View {
     let theme: StudioAIChatTheme
     let isVietnamese: Bool
     let onInsertCodeInEditor: ((String) -> Void)?
+    let onOpenCodeCanvas: ((String, String) -> Void)?
+    let onSmartApplyCode: ((String, String) -> Void)?
+    let onRunCodeSnippet: ((String, String) -> Void)?
 
     @State private var didCopy: Bool = false
     @State private var didInsert: Bool = false
+
+    private static let runnableLanguages: Set<String> = [
+        "js", "javascript", "ts", "typescript",
+        "py", "python",
+        "c", "cpp", "c++",
+        "swift", "go", "rs", "rust",
+        "sql", "sqlite"
+    ]
+
+    private var canRunSnippet: Bool {
+        guard onRunCodeSnippet != nil else { return false }
+        let normalized = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return Self.runnableLanguages.contains(normalized)
+    }
+
+    private var visibleActionCount: Int {
+        var count = 1 // Copy
+        if onOpenCodeCanvas != nil { count += 1 }
+        if canRunSnippet { count += 1 }
+        if onSmartApplyCode != nil { count += 1 }
+        if onInsertCodeInEditor != nil { count += 1 }
+        return count
+    }
+
+    private var codeActionButtons: some View {
+        HStack(spacing: 5) {
+            if let onOpenCodeCanvas {
+                StudioMicroPillButton(
+                    title: "",
+                    icon: "arrow.up.left.and.arrow.down.right",
+                    tone: .neutral,
+                    theme: theme,
+                    height: 24,
+                    horizontalPadding: 7
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onOpenCodeCanvas(language, code)
+                }
+                .accessibilityLabel(isVietnamese ? "Mở Code Canvas" : "Open Code Canvas")
+            }
+
+            if canRunSnippet, let onRunCodeSnippet {
+                StudioMicroPillButton(
+                    title: isVietnamese ? "Chạy" : "Run",
+                    icon: "play.fill",
+                    tone: .positive,
+                    theme: theme,
+                    height: 24,
+                    horizontalPadding: 8
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onRunCodeSnippet(language, code)
+                }
+                .accessibilityLabel(isVietnamese ? "Chạy đoạn mã" : "Run Code Snippet")
+            }
+
+            if let onSmartApplyCode {
+                StudioMicroPillButton(
+                    title: isVietnamese ? "Áp dụng" : "Apply",
+                    icon: "doc.badge.gearshape",
+                    tone: .accent,
+                    theme: theme,
+                    height: 24,
+                    horizontalPadding: 8
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onSmartApplyCode(language, code)
+                }
+                .accessibilityLabel(isVietnamese ? "Áp dụng vào file đang mở" : "Smart Apply to File")
+            }
+
+            if let onInsertCodeInEditor {
+                StudioMicroPillButton(
+                    title: didInsert
+                        ? (isVietnamese ? "Đã chèn" : "Inserted")
+                        : (isVietnamese ? "Chèn" : "Insert"),
+                    icon: didInsert ? "checkmark" : "text.insert",
+                    tone: didInsert ? .positive : (onSmartApplyCode == nil ? .accent : .neutral),
+                    theme: theme,
+                    height: 24,
+                    horizontalPadding: 8
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onInsertCodeInEditor(code)
+                    didInsert = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        didInsert = false
+                    }
+                }
+            }
+
+            StudioMicroPillButton(
+                title: didCopy
+                    ? (isVietnamese ? "Đã chép" : "Copied")
+                    : (isVietnamese ? "Chép" : "Copy"),
+                icon: didCopy ? "checkmark" : "doc.on.doc",
+                tone: didCopy ? .positive : .neutral,
+                theme: theme,
+                height: 24,
+                horizontalPadding: 8
+            ) {
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                UIPasteboard.general.string = code
+                didCopy = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    didCopy = false
+                }
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -326,52 +441,22 @@ private struct AIChatCodeBlockView: View {
                 Text(language.isEmpty ? "code" : language)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
                     .padding(.horizontal, 7)
                     .frame(height: 22)
                     .background(theme.elevatedChip)
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
+                    .fixedSize(horizontal: true, vertical: false)
 
-                Spacer(minLength: 4)
-
-                if let onInsertCodeInEditor {
-                    StudioMicroPillButton(
-                        title: didInsert
-                            ? (isVietnamese ? "Đã chèn" : "Inserted")
-                            : (isVietnamese ? "Chèn" : "Insert"),
-                        icon: didInsert ? "checkmark" : "text.insert",
-                        tone: didInsert ? .positive : .accent,
-                        theme: theme,
-                        height: 24,
-                        horizontalPadding: 8
-                    ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
-                        onInsertCodeInEditor(code)
-                        didInsert = true
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 1_400_000_000)
-                            didInsert = false
-                        }
+                if visibleActionCount <= 2 {
+                    Spacer(minLength: 4)
+                    codeActionButtons
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        codeActionButtons
                     }
-                }
-
-                StudioMicroPillButton(
-                    title: didCopy
-                        ? (isVietnamese ? "Đã chép" : "Copied")
-                        : "Copy",
-                    icon: didCopy ? "checkmark" : "doc.on.doc",
-                    tone: didCopy ? .positive : .neutral,
-                    theme: theme,
-                    height: 24,
-                    horizontalPadding: 8
-                ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
-                    UIPasteboard.general.string = code
-                    didCopy = true
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        didCopy = false
-                    }
+                    .frame(height: 24)
                 }
             }
             .padding(.horizontal, 10)
@@ -398,6 +483,44 @@ private struct AIChatCodeBlockView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(theme.border, lineWidth: 0.5)
         )
+    }
+}
+
+// MARK: - Decoupled TTS Read-Aloud Leaf Button (Observes AISpeechService Only)
+
+private struct StudioMessageSpeakButton: View {
+    let messageID: UUID
+    let text: String
+    let theme: StudioAIChatTheme
+    let isVietnamese: Bool
+
+    @ObservedObject private var speech = AISpeechService.shared
+
+    private var isThisMessageSpeaking: Bool {
+        speech.isSpeaking && speech.speakingMessageID == messageID
+    }
+
+    var body: some View {
+        StudioIconChipButton(
+            systemImage: isThisMessageSpeaking ? "stop.circle.fill" : "speaker.wave.2",
+            theme: theme,
+            size: 26,
+            iconSize: 11.5,
+            tint: isThisMessageSpeaking ? theme.accent : theme.textSecondary,
+            fill: isThisMessageSpeaking
+                ? theme.accent.opacity(theme.isDark ? 0.18 : 0.12)
+                : theme.elevatedChip,
+            borderColor: isThisMessageSpeaking
+                ? theme.accent.opacity(0.36)
+                : theme.border,
+            isDisabled: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            accessibilityLabel: isThisMessageSpeaking
+                ? (isVietnamese ? "Dừng đọc phản hồi" : "Stop Reading Aloud")
+                : (isVietnamese ? "Đọc phản hồi thành tiếng" : "Read Response Aloud")
+        ) {
+            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            speech.toggle(messageID: messageID, text: text, isVietnamese: isVietnamese)
+        }
     }
 }
 
@@ -812,6 +935,11 @@ struct AIChatMessageRow: View {
     let onExecutePlan: (AgentExecutionPlan) -> Void
     let onReviewSSHTest: (String) -> Void
     let onResumeCodexStream: () -> Void
+    var onOpenCodeCanvas: ((_ language: String, _ code: String) -> Void)? = nil
+    var onSmartApplyCode: ((_ language: String, _ code: String) -> Void)? = nil
+    var onRunCodeSnippet: ((_ language: String, _ code: String) -> Void)? = nil
+    var onRetryErrorMessage: (() -> Void)? = nil
+    var onOpenModelSwitcherForError: (() -> Void)? = nil
 
     @State private var isSystemExpanded: Bool = false
     @State private var didCopyMessage: Bool = false
@@ -1101,6 +1229,46 @@ struct AIChatMessageRow: View {
                     .textSelection(.enabled)
             }
 
+            // Clickable Web Search Citation Chips (26pt)
+            if !message.webCitations.isEmpty {
+                webCitationsStrip(citations: message.webCitations)
+            }
+
+            // 1-Tap Error Recovery Actions (Retry / Switch Model)
+            if message.isErrorReply && !isBusy && (onRetryErrorMessage != nil || onOpenModelSwitcherForError != nil) {
+                HStack(spacing: 7) {
+                    if let onRetryErrorMessage {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Thử lại" : "Retry",
+                            icon: "arrow.clockwise",
+                            tone: .accent,
+                            theme: theme,
+                            height: 26,
+                            horizontalPadding: 10
+                        ) {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            onRetryErrorMessage()
+                        }
+                    }
+
+                    if let onOpenModelSwitcherForError {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Đổi Model" : "Switch Model",
+                            icon: "slider.horizontal.3",
+                            tone: .neutral,
+                            theme: theme,
+                            height: 26,
+                            horizontalPadding: 10
+                        ) {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            onOpenModelSwitcherForError()
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+            }
+
             // Execution Plan Card
             if let plan = message.executionPlan {
                 executionPlanCard(plan: plan)
@@ -1218,7 +1386,7 @@ struct AIChatMessageRow: View {
                 }
             }
 
-            // Crisp 26pt Bottom Micro-Action Bar (Copy, Regenerate, More ...)
+            // Crisp 26pt Bottom Micro-Action Bar (Copy, Speak, Regenerate, More ...)
             HStack(spacing: 6) {
                 StudioMicroPillButton(
                     title: didCopyMessage ? (isVietnamese ? "Đã chép" : "Copied") : "Copy",
@@ -1230,6 +1398,13 @@ struct AIChatMessageRow: View {
                 ) {
                     copyMessageText()
                 }
+
+                StudioMessageSpeakButton(
+                    messageID: message.id,
+                    text: message.text,
+                    theme: theme,
+                    isVietnamese: isVietnamese
+                )
 
                 StudioIconChipButton(
                     systemImage: "arrow.clockwise",
@@ -1355,7 +1530,10 @@ struct AIChatMessageRow: View {
                 code: code,
                 theme: theme,
                 isVietnamese: isVietnamese,
-                onInsertCodeInEditor: onInsertCodeInEditor
+                onInsertCodeInEditor: onInsertCodeInEditor,
+                onOpenCodeCanvas: onOpenCodeCanvas,
+                onSmartApplyCode: onSmartApplyCode,
+                onRunCodeSnippet: onRunCodeSnippet
             )
 
         case .bulletList(let items):
@@ -1600,6 +1778,69 @@ struct AIChatMessageRow: View {
                 .stroke(theme.border, lineWidth: 0.5)
         )
         .disabled(isApplyingEdits)
+    }
+
+    // MARK: Web Search Citation Chips
+
+    private func webCitationsStrip(citations: [AIWebSearchResult]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(citations) { citation in
+                    Button {
+                        openCitationURL(citation.url)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(theme.accent)
+
+                            if !citation.domain.isEmpty {
+                                Text(citation.domain)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(theme.textPrimary)
+                                    .lineLimit(1)
+                            }
+
+                            let displayTitle = shortCitationTitle(citation.title)
+                            if !displayTitle.isEmpty {
+                                Text(displayTitle)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(theme.elevatedChip)
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(theme.border, lineWidth: 0.5)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(citation.domain) \(citation.title)")
+                }
+            }
+        }
+    }
+
+    private func shortCitationTitle(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 28 else { return trimmed }
+        return String(trimmed.prefix(27)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private func openCitationURL(_ rawURL: String) {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
+        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 
     private func copyMessageText() {
