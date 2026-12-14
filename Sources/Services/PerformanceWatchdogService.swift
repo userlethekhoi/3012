@@ -442,8 +442,8 @@ public final class PerformanceWatchdogService: ObservableObject {
     public static let shared = PerformanceWatchdogService()
 
     public static let maxStoredEvents: Int = 20
-    public static let defaultPingIntervalSeconds: TimeInterval = 1.0
-    public static let defaultStallThresholdSeconds: TimeInterval = 1.5
+    nonisolated public static let defaultPingIntervalSeconds: TimeInterval = 1.0
+    nonisolated public static let defaultStallThresholdSeconds: TimeInterval = 1.5
 
     @Published public private(set) var events: [WatchdogDiagnosticEvent] = []
     @Published public private(set) var isMonitoring: Bool = false

@@ -32,7 +32,7 @@ private final class CachedMarkdownBlocks: NSObject {
 }
 
 enum AIMarkdownBlockCache {
-    static let shared: NSCache<NSString, CachedMarkdownBlocks> = {
+    private static let shared: NSCache<NSString, CachedMarkdownBlocks> = {
         let cache = NSCache<NSString, CachedMarkdownBlocks>()
         cache.countLimit = 160
         cache.totalCostLimit = 10 * 1024 * 1024
@@ -58,7 +58,7 @@ private final class CachedAttributedMarkdown: NSObject {
 }
 
 enum AIInlineMarkdownCache {
-    static let shared: NSCache<NSString, CachedAttributedMarkdown> = {
+    private static let shared: NSCache<NSString, CachedAttributedMarkdown> = {
         let cache = NSCache<NSString, CachedAttributedMarkdown>()
         cache.countLimit = 384
         cache.totalCostLimit = 8 * 1024 * 1024
