@@ -2,6 +2,44 @@ import SwiftUI
 import WebKit
 import UIKit
 
+@MainActor
+public final class LivePreviewSnapshotBridge {
+    public static let shared = LivePreviewSnapshotBridge()
+
+    private weak var activeWebView: WKWebView?
+
+    private init() {}
+
+    public func register(webView: WKWebView?) {
+        activeWebView = webView
+    }
+
+    public func unregisterIfCurrent(_ webView: WKWebView) {
+        if activeWebView === webView {
+            activeWebView = nil
+        }
+    }
+
+    public var isAvailable: Bool {
+        activeWebView != nil
+    }
+
+    public func captureJPEGData(compressionQuality: CGFloat = 0.82) async -> Data? {
+        guard let webView = activeWebView,
+              webView.bounds.width > 1,
+              webView.bounds.height > 1 else {
+            return nil
+        }
+        let quality = min(max(compressionQuality, 0.1), 1.0)
+        return await withCheckedContinuation { continuation in
+            webView.takeSnapshot(with: nil) { image, _ in
+                let jpegData = image?.jpegData(compressionQuality: quality)
+                continuation.resume(returning: jpegData)
+            }
+        }
+    }
+}
+
 public enum BottomPanelTab: String, CaseIterable, Identifiable {
     case terminal = "Terminal"
     case problems = "Problems"
@@ -1272,10 +1310,12 @@ private struct LiveServerWebView: UIViewRepresentable {
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
         context.coordinator.loadedURL = url
         context.coordinator.lastReloadToken = reloadToken
+        LivePreviewSnapshotBridge.shared.register(webView: webView)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        LivePreviewSnapshotBridge.shared.register(webView: webView)
         context.coordinator.onConsoleLog = onConsoleLog
         context.coordinator.onNetworkEvent = onNetworkEvent
         if context.coordinator.loadedURL != url {
@@ -1343,6 +1383,7 @@ private struct LiveServerWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        LivePreviewSnapshotBridge.shared.unregisterIfCurrent(uiView)
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Console")
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Network")
     }

@@ -74,7 +74,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
     @ObservedObject public var preferences: EditorPreferences
     public var initialSelection: NSRange?
     public var highlightedRanges: [HighlightedRange]
-    public var ghostSuggestion: CompletionCandidate?
+    public var completionGhostSuggestion: CompletionCandidate?
+    public var ghostSuggestion: String? = nil
     public var completionRequest: CompletionReplacementRequest?
     public var jumpRequest: JumpToLineRequest?
     public var selectRangeRequest: SelectRangeRequest?
@@ -87,6 +88,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
     public var onTriggerGoToLine: () -> Void
     public var onTriggerFindBar: (() -> Void)?
     public var onEditingChanged: ((Bool) -> Void)?
+    public var onAcceptGhostSuggestion: (() -> Void)? = nil
+    public var onDismissGhostSuggestion: (() -> Void)? = nil
 
     public init(
         fileURL: URL,
@@ -108,7 +111,10 @@ public struct RunestoneEditorView: UIViewRepresentable {
         onToggleAI: @escaping () -> Void,
         onTriggerGoToLine: @escaping () -> Void = {},
         onTriggerFindBar: (() -> Void)? = nil,
-        onEditingChanged: ((Bool) -> Void)? = nil
+        onEditingChanged: ((Bool) -> Void)? = nil,
+        inlineGhostSuggestion: String? = nil,
+        onAcceptGhostSuggestion: (() -> Void)? = nil,
+        onDismissGhostSuggestion: (() -> Void)? = nil
     ) {
         self.isEditable = isEditable
         self.fileURL = fileURL
@@ -117,6 +123,56 @@ public struct RunestoneEditorView: UIViewRepresentable {
         self.preferences = preferences
         self.initialSelection = initialSelection
         self.highlightedRanges = highlightedRanges
+        self.completionGhostSuggestion = ghostSuggestion
+        self.ghostSuggestion = inlineGhostSuggestion
+        self.completionRequest = completionRequest
+        self.jumpRequest = jumpRequest
+        self.selectRangeRequest = selectRangeRequest
+        self.quickActionRequest = quickActionRequest
+        self.toggleCommentToken = toggleCommentToken
+        self.onAcceptPrimaryCompletion = onAcceptPrimaryCompletion
+        self.onTextChange = onTextChange
+        self.onSelectionChange = onSelectionChange
+        self.onToggleAI = onToggleAI
+        self.onTriggerGoToLine = onTriggerGoToLine
+        self.onTriggerFindBar = onTriggerFindBar
+        self.onEditingChanged = onEditingChanged
+        self.onAcceptGhostSuggestion = onAcceptGhostSuggestion
+        self.onDismissGhostSuggestion = onDismissGhostSuggestion
+    }
+
+    public init(
+        fileURL: URL,
+        text: String,
+        language: CodeLanguage,
+        preferences: EditorPreferences,
+        isEditable: Bool = true,
+        initialSelection: NSRange? = nil,
+        highlightedRanges: [HighlightedRange] = [],
+        completionRequest: CompletionReplacementRequest? = nil,
+        jumpRequest: JumpToLineRequest? = nil,
+        selectRangeRequest: SelectRangeRequest? = nil,
+        quickActionRequest: EditorQuickActionRequest? = nil,
+        toggleCommentToken: Int = 0,
+        onAcceptPrimaryCompletion: @escaping () -> Bool = { false },
+        onTextChange: @escaping (String, NSRange) -> Void,
+        onSelectionChange: @escaping (NSRange) -> Void,
+        onToggleAI: @escaping () -> Void,
+        onTriggerGoToLine: @escaping () -> Void = {},
+        onTriggerFindBar: (() -> Void)? = nil,
+        onEditingChanged: ((Bool) -> Void)? = nil,
+        ghostSuggestion: String?,
+        onAcceptGhostSuggestion: (() -> Void)? = nil,
+        onDismissGhostSuggestion: (() -> Void)? = nil
+    ) {
+        self.isEditable = isEditable
+        self.fileURL = fileURL
+        self.text = text
+        self.language = language
+        self.preferences = preferences
+        self.initialSelection = initialSelection
+        self.highlightedRanges = highlightedRanges
+        self.completionGhostSuggestion = nil
         self.ghostSuggestion = ghostSuggestion
         self.completionRequest = completionRequest
         self.jumpRequest = jumpRequest
@@ -130,6 +186,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         self.onTriggerGoToLine = onTriggerGoToLine
         self.onTriggerFindBar = onTriggerFindBar
         self.onEditingChanged = onEditingChanged
+        self.onAcceptGhostSuggestion = onAcceptGhostSuggestion
+        self.onDismissGhostSuggestion = onDismissGhostSuggestion
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -172,6 +230,12 @@ public struct RunestoneEditorView: UIViewRepresentable {
             guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return false }
             return coord.parent.onAcceptPrimaryCompletion()
         }
+        codingBar.onAcceptGhostSuggestion = { [weak coord] in
+            guard let coord else { return }
+            MainActor.assumeIsolated {
+                _ = coord.acceptActiveInlineGhostSuggestion()
+            }
+        }
         codingBar.onTriggerAI = { [weak coord] in
             coord?.parent.onToggleAI()
         }
@@ -189,6 +253,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
             guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
             coord.isInternalEdit = true
             coord.lastKnownText = tv.text
+            MainActor.assumeIsolated {
+                coord.dismissActiveInlineGhostSuggestion()
+            }
             coord.parent.onTextChange(tv.text, tv.selectedRange)
             MainActor.assumeIsolated {
                 coord.updateGhostOverlay(in: tv)
@@ -204,6 +271,12 @@ public struct RunestoneEditorView: UIViewRepresentable {
         ghostView.isHidden = true
         ghostView.onTapAccept = { [weak coord] in
             guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
+            let acceptedInline = MainActor.assumeIsolated {
+                coord.acceptActiveInlineGhostSuggestion()
+            }
+            if acceptedInline {
+                return
+            }
             _ = coord.parent.onAcceptPrimaryCompletion()
         }
         textView.addSubview(ghostView)
@@ -511,7 +584,78 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var pendingCompletionRequest: CompletionReplacementRequest? = nil
         var pendingQuickAction: EditorQuickActionKind? = nil
         var pendingToggleComment: Bool = false
+        var isAcceptingGhostSuggestion: Bool = false
+        var ghostAnchorSelection: NSRange? = nil
+        var lastDisplayedGhostText: String? = nil
         private var pinchStartFontSize: CGFloat = 14.0
+
+        var hasActiveInlineGhostSuggestion: Bool {
+            guard parent.preferences.enableInlineGhostText,
+                  let text = parent.ghostSuggestion,
+                  !text.isEmpty else {
+                return false
+            }
+            return true
+        }
+
+        @MainActor
+        func acceptActiveInlineGhostSuggestion() -> Bool {
+            guard parent.isEditable,
+                  documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path),
+                  hasActiveInlineGhostSuggestion,
+                  let accept = parent.onAcceptGhostSuggestion else {
+                return false
+            }
+            isAcceptingGhostSuggestion = true
+            parent.ghostSuggestion = nil
+            ghostView?.isHidden = true
+            codingBar?.hasActiveGhostSuggestion = false
+            lastDisplayedGhostText = nil
+            ghostAnchorSelection = nil
+            accept()
+            DispatchQueue.main.async { [weak self] in
+                self?.isAcceptingGhostSuggestion = false
+            }
+            return true
+        }
+
+        @MainActor
+        func dismissActiveInlineGhostSuggestion() {
+            guard !isAcceptingGhostSuggestion else { return }
+            let wasActive = hasActiveInlineGhostSuggestion || lastDisplayedGhostText != nil
+            parent.ghostSuggestion = nil
+            ghostView?.isHidden = true
+            codingBar?.hasActiveGhostSuggestion = false
+            lastDisplayedGhostText = nil
+            ghostAnchorSelection = nil
+            if wasActive {
+                parent.onDismissGhostSuggestion?()
+            }
+        }
+
+        private func formatInlineGhostPreview(_ raw: String) -> String {
+            let normalized = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let rawLines = normalized.components(separatedBy: "\n")
+            var clipped = Array(rawLines.prefix(3))
+            while clipped.count > 1, clipped.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+                clipped.removeLast()
+            }
+            var joined = clipped.joined(separator: "\n")
+            if rawLines.count > 3 {
+                joined += "…"
+            }
+            return joined
+        }
+
+        private func resolveEditorBaseFont() -> UIFont {
+            if parent.preferences.fontName == "System Mono" {
+                return UIFont.monospacedSystemFont(ofSize: parent.preferences.fontSize, weight: .regular)
+            }
+            return UIFont(name: parent.preferences.fontName, size: parent.preferences.fontSize)
+                ?? UIFont.monospacedSystemFont(ofSize: parent.preferences.fontSize, weight: .regular)
+        }
 
         init(parent: RunestoneEditorView) {
             self.parent = parent
@@ -526,11 +670,94 @@ public struct RunestoneEditorView: UIViewRepresentable {
         @MainActor
         func updateGhostOverlay(in textView: TextView) {
             guard let ghostView else { return }
-            let hasSuggestion = parent.preferences.enableCodeCompletion && parent.ghostSuggestion != nil
-            codingBar?.setHasActiveCompletion(hasSuggestion)
+            let palette = parent.preferences.activePalette
+            let baseFont = resolveEditorBaseFont()
+
+            // Priority 1: Inline AI / String Ghost Text Suggestion
+            if hasActiveInlineGhostSuggestion, let rawGhost = parent.ghostSuggestion {
+                let canDisplay = textView.selectedRange.length == 0
+                codingBar?.hasActiveGhostSuggestion = canDisplay
+                codingBar?.setHasActiveCompletion(false)
+
+                guard canDisplay else {
+                    ghostView.isHidden = true
+                    return
+                }
+
+                let preview = formatInlineGhostPreview(rawGhost)
+                guard !preview.isEmpty else {
+                    codingBar?.hasActiveGhostSuggestion = false
+                    ghostView.isHidden = true
+                    return
+                }
+
+                let cursor = textView.selectedRange.location
+                guard let caretPos = textView.selectedTextRange?.end
+                        ?? textView.position(from: textView.beginningOfDocument, offset: cursor) else {
+                    ghostView.isHidden = true
+                    return
+                }
+
+                let caret = textView.caretRect(for: caretPos)
+                guard !caret.isNull, !caret.isInfinite, caret.height > 4 else {
+                    ghostView.isHidden = true
+                    return
+                }
+
+                if lastDisplayedGhostText != rawGhost {
+                    lastDisplayedGhostText = rawGhost
+                    ghostAnchorSelection = textView.selectedRange
+                }
+
+                ghostView.configure(
+                    text: preview,
+                    font: baseFont,
+                    palette: palette,
+                    badgeTitle: "Tab ↵",
+                    maxLines: 3,
+                    textAlpha: 0.42
+                )
+
+                let visibleRect = textView.bounds
+                let lineHeight = max(caret.height, ceil(baseFont.lineHeight))
+                let leadingMargin: CGFloat = 8
+                let trailingMargin: CGFloat = 8
+                let originX = caret.maxX + 2
+                let rightSpace = (visibleRect.maxX - trailingMargin) - originX
+
+                if rightSpace >= 68 {
+                    let size = ghostView.measuredSize(maxWidth: rightSpace, lineHeight: lineHeight)
+                    let clampedX = min(
+                        max(visibleRect.minX + leadingMargin, originX),
+                        max(visibleRect.minX + leadingMargin, visibleRect.maxX - trailingMargin - size.width)
+                    )
+                    let maxY = max(visibleRect.minY + 4, visibleRect.maxY - size.height - 6)
+                    let clampedY = min(max(visibleRect.minY + 4, caret.minY), maxY)
+                    ghostView.frame = CGRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
+                } else {
+                    let maxW = max(68, visibleRect.width - leadingMargin - trailingMargin - 8)
+                    let size = ghostView.measuredSize(maxWidth: maxW, lineHeight: lineHeight)
+                    let clampedX = visibleRect.minX + leadingMargin + 4
+                    let maxY = max(visibleRect.minY + 4, visibleRect.maxY - size.height - 6)
+                    let clampedY = min(max(visibleRect.minY + 4, caret.maxY + 2), maxY)
+                    ghostView.frame = CGRect(x: clampedX, y: clampedY, width: min(size.width, maxW), height: size.height)
+                }
+
+                ghostView.isHidden = false
+                textView.bringSubviewToFront(ghostView)
+                return
+            }
+
+            // Priority 2: Local IntelliSense CompletionCandidate Ghost Preview
+            codingBar?.hasActiveGhostSuggestion = false
+            lastDisplayedGhostText = nil
+            ghostAnchorSelection = nil
+
+            let hasCompletionSuggestion = parent.preferences.enableCodeCompletion && parent.completionGhostSuggestion != nil
+            codingBar?.setHasActiveCompletion(hasCompletionSuggestion)
 
             guard parent.preferences.enableCodeCompletion,
-                  let candidate = parent.ghostSuggestion,
+                  let candidate = parent.completionGhostSuggestion,
                   textView.selectedRange.length == 0 else {
                 ghostView.isHidden = true
                 return
@@ -546,7 +773,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 return
             }
 
-            guard let caretPos = textView.selectedTextRange?.start
+            guard let caretPos = textView.selectedTextRange?.end
                     ?? textView.position(from: textView.beginningOfDocument, offset: cursor) else {
                 ghostView.isHidden = true
                 return
@@ -558,14 +785,6 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 return
             }
 
-            let palette = parent.preferences.activePalette
-            let baseFont: UIFont
-            if parent.preferences.fontName == "System Mono" {
-                baseFont = UIFont.monospacedSystemFont(ofSize: parent.preferences.fontSize, weight: .regular)
-            } else {
-                baseFont = UIFont(name: parent.preferences.fontName, size: parent.preferences.fontSize)
-                    ?? UIFont.monospacedSystemFont(ofSize: parent.preferences.fontSize, weight: .regular)
-            }
             let ghostFont: UIFont
             if let italicDesc = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic) {
                 ghostFont = UIFont(descriptor: italicDesc, size: parent.preferences.fontSize)
@@ -573,18 +792,28 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 ghostFont = baseFont
             }
 
-            ghostView.configure(text: preview, font: ghostFont, palette: palette)
+            ghostView.configure(
+                text: preview,
+                font: ghostFont,
+                palette: palette,
+                badgeTitle: "Tab ↵",
+                maxLines: 1,
+                textAlpha: 0.42
+            )
 
             let originX = caret.maxX + 1
-            let visibleMaxX = textView.contentOffset.x + textView.bounds.width - 8
+            let visibleMaxX = textView.bounds.maxX - 8
             let availableWidth = visibleMaxX - originX
-            guard availableWidth >= 44 else {
+            guard availableWidth >= 60 else {
                 ghostView.isHidden = true
                 return
             }
 
             let size = ghostView.measuredSize(maxWidth: availableWidth, lineHeight: caret.height)
-            ghostView.frame = CGRect(x: originX, y: caret.minY, width: size.width, height: size.height)
+            let clampedX = min(max(textView.bounds.minX + 6, originX), max(textView.bounds.minX + 6, visibleMaxX - size.width))
+            let maxY = max(textView.bounds.minY + 4, textView.bounds.maxY - size.height - 6)
+            let clampedY = min(max(textView.bounds.minY + 4, caret.minY), maxY)
+            ghostView.frame = CGRect(x: clampedX, y: clampedY, width: size.width, height: size.height)
             ghostView.isHidden = false
             textView.bringSubviewToFront(ghostView)
         }
@@ -711,9 +940,17 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         public func textView(_ textView: TextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             guard parent.isEditable, documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return false }
-            // 1. Hardware Keyboard Tab accepts active VS Code IntelliSense suggestion immediately
-            if text == "\t", parent.onAcceptPrimaryCompletion() {
-                return false
+            // 1. Hardware Keyboard Tab accepts active Inline Ghost Text or IntelliSense suggestion immediately
+            if text == "\t" {
+                let acceptedInline = MainActor.assumeIsolated {
+                    self.acceptActiveInlineGhostSuggestion()
+                }
+                if acceptedInline {
+                    return false
+                }
+                if parent.onAcceptPrimaryCompletion() {
+                    return false
+                }
             }
 
             // 2. VS Code Smart Auto-Indent on Return (Enter)
@@ -747,6 +984,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     let innerLine = "\n\(leadingIndent)\(indentUnit)"
                     let fullInsert = "\(innerLine)\n\(leadingIndent)"
                     isInternalEdit = true
+                    MainActor.assumeIsolated {
+                        self.dismissActiveInlineGhostSuggestion()
+                    }
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: fullInsert)
                     let cursorTarget = safeLoc + (innerLine as NSString).length
                     textView.selectedRange = NSRange(location: min(cursorTarget, (textView.text as NSString).length), length: 0)
@@ -769,6 +1009,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 if opensIndent {
                     let insert = "\n\(leadingIndent)\(indentUnit)"
                     isInternalEdit = true
+                    MainActor.assumeIsolated {
+                        self.dismissActiveInlineGhostSuggestion()
+                    }
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: insert)
                     lastKnownText = textView.text
                     parent.onTextChange(textView.text, textView.selectedRange)
@@ -780,6 +1023,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 if !leadingIndent.isEmpty {
                     let insert = "\n\(leadingIndent)"
                     isInternalEdit = true
+                    MainActor.assumeIsolated {
+                        self.dismissActiveInlineGhostSuggestion()
+                    }
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: insert)
                     lastKnownText = textView.text
                     parent.onTextChange(textView.text, textView.selectedRange)
@@ -803,6 +1049,11 @@ public struct RunestoneEditorView: UIViewRepresentable {
             guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
             isInternalEdit = true
             lastKnownText = textView.text
+            MainActor.assumeIsolated {
+                if !self.isAcceptingGhostSuggestion {
+                    self.dismissActiveInlineGhostSuggestion()
+                }
+            }
             parent.onTextChange(textView.text, textView.selectedRange)
             MainActor.assumeIsolated {
                 self.updateGhostOverlay(in: textView)
@@ -816,6 +1067,17 @@ public struct RunestoneEditorView: UIViewRepresentable {
             guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
             parent.onSelectionChange(textView.selectedRange)
             MainActor.assumeIsolated {
+                if !self.isInternalEdit && !self.isAcceptingGhostSuggestion && self.hasActiveInlineGhostSuggestion {
+                    let movedSignificantly: Bool = {
+                        if textView.selectedRange.length > 0 { return true }
+                        guard let anchor = self.ghostAnchorSelection else { return false }
+                        return abs(textView.selectedRange.location - anchor.location) > 0
+                    }()
+                    if movedSignificantly {
+                        self.dismissActiveInlineGhostSuggestion()
+                        return
+                    }
+                }
                 self.updateGhostOverlay(in: textView)
             }
         }
@@ -838,35 +1100,37 @@ public struct RunestoneEditorView: UIViewRepresentable {
 }
 
 @MainActor
-final class GhostCompletionOverlayView: UIControl {
+final class GhostCompletionOverlayView: UIView {
     var onTapAccept: (() -> Void)?
 
     private let ghostLabel: UILabel = {
         let lbl = UILabel()
-        lbl.numberOfLines = 1
+        lbl.numberOfLines = 3
         lbl.lineBreakMode = .byTruncatingTail
         lbl.isUserInteractionEnabled = false
+        lbl.backgroundColor = .clear
         return lbl
     }()
 
-    private let tabBadgeLabel: UILabel = {
-        let lbl = UILabel()
-        lbl.text = "⇥"
-        lbl.textAlignment = .center
-        lbl.font = UIFont.monospacedSystemFont(ofSize: 10, weight: .bold)
-        lbl.layer.cornerRadius = 3
-        lbl.layer.masksToBounds = true
-        lbl.isUserInteractionEnabled = false
-        return lbl
+    private let acceptChipButton: UIButton = {
+        let btn = UIButton(type: .system)
+        btn.setTitle("Tab ↵", for: .normal)
+        btn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 9.5, weight: .bold)
+        btn.layer.cornerRadius = 4.5
+        btn.layer.borderWidth = 0.75
+        btn.layer.masksToBounds = true
+        return btn
     }()
+
+    private var cachedLineHeight: CGFloat = 18
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        layer.cornerRadius = 3
-        clipsToBounds = true
+        backgroundColor = .clear
+        clipsToBounds = false
         addSubview(ghostLabel)
-        addSubview(tabBadgeLabel)
-        addAction(UIAction { [weak self] _ in
+        addSubview(acceptChipButton)
+        acceptChipButton.addAction(UIAction { [weak self] _ in
             self?.onTapAccept?()
         }, for: .touchUpInside)
     }
@@ -875,44 +1139,68 @@ final class GhostCompletionOverlayView: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: String, font: UIFont, palette: IDEColorPalette) {
-        let bg = UIColor(hexString: palette.editorBackground)
+    /// Pass all touches over the translucent ghost text straight through to the editor;
+    /// only intercept taps directly on the compact "Tab ↵" accept chip.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01 else { return nil }
+        let chipPoint = convert(point, to: acceptChipButton)
+        if !acceptChipButton.isHidden && acceptChipButton.bounds.insetBy(dx: -4, dy: -4).contains(chipPoint) {
+            return acceptChipButton
+        }
+        return nil
+    }
+
+    func configure(
+        text: String,
+        font: UIFont,
+        palette: IDEColorPalette,
+        badgeTitle: String = "Tab ↵",
+        maxLines: Int = 3,
+        textAlpha: CGFloat = 0.42
+    ) {
         let fg = UIColor(hexString: palette.foreground)
         let accent = UIColor(hexString: palette.accent)
+        let bg = UIColor(hexString: palette.editorBackground)
 
-        backgroundColor = bg.withAlphaComponent(0.84)
         ghostLabel.font = font
-        ghostLabel.textColor = fg.withAlphaComponent(0.45)
+        ghostLabel.numberOfLines = max(1, maxLines)
+        ghostLabel.textColor = fg.withAlphaComponent(textAlpha)
         ghostLabel.text = text
 
-        tabBadgeLabel.textColor = accent
-        tabBadgeLabel.backgroundColor = accent.withAlphaComponent(0.18)
+        acceptChipButton.setTitle(badgeTitle, for: .normal)
+        acceptChipButton.setTitleColor(accent, for: .normal)
+        acceptChipButton.tintColor = accent
+        acceptChipButton.backgroundColor = bg.withAlphaComponent(0.92)
+        acceptChipButton.layer.borderColor = accent.withAlphaComponent(0.55).cgColor
     }
 
     func measuredSize(maxWidth: CGFloat, lineHeight: CGFloat) -> CGSize {
-        let badgeWidth: CGFloat = 18
-        let gap: CGFloat = 4
-        let hPad: CGFloat = 4
-        let maxLabelWidth = max(24, maxWidth - badgeWidth - gap - hPad * 2)
-        let textSize = ghostLabel.sizeThatFits(CGSize(width: maxLabelWidth, height: lineHeight))
-        let w = min(maxWidth, ceil(textSize.width) + badgeWidth + gap + hPad * 2)
-        let h = max(ceil(textSize.height), lineHeight)
+        cachedLineHeight = max(14, lineHeight)
+        let chipWidth: CGFloat = 42
+        let gap: CGFloat = 6
+        let hPad: CGFloat = 2
+        let maxLabelWidth = max(24, maxWidth - chipWidth - gap - hPad * 2)
+        let maxHeight = cachedLineHeight * CGFloat(max(1, ghostLabel.numberOfLines)) + 4
+        let textSize = ghostLabel.sizeThatFits(CGSize(width: maxLabelWidth, height: maxHeight))
+        let w = min(maxWidth, ceil(textSize.width) + chipWidth + gap + hPad * 2)
+        let h = max(ceil(textSize.height), cachedLineHeight)
         return CGSize(width: w, height: h)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let hPad: CGFloat = 3
-        let badgeWidth: CGFloat = 18
-        let badgeHeight: CGFloat = min(15, max(12, bounds.height - 2))
-        let gap: CGFloat = 4
-        let labelW = max(0, bounds.width - badgeWidth - gap - hPad * 2)
+        let hPad: CGFloat = 2
+        let chipWidth: CGFloat = 42
+        let chipHeight: CGFloat = min(17, max(14, cachedLineHeight - 2))
+        let gap: CGFloat = 6
+        let labelW = max(0, bounds.width - chipWidth - gap - hPad * 2)
         ghostLabel.frame = CGRect(x: hPad, y: 0, width: labelW, height: bounds.height)
-        tabBadgeLabel.frame = CGRect(
+        let chipY = max(0, (min(bounds.height, cachedLineHeight) - chipHeight) / 2)
+        acceptChipButton.frame = CGRect(
             x: hPad + labelW + gap,
-            y: (bounds.height - badgeHeight) / 2,
-            width: badgeWidth,
-            height: badgeHeight
+            y: chipY,
+            width: chipWidth,
+            height: chipHeight
         )
     }
 }

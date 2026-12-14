@@ -105,8 +105,10 @@ public struct LocalAIAccountHubSection: View {
                         _ = await localAuth.signInChatGPTLocal()
                     }
                 } label: {
-                    AIProviderLogo(brand: .openai, size: 16)
+                    AIProviderLogo(brand: .openai, size: 16, tint: .white)
                     Text(L10n.tr("ChatGPT (Plus / Pro / Business)", "ChatGPT (Plus / Pro / Business)"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .disabled(localAuth.isAuthenticating)
 
@@ -117,7 +119,7 @@ public struct LocalAIAccountHubSection: View {
                         Image(systemName: "qrcode")
                         Text(L10n.tr("Mã thiết bị", "Device Code"))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .minimumScaleFactor(0.78)
                     }
                     .disabled(localAuth.isAuthenticating)
 
@@ -127,7 +129,7 @@ public struct LocalAIAccountHubSection: View {
                         Image(systemName: "chevron.left.forwardslash.chevron.right")
                         Text("Copilot")
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .minimumScaleFactor(0.78)
                     }
                     .disabled(localAuth.isAuthenticating)
                 }
@@ -141,7 +143,7 @@ public struct LocalAIAccountHubSection: View {
                         AIProviderLogo(brand: .openrouter, size: 14)
                         Text(L10n.tr("OpenRouter 1-Tap", "OpenRouter 1-Tap"))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .minimumScaleFactor(0.78)
                     }
                     .disabled(localAuth.isAuthenticating)
 
@@ -151,7 +153,7 @@ public struct LocalAIAccountHubSection: View {
                         AIProviderLogo(brand: .gemini, size: 14)
                         Text("Google Gemini")
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .minimumScaleFactor(0.78)
                     }
                 }
 
@@ -160,6 +162,8 @@ public struct LocalAIAccountHubSection: View {
                 } label: {
                     AIProviderLogo(brand: .claude, size: 14)
                     Text(L10n.tr("Anthropic Claude (Prompt Caching)", "Anthropic Claude (Prompt Caching)"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
             .padding(.vertical, 4)
@@ -322,6 +326,7 @@ public struct LocalAIAccountHubSection: View {
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Color.green.opacity(0.16)))
                                 .foregroundColor(.green)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     if !account.email.isEmpty && account.email != account.displayName {
@@ -345,17 +350,22 @@ public struct LocalAIAccountHubSection: View {
                 } else {
                     Text(account.planLabel.isEmpty ? account.kind.displayName : account.planLabel)
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .minimumScaleFactor(0.85)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Color.blue.opacity(0.14)))
                         .foregroundColor(.blue)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Text(tokenStatusLabel(for: account))
                     .font(.caption2)
                     .foregroundColor(account.isTokenExpiringSoon(leewaySeconds: 300) ? .orange : .secondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
             }
 
             // Personal <-> Business Workspace Switcher (ChatGPT Local)
@@ -418,23 +428,30 @@ public struct LocalAIAccountHubSection: View {
                 }
             }
 
-            // Account Action Buttons
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    IDEPillButton(prominence: .prominent, tint: .blue) {
-                        busyAccountID = account.id
-                        Task {
-                            await ai.useLocalAccount(accountID: account.id, workspaceID: account.selectedWorkspaceID)
-                            busyAccountID = nil
-                        }
-                    } label: {
-                        Image(systemName: "message.fill")
-                        Text(L10n.tr("Dùng trong AI Chat", "Use in AI Chat"))
+            // Account Action Buttons (2-row 100%-visible layout — zero horizontal clipping)
+            VStack(spacing: 6) {
+                IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true, compact: true) {
+                    busyAccountID = account.id
+                    Task {
+                        await ai.useLocalAccount(accountID: account.id, workspaceID: account.selectedWorkspaceID)
+                        busyAccountID = nil
                     }
-                    .disabled(isBusy)
+                } label: {
+                    Image(systemName: "message.fill")
+                    Text(L10n.tr("Dùng trong AI Chat", "Use in AI Chat"))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                .disabled(isBusy)
 
+                HStack(spacing: 6) {
                     if account.kind == .chatgptLocal {
-                        IDEPillButton(prominence: .secondary, tint: .green) {
+                        CompactAccountActionButton(
+                            systemImage: "arrow.clockwise",
+                            title: L10n.tr("Workspace", "Workspaces"),
+                            tint: .green,
+                            isDestructive: false
+                        ) {
                             busyAccountID = account.id
                             Task {
                                 do {
@@ -445,34 +462,35 @@ public struct LocalAIAccountHubSection: View {
                                 }
                                 busyAccountID = nil
                             }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                            Text(L10n.tr("Workspace", "Workspaces"))
                         }
                         .disabled(isBusy)
 
-                        IDEPillButton(prominence: .secondary, tint: .indigo) {
+                        CompactAccountActionButton(
+                            systemImage: "key.fill",
+                            title: "SSO",
+                            tint: .indigo,
+                            isDestructive: false
+                        ) {
                             Task {
                                 let targetID = account.selectedWorkspaceID ?? ""
                                 _ = await localAuth.reauthChatGPTWorkspaceSSO(accountID: account.id, workspaceID: targetID)
                             }
-                        } label: {
-                            Image(systemName: "key.fill")
-                            Text(L10n.tr("SSO / Đăng nhập lại", "SSO Re-Auth"))
                         }
                         .disabled(localAuth.isAuthenticating || isBusy)
                     }
 
-                    IDEPillButton(prominence: .destructive, tint: .red) {
+                    CompactAccountActionButton(
+                        systemImage: "rectangle.portrait.and.arrow.right",
+                        title: L10n.tr("Đăng xuất", "Sign Out"),
+                        tint: .red,
+                        isDestructive: true
+                    ) {
                         activeAlert = .confirmSignOut(account: account)
-                    } label: {
-                        Image(systemName: "rectangle.portrait.and.arrow.right")
-                        Text(L10n.tr("Đăng xuất", "Sign Out"))
                     }
                     .disabled(isBusy)
                 }
-                .padding(.vertical, 2)
             }
+            .padding(.top, 2)
         }
         .padding(.vertical, 4)
     }
@@ -505,6 +523,8 @@ public struct LocalAIAccountHubSection: View {
             Text(workspace.displayTitle)
                 .font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .minimumScaleFactor(0.85)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
@@ -528,6 +548,47 @@ public struct LocalAIAccountHubSection: View {
             return L10n.tr("Hạn: ", "Exp: ") + exp.formatted(date: .omitted, time: .shortened)
         }
         return L10n.tr("Keychain OK", "Keychain OK")
+    }
+}
+
+// MARK: - Equal-Width Compact Row Action Button (375pt iPhone Safe)
+
+private struct CompactAccountActionButton: View {
+    let systemImage: String
+    let title: String
+    let tint: Color
+    let isDestructive: Bool
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        let activeTint: Color = isDestructive ? .red : tint
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+            }
+            .foregroundColor(activeTint)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(activeTint.opacity(0.13))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(activeTint.opacity(isDestructive ? 0.28 : 0.24), lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .opacity(isEnabled ? 1.0 : 0.45)
+        }
+        .buttonStyle(.plain)
     }
 }
 

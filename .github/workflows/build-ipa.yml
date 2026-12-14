@@ -113,6 +113,10 @@ jobs:
             Sources/Services/SecurityAndSyncCore.swift \
             Sources/Services/ProductivityAndWalkthroughCore.swift \
             Sources/Services/EcosystemMarketplaceCore.swift \
+            Sources/Services/GitMergeConflictCore.swift \
+            Sources/Services/MCPClientCore.swift \
+            Sources/Services/HTTPCollectionCore.swift \
+            Sources/Services/AIStreamPerformanceCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests

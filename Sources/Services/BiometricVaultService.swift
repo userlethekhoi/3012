@@ -293,8 +293,8 @@ public struct BiometricLockOverlayView: View {
     @ObservedObject var vaultService: BiometricVaultService
 
     @MainActor
-    public init(vaultService: BiometricVaultService = .shared) {
-        self.vaultService = vaultService
+    public init(vaultService: BiometricVaultService? = nil) {
+        self.vaultService = vaultService ?? .shared
     }
 
     public var body: some View {

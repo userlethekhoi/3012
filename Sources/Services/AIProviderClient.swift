@@ -615,6 +615,7 @@ public enum AIProviderClient {
         systemPrompt: String,
         history: [AIChatTurn],
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:]
     ) -> AsyncThrowingStream<AgentStreamChunk, Error> {
         let format = profile.format
@@ -626,6 +627,7 @@ public enum AIProviderClient {
         let maxOutputTokens = profile.maxOutputTokens
         let customConfig = profile.customPostConfig
         let enablePromptCaching = profile.enablePromptCaching
+        let builtInTools = tools.filter { $0 != .mcpTool }
 
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -656,7 +658,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: nil,
                             maxTokens: 0,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             isChatGPTLocal: true,
                             emit: emitRaw,
@@ -671,7 +674,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: temperature,
                             maxTokens: maxOutputTokens,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             emit: emitRaw,
                             emitText: emitVisibleText
@@ -685,7 +689,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: temperature,
                             maxTokens: maxOutputTokens,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             emit: emitRaw,
                             emitText: emitVisibleText
@@ -699,7 +704,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: temperature,
                             maxTokens: maxOutputTokens,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             isChatGPTLocal: false,
                             emit: emitRaw,
@@ -714,7 +720,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: temperature,
                             maxTokens: maxOutputTokens,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             enablePromptCaching: enablePromptCaching,
                             emit: emitRaw,
@@ -729,7 +736,8 @@ public enum AIProviderClient {
                             history: history,
                             temperature: temperature,
                             maxTokens: maxOutputTokens,
-                            tools: tools,
+                            tools: builtInTools,
+                            mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             emit: emitRaw,
                             emitText: emitVisibleText
@@ -792,6 +800,7 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String],
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
@@ -804,6 +813,9 @@ public enum AIProviderClient {
         mergedHeaders["Editor-Version"] = "3012/8.0"
         mergedHeaders["Editor-Plugin-Version"] = "3012-copilot/1.0"
         mergedHeaders["Openai-Intent"] = "conversation-panel"
+        if historyContainsUserImages(history) {
+            mergedHeaders["Copilot-Vision-Request"] = "true"
+        }
         try await streamOpenAICompatibleEvents(
             base: effectiveBase,
             key: key,
@@ -813,6 +825,7 @@ public enum AIProviderClient {
             temperature: temperature,
             maxTokens: maxTokens,
             tools: tools,
+            mcpTools: mcpTools,
             extraHeaders: mergedHeaders,
             emit: emit,
             emitText: emitText
@@ -828,6 +841,7 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:],
         allowToolFallbackRetry: Bool = true,
         allowStreamOptions: Bool = true,
@@ -838,7 +852,7 @@ public enum AIProviderClient {
         let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
         let reasoning = isReasoningModel(model)
         let lowerModel = model.lowercased()
-        let attachTools = !tools.isEmpty
+        let attachTools = (!tools.isEmpty || !mcpTools.isEmpty)
             && !lowerModel.contains("o1-mini")
             && !lowerModel.contains("o1-preview")
 
@@ -848,8 +862,12 @@ public enum AIProviderClient {
             payload[reasoning ? "max_completion_tokens" : "max_tokens"] = maxTokens
         }
         if attachTools {
-            payload["tools"] = AgentToolSchemaBuilder.openAIChatTools(for: tools)
-            payload["tool_choice"] = "auto"
+            var allTools = AgentToolSchemaBuilder.openAIChatTools(for: tools)
+            allTools.append(contentsOf: openAIChatMCPTools(for: mcpTools))
+            if !allTools.isEmpty {
+                payload["tools"] = allTools
+                payload["tool_choice"] = "auto"
+            }
         }
         let includeStreamOptions = allowStreamOptions && supportsOpenAIStreamOptionsUsage(base: base)
         if includeStreamOptions {
@@ -1020,6 +1038,7 @@ public enum AIProviderClient {
                         temperature: temperature,
                         maxTokens: maxTokens,
                         tools: tools,
+                        mcpTools: mcpTools,
                         extraHeaders: extraHeaders,
                         allowToolFallbackRetry: allowToolFallbackRetry,
                         allowStreamOptions: false,
@@ -1040,6 +1059,7 @@ public enum AIProviderClient {
                         temperature: temperature,
                         maxTokens: maxTokens,
                         tools: [],
+                        mcpTools: [],
                         extraHeaders: extraHeaders,
                         allowToolFallbackRetry: false,
                         allowStreamOptions: false,
@@ -1062,6 +1082,7 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String],
         isChatGPTLocal: Bool,
         emit: (AgentStreamChunk) -> Void,
@@ -1090,15 +1111,19 @@ public enum AIProviderClient {
             "stream": true
         ]
         if isChatGPTLocal {
-            payload["instructions"] = trimmedSystem.isEmpty ? "You are a helpful coding assistant." : trimmedSystem
+            payload["instructions"] = trimmedSystem.isEmpty ? "You are a helpful assistant." : trimmedSystem
             payload["store"] = false
         } else {
             if !trimmedSystem.isEmpty { payload["instructions"] = system }
             if let temperature, !isReasoningModel(model) { payload["temperature"] = temperature }
             if maxTokens > 0 { payload["max_output_tokens"] = maxTokens }
         }
-        if !tools.isEmpty {
-            payload["tools"] = AgentToolSchemaBuilder.openAIResponsesTools(for: tools)
+        if !tools.isEmpty || !mcpTools.isEmpty {
+            var allTools = AgentToolSchemaBuilder.openAIResponsesTools(for: tools)
+            allTools.append(contentsOf: openAIResponsesMCPTools(for: mcpTools))
+            if !allTools.isEmpty {
+                payload["tools"] = allTools
+            }
         }
 
         var req = URLRequest(url: url)
@@ -1338,31 +1363,14 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:],
         enablePromptCaching: Bool = true,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
-        let formattedMessages: [[String: Any]] = history.map { turn in
-            if turn.attachments.isEmpty {
-                return ["role": turn.role.rawValue, "content": turn.text]
-            }
-            var blocks: [[String: Any]] = turn.attachments.map { img in
-                [
-                    "type": "image",
-                    "source": [
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": img.base64JPEG
-                    ]
-                ]
-            }
-            if !turn.text.isEmpty {
-                blocks.append(["type": "text", "text": turn.text])
-            }
-            return ["role": turn.role.rawValue, "content": blocks]
-        }
+        let formattedMessages = buildAnthropicMessages(history: history)
         let lowerModel = model.lowercased()
         let isLegacyClaude3 = lowerModel.contains("claude-3-")
             && !lowerModel.contains("3-5")
@@ -1379,20 +1387,26 @@ public enum AIProviderClient {
             "stream": true
         ]
         var betaFlags: [String] = []
-        if enablePromptCaching && !trimmedSystem.isEmpty {
-            payload["system"] = [
-                [
-                    "type": "text",
-                    "text": system,
-                    "cache_control": ["type": "ephemeral"]
+        if !trimmedSystem.isEmpty {
+            if enablePromptCaching {
+                payload["system"] = [
+                    [
+                        "type": "text",
+                        "text": system,
+                        "cache_control": ["type": "ephemeral"]
+                    ]
                 ]
-            ]
-            betaFlags.append("prompt-caching-2024-07-31")
-        } else {
-            payload["system"] = system
+                betaFlags.append("prompt-caching-2024-07-31")
+            } else {
+                payload["system"] = system
+            }
         }
-        if !tools.isEmpty {
-            payload["tools"] = AgentToolSchemaBuilder.anthropicTools(for: tools)
+        if !tools.isEmpty || !mcpTools.isEmpty {
+            var allTools = AgentToolSchemaBuilder.anthropicTools(for: tools)
+            allTools.append(contentsOf: anthropicMCPTools(for: mcpTools))
+            if !allTools.isEmpty {
+                payload["tools"] = allTools
+            }
         }
         if let temperature { payload["temperature"] = min(1.0, temperature) }
 
@@ -1537,6 +1551,7 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:],
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
@@ -1545,15 +1560,21 @@ public enum AIProviderClient {
             throw AIProviderError.invalidURL(base)
         }
         var payload: [String: Any] = [
-            "systemInstruction": ["parts": [["text": system]]],
             "contents": buildGeminiContents(history: history)
         ]
+        if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["systemInstruction"] = ["parts": [["text": system]]]
+        }
         var genConfig: [String: Any] = [:]
         if let temperature { genConfig["temperature"] = temperature }
         if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }
         if !genConfig.isEmpty { payload["generationConfig"] = genConfig }
-        if !tools.isEmpty {
-            payload["tools"] = AgentToolSchemaBuilder.geminiTools(for: tools)
+        if !tools.isEmpty || !mcpTools.isEmpty {
+            var declarations: [[String: Any]] = (AgentToolSchemaBuilder.geminiTools(for: tools).first?["functionDeclarations"] as? [[String: Any]]) ?? []
+            declarations.append(contentsOf: geminiMCPDeclarations(for: mcpTools))
+            if !declarations.isEmpty {
+                payload["tools"] = [["functionDeclarations": declarations]]
+            }
         }
 
         var req = URLRequest(url: url)
@@ -1649,23 +1670,142 @@ public enum AIProviderClient {
         }
     }
 
+    private static func detectImageMIMEType(_ data: Data) -> String {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 4, bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            return "image/png"
+        }
+        if bytes.count >= 4, bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 {
+            return "image/gif"
+        }
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "image/webp"
+        }
+        return "image/jpeg"
+    }
+
+    private static func historyContainsUserImages(_ history: [AIChatTurn]) -> Bool {
+        history.contains { turn in
+            turn.role == .user && turn.attachments.contains(where: { !$0.jpegData.isEmpty })
+        }
+    }
+
+    private static func mcpToolParametersObject(from schemaJSON: String) -> [String: Any] {
+        let trimmed = schemaJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let data = trimmed.data(using: .utf8),
+           var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if obj["type"] == nil {
+                obj["type"] = "object"
+            }
+            if obj["properties"] == nil && (obj["type"] as? String) == "object" {
+                obj["properties"] = [String: Any]()
+            }
+            return obj
+        }
+        return ["type": "object", "properties": [String: Any]()]
+    }
+
+    private static func sanitizeGeminiSchema(_ schema: [String: Any]) -> [String: Any] {
+        let unsupportedKeys: Set<String> = [
+            "$schema", "$id", "$defs", "definitions", "$ref", "additionalProperties",
+            "title", "default", "examples", "const", "oneOf", "anyOf", "allOf"
+        ]
+        var cleaned: [String: Any] = [:]
+        for (key, value) in schema {
+            if unsupportedKeys.contains(key) { continue }
+            if key == "properties", let props = value as? [String: Any] {
+                var sanitizedProps: [String: Any] = [:]
+                for (propName, propVal) in props {
+                    if let propDict = propVal as? [String: Any] {
+                        sanitizedProps[propName] = sanitizeGeminiSchema(propDict)
+                    }
+                }
+                cleaned[key] = sanitizedProps
+            } else if key == "items", let itemDict = value as? [String: Any] {
+                cleaned[key] = sanitizeGeminiSchema(itemDict)
+            } else {
+                cleaned[key] = value
+            }
+        }
+        if cleaned["type"] == nil {
+            cleaned["type"] = "object"
+        }
+        if cleaned["properties"] == nil && (cleaned["type"] as? String) == "object" {
+            cleaned["properties"] = [String: Any]()
+        }
+        return cleaned
+    }
+
+    private static func openAIChatMCPTools(for descriptors: [MCPToolDescriptor]) -> [[String: Any]] {
+        descriptors.map { tool in
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [
+                "type": "function",
+                "function": [
+                    "name": tool.qualifiedName,
+                    "description": desc.isEmpty ? "MCP tool \(tool.name) from \(tool.serverName)" : desc,
+                    "parameters": mcpToolParametersObject(from: tool.inputSchemaJSON)
+                ]
+            ]
+        }
+    }
+
+    private static func openAIResponsesMCPTools(for descriptors: [MCPToolDescriptor]) -> [[String: Any]] {
+        descriptors.map { tool in
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [
+                "type": "function",
+                "name": tool.qualifiedName,
+                "description": desc.isEmpty ? "MCP tool \(tool.name) from \(tool.serverName)" : desc,
+                "parameters": mcpToolParametersObject(from: tool.inputSchemaJSON)
+            ]
+        }
+    }
+
+    private static func anthropicMCPTools(for descriptors: [MCPToolDescriptor]) -> [[String: Any]] {
+        descriptors.map { tool in
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [
+                "name": tool.qualifiedName,
+                "description": desc.isEmpty ? "MCP tool \(tool.name) from \(tool.serverName)" : desc,
+                "input_schema": mcpToolParametersObject(from: tool.inputSchemaJSON)
+            ]
+        }
+    }
+
+    private static func geminiMCPDeclarations(for descriptors: [MCPToolDescriptor]) -> [[String: Any]] {
+        descriptors.map { tool in
+            let desc = tool.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [
+                "name": tool.qualifiedName,
+                "description": desc.isEmpty ? "MCP tool \(tool.name) from \(tool.serverName)" : desc,
+                "parameters": sanitizeGeminiSchema(mcpToolParametersObject(from: tool.inputSchemaJSON))
+            ]
+        }
+    }
+
     private static func buildOpenAIMessages(system: String, history: [AIChatTurn], includeSystem: Bool) -> [[String: Any]] {
         var messages: [[String: Any]] = []
         if includeSystem && !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messages.append(["role": "system", "content": system])
         }
         for turn in history {
-            if turn.attachments.isEmpty {
+            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
+            if validImages.isEmpty {
                 messages.append(["role": turn.role.rawValue, "content": turn.text])
             } else {
                 var parts: [[String: Any]] = []
                 if !turn.text.isEmpty {
                     parts.append(["type": "text", "text": turn.text])
                 }
-                for img in turn.attachments {
+                for img in validImages {
+                    let mime = detectImageMIMEType(img.jpegData)
                     parts.append([
                         "type": "image_url",
-                        "image_url": ["url": "data:image/jpeg;base64,\(img.base64JPEG)"]
+                        "image_url": ["url": "data:\(mime);base64,\(img.base64JPEG)"]
                     ])
                 }
                 messages.append(["role": turn.role.rawValue, "content": parts])
@@ -1676,27 +1816,53 @@ public enum AIProviderClient {
 
     private static func buildResponsesInput(history: [AIChatTurn]) -> [[String: Any]] {
         history.map { turn in
-            if turn.attachments.isEmpty || turn.role == .assistant {
+            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
+            if validImages.isEmpty {
                 return ["role": turn.role.rawValue, "content": turn.text]
             }
             var parts: [[String: Any]] = []
             if !turn.text.isEmpty {
                 parts.append(["type": "input_text", "text": turn.text])
             }
-            for img in turn.attachments {
+            for img in validImages {
+                let mime = detectImageMIMEType(img.jpegData)
                 parts.append([
                     "type": "input_image",
-                    "image_url": "data:image/jpeg;base64,\(img.base64JPEG)"
+                    "image_url": "data:\(mime);base64,\(img.base64JPEG)"
                 ])
             }
             return ["role": "user", "content": parts]
         }
     }
 
+    private static func buildAnthropicMessages(history: [AIChatTurn]) -> [[String: Any]] {
+        history.map { turn in
+            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
+            if validImages.isEmpty {
+                return ["role": turn.role.rawValue, "content": turn.text]
+            }
+            var blocks: [[String: Any]] = validImages.map { img in
+                [
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": detectImageMIMEType(img.jpegData),
+                        "data": img.base64JPEG
+                    ]
+                ]
+            }
+            if !turn.text.isEmpty {
+                blocks.append(["type": "text", "text": turn.text])
+            }
+            return ["role": turn.role.rawValue, "content": blocks]
+        }
+    }
+
     private static func buildGeminiContents(history: [AIChatTurn]) -> [[String: Any]] {
         history.map { turn in
-            var parts: [[String: Any]] = turn.attachments.map { img in
-                ["inlineData": ["mimeType": "image/jpeg", "data": img.base64JPEG]]
+            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
+            var parts: [[String: Any]] = validImages.map { img in
+                ["inlineData": ["mimeType": detectImageMIMEType(img.jpegData), "data": img.base64JPEG]]
             }
             if !turn.text.isEmpty || parts.isEmpty {
                 parts.append(["text": turn.text])
@@ -1742,7 +1908,7 @@ public enum AIProviderClient {
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload: [String: Any] = [
             "model": model,
-            "instructions": trimmedSystem.isEmpty ? "You are a helpful coding assistant." : trimmedSystem,
+            "instructions": trimmedSystem.isEmpty ? "You are a helpful assistant." : trimmedSystem,
             "input": buildResponsesInput(history: history),
             "store": false,
             "stream": true
@@ -1847,6 +2013,9 @@ public enum AIProviderClient {
         mergedHeaders["Editor-Version"] = "3012/8.0"
         mergedHeaders["Editor-Plugin-Version"] = "3012-copilot/1.0"
         mergedHeaders["Openai-Intent"] = "conversation-panel"
+        if historyContainsUserImages(history) {
+            mergedHeaders["Copilot-Vision-Request"] = "true"
+        }
         try await streamOpenAICompatible(
             base: effectiveBase,
             key: key,
@@ -2021,25 +2190,7 @@ public enum AIProviderClient {
         emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
-        let formattedMessages: [[String: Any]] = history.map { turn in
-            if turn.attachments.isEmpty {
-                return ["role": turn.role.rawValue, "content": turn.text]
-            }
-            var blocks: [[String: Any]] = turn.attachments.map { img in
-                [
-                    "type": "image",
-                    "source": [
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": img.base64JPEG
-                    ]
-                ]
-            }
-            if !turn.text.isEmpty {
-                blocks.append(["type": "text", "text": turn.text])
-            }
-            return ["role": turn.role.rawValue, "content": blocks]
-        }
+        let formattedMessages = buildAnthropicMessages(history: history)
         let lowerModel = model.lowercased()
         let isLegacyClaude3 = lowerModel.contains("claude-3-")
             && !lowerModel.contains("3-5")
@@ -2055,17 +2206,19 @@ public enum AIProviderClient {
             "stream": true
         ]
         var betaFlags: [String] = []
-        if enablePromptCaching && !trimmedSystem.isEmpty {
-            payload["system"] = [
-                [
-                    "type": "text",
-                    "text": system,
-                    "cache_control": ["type": "ephemeral"]
+        if !trimmedSystem.isEmpty {
+            if enablePromptCaching {
+                payload["system"] = [
+                    [
+                        "type": "text",
+                        "text": system,
+                        "cache_control": ["type": "ephemeral"]
+                    ]
                 ]
-            ]
-            betaFlags.append("prompt-caching-2024-07-31")
-        } else {
-            payload["system"] = system
+                betaFlags.append("prompt-caching-2024-07-31")
+            } else {
+                payload["system"] = system
+            }
         }
         if let temperature { payload["temperature"] = min(1.0, temperature) }
 
@@ -2118,9 +2271,11 @@ public enum AIProviderClient {
             throw AIProviderError.invalidURL(base)
         }
         var payload: [String: Any] = [
-            "systemInstruction": ["parts": [["text": system]]],
             "contents": buildGeminiContents(history: history)
         ]
+        if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["systemInstruction"] = ["parts": [["text": system]]]
+        }
         var genConfig: [String: Any] = [:]
         if let temperature { genConfig["temperature"] = temperature }
         if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }

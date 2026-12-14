@@ -715,7 +715,7 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
-        AIProviderPreset(id: "builtin_free_ai", name: "3012 Free AI (Dùng ngay • 0 Key)", format: .openAICompatible,
+        AIProviderPreset(id: "builtin_free_ai", name: "Kilo AI Gateway (Free • 0 Key)", format: .openAICompatible,
                          baseURL: FreeLLMDirectoryCore.kiloGatewayBaseURL, requiresAPIKey: false, isLocal: false,
                          symbol: "terminal", defaultModelFilter: ":free, kilo-auto/free, openrouter/free",
                          note: "Sẵn dùng ngay không cần API Key hay đăng ký (Kilo AI Gateway • 200 lượt/giờ)"),

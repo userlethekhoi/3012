@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 public struct AgentSkill: Identifiable, Codable, Equatable, Sendable {
     public let id: String
@@ -267,13 +270,139 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
     public let createdAt: Date
     public var updatedAt: Date
     public var messages: [AIChatMessage]
+    public var isPinned: Bool
 
-    public init(id: UUID = UUID(), title: String, messages: [AIChatMessage]) {
+    public init(id: UUID = UUID(), title: String, messages: [AIChatMessage], isPinned: Bool = false) {
         self.id = id
         self.title = title
         self.createdAt = Date()
         self.updatedAt = Date()
         self.messages = messages
+        self.isPinned = isPinned
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case workspacePath, id, title, createdAt, updatedAt, messages, isPinned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Phiên mới"
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.messages = try c.decodeIfPresent([AIChatMessage].self, forKey: .messages) ?? []
+        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+    }
+}
+
+/// Decoupled observable streaming state updated with 55ms coalescing so high-frequency SSE chunks
+/// never trigger full-app SwiftUI redraws on `MainIDEWorkspaceView` / `AIAgentService`.
+@MainActor
+public final class AIAgentStreamState: ObservableObject {
+    @Published public var activeMessageID: UUID? = nil
+    @Published public var streamingText: String = ""
+    @Published public var streamingReasoning: String = ""
+    @Published public var isStreaming: Bool = false
+    @Published public var tick: Int = 0
+
+    private static let coalesceIntervalSec: Double = 0.055
+    private var bufferedText: String = ""
+    private var bufferedReasoning: String = ""
+    private var hasPendingChanges: Bool = false
+    private var lastFlushTime: Double = 0
+    private var pendingFlushTask: Task<Void, Never>? = nil
+
+    public init() {}
+
+    public func begin(messageID: UUID) {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        bufferedText = ""
+        bufferedReasoning = ""
+        hasPendingChanges = false
+        lastFlushTime = 0
+        activeMessageID = messageID
+        streamingText = ""
+        streamingReasoning = ""
+        isStreaming = true
+        tick &+= 1
+    }
+
+    public func appendBuffered(text: String = "", reasoning: String = "") {
+        guard isStreaming else { return }
+        var changed = false
+        if !text.isEmpty {
+            bufferedText += text
+            changed = true
+        }
+        if !reasoning.isEmpty {
+            bufferedReasoning += reasoning
+            changed = true
+        }
+        guard changed else { return }
+        hasPendingChanges = true
+        scheduleCoalescedFlushIfNeeded()
+    }
+
+    public func setBuffered(text: String, reasoning: String = "") {
+        guard isStreaming else { return }
+        if bufferedText != text || bufferedReasoning != reasoning {
+            bufferedText = text
+            bufferedReasoning = reasoning
+            hasPendingChanges = true
+            scheduleCoalescedFlushIfNeeded()
+        }
+    }
+
+    public func flushNow() {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        guard hasPendingChanges else { return }
+        hasPendingChanges = false
+        lastFlushTime = CFAbsoluteTimeGetCurrent()
+        streamingText = bufferedText
+        streamingReasoning = bufferedReasoning
+        tick &+= 1
+    }
+
+    public func finish() {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        hasPendingChanges = false
+        bufferedText = ""
+        bufferedReasoning = ""
+        lastFlushTime = 0
+        if isStreaming || activeMessageID != nil || !streamingText.isEmpty || !streamingReasoning.isEmpty {
+            isStreaming = false
+            activeMessageID = nil
+            streamingText = ""
+            streamingReasoning = ""
+            tick &+= 1
+        }
+    }
+
+    private func scheduleCoalescedFlushIfNeeded() {
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - lastFlushTime
+        if lastFlushTime == 0 || elapsed >= Self.coalesceIntervalSec {
+            flushNow()
+            return
+        }
+        guard pendingFlushTask == nil else { return }
+        let remainingSec = max(0.005, Self.coalesceIntervalSec - elapsed)
+        let delayNs = UInt64(remainingSec * 1_000_000_000)
+        pendingFlushTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingFlushTask = nil
+            self.flushNow()
+        }
     }
 }
 
@@ -283,6 +412,8 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
 public final class AIAgentService: ObservableObject {
     public let localAuth = LocalAIAuthService()
     let codexAccount = CodexAccountService()
+    /// Decoupled streaming token state (intentionally NOT `@Published` to avoid redrawing the editor per token).
+    public let streamState = AIAgentStreamState()
     private static let profilesKey = "3012.ai.profiles.v2"
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
@@ -299,11 +430,6 @@ public final class AIAgentService: ObservableObject {
     private static let modelRefreshInterval: TimeInterval = 6 * 3600
     /// How often the remote `nejib1/Free-LLM` daily directory is refreshed.
     private static let freeLLMDirectoryRefreshInterval: TimeInterval = 12 * 3600
-
-    private static let defaultWelcomeMessage = AIChatMessage(
-        role: .assistant,
-        text: "Xin chào! Mình là **3012 Coding Agent**.\n\nGõ `/` để gọi Skill (`/fix`, `/ui`, `/refactor`, `/test`...), `@` để gắn file hoặc context (`@problems`, `@terminal`, `@git`), hoặc đính kèm ảnh chụp giao diện / lỗi để mình sửa trực tiếp."
-    )
 
     @Published public private(set) var profiles: [AIProviderProfile] = []
     @Published public var activeProfileID: UUID? {
@@ -329,7 +455,7 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var customSkills: [AgentSkill] = []
     @Published public private(set) var sessions: [AIChatSession] = []
     @Published public var activeSessionID: UUID?
-    @Published public var messages: [AIChatMessage] = [AIAgentService.defaultWelcomeMessage] {
+    @Published public var messages: [AIChatMessage] = [] {
         didSet { scheduleSessionSync() }
     }
     @Published public private(set) var isThinking: Bool = false
@@ -477,13 +603,20 @@ public final class AIAgentService: ObservableObject {
                         }
                     }
                 }
+                // Upgrade migration: clear legacy pre-populated welcome bubble so users get a clean empty canvas.
+                if restored.messages.count == 1,
+                   restored.messages[0].role == .assistant,
+                   (restored.messages[0].text.contains("Xin chào! Mình là **3012 Coding Agent**")
+                    || restored.messages[0].text.contains("Đã làm mới phiên trò chuyện.")) {
+                    restored.messages = []
+                }
                 return restored
             }
             activeSessionID = sessions.first?.id
-            messages = sessions.first?.messages ?? [Self.defaultWelcomeMessage]
+            messages = sessions.first?.messages ?? []
             return
         }
-        let initial = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        let initial = AIChatSession(title: "Phiên mới", messages: [])
         sessions = [initial]
         activeSessionID = initial.id
         messages = initial.messages
@@ -526,14 +659,17 @@ public final class AIAgentService: ObservableObject {
     }
 
     private static func pruneSessions(_ raw: [AIChatSession], keepingActiveID: UUID?) -> [AIChatSession] {
-        let sorted = raw.sorted { $0.updatedAt > $1.updatedAt }
+        let sorted = raw.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            return lhs.updatedAt > rhs.updatedAt
+        }
         var perProjectCounts: [String: Int] = [:]
         var kept: [AIChatSession] = []
         for session in sorted {
             let bucket = session.workspacePath ?? "__global__"
             let count = perProjectCounts[bucket, default: 0]
             let isActive = (session.id == keepingActiveID)
-            if isActive || (count < 15 && kept.count < 60) {
+            if isActive || session.isPinned || (count < 15 && kept.count < 60) {
                 kept.append(session)
                 perProjectCounts[bucket] = count + 1
             }
@@ -578,13 +714,167 @@ public final class AIAgentService: ObservableObject {
 
     public func createNewSession() {
         stopGenerating()
-        var fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        var fresh = AIChatSession(title: "Phiên mới", messages: [])
         fresh.workspacePath = currentProjectPath
         sessions.insert(fresh, at: 0)
         sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
         activeSessionID = fresh.id
         setMessagesWithoutSync(fresh.messages)
         persistSessions()
+    }
+
+    public func clearProjectSessions() {
+        stopGenerating()
+        sessions.removeAll { $0.workspacePath == currentProjectPath || $0.workspacePath == nil }
+        createNewSession()
+    }
+
+    public func togglePinSession(id: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].isPinned.toggle()
+        persistSessions()
+    }
+
+    public func renameSession(id: UUID, title: String) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].title = String(clean.prefix(80))
+        sessions[idx].updatedAt = Date()
+        persistSessions()
+    }
+
+    public func filteredSessions(projectPath: String?, query: String) -> [AIChatSession] {
+        let scoped: [AIChatSession]
+        if let projectPath, !projectPath.isEmpty {
+            scoped = sessions.filter { $0.workspacePath == projectPath || $0.workspacePath == nil }
+        } else {
+            scoped = sessions
+        }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched: [AIChatSession]
+        if trimmedQuery.isEmpty {
+            matched = scoped
+        } else {
+            matched = scoped.filter { session in
+                if session.title.localizedCaseInsensitiveContains(trimmedQuery) {
+                    return true
+                }
+                return session.messages.contains { msg in
+                    msg.role != .system && msg.text.localizedCaseInsensitiveContains(trimmedQuery)
+                }
+            }
+        }
+        return matched.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+    }
+
+    public func prepareEditAndResend(messageID: UUID) -> String? {
+        stopGenerating()
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }),
+              messages[idx].role == .user else {
+            return nil
+        }
+        let originalText = messages[idx].text
+        let kept = Array(messages.prefix(idx))
+        setMessagesWithoutSync(kept)
+        syncMessagesToActiveSession()
+        streamRevision &+= 1
+        return originalText
+    }
+
+    /// Lightweight, non-persisted inline ghost-text completion for the code editor.
+    /// Respects Business workspace isolation, task cancellation, and a strict 4-second timeout;
+    /// never mutates `messages`, `sessions`, `isThinking`, or `streamState`.
+    public func requestInlineGhostCompletion(
+        fullText: String,
+        cursorUTF16Offset: Int,
+        fileName: String,
+        language: String
+    ) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        guard let context = AIGhostTextCore.extractContext(
+            fullText: fullText,
+            cursorUTF16Offset: cursorUTF16Offset,
+            fileName: fileName,
+            language: language,
+            maxPrefixChars: 2400,
+            maxSuffixChars: 800
+        ) else {
+            return nil
+        }
+
+        guard let active = activeProfile else { return nil }
+        let targetProfile: AIProviderProfile
+        if isProfileBusinessIsolated(active) {
+            targetProfile = active
+        } else if enableSmartRouting,
+                  let routed = resolvedProfileForIntent(.fastLookupOrCompact),
+                  !isProfileBusinessIsolated(routed) {
+            targetProfile = routed
+        } else {
+            targetProfile = active
+        }
+
+        // Skip SSH Codex bridge and unready profiles for lightweight inline ghost completions.
+        guard targetProfile.format != .codexAccount,
+              isProfileReadyForRequest(targetProfile) else {
+            return nil
+        }
+
+        let credsResult = await resolveOutboundCredentials(for: targetProfile.id)
+        guard !Task.isCancelled, case .success(let creds) = credsResult else {
+            return nil
+        }
+
+        let prompt = AIGhostTextCore.buildCompletionPrompt(context: context)
+        let stream = AIProviderClient.streamChat(
+            format: creds.profile.format,
+            baseURL: creds.profile.baseURL,
+            apiKey: creds.apiKey,
+            model: creds.model,
+            systemPrompt: "",
+            history: [AIChatTurn(role: .user, text: prompt)],
+            temperature: 0.1,
+            maxOutputTokens: 160,
+            customConfig: creds.profile.customPostConfig,
+            extraHeaders: creds.extraHeaders,
+            enablePromptCaching: false
+        )
+
+        let rawOutput: String? = await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                var acc = ""
+                do {
+                    for try await chunk in stream {
+                        if Task.isCancelled { return nil }
+                        acc += chunk
+                        if acc.count >= 600 { break }
+                    }
+                } catch {
+                    return acc.isEmpty ? nil : acc
+                }
+                return acc
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        guard !Task.isCancelled, let raw = rawOutput, !raw.isEmpty else {
+            return nil
+        }
+        return AIGhostTextCore.sanitizeSuggestion(
+            raw,
+            prefix: context.prefix,
+            suffix: context.suffix,
+            maxLines: 8
+        )
     }
 
     public func switchSession(to id: UUID) {
@@ -700,9 +990,6 @@ public final class AIAgentService: ObservableObject {
 
         let keepStartConvIdx = conversationalIndices[conversationalIndices.count - safeKeep]
         var compactedMessages: [AIChatMessage] = []
-        if let first = nonStreaming.first, first.id == Self.defaultWelcomeMessage.id {
-            compactedMessages.append(first)
-        }
         compactedMessages.append(AIChatMessage(
             role: .system,
             text: result.summary
@@ -855,7 +1142,7 @@ public final class AIAgentService: ObservableObject {
         let target = resolvedProfileForIntent(.crossModelReview) ?? active
         let usedAlternate = (target.id != active.id)
         let system = """
-        You are an independent Principal Code & Security Reviewer inside 3012 Mobile IDE.
+        You are an independent Code & Security Reviewer.
         Audit the provided diff strictly for logic bugs, race conditions, nil/bounds crashes, security flaws, and missing edge cases.
         Reply concisely in the user's language with severity tags ([CRITICAL], [WARN], [OK]).
         """
@@ -1405,7 +1692,7 @@ public final class AIAgentService: ObservableObject {
             deleteProfile(id: pid)
         }
         if wasActive {
-            let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+            let isAlreadyFreshSession = messages.isEmpty
             if !isAlreadyFreshSession {
                 flushHistoryToDisk()
                 createNewSession()
@@ -1515,7 +1802,7 @@ public final class AIAgentService: ObservableObject {
         let preset = AIProviderPreset.preset(id: "builtin_free_ai")
             ?? AIProviderPreset(
                 id: "builtin_free_ai",
-                name: "3012 Free AI (Dùng ngay • 0 Key)",
+                name: "Kilo AI Gateway (Free • 0 Key)",
                 format: .openAICompatible,
                 baseURL: FreeLLMDirectoryCore.kiloGatewayBaseURL,
                 requiresAPIKey: false,
@@ -1728,7 +2015,7 @@ public final class AIAgentService: ObservableObject {
                 stopGenerating()
             }
             if crossesBoundary {
-                let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+                let isAlreadyFreshSession = messages.isEmpty
                 if !isAlreadyFreshSession {
                     flushHistoryToDisk()
                     createNewSession()
@@ -1758,7 +2045,7 @@ public final class AIAgentService: ObservableObject {
                 || crossesWorkspace
             if crossesIsolationBoundary {
                 stopGenerating()
-                let isAlreadyFreshSession = (messages.count == 1 && messages.first?.id == Self.defaultWelcomeMessage.id)
+                let isAlreadyFreshSession = messages.isEmpty
                 if !isAlreadyFreshSession {
                     flushHistoryToDisk()
                     createNewSession()
@@ -1888,9 +2175,7 @@ public final class AIAgentService: ObservableObject {
 
     public func clearConversation() {
         stopGenerating()
-        messages = [
-            AIChatMessage(role: .assistant, text: "Đã làm mới phiên trò chuyện. Hãy giao yêu cầu mới cho mình nhé!")
-        ]
+        messages = []
     }
 
     public func stopGenerating() {
@@ -1898,13 +2183,26 @@ public final class AIAgentService: ObservableObject {
         generationTask?.cancel()
         generationTask = nil
         isThinking = false
+        streamState.flushNow()
+        let activeStreamID = streamState.activeMessageID
+        let liveText = streamState.streamingText
+        let liveReasoning = streamState.streamingReasoning
         for idx in messages.indices where messages[idx].isStreaming {
-            let existing = messages[idx].text
+            let existing: String
+            if messages[idx].id == activeStreamID && liveText.count >= messages[idx].text.count {
+                existing = liveText
+            } else {
+                existing = messages[idx].text
+            }
+            if messages[idx].id == activeStreamID && !liveReasoning.isEmpty {
+                messages[idx].thinkingText = liveReasoning
+            }
             messages[idx].text = (existing.isEmpty ? "" : existing + "\n\n") + "_(Đã dừng)_"
             messages[idx].isStreaming = false
             messages[idx].pendingCodexOperationID = nil
             messages[idx].pendingCodexProfileID = nil
         }
+        streamState.finish()
         streamRevision &+= 1
     }
 
@@ -1977,6 +2275,7 @@ public final class AIAgentService: ObservableObject {
         gitDiffSummary: String = "",
         workspaceRootPath: String? = nil,
         projectMemoryContext: String = "",
+        includeWorkspaceContext: Bool? = nil,
         existingFileReader: @escaping (String) -> String?
     ) async {
         let cleanPrompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2030,8 +2329,24 @@ public final class AIAgentService: ObservableObject {
         }
         let activeSkillInstructions = resolveActiveSkills(in: userText)
         let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: snapshotReader)
+        let hasExplicitWorkspaceMention = hasExplicitContextMention(in: userText)
+            || !mentionedFilesBlock.isEmpty
+            || !activeSkillInstructions.isEmpty
+
+        let isPlainChatMode: Bool
+        if activeChatMode == .ask {
+            if includeWorkspaceContext == true {
+                isPlainChatMode = false
+            } else {
+                isPlainChatMode = !hasExplicitWorkspaceMention
+            }
+        } else {
+            isPlainChatMode = false
+        }
+
+        let allowCodeEdits = (activeChatMode == .agent) || !activeSkillInstructions.isEmpty
         let workspaceRulesBlock: String = {
-            guard let workspaceRootPath, !workspaceRootPath.isEmpty else { return "" }
+            guard !isPlainChatMode, let workspaceRootPath, !workspaceRootPath.isEmpty else { return "" }
             let rootURL = URL(fileURLWithPath: workspaceRootPath, isDirectory: true)
             let ruleDocs = WorkspaceRulesLoader.load(from: rootURL, maxTotalChars: 4000)
             return WorkspaceRulesLoader.mergedPromptBlock(from: ruleDocs)
@@ -2051,7 +2366,9 @@ public final class AIAgentService: ObservableObject {
             mentionedFilesBlock: mentionedFilesBlock,
             activeSkillInstructions: activeSkillInstructions,
             projectMemoryContext: projectMemoryContext,
-            workspaceRulesBlock: workspaceRulesBlock
+            workspaceRulesBlock: workspaceRulesBlock,
+            isPlainChatMode: isPlainChatMode,
+            allowCodeEdits: allowCodeEdits
         )
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -2070,6 +2387,21 @@ public final class AIAgentService: ObservableObject {
             generationTask = nil
             isThinking = false
         }
+    }
+
+    private func hasExplicitContextMention(in prompt: String) -> Bool {
+        let lower = prompt.lowercased()
+        let ns = lower as NSString
+        let tokens = ["@active", "@selection", "@problems", "@terminal", "@git"]
+        for tok in tokens {
+            let escaped = NSRegularExpression.escapedPattern(for: tok)
+            let pattern = "(?:^|\\s)\(escaped)(?=$|[\\s.,!?;:)])"
+            if let rx = try? NSRegularExpression(pattern: pattern, options: []),
+               rx.firstMatch(in: lower, range: NSRange(location: 0, length: ns.length)) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     private func resolveActiveSkills(in prompt: String) -> String {
@@ -2528,6 +2860,8 @@ public final class AIAgentService: ObservableObject {
         let activeSkillInstructions: String
         var projectMemoryContext: String = ""
         var workspaceRulesBlock: String = ""
+        var isPlainChatMode: Bool = false
+        var allowCodeEdits: Bool = true
     }
 
     private func runGeneration(
@@ -2584,6 +2918,12 @@ public final class AIAgentService: ObservableObject {
         }
         messages.append(placeholder)
         let messageID = placeholder.id
+        streamState.begin(messageID: messageID)
+        defer {
+            if self.activeGenerationID == generationID && self.streamState.activeMessageID == messageID {
+                self.streamState.finish()
+            }
+        }
 
         var accumulated = ""
         var accumulatedThinking = ""
@@ -2591,7 +2931,7 @@ public final class AIAgentService: ObservableObject {
         var thinkingDurationSec: Double? = nil
         var reportedInputTokens: Int? = nil
         var reportedOutputTokens: Int? = nil
-        var lastFlush = Date.distantPast
+        var lastCheckpointAt = CFAbsoluteTimeGetCurrent()
 
         do {
             if profile.format == .codexAccount {
@@ -2610,22 +2950,27 @@ public final class AIAgentService: ObservableObject {
                         }
                         accumulated += parsed.visibleText
                     }
-                    let now = Date()
-                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                    if !parsed.visibleText.isEmpty || !parsed.thinkingText.isEmpty {
+                        streamState.appendBuffered(text: parsed.visibleText, reasoning: parsed.thinkingText)
+                    }
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastCheckpointAt >= 2.5 {
                         let liveThinking = accumulatedThinking.isEmpty ? nil : accumulatedThinking
-                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, now.timeIntervalSince($0)) }
+                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, Date().timeIntervalSince($0)) }
                         updateMessage(messageID) {
                             $0.text = accumulated
                             $0.thinkingText = liveThinking
                             $0.thinkingDurationSec = liveDur
                         }
-                        streamRevision &+= 1
-                        lastFlush = now
+                        lastCheckpointAt = now
                     }
                 }
                 let tail = reasoningParser.flush()
                 accumulatedThinking += tail.thinkingText
                 accumulated += tail.visibleText
+                if !tail.visibleText.isEmpty || !tail.thinkingText.isEmpty {
+                    streamState.appendBuffered(text: tail.visibleText, reasoning: tail.thinkingText)
+                }
             } else {
                 let outboundAuth: (apiKey: String, extraHeaders: [String: String])
                 if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || (profile.localAccountID != nil && apiKey.isEmpty) {
@@ -2636,6 +2981,7 @@ public final class AIAgentService: ObservableObject {
                             $0.text = error.localizedDescription
                             $0.isStreaming = false
                         }
+                        streamState.finish()
                         streamRevision &+= 1
                         return
                     }
@@ -2657,34 +3003,35 @@ public final class AIAgentService: ObservableObject {
                     case .thinking(let t):
                         if thinkingStartDate == nil { thinkingStartDate = Date() }
                         accumulatedThinking += t
+                        streamState.appendBuffered(text: "", reasoning: t)
                     case .text(let s):
                         if let start = thinkingStartDate, thinkingDurationSec == nil {
                             thinkingDurationSec = max(0.1, Date().timeIntervalSince(start))
                         }
                         accumulated += s
+                        streamState.appendBuffered(text: s, reasoning: "")
                     case .usage(let inTok, let outTok):
                         if inTok > 0 { reportedInputTokens = inTok }
                         if outTok > 0 { reportedOutputTokens = outTok }
                     case .toolCall:
                         break
                     }
-                    let now = Date()
-                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastCheckpointAt >= 2.5 {
                         let liveThinking = accumulatedThinking.isEmpty ? nil : accumulatedThinking
-                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, now.timeIntervalSince($0)) }
+                        let liveDur = thinkingDurationSec ?? thinkingStartDate.map { max(0.1, Date().timeIntervalSince($0)) }
                         updateMessage(messageID) {
                             $0.text = accumulated
                             $0.thinkingText = liveThinking
                             $0.thinkingDurationSec = liveDur
                         }
-                        streamRevision &+= 1
-                        lastFlush = now
+                        lastCheckpointAt = now
                     }
                 }
             }
             guard self.activeGenerationID == generationID else { return }
             if Task.isCancelled {
-                finishStopped(messageID, accumulated: accumulated)
+                finishStopped(messageID, accumulated: accumulated, reasoning: accumulatedThinking)
             } else {
                 let (cleaned, parsedEdits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
                 let edits = parsedEdits.map { parsed -> AgentProposedEdit in
@@ -2712,6 +3059,7 @@ public final class AIAgentService: ObservableObject {
                     $0.pendingCodexOperationID = nil
                     $0.pendingCodexProfileID = nil
                 }
+                streamState.finish()
                 let historyPromptText = history.map(\.text).joined(separator: "\n")
                 recordTokenTelemetry(
                     projectPath: workspaceRootPath,
@@ -2726,7 +3074,7 @@ public final class AIAgentService: ObservableObject {
         } catch {
             guard self.activeGenerationID == generationID else { return }
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                finishStopped(messageID, accumulated: accumulated)
+                finishStopped(messageID, accumulated: accumulated, reasoning: accumulatedThinking)
             } else if enableAutoFallback && accumulated.isEmpty && profile.format != .codexAccount
                         && !isProfileBusinessIsolated(profile) &&
                         AIFallbackPolicy.shouldFallback(
@@ -2741,14 +3089,17 @@ public final class AIAgentService: ObservableObject {
                    case .success(let backupReq) = await streamDirectTurn(profileID: backupID, systemPrompt: systemPrompt, history: history) {
                     guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
                     let backupProfile = self.profile(id: backupID)
+                    let liveBanner = "_[Auto-Fallback] → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
                     updateMessage(messageID) {
                         $0.modelLabel = backupReq.modelLabel
                         $0.providerLabel = "\(backupReq.profileName) (Fallback)"
                         $0.providerBrandID = backupProfile?.chatBrand?.rawValue
                         $0.text = "_[Auto-Fallback] \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
                     }
+                    streamState.begin(messageID: messageID)
+                    streamState.appendBuffered(text: liveBanner, reasoning: "")
                     var fallbackAccumulated = ""
-                    var fbFlush = Date.distantPast
+                    var fbCheckpointAt = CFAbsoluteTimeGetCurrent()
                     do {
                         for try await chunk in backupReq.stream {
                             guard self.activeGenerationID == generationID else { return }
@@ -2757,13 +3108,13 @@ public final class AIAgentService: ObservableObject {
                                 return
                             }
                             fallbackAccumulated += chunk
-                            let now = Date()
-                            if now.timeIntervalSince(fbFlush) > 0.05 {
+                            streamState.appendBuffered(text: chunk, reasoning: "")
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if now - fbCheckpointAt >= 2.5 {
                                 updateMessage(messageID) {
-                                    $0.text = "_[Auto-Fallback] → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n" + fallbackAccumulated
+                                    $0.text = liveBanner + fallbackAccumulated
                                 }
-                                streamRevision &+= 1
-                                fbFlush = now
+                                fbCheckpointAt = now
                             }
                         }
                         guard self.activeGenerationID == generationID else { return }
@@ -2785,6 +3136,7 @@ public final class AIAgentService: ObservableObject {
                             $0.proposedEdits = edits
                             $0.isStreaming = false
                         }
+                        streamState.finish()
                         let historyPromptText = history.map(\.text).joined(separator: "\n")
                         recordTokenTelemetry(
                             projectPath: workspaceRootPath,
@@ -2803,6 +3155,7 @@ public final class AIAgentService: ObservableObject {
                                 $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
                                 $0.isStreaming = false
                             }
+                            streamState.finish()
                         }
                     }
                 } else {
@@ -2812,6 +3165,7 @@ public final class AIAgentService: ObservableObject {
                         $0.text = errorText
                         $0.isStreaming = false
                     }
+                    streamState.finish()
                 }
             } else {
                 let errorText = friendlyErrorText(error, profile: profile, model: model)
@@ -2819,9 +3173,11 @@ public final class AIAgentService: ObservableObject {
                     $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
                     $0.isStreaming = false
                 }
+                streamState.finish()
             }
         }
         if self.activeGenerationID == generationID {
+            streamState.finish()
             streamRevision &+= 1
         }
     }
@@ -2852,9 +3208,15 @@ public final class AIAgentService: ObservableObject {
         updateMessage(messageID) {
             $0.isStreaming = true
         }
+        streamState.begin(messageID: messageID)
 
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
+            defer {
+                if self.activeGenerationID == generationID && self.streamState.activeMessageID == messageID {
+                    self.streamState.finish()
+                }
+            }
             let stream = self.codexAccount.stream(
                 profile: profile,
                 system: "",
@@ -2863,16 +3225,16 @@ public final class AIAgentService: ObservableObject {
                 recoverOnly: true
             )
             var accumulated = ""
-            var lastFlush = Date.distantPast
+            var lastCheckpointAt = CFAbsoluteTimeGetCurrent()
             do {
                 for try await chunk in stream {
                     guard self.activeGenerationID == generationID else { return }
                     accumulated += chunk
-                    let now = Date()
-                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                    self.streamState.appendBuffered(text: chunk, reasoning: "")
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastCheckpointAt >= 2.5 {
                         self.updateMessage(messageID) { $0.text = accumulated }
-                        self.streamRevision &+= 1
-                        lastFlush = now
+                        lastCheckpointAt = now
                     }
                 }
                 guard self.activeGenerationID == generationID else { return }
@@ -2891,6 +3253,7 @@ public final class AIAgentService: ObservableObject {
                     $0.pendingCodexOperationID = nil
                     $0.pendingCodexProfileID = nil
                 }
+                self.streamState.finish()
             } catch {
                 guard self.activeGenerationID == generationID else { return }
                 if Task.isCancelled || error is CancellationError {
@@ -2902,9 +3265,11 @@ public final class AIAgentService: ObservableObject {
                         $0.text += "\n\n_(Khôi phục Codex thất bại: \(errMsg))_"
                         $0.isStreaming = false
                     }
+                    self.streamState.finish()
                 }
             }
             if self.activeGenerationID == generationID {
+                self.streamState.finish()
                 self.streamRevision &+= 1
             }
         }
@@ -2916,13 +3281,17 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
-    private func finishStopped(_ id: UUID, accumulated: String) {
+    private func finishStopped(_ id: UUID, accumulated: String, reasoning: String = "") {
         updateMessage(id) {
             $0.text = (accumulated.isEmpty ? "" : accumulated + "\n\n") + "_(Đã dừng)_"
+            if !reasoning.isEmpty {
+                $0.thinkingText = reasoning
+            }
             $0.isStreaming = false
             $0.pendingCodexOperationID = nil
             $0.pendingCodexProfileID = nil
         }
+        streamState.finish()
     }
 
     private func updateMessage(_ id: UUID, _ mutate: (inout AIChatMessage) -> Void) {
@@ -3030,11 +3399,17 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func buildSystemPrompt(_ ctx: PromptContext) -> String {
+        if ctx.isPlainChatMode {
+            return ""
+        }
+
         var sections: [String] = [
-            """
-            You are the built-in Coding Agent inside '3012', a native iOS / iPadOS code editor (similar to Cursor, VS Code Copilot and Antigravity).
-            Reply in the user's language. Keep explanations concise and mobile-friendly.
-            To modify an existing file cleanly (especially larger files), prefer surgical SEARCH/REPLACE patches:
+            "Workspace context attached below. Reply in the user's language and keep explanations concise."
+        ]
+
+        if ctx.allowCodeEdits {
+            sections.append("""
+            When proposing edits to an existing file, prefer surgical SEARCH/REPLACE patches:
             <file_patch path="relative/path/to/file.ext">
             <<<<<<< SEARCH
             exact existing lines with enough surrounding context to match uniquely
@@ -3042,16 +3417,14 @@ public final class AIAgentService: ObservableObject {
             replacement lines
             >>>>>>> REPLACE
             </file_patch>
-            To create a new file or replace a short file completely, output the COMPLETE file content inside:
+            To create a new file or replace a short file completely, output the complete file content inside:
             <file_edit path="relative/path/to/file.ext">
             ...full file content...
             </file_edit>
             Do NOT wrap <file_patch> or <file_edit> inside markdown code fences. You may output multiple blocks in one reply.
-            To propose a Linux SSH test, emit one <test_command>shell command</test_command> outside file edits.
-            This command is a proposal: the user must approve it. It runs on a temporary source copy on the connected VPS, not on the live project. Include dependency installation only when needed and explain it. Never claim tests passed without actual exit-code/log evidence.
-            Source upload excludes caches, .env files and key files; tests needing those fixtures must say so.
-            """
-        ]
+            To propose an SSH test command for user approval, emit one <test_command>shell command</test_command> outside file edits. Never claim tests passed without actual exit-code/log evidence.
+            """)
+        }
 
         if !ctx.workspaceRulesBlock.isEmpty { sections.append(ctx.workspaceRulesBlock) }
         sections.append(activeChatMode.systemInstruction)
@@ -3059,12 +3432,18 @@ public final class AIAgentService: ObservableObject {
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
         }
-        sections.append("Workspace files:\n\(ctx.workspaceTree)")
-        sections.append("Active file: \(ctx.activeFilePath ?? "None")")
+        if !ctx.workspaceTree.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("Workspace files:\n\(ctx.workspaceTree)")
+        }
+        if let activePath = ctx.activeFilePath, !activePath.isEmpty {
+            sections.append("Active file: \(activePath)")
+        }
         if let snippet = ctx.selectedSnippet, !snippet.isEmpty {
             sections.append("Selected snippet:\n\(snippet)")
         }
-        sections.append("Active file content:\n\(ctx.activeFileContent ?? "(No open file)")")
+        if let activeContent = ctx.activeFileContent, !activeContent.isEmpty {
+            sections.append("Active file content:\n\(activeContent)")
+        }
         if !ctx.mentionedFilesBlock.isEmpty {
             sections.append("Referenced @files:\n\(ctx.mentionedFilesBlock)")
         }
@@ -3074,26 +3453,49 @@ public final class AIAgentService: ObservableObject {
         if !ctx.gitDiffSummary.isEmpty {
             sections.append("Current @git status/diff:\n\(ctx.gitDiffSummary)")
         }
-        sections.append("Latest @terminal / console output:\n\(String(ctx.lastConsoleOutput.suffix(1800)))")
+        let consoleTail = String(ctx.lastConsoleOutput.suffix(1800)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !consoleTail.isEmpty {
+            sections.append("Latest @terminal / console output:\n\(consoleTail)")
+        }
 
         return sections.joined(separator: "\n\n")
     }
 
     /// The on-device model has a small context window, so the context is trimmed aggressively.
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
-        let file = ctx.activeFileContent.map { String($0.prefix(4000)) } ?? "(No open file)"
-        let rulesLine = ctx.workspaceRulesBlock.isEmpty ? "" : "Rules:\n\(String(ctx.workspaceRulesBlock.prefix(1200)))\n"
-        return """
-        You are a concise coding assistant inside the 3012 iOS code editor. Reply in the user's language.
-        To change a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
-        \(rulesLine)Active file: \(ctx.activeFilePath ?? "None")
-        \(ctx.selectedSnippet.map { "Selection:\n\(String($0.prefix(1200)))\n" } ?? "")
-        File content:
-        \(file)
-        Project memory: \(String(ctx.projectMemoryContext.prefix(2000)))
-        To propose an SSH test for approval: <test_command>shell command</test_command>. Never claim it ran without evidence.
-        Console: \(String(ctx.lastConsoleOutput.suffix(500)))
-        """
+        if ctx.isPlainChatMode {
+            return ""
+        }
+
+        var parts: [String] = [
+            "Workspace context attached below. Reply concisely in the user's language."
+        ]
+        if ctx.allowCodeEdits {
+            parts.append("""
+            To edit a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
+            To propose an SSH test for approval: <test_command>shell command</test_command>. Never claim it ran without evidence.
+            """)
+        }
+        if !ctx.workspaceRulesBlock.isEmpty {
+            parts.append("Rules:\n\(String(ctx.workspaceRulesBlock.prefix(1200)))")
+        }
+        if let activePath = ctx.activeFilePath, !activePath.isEmpty {
+            parts.append("Active file: \(activePath)")
+        }
+        if let snippet = ctx.selectedSnippet, !snippet.isEmpty {
+            parts.append("Selection:\n\(String(snippet.prefix(1200)))")
+        }
+        if let file = ctx.activeFileContent, !file.isEmpty {
+            parts.append("File content:\n\(String(file.prefix(4000)))")
+        }
+        if !ctx.projectMemoryContext.isEmpty {
+            parts.append("Project memory: \(String(ctx.projectMemoryContext.prefix(2000)))")
+        }
+        let consoleTail = String(ctx.lastConsoleOutput.suffix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !consoleTail.isEmpty {
+            parts.append("Console: \(consoleTail)")
+        }
+        return parts.joined(separator: "\n\n")
     }
 
     // MARK: - Persistence & Migration

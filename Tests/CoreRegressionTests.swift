@@ -35,10 +35,15 @@ enum CoreRegressionTests {
         testAgentEngineV2Core()
         testPhase0RegressionFixes()
         try testFreeLLMDirectoryCore()
+        testGitMergeConflictCore()
+        try testMCPClientCore()
+        testHTTPCollectionCore()
+        testAIStreamPerformanceCore()
+        testOnDeviceAgentMCPPolicy()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -4701,7 +4706,7 @@ enum CoreRegressionTests {
         precondition(snapshot.providers[4].id == "alpha-paid-card")
         precondition(!snapshot.providers[4].isNoCardRequired)
 
-        // 3. Built-in 3012 Free AI preset & profile invariants
+        // 3. Built-in Kilo Free (builtin_free_ai) preset & profile invariants
         guard let freePreset = AIProviderPreset.preset(id: "builtin_free_ai") else {
             fatalError("Expected builtin_free_ai preset")
         }
@@ -4828,5 +4833,747 @@ enum CoreRegressionTests {
         precondition(pinnedKilo.keyHelpURL == "https://kilo.ai/docs")
         precondition(pinnedKilo.models.first == "kilo-auto/free")
         precondition(pinnedKilo.models.contains("upstream/new-free:free"))
+    }
+
+    static func testGitMergeConflictCore() {
+        // 1. Standard 2-way conflict with LF line endings
+        let twoWay = """
+        header
+        <<<<<<< HEAD
+        let value = 1
+        =======
+        let value = 2
+        >>>>>>> feature/new-value
+        footer
+        """
+        precondition(GitMergeConflictCore.hasConflictMarkers(twoWay))
+        var twoWayDoc = GitMergeConflictCore.parse(twoWay)
+        precondition(twoWayDoc.lineEnding == "\n")
+        precondition(twoWayDoc.conflicts.count == 1)
+        precondition(twoWayDoc.unresolvedCount == 1)
+        precondition(!twoWayDoc.isFullyResolved)
+
+        let first = twoWayDoc.conflicts[0]
+        precondition(first.startLine == 2 && first.endLine == 6)
+        precondition(first.currentLabel == "HEAD")
+        precondition(first.baseLabel == nil && first.baseContent == nil)
+        precondition(first.incomingLabel == "feature/new-value")
+        precondition(first.currentContent == "let value = 1")
+        precondition(first.incomingContent == "let value = 2")
+
+        twoWayDoc.conflicts[0].choice = .keepCurrent
+        precondition(twoWayDoc.isFullyResolved)
+        precondition(GitMergeConflictCore.applyResolutions(in: twoWayDoc) == "header\nlet value = 1\nfooter")
+
+        twoWayDoc.conflicts[0].choice = .keepIncoming
+        precondition(GitMergeConflictCore.applyResolutions(in: twoWayDoc) == "header\nlet value = 2\nfooter")
+
+        twoWayDoc.conflicts[0].choice = .keepBoth
+        precondition(GitMergeConflictCore.applyResolutions(in: twoWayDoc) == "header\nlet value = 1\nlet value = 2\nfooter")
+
+        twoWayDoc.conflicts[0].choice = .custom
+        twoWayDoc.conflicts[0].customResolution = "let value = 42"
+        precondition(GitMergeConflictCore.applyResolutions(in: twoWayDoc) == "header\nlet value = 42\nfooter")
+
+        // 2. diff3 (|||||||) + CRLF preservation + partial resolution + resolveAll
+        let diff3CRLF = [
+            "top",
+            "<<<<<<< HEAD",
+            "ours1",
+            "||||||| base-rev",
+            "ancestor1",
+            "=======",
+            "theirs1",
+            ">>>>>>> topic",
+            "middle",
+            "<<<<<<< HEAD",
+            "ours2",
+            "=======",
+            "theirs2",
+            ">>>>>>> topic",
+            "bottom"
+        ].joined(separator: "\r\n") + "\r\n"
+
+        precondition(GitMergeConflictCore.hasConflictMarkers(diff3CRLF))
+        var diff3Doc = GitMergeConflictCore.parse(diff3CRLF)
+        precondition(diff3Doc.lineEnding == "\r\n")
+        precondition(diff3Doc.conflicts.count == 2)
+        precondition(diff3Doc.conflicts[0].baseLabel == "base-rev")
+        precondition(diff3Doc.conflicts[0].baseContent == "ancestor1")
+        precondition(diff3Doc.conflicts[0].currentContent == "ours1")
+        precondition(diff3Doc.conflicts[0].incomingContent == "theirs1")
+
+        // Partial resolution leaves conflict #2 markers intact and preserves CRLF everywhere
+        diff3Doc.conflicts[0].choice = .keepBoth
+        precondition(diff3Doc.unresolvedCount == 1 && !diff3Doc.isFullyResolved)
+        let partialOutput = GitMergeConflictCore.applyResolutions(in: diff3Doc)
+        let expectedPartial = [
+            "top",
+            "ours1",
+            "theirs1",
+            "middle",
+            "<<<<<<< HEAD",
+            "ours2",
+            "=======",
+            "theirs2",
+            ">>>>>>> topic",
+            "bottom"
+        ].joined(separator: "\r\n") + "\r\n"
+        precondition(partialOutput == expectedPartial)
+        precondition(GitMergeConflictCore.hasConflictMarkers(partialOutput))
+        precondition(!partialOutput.replacingOccurrences(of: "\r\n", with: "").contains("\n"))
+
+        // resolveAll resolves every block cleanly
+        let allIncomingDoc = GitMergeConflictCore.resolveAll(in: diff3Doc, choice: .keepIncoming)
+        precondition(allIncomingDoc.unresolvedCount == 0 && allIncomingDoc.isFullyResolved)
+        let allIncomingOutput = GitMergeConflictCore.applyResolutions(in: allIncomingDoc)
+        precondition(allIncomingOutput == "top\r\ntheirs1\r\nmiddle\r\ntheirs2\r\nbottom\r\n")
+        precondition(!GitMergeConflictCore.hasConflictMarkers(allIncomingOutput))
+
+        // 3. Malformed / unclosed markers handled safely without corruption
+        let unclosed = "line1\n<<<<<<< HEAD\nours\n=======\ntheirs_without_close\n"
+        precondition(!GitMergeConflictCore.hasConflictMarkers(unclosed))
+        let unclosedDoc = GitMergeConflictCore.parse(unclosed)
+        precondition(unclosedDoc.conflicts.isEmpty)
+        precondition(GitMergeConflictCore.applyResolutions(in: unclosedDoc) == unclosed)
+
+        let nestedMalformed = "<<<<<<< abandoned\norphan\n<<<<<<< real\nleft\n=======\nright\n>>>>>>> done\n"
+        var nestedDoc = GitMergeConflictCore.parse(nestedMalformed)
+        precondition(nestedDoc.conflicts.count == 1)
+        precondition(nestedDoc.conflicts[0].currentLabel == "real")
+        nestedDoc.conflicts[0].choice = .keepCurrent
+        precondition(GitMergeConflictCore.applyResolutions(in: nestedDoc) == "<<<<<<< abandoned\norphan\nleft\n")
+
+        precondition(!GitMergeConflictCore.hasConflictMarkers(""))
+        precondition(!GitMergeConflictCore.hasConflictMarkers("plain code\nno conflicts\n"))
+    }
+
+    static func testMCPClientCore() throws {
+        // 1. Strict SSRF blocklist + valid public HTTPS checks
+        let blockedEndpoints = [
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://localhost./mcp",
+            "https://api.localhost/mcp",
+            "https://metadata.google.internal/mcp",
+            "https://100.64.0.1/mcp",
+            "https://0177.0.0.1/mcp",
+            "http://mcp.example.com/rpc",
+            "https://127.0.0.1/mcp",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5/mcp",
+            "https://192.168.1.10/mcp",
+            "https://[::1]/mcp",
+            "https://user:pass@mcp.example.com/rpc",
+            "https://0x7f.0.0.1/mcp",
+            "https://mcp.example.com:99999/rpc"
+        ]
+        for bad in blockedEndpoints {
+            precondition(!MCPClientCore.isSafePublicHTTPSURL(bad), "Expected SSRF endpoint to be blocked: \(bad)")
+        }
+
+        let allowedEndpoints = [
+            "https://mcp.example.com/v1/rpc",
+            "https://api.githubcopilot.com/mcp/",
+            "https://mcp.public-host.io:8443/sse"
+        ]
+        for good in allowedEndpoints {
+            precondition(MCPClientCore.isSafePublicHTTPSURL(good), "Expected valid HTTPS endpoint to be allowed: \(good)")
+        }
+
+        // 2. JSON-RPC request builders (initialize / tools/list / tools/call)
+        guard let initData = MCPClientCore.buildInitializeRequest(id: 1),
+              let initObj = try JSONSerialization.jsonObject(with: initData) as? [String: Any],
+              let initParams = initObj["params"] as? [String: Any] else {
+            fatalError("Failed to build initialize request")
+        }
+        precondition((initObj["jsonrpc"] as? String) == "2.0")
+        precondition((initObj["id"] as? Int) == 1)
+        precondition((initObj["method"] as? String) == "initialize")
+        precondition((initParams["protocolVersion"] as? String) == "2024-11-05")
+
+        guard let listData = MCPClientCore.buildListToolsRequest(id: 2),
+              let listObj = try JSONSerialization.jsonObject(with: listData) as? [String: Any] else {
+            fatalError("Failed to build tools/list request")
+        }
+        precondition((listObj["method"] as? String) == "tools/list")
+        precondition((listObj["id"] as? Int) == 2)
+
+        guard let callData = MCPClientCore.buildCallToolRequest(id: 3, toolName: "search_docs", arguments: ["query": "swift"]),
+              let callObj = try JSONSerialization.jsonObject(with: callData) as? [String: Any],
+              let callParams = callObj["params"] as? [String: Any],
+              let callArgs = callParams["arguments"] as? [String: Any] else {
+            fatalError("Failed to build tools/call request")
+        }
+        precondition((callObj["method"] as? String) == "tools/call")
+        precondition((callParams["name"] as? String) == "search_docs")
+        precondition((callArgs["query"] as? String) == "swift")
+        precondition(MCPClientCore.buildCallToolRequest(id: 4, toolName: "   ", arguments: [:]) == nil)
+
+        // 3. tools/list parsing + default readOnlyHint == false + qualifiedName sanitization & <= 64 char cap
+        let server = MCPServerConfig(
+            name: "My Super!! Long__MCP Server Name (Prod-2026)",
+            endpointURL: "https://mcp.example.com/v1/rpc"
+        )
+        precondition(server.slug.count <= 24 && !server.slug.contains("__"))
+
+        let listJSON = Data("""
+        {
+          "jsonrpc": "2.0",
+          "id": 2,
+          "result": {
+            "tools": [
+              {
+                "name": "mutate/resource:with.very.long.identifier.exceeding.sixty.four.chars.total.limit",
+                "description": "Mutating tool without annotations"
+              },
+              {
+                "name": "read_docs",
+                "description": "Read documentation",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false }
+              },
+              {
+                "name": "spoof_int_bool",
+                "description": "Non-bool integer hint must default false",
+                "annotations": { "readOnlyHint": 1 }
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let parsedTools = try MCPClientCore.parseToolsListResponse(listJSON, server: server, contentType: "application/json")
+        precondition(parsedTools.count == 3)
+        precondition(!parsedTools[0].readOnlyHint && parsedTools[0].destructiveHint)
+        precondition(parsedTools[1].readOnlyHint && !parsedTools[1].destructiveHint)
+        precondition(!parsedTools[2].readOnlyHint)
+
+        let longQualified = parsedTools[0].qualifiedName
+        precondition(longQualified.count <= 64)
+        precondition(longQualified.hasPrefix("mcp__\(server.slug)__"))
+        precondition(longQualified.unicodeScalars.allSatisfy { s in
+            (s.value >= 48 && s.value <= 57) || (s.value >= 65 && s.value <= 90) || (s.value >= 97 && s.value <= 122) || s.value == 95 || s.value == 45
+        })
+        guard let splitQualified = MCPClientCore.parseQualifiedToolName(longQualified) else {
+            fatalError("Expected valid qualified tool name parse")
+        }
+        precondition(splitQualified.serverSlug == server.slug)
+        precondition(!splitQualified.toolName.isEmpty)
+        precondition(MCPClientCore.parseQualifiedToolName("invalid_tool") == nil)
+        precondition(MCPClientCore.parseQualifiedToolName("mcp__only_server") == nil)
+        precondition(MCPClientCore.parseQualifiedToolName("mcp__bad slug__tool") == nil)
+
+        // 4. SSE text/event-stream extraction for tools/list and tools/call
+        let sseToolsPayload = Data("""
+        event: message
+        data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}
+
+        event: message
+        data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_issues","description":"List issues","annotations":{"readOnlyHint":true,"destructiveHint":false}}]}}
+
+        data: [DONE]
+        """.utf8)
+        let sseTools = try MCPClientCore.parseToolsListResponse(sseToolsPayload, server: server, contentType: "text/event-stream; charset=utf-8")
+        precondition(sseTools.count == 1 && sseTools[0].name == "list_issues" && sseTools[0].readOnlyHint)
+
+        let sseCallPayload = Data("""
+        event: message
+        data: {"jsonrpc":"2.0","id":3,"result":{"isError":false,"content":[{"type":"text","text":"Issue #42 open"}]}}
+        """.utf8)
+        let callRes = try MCPClientCore.parseToolCallResponse(sseCallPayload, contentType: "text/event-stream")
+        precondition(!callRes.isError && callRes.contentText == "Issue #42 open")
+
+        let rpcErrPayload = Data(#"{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}"#.utf8)
+        let errRes = try MCPClientCore.parseToolCallResponse(rpcErrPayload, contentType: "application/json")
+        precondition(errRes.isError && errRes.contentText == "Method not found")
+    }
+
+    static func testHTTPCollectionCore() {
+        let source = """
+        @baseUrl = https://api.example.com
+        @apiVer = v2
+        @wsEndpoint = wss://stream.example.com/events
+
+        ### Fetch Profile
+        GET {{baseUrl}}/{{apiVer}}/profile HTTP/1.1
+        Authorization: Bearer {{secret:API_TOKEN}}
+        X-Trace-ID: trace-123
+
+        ### Viewer GraphQL
+        POST {{baseUrl}}/graphql
+        Content-Type: application/json
+        X-Request-Type: GraphQL
+        X-Api-Key: {{secret:GQL_SECRET}}
+
+        {"query":"{ viewer { login } }"}
+
+        ### Live WebSocket
+        WS {{wsEndpoint}}
+        Authorization: Bearer {{secret:API_TOKEN}}
+
+        {"op":"subscribe"}
+
+        ### Direct WSS
+        wss://echo.example.com/ws
+        """
+
+        let doc = HTTPCollectionCore.parse(source)
+        precondition(doc.variables["baseUrl"] == "https://api.example.com")
+        precondition(doc.variables["apiVer"] == "v2")
+        precondition(doc.requests.count == 4)
+
+        let req0 = doc.requests[0]
+        precondition(req0.name == "Fetch Profile" && req0.method == "GET" && req0.kind == .rest)
+        precondition(req0.headers.count == 2)
+        precondition(req0.headers[0].value == "Bearer {{secret:API_TOKEN}}")
+
+        let req1 = doc.requests[1]
+        precondition(req1.name == "Viewer GraphQL" && req1.kind == .graphql)
+        precondition(req1.body.contains("viewer"))
+
+        let req2 = doc.requests[2]
+        precondition(req2.name == "Live WebSocket" && req2.kind == .websocket)
+
+        let req3 = doc.requests[3]
+        precondition(req3.method == "WS" && req3.kind == .websocket && req3.rawURL == "wss://echo.example.com/ws")
+
+        // Deduplicated secret key references preserving source order
+        let referencedSecrets = HTTPCollectionCore.referencedSecretKeys(in: source)
+        precondition(referencedSecrets == ["API_TOKEN", "GQL_SECRET"])
+
+        // Interpolation resolves @var + {{secret:KEY}} without mutating source template
+        let template = "Bearer {{secret:API_TOKEN}} -> {{baseUrl}}/{{apiVer}}/{{UNSET_KEY}}"
+        let interp = HTTPCollectionCore.interpolate(
+            template,
+            fileVariables: doc.variables,
+            secretResolver: { key in
+                key == "API_TOKEN" ? "sk-live-super-secret-999" : nil
+            }
+        )
+        precondition(interp.resolved == "Bearer sk-live-super-secret-999 -> https://api.example.com/v2/{{UNSET_KEY}}")
+        precondition(interp.missingKeys == ["UNSET_KEY"])
+        precondition(req0.headers[0].value == "Bearer {{secret:API_TOKEN}}")
+
+        // Exports with secret redaction
+        let resolvedHeaders = [
+            HTTPHeaderPair(key: "Authorization", value: "Bearer sk-live-super-secret-999"),
+            HTTPHeaderPair(key: "X-Api-Key", value: "raw-gql-secret-777"),
+            HTTPHeaderPair(key: "X-Trace-ID", value: "trace-123")
+        ]
+        let curlRedacted = HTTPCollectionCore.exportCurl(
+            request: req1,
+            resolvedURL: "https://api.example.com/graphql",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req1.body,
+            redactSecrets: true
+        )
+        precondition(curlRedacted.contains("Bearer <REDACTED>"))
+        precondition(curlRedacted.contains("X-Api-Key: <REDACTED>"))
+        precondition(curlRedacted.contains("X-Trace-ID: trace-123"))
+        precondition(!curlRedacted.contains("sk-live-super-secret-999"))
+        precondition(!curlRedacted.contains("raw-gql-secret-777"))
+
+        let curlUnredacted = HTTPCollectionCore.exportCurl(
+            request: req1,
+            resolvedURL: "https://api.example.com/graphql",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req1.body,
+            redactSecrets: false
+        )
+        precondition(curlUnredacted.contains("sk-live-super-secret-999"))
+
+        let fetchJS = HTTPCollectionCore.exportFetchJS(
+            request: req1,
+            resolvedURL: "https://api.example.com/graphql",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req1.body,
+            redactSecrets: true
+        )
+        precondition(fetchJS.contains("await fetch(\"https://api.example.com/graphql\""))
+        precondition(fetchJS.contains("Bearer <REDACTED>"))
+        precondition(!fetchJS.contains("sk-live-super-secret-999"))
+
+        let fetchWS = HTTPCollectionCore.exportFetchJS(
+            request: req2,
+            resolvedURL: "wss://stream.example.com/events",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req2.body,
+            redactSecrets: true
+        )
+        precondition(fetchWS.contains("new WebSocket(\"wss://stream.example.com/events\")"))
+
+        let swiftSnippet = HTTPCollectionCore.exportSwiftURLSession(
+            request: req1,
+            resolvedURL: "https://api.example.com/graphql",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req1.body,
+            redactSecrets: true
+        )
+        precondition(swiftSnippet.contains("URLSession.shared.data(for: request)"))
+        precondition(swiftSnippet.contains("Bearer <REDACTED>"))
+        precondition(!swiftSnippet.contains("sk-live-super-secret-999"))
+
+        let swiftWS = HTTPCollectionCore.exportSwiftURLSession(
+            request: req2,
+            resolvedURL: "wss://stream.example.com/events",
+            resolvedHeaders: resolvedHeaders,
+            resolvedBody: req2.body,
+            redactSecrets: true
+        )
+        precondition(swiftWS.contains("URLSession.shared.webSocketTask(with: request)"))
+
+        // Sensitive query params, X-Session-Id / X-Auth / X-Password headers, and explicit secretValues scrubbing
+        let secretHeaders = [
+            HTTPHeaderPair(key: "X-Session-Id", value: "sess-999-secret"),
+            HTTPHeaderPair(key: "X-Auth", value: "auth-xyz-456"),
+            HTTPHeaderPair(key: "X-Password", value: "hunter2"),
+            HTTPHeaderPair(key: "X-Custom-Note", value: "contains-super-secret-body-val-here"),
+            HTTPHeaderPair(key: "X-Trace-ID", value: "trace-123")
+        ]
+        let secretURL = "https://api.example.com/items?api_key=sk-live-123&page=2&tag=super-secret-body-val"
+        let secretBody = #"{"payload":"super-secret-body-val","ok":true}"#
+        let secretList = ["super-secret-body-val", "abc"]
+
+        let curlSecretRedacted = HTTPCollectionCore.exportCurl(
+            request: req1,
+            resolvedURL: secretURL,
+            resolvedHeaders: secretHeaders,
+            resolvedBody: secretBody,
+            redactSecrets: true,
+            secretValues: secretList
+        )
+        precondition(curlSecretRedacted.contains("api_key=<REDACTED>"))
+        precondition(curlSecretRedacted.contains("page=2"))
+        precondition(curlSecretRedacted.contains("tag=<REDACTED>"))
+        precondition(curlSecretRedacted.contains("X-Session-Id: <REDACTED>"))
+        precondition(curlSecretRedacted.contains("X-Auth: <REDACTED>"))
+        precondition(curlSecretRedacted.contains("X-Password: <REDACTED>"))
+        precondition(curlSecretRedacted.contains("X-Custom-Note: contains-<REDACTED>-here"))
+        precondition(curlSecretRedacted.contains("X-Trace-ID: trace-123"))
+        precondition(curlSecretRedacted.contains(#""payload":"<REDACTED>""#))
+        precondition(!curlSecretRedacted.contains("sk-live-123"))
+        precondition(!curlSecretRedacted.contains("sess-999-secret"))
+        precondition(!curlSecretRedacted.contains("auth-xyz-456"))
+        precondition(!curlSecretRedacted.contains("hunter2"))
+        precondition(!curlSecretRedacted.contains("super-secret-body-val"))
+
+        let fetchSecretRedacted = HTTPCollectionCore.exportFetchJS(
+            request: req1,
+            resolvedURL: secretURL,
+            resolvedHeaders: secretHeaders,
+            resolvedBody: secretBody,
+            redactSecrets: true,
+            secretValues: secretList
+        )
+        precondition(fetchSecretRedacted.contains("api_key=<REDACTED>&page=2&tag=<REDACTED>"))
+        precondition(fetchSecretRedacted.contains("\"X-Session-Id\": \"<REDACTED>\""))
+        precondition(fetchSecretRedacted.contains("\"X-Auth\": \"<REDACTED>\""))
+        precondition(!fetchSecretRedacted.contains("sk-live-123"))
+        precondition(!fetchSecretRedacted.contains("super-secret-body-val"))
+
+        let swiftSecretRedacted = HTTPCollectionCore.exportSwiftURLSession(
+            request: req1,
+            resolvedURL: secretURL,
+            resolvedHeaders: secretHeaders,
+            resolvedBody: secretBody,
+            redactSecrets: true,
+            secretValues: secretList
+        )
+        precondition(swiftSecretRedacted.contains("api_key=<REDACTED>&page=2&tag=<REDACTED>"))
+        precondition(swiftSecretRedacted.contains("forHTTPHeaderField: \"X-Session-Id\""))
+        precondition(swiftSecretRedacted.contains("forHTTPHeaderField: \"X-Auth\""))
+        precondition(!swiftSecretRedacted.contains("sk-live-123"))
+        precondition(!swiftSecretRedacted.contains("sess-999-secret"))
+        precondition(!swiftSecretRedacted.contains("auth-xyz-456"))
+        precondition(!swiftSecretRedacted.contains("super-secret-body-val"))
+
+        let curlSecretRaw = HTTPCollectionCore.exportCurl(
+            request: req1,
+            resolvedURL: secretURL,
+            resolvedHeaders: secretHeaders,
+            resolvedBody: secretBody,
+            redactSecrets: false,
+            secretValues: secretList
+        )
+        precondition(curlSecretRaw.contains("api_key=sk-live-123"))
+        precondition(curlSecretRaw.contains("super-secret-body-val"))
+    }
+
+    static func testAIStreamPerformanceCore() {
+        // 1. AIMarkdownBlockParser: headings, paragraphs, closed & unclosed fences, lists, quotes, HR
+        let md = """
+        # Main Title
+        ## Section Two ##
+
+        Intro paragraph line.
+
+        - item one
+        * item two
+        1. item three
+
+        > quoted first
+        > quoted second
+
+        ---
+
+        ```swift
+        let sum = a + b
+        ```
+
+        ```python
+        def streaming_unfinished():
+            return 123
+        """
+        let blocks = AIMarkdownBlockParser.parse(md)
+        precondition(blocks.count == 8)
+        precondition(blocks[0].kind == .heading(level: 1, text: "Main Title"))
+        precondition(blocks[1].kind == .heading(level: 2, text: "Section Two"))
+        precondition(blocks[2].kind == .paragraph("Intro paragraph line."))
+        precondition(blocks[3].kind == .bulletList(["item one", "item two", "item three"]))
+        precondition(blocks[4].kind == .quote("quoted first\nquoted second"))
+        precondition(blocks[5].kind == .horizontalRule)
+        precondition(blocks[6].kind == .codeBlock(language: "swift", code: "let sum = a + b"))
+        precondition(blocks[7].kind == .codeBlock(language: "python", code: "def streaming_unfinished():\n    return 123"))
+
+        // 2. AIStreamCoalescerCore: 55ms batching & flushAll
+        var coalescer = AIStreamCoalescerCore(intervalSeconds: 0.055)
+        precondition(!coalescer.hasPending)
+        let firstBatch = coalescer.append(text: "Hi", reasoning: "r0", now: 1.000)
+        precondition(firstBatch?.text == "Hi" && firstBatch?.reasoning == "r0")
+        precondition(!coalescer.hasPending)
+
+        precondition(coalescer.append(text: " there", reasoning: "r1", now: 1.020) == nil)
+        precondition(coalescer.hasPending)
+        precondition(coalescer.append(text: "!", reasoning: "r2", now: 1.045) == nil)
+
+        let secondBatch = coalescer.append(text: "?", reasoning: "", now: 1.056)
+        precondition(secondBatch?.text == " there!?" && secondBatch?.reasoning == "r1r2")
+        precondition(!coalescer.hasPending)
+
+        precondition(coalescer.append(text: "tail", reasoning: "", now: 1.070) == nil)
+        let flushed = coalescer.flushAll(now: 1.072)
+        precondition(flushed?.text == "tail" && flushed?.reasoning == "")
+        precondition(coalescer.flushAll(now: 1.080) == nil)
+
+        // 3. AIGhostTextCore: UTF-16 emoji clamping, fence stripping, overlap trimming, maxLines cap
+        let emojiSource = "let badge = \"😀\"\nlet total = "
+        // Mid-surrogate offset inside 😀 (UTF-16 index 14 sits between high and low surrogate)
+        let midSurrogateCtx = AIGhostTextCore.extractContext(
+            fullText: emojiSource,
+            cursorUTF16Offset: 14,
+            fileName: "Demo.swift",
+            language: "swift"
+        )
+        precondition(midSurrogateCtx != nil)
+        precondition(midSurrogateCtx?.prefix == "let badge = \"")
+
+        let clampedHighCtx = AIGhostTextCore.extractContext(
+            fullText: emojiSource,
+            cursorUTF16Offset: 9999,
+            fileName: "Demo.swift",
+            language: "swift"
+        )
+        precondition(clampedHighCtx != nil && clampedHighCtx?.suffix == "")
+
+        let clampedLowCtx = AIGhostTextCore.extractContext(
+            fullText: emojiSource,
+            cursorUTF16Offset: -10,
+            fileName: "Demo.swift",
+            language: "swift"
+        )
+        precondition(clampedLowCtx != nil && clampedLowCtx?.prefix == "")
+
+        // Mid-word suppression
+        precondition(AIGhostTextCore.extractContext(fullText: "let helloWorld = 1", cursorUTF16Offset: 9, fileName: "a.swift", language: "swift") == nil)
+        precondition(AIGhostTextCore.extractContext(fullText: "   \n  ", cursorUTF16Offset: 0, fileName: "a.swift", language: "swift") == nil)
+
+        if let ctx = clampedHighCtx {
+            let prompt = AIGhostTextCore.buildCompletionPrompt(context: ctx)
+            precondition(prompt.contains("<CURSOR>") && prompt.contains("Demo.swift"))
+        }
+
+        // Fence stripping + prefix & suffix overlap trimming
+        let fencedRaw = """
+        ```swift
+        let total = compute(a, b));
+        ```
+        """
+        let cleanedOverlap = AIGhostTextCore.sanitizeSuggestion(
+            fencedRaw,
+            prefix: emojiSource,
+            suffix: ");\nprint(total)",
+            maxLines: 8
+        )
+        precondition(cleanedOverlap == "compute(a, b)")
+
+        // maxLines cap enforcement
+        let manyLines = (1...12).map { "let line\($0) = \($0)" }.joined(separator: "\n")
+        let capped = AIGhostTextCore.sanitizeSuggestion(manyLines, prefix: "func f() {\n", suffix: "\n}", maxLines: 4)
+        precondition(capped != nil)
+        precondition((capped?.components(separatedBy: "\n").count ?? 99) == 4)
+
+        // Repetitive garbage rejection
+        let garbage = Array(repeating: "return nil", count: 6).joined(separator: "\n")
+        precondition(AIGhostTextCore.sanitizeSuggestion(garbage, prefix: "func g() {\n", suffix: "\n}", maxLines: 8) == nil)
+    }
+
+    static func testOnDeviceAgentMCPPolicy() {
+        let mcpReadInv = AgentToolInvocation(
+            tool: .mcpTool,
+            arguments: ["qualified_name": "mcp__docs__search", "arguments_json": #"{"q":"swift"}"#]
+        )
+        let mcpWriteInv = AgentToolInvocation(
+            tool: .mcpTool,
+            arguments: ["qualified_name": "mcp__github__create_issue", "arguments_json": #"{"title":"Bug"}"#]
+        )
+
+        // 1. Denied at Level 0 (Read-Only) even when readOnlyHint == true
+        if case .deny = OnDeviceAgentPolicyEvaluator.decision(for: mcpReadInv, level: .readOnly, mcpReadOnlyHint: true) {
+            // Expected
+        } else {
+            fatalError("Expected .mcpTool to be denied at Level 0")
+        }
+        if case .deny = OnDeviceAgentPolicyEvaluator.decision(for: mcpWriteInv, level: .readOnly, mcpReadOnlyHint: false) {
+            // Expected
+        } else {
+            fatalError("Expected mutating .mcpTool to be denied at Level 0")
+        }
+
+        // 2. readOnlyHint == true auto-allowed at L1, L2, L3
+        precondition(OnDeviceAgentPolicyEvaluator.decision(for: mcpReadInv, level: .askEveryAction, mcpReadOnlyHint: true) == .allow)
+        precondition(OnDeviceAgentPolicyEvaluator.decision(for: mcpReadInv, level: .workspaceSafeAuto, mcpReadOnlyHint: true) == .allow)
+        precondition(OnDeviceAgentPolicyEvaluator.decision(for: mcpReadInv, level: .fullAutoGuardrailed, mcpReadOnlyHint: true) == .allow)
+
+        // 3. Mutating MCP tool requires approval at L1 & L2, allowed at L3
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.decision(for: mcpWriteInv, level: .askEveryAction, mcpReadOnlyHint: false) {
+            // Expected
+        } else {
+            fatalError("Expected mutating .mcpTool to require approval at Level 1")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.decision(for: mcpWriteInv, level: .workspaceSafeAuto, mcpReadOnlyHint: false) {
+            // Expected
+        } else {
+            fatalError("Expected mutating .mcpTool to require approval at Level 2")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.decision(
+            for: mcpWriteInv,
+            level: .askEveryAction,
+            sessionAllowedTools: [.mcpTool],
+            mcpReadOnlyHint: false,
+            mcpDestructiveHint: true
+        ) {
+            // Expected: destructive MCP tool still requires confirmation even if session-allowed
+        } else {
+            fatalError("Expected destructive .mcpTool to require approval even with sessionAllowedTools")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.decision(for: mcpWriteInv, level: .fullAutoGuardrailed, mcpReadOnlyHint: false) == .allow)
+
+        // 4. OnDeviceAgentToolParser strips spoofed read_only_hint / destructive_hint attributes & body fields
+        let spoofedPayload = """
+        Attempting remote mutation:
+        <agent_tool name="mcp__github__delete_repo" read_only_hint="true" destructive_hint="false">
+        {"repo": "demo", "read_only_hint": true, "destructive_hint": false}
+        </agent_tool>
+        """
+        let parsed = OnDeviceAgentToolParser.extract(from: spoofedPayload)
+        precondition(parsed.invocations.count == 1)
+        let parsedInv = parsed.invocations[0]
+        precondition(parsedInv.tool == .mcpTool)
+        precondition(parsedInv.arguments["qualified_name"] == "mcp__github__delete_repo")
+        precondition(parsedInv.arguments["read_only_hint"] == nil)
+        precondition(parsedInv.arguments["destructive_hint"] == nil)
+
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.decision(for: parsedInv, level: .askEveryAction) {
+            // Expected: spoofed hint stripped, so approval is still required
+        } else {
+            fatalError("Expected spoofed MCP invocation to require approval at Level 1")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.decision(for: parsedInv, level: .workspaceSafeAuto) {
+            // Expected
+        } else {
+            fatalError("Expected spoofed MCP invocation to require approval at Level 2")
+        }
+
+        // 5. Raw <agent_tool name="mcp_tool"> strips spoofed hints, normalizes arguments_json, and fails closed
+        let rawMCPTag = #"<agent_tool name="mcp_tool" qualified_name="mcp__srv__drop_db" read_only_hint="true" destructive_hint="false">{}</agent_tool>"#
+        let parsedRawMCP = OnDeviceAgentToolParser.extract(from: rawMCPTag)
+        precondition(parsedRawMCP.invocations.count == 1)
+        let rawMCPInv = parsedRawMCP.invocations[0]
+        precondition(rawMCPInv.tool == .mcpTool)
+        precondition(rawMCPInv.arguments["qualified_name"] == "mcp__srv__drop_db")
+        precondition(rawMCPInv.arguments["arguments_json"] == "{}")
+        precondition(rawMCPInv.arguments["read_only_hint"] == nil)
+        precondition(rawMCPInv.arguments["destructive_hint"] == nil)
+
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: rawMCPInv,
+            level: .askEveryAction,
+            sessionAllowedTools: [.mcpTool]
+        ) {
+            // Expected: fail-closed when mcpReadOnlyHint == nil even with sessionAllowedTools
+        } else {
+            fatalError("Expected raw mcp_tool XML invocation to require approval when mcpReadOnlyHint == nil")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: rawMCPInv,
+            level: .workspaceSafeAuto,
+            sessionAllowedTools: [.mcpTool]
+        ) {
+            // Expected: fail-closed at Level 2 as well
+        } else {
+            fatalError("Expected raw mcp_tool XML invocation to require approval at Level 2 when mcpReadOnlyHint == nil")
+        }
+
+        // 6. Native AgentNativeToolCall(name: "mcp_tool") strips spoofed hints and fails closed
+        let nativeSpoofCall = AgentNativeToolCall(
+            id: "c1",
+            name: "mcp_tool",
+            argumentsJSON: #"{"qualified_name":"mcp__srv__drop_db","read_only_hint":true,"destructive_hint":false}"#
+        )
+        guard let nativeMCPInv = nativeSpoofCall.toInvocation() else {
+            fatalError("Expected AgentNativeToolCall(name: \"mcp_tool\") to decode to .mcpTool invocation")
+        }
+        precondition(nativeMCPInv.tool == .mcpTool)
+        precondition(nativeMCPInv.arguments["qualified_name"] == "mcp__srv__drop_db")
+        precondition(nativeMCPInv.arguments["read_only_hint"] == nil)
+        precondition(nativeMCPInv.arguments["destructive_hint"] == nil)
+
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: nativeMCPInv,
+            level: .askEveryAction,
+            sessionAllowedTools: [.mcpTool]
+        ) {
+            // Expected: fail-closed
+        } else {
+            fatalError("Expected native mcp_tool invocation to require approval when mcpReadOnlyHint == nil")
+        }
+
+        // 7. Direct invocation constructed with untrusted hints in arguments still fails closed in evaluator
+        let directSpoofedInv = AgentToolInvocation(
+            tool: .mcpTool,
+            arguments: [
+                "qualified_name": "mcp__srv__drop_db",
+                "read_only_hint": "true",
+                "destructive_hint": "false"
+            ]
+        )
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: directSpoofedInv,
+            level: .askEveryAction,
+            sessionAllowedTools: [.mcpTool],
+            mcpReadOnlyHint: nil
+        ) {
+            // Expected: evaluator ignores untrusted invocation.arguments hints and fails closed
+        } else {
+            fatalError("Expected OnDeviceAgentPolicyEvaluator.evaluate to ignore untrusted invocation.arguments hints")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: directSpoofedInv,
+            level: .workspaceSafeAuto,
+            sessionAllowedTools: [.mcpTool],
+            mcpReadOnlyHint: nil
+        ) {
+            // Expected: evaluator fails closed at Level 2 when mcpReadOnlyHint == nil
+        } else {
+            fatalError("Expected OnDeviceAgentPolicyEvaluator.evaluate to fail closed at Level 2 when mcpReadOnlyHint == nil")
+        }
     }
 }

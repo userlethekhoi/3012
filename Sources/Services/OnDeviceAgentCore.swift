@@ -99,6 +99,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
     case triggerTheosBuild = "trigger_theos_build"
     case gitCommit = "git_commit"
     case webFetchDocs = "web_fetch_docs"
+    case mcpTool = "mcp_tool"
 
     public var id: String { rawValue }
 
@@ -109,7 +110,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
             return true
         case .patchFile, .multiEdit, .writeFile, .renameMoveFile, .deleteFile,
              .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests,
-             .triggerTheosBuild, .gitCommit, .webFetchDocs:
+             .triggerTheosBuild, .gitCommit, .webFetchDocs, .mcpTool:
             return false
         }
     }
@@ -165,7 +166,12 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .triggerTheosBuild: return "hammer"
         case .gitCommit: return "checkmark.seal"
         case .webFetchDocs: return "globe"
+        case .mcpTool: return "puzzlepiece.extension"
         }
+    }
+
+    public var displayName: String {
+        localizedName(isVietnamese: false)
     }
 
     public func localizedName(isVietnamese: Bool) -> String {
@@ -192,6 +198,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .triggerTheosBuild: return isVietnamese ? "Build Theos (.deb/.dylib)" : "Trigger Theos Build"
         case .gitCommit: return isVietnamese ? "Commit Git" : "Git Commit"
         case .webFetchDocs: return isVietnamese ? "Tải tài liệu HTTPS" : "Fetch HTTPS Docs"
+        case .mcpTool: return "MCP Tool"
         }
     }
 }
@@ -215,6 +222,14 @@ public struct AgentToolInvocation: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var targetSummary: String {
+        if tool == .mcpTool {
+            if let qualified = arguments["qualified_name"], !qualified.isEmpty {
+                return qualified
+            }
+            if let toolName = arguments["tool_name"], !toolName.isEmpty {
+                return toolName
+            }
+        }
         if tool == .renameMoveFile {
             let src = arguments["from"] ?? arguments["source"] ?? arguments["path"] ?? ""
             let dst = arguments["to"] ?? arguments["destination"] ?? arguments["new_path"] ?? ""
@@ -514,11 +529,58 @@ public enum OnDeviceAgentPolicyEvaluator {
         return nil
     }
 
+    public static func decision(
+        for invocation: AgentToolInvocation,
+        level: AgentPermissionLevel,
+        sessionAllowedTools: Set<AgentToolKind> = [],
+        mcpReadOnlyHint: Bool? = nil,
+        mcpDestructiveHint: Bool = false
+    ) -> AgentPermissionDecision {
+        evaluate(
+            invocation: invocation,
+            level: level,
+            sessionAllowedTools: sessionAllowedTools,
+            mcpReadOnlyHint: mcpReadOnlyHint,
+            mcpDestructiveHint: mcpDestructiveHint
+        )
+    }
+
     public static func evaluate(
         invocation: AgentToolInvocation,
         level: AgentPermissionLevel,
-        sessionAllowedTools: Set<AgentToolKind> = []
+        sessionAllowedTools: Set<AgentToolKind> = [],
+        mcpReadOnlyHint: Bool? = nil,
+        mcpDestructiveHint: Bool = false
     ) -> AgentPermissionDecision {
+        // Remote MCP tool policy (never subject to local workspace path validation; fail-closed unless authoritative readOnlyHint is provided)
+        if invocation.tool == .mcpTool {
+            let effectiveReadOnly = mcpReadOnlyHint ?? false
+            let effectiveDestructive = !effectiveReadOnly && (mcpReadOnlyHint == nil ? true : mcpDestructiveHint)
+            let label = invocation.arguments["qualified_name"] ?? invocation.arguments["tool_name"] ?? invocation.tool.rawValue
+            switch level {
+            case .readOnly:
+                return .deny(reason: "Permission Level 0 (Read-Only) blocks external MCP tool '\(label)'.")
+            case .askEveryAction:
+                if effectiveReadOnly {
+                    return .allow
+                }
+                if !effectiveDestructive && sessionAllowedTools.contains(.mcpTool) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Level 1 requires confirmation for MCP tool '\(label)'.")
+            case .workspaceSafeAuto:
+                if effectiveReadOnly {
+                    return .allow
+                }
+                if !effectiveDestructive && sessionAllowedTools.contains(.mcpTool) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Mutating MCP tool '\(label)' requires approval at Level 2.")
+            case .fullAutoGuardrailed:
+                return .allow
+            }
+        }
+
         // Hard safety invariants that apply at EVERY permission level
         let pathKeys = ["path", "from", "to", "source", "destination", "new_path"]
         for key in pathKeys {
@@ -722,7 +784,30 @@ public enum OnDeviceAgentToolParser {
             }
 
             let resolvedName = (rawToolName.isEmpty ? (mergedArgs["tool"] ?? mergedArgs["name"] ?? "") : rawToolName).lowercased()
-            guard let toolKind = AgentToolKind(rawValue: resolvedName) else {
+            let isPrefixedMCP = resolvedName.hasPrefix("mcp__")
+            let resolvedToolKind = isPrefixedMCP ? AgentToolKind.mcpTool : AgentToolKind(rawValue: resolvedName)
+            guard let toolKind = resolvedToolKind else {
+                continue
+            }
+            if isPrefixedMCP || toolKind == .mcpTool {
+                // Strip any model-supplied hint overrides; caller must supply authoritative hints from MCPToolDescriptor.
+                for key in Array(mergedArgs.keys) {
+                    let lowerKey = key.lowercased()
+                    if lowerKey == "read_only_hint" || lowerKey == "destructive_hint" {
+                        mergedArgs.removeValue(forKey: key)
+                    }
+                }
+                if isPrefixedMCP {
+                    let originalQualified = (attrs["name"] ?? attrs["tool"] ?? resolvedName)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    mergedArgs["qualified_name"] = originalQualified
+                }
+                let jsonBody = unwrappedBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                if mergedArgs["arguments_json"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                    mergedArgs["arguments_json"] = jsonBody.hasPrefix("{") ? jsonBody : "{}"
+                }
+                invocations.append(AgentToolInvocation(tool: .mcpTool, arguments: mergedArgs, rawBody: unwrappedBody))
+                removalRanges.append(match.fullRange)
                 continue
             }
 

@@ -163,6 +163,7 @@ public struct GitProStudioSheet: View {
     @ObservedObject var collabService: GitHubGistAndCollabService
 
     public var initialTab: Int
+    public var onAskAIMergeConflict: ((String, GitMergeConflictBlock) -> Void)?
 
     private enum StudioTab: Int, CaseIterable {
         case graph = 0
@@ -196,6 +197,7 @@ public struct GitProStudioSheet: View {
     @State private var selectedTab: StudioTab
     @State private var actionNotice: String? = nil
     @State private var errorNotice: String? = nil
+    @State private var showMergeConflictSheet: Bool = false
 
     // Tab 0 — Graph (#16)
     @State private var selectedCommit: GitGraphCommit? = nil
@@ -254,7 +256,8 @@ public struct GitProStudioSheet: View {
         timelineService: FileTimelineAndArchiveService? = nil,
         githubAuth: GitHubAccountService? = nil,
         collabService: GitHubGistAndCollabService? = nil,
-        initialTab: Int = 0
+        initialTab: Int = 0,
+        onAskAIMergeConflict: ((String, GitMergeConflictBlock) -> Void)? = nil
     ) {
         self.workspace = workspace
         self.projectAgent = projectAgent
@@ -265,6 +268,7 @@ public struct GitProStudioSheet: View {
         self.githubAuth = githubAuth ?? GitHubAccountService.shared
         self.collabService = collabService ?? GitHubGistAndCollabService.shared
         self.initialTab = initialTab
+        self.onAskAIMergeConflict = onAskAIMergeConflict
         self._selectedTab = State(initialValue: StudioTab(rawValue: initialTab) ?? .graph)
         let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
         self._hostDisplayName = State(initialValue: deviceName.isEmpty ? "Host" : deviceName)
@@ -285,6 +289,38 @@ public struct GitProStudioSheet: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+
+                if let conflictTab = openTabWithMergeConflicts {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.merge")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.orange)
+                        Text(preferences.tr(
+                            "Phát hiện xung đột Git Merge trong \(conflictTab.title)",
+                            "Merge conflicts detected in \(conflictTab.title)"
+                        ))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button {
+                            showMergeConflictSheet = true
+                        } label: {
+                            Text(preferences.tr("Giải quyết 3-Way", "3-Way Merge Conflicts"))
+                                .font(.system(size: 11, weight: .bold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.orange)
+                                .foregroundColor(.white)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.14))
+                }
 
                 if let notice = actionNotice ?? collabService.statusMessage {
                     statusBannerRow(text: notice, isError: false) {
@@ -317,10 +353,47 @@ public struct GitProStudioSheet: View {
             .navigationTitle(preferences.tr("Git Pro & Cộng tác", "Git Pro & Collab"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if mergeConflictTargetTab != nil {
+                        Button {
+                            showMergeConflictSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(preferences.tr("3-Way Merge", "3-Way Merge"))
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(openTabWithMergeConflicts != nil ? .orange : .accentColor)
+                        }
+                        .accessibilityLabel(preferences.tr("Giải quyết xung đột Git Merge (3-Way)", "3-Way Merge Conflicts"))
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(preferences.tr("Đóng", "Done")) {
                         dismiss()
                     }
+                }
+            }
+            .sheet(isPresented: $showMergeConflictSheet) {
+                if let tab = mergeConflictTargetTab {
+                    let relPath = workspace.relativePath(for: tab.fileURL)
+                    let displayFileName = workspace.relativePathIfInsideRoot(tab.fileURL) ?? tab.title
+                    let isSensitive = AgentContextSecretGuard.isSensitivePath(relPath)
+                        || AgentContextSecretGuard.isSensitivePath(tab.fileURL.path)
+                        || AgentContextSecretGuard.isSensitivePath(tab.title)
+                    GitMergeConflictSheet(
+                        fileName: displayFileName,
+                        initialContent: tab.content,
+                        onApplyResolved: { resolvedText in
+                            Task {
+                                await applyResolvedMergeContent(resolvedText, for: tab)
+                            }
+                        },
+                        onAskAIMerge: isSensitive ? nil : { block in
+                            handleAskAIMerge(fileName: displayFileName, block: block)
+                        }
+                    )
                 }
             }
             .onAppear {
@@ -533,6 +606,110 @@ public struct GitProStudioSheet: View {
 
     private var isSSHMounted: Bool {
         collabService.boundRemoteDirectory(workspace: workspace, sshService: sshService) != nil
+    }
+
+    private var openTabWithMergeConflicts: OpenTab? {
+        if let active = workspace.activeTab, GitMergeConflictCore.hasConflictMarkers(active.content) {
+            return active
+        }
+        return workspace.openTabs.first(where: { GitMergeConflictCore.hasConflictMarkers($0.content) })
+    }
+
+    private var mergeConflictTargetTab: OpenTab? {
+        openTabWithMergeConflicts ?? workspace.activeTab
+    }
+
+    private func applyResolvedMergeContent(_ resolvedText: String, for tab: OpenTab) async {
+        guard !tab.isReadOnlyLargeFile,
+              !tab.requiresDiskReview,
+              !workspace.isApplyingAgentCheckpoint else {
+            errorNotice = preferences.tr(
+                "Tệp đang chỉ đọc hoặc bận xử lý Checkpoint.",
+                "File is read-only or busy applying a checkpoint."
+            )
+            return
+        }
+
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        if let validated = GitHubGistAndCollabService.validatedWorkspaceFile(tab.fileURL, in: workspace),
+           workspace.saveAllTabs(),
+           let diskBefore = try? ProjectFileAccess.text(at: tab.fileURL) {
+            do {
+                let change = ProjectFileChange(
+                    path: validated.relativePath,
+                    before: diskBefore,
+                    after: resolvedText
+                )
+                try await projectAgent.applyVPSChanges(
+                    [change],
+                    label: "3-Way Merge: \(validated.relativePath)",
+                    workspace: workspace
+                )
+                guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else { return }
+                timelineService.recordSnapshot(for: tab.fileURL, content: resolvedText, label: "3-Way Merge")
+                errorNotice = nil
+                actionNotice = preferences.tr(
+                    "Đã giải quyết xung đột 3-Way cho \(tab.title) kèm Checkpoint an toàn.",
+                    "Resolved 3-way merge conflicts in \(tab.title) with a safe checkpoint."
+                )
+                return
+            } catch {
+                errorNotice = error.localizedDescription
+                return
+            }
+        }
+
+        workspace.activeTabID = tab.id
+        workspace.updateActiveContent(resolvedText, autoSave: preferences.enableAutoSave)
+        timelineService.recordSnapshot(for: tab.fileURL, content: resolvedText, label: "3-Way Merge")
+        errorNotice = nil
+        actionNotice = preferences.tr(
+            "Đã cập nhật kết quả giải quyết xung đột cho \(tab.title).",
+            "Updated \(tab.title) with resolved merge content."
+        )
+    }
+
+    private func handleAskAIMerge(fileName: String, block: GitMergeConflictBlock) {
+        guard !AgentContextSecretGuard.isSensitivePath(fileName) else { return }
+        showMergeConflictSheet = false
+        if let onAskAIMergeConflict {
+            onAskAIMergeConflict(fileName, block)
+            dismiss()
+            return
+        }
+        let baseSection: String
+        if let baseContent = block.baseContent {
+            baseSection = """
+            Base (\(block.baseLabel ?? "base")):
+            ```
+            \(baseContent)
+            ```
+            """
+        } else {
+            baseSection = ""
+        }
+        let prompt = """
+        Resolve the Git merge conflict in `\(fileName)` (Conflict #\(block.index + 1), lines \(block.startLine)-\(block.endLine)).
+        Current (\(block.currentLabel.isEmpty ? "HEAD" : block.currentLabel)):
+        ```
+        \(block.currentContent)
+        ```
+        \(baseSection)
+        Incoming (\(block.incomingLabel.isEmpty ? "incoming" : block.incomingLabel)):
+        ```
+        \(block.incomingContent)
+        ```
+        Propose the clean merged code using <file_patch> or <file_edit>.
+        """
+        NotificationCenter.default.post(
+            name: Notification.Name("3012.fixWithAI"),
+            object: prompt,
+            userInfo: [
+                "prompt": prompt,
+                "workspaceRoot": workspace.rootURL.path
+            ]
+        )
+        dismiss()
     }
 
     // MARK: - Tab 0: Visual Commit Graph (#16)

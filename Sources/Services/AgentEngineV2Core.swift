@@ -144,6 +144,19 @@ public struct AgentNativeToolCall: Identifiable, Codable, Equatable, Sendable {
             }
         }
 
+        if kind == .mcpTool {
+            // Strip any model-supplied hint overrides; caller must supply authoritative hints from MCPToolDescriptor.
+            for key in Array(args.keys) {
+                let lowerKey = key.lowercased()
+                if lowerKey == "read_only_hint" || lowerKey == "destructive_hint" {
+                    args.removeValue(forKey: key)
+                }
+            }
+            if args["arguments_json"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                args["arguments_json"] = trimmedJSON.hasPrefix("{") ? trimmedJSON : "{}"
+            }
+        }
+
         let rawBody = args["content"]
             ?? args["patch"]
             ?? args["edits"]
@@ -427,6 +440,11 @@ public enum AgentToolSchemaBuilder {
                     properties: ["url": strProp("Public https:// URL to fetch.")],
                     required: ["url"]
                 )
+            )
+        case .mcpTool:
+            return (
+                "Invoke an external tool provided by an enabled HTTPS MCP server.",
+                schema(properties: [:])
             )
         }
     }

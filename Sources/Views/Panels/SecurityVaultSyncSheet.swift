@@ -433,12 +433,12 @@ public struct SecurityVaultSyncSheet: View {
     @MainActor
     public init(
         workspace: WorkspaceManager,
-        vaultService: BiometricVaultService = .shared,
+        vaultService: BiometricVaultService? = nil,
         initialTab: Int = 0,
         onJumpToLocation: ((String, Int) -> Void)? = nil
     ) {
         self.workspace = workspace
-        self.vaultService = vaultService
+        self.vaultService = vaultService ?? .shared
         self.onJumpToLocation = onJumpToLocation
         self._selectedTab = State(initialValue: SecurityTab(rawValue: initialTab) ?? .vault)
     }

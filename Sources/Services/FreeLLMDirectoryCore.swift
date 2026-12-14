@@ -119,7 +119,7 @@ public enum FreeLLMDirectoryCore {
     public static let builtInKeylessProviders: [FreeLLMProviderEntry] = [
         FreeLLMProviderEntry(
             id: "kilo-gateway",
-            name: "3012 Free AI (Kilo Gateway)",
+            name: "Kilo AI Gateway (Free)",
             baseURL: kiloGatewayBaseURL,
             signupRequirement: "no",
             isKeylessAnonymous: true,

@@ -14,6 +14,14 @@ public final class ProCodingAccessoryBar: UIInputView {
     public var commentPrefixProvider: (() -> String)?
     public var languageProvider: (() -> CodeLanguage)?
     public var onAcceptPrimaryCompletion: (() -> Bool)?
+    public var hasActiveGhostSuggestion: Bool = false {
+        didSet {
+            if oldValue != hasActiveGhostSuggestion {
+                updateGhostTabAppearance()
+            }
+        }
+    }
+    public var onAcceptGhostSuggestion: (() -> Void)? = nil
     public var onTriggerAI: (() -> Void)?
     public var onTriggerFind: (() -> Void)?
     public var onTriggerGoToLine: (() -> Void)?
@@ -22,6 +30,7 @@ public final class ProCodingAccessoryBar: UIInputView {
 
     private var hasActiveCompletion: Bool = false
     private weak var tabButton: UIButton?
+    private var tabButtonWidthConstraint: NSLayoutConstraint?
     private var selectionAnchor: Int? = nil
     private var isSelectionMode: Bool = false {
         didSet {
@@ -174,19 +183,51 @@ public final class ProCodingAccessoryBar: UIInputView {
         }
     }
 
+    private func updateGhostTabAppearance() {
+        updateTabButtonStyle()
+    }
+
     private func updateTabButtonStyle() {
         guard let btn = tabButton else { return }
-        if hasActiveCompletion {
+        if hasActiveGhostSuggestion {
+            btn.setImage(nil, for: .normal)
+            btn.setTitle("Tab ↵", for: .normal)
+            btn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+            btn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
+            btn.tintColor = .white
+            btn.setTitleColor(.white, for: .normal)
+            btn.layer.borderWidth = 0.75
+            btn.layer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
+            tabButtonWidthConstraint?.constant = 56
+        } else if hasActiveCompletion {
+            btn.setTitle(nil, for: .normal)
+            btn.setImage(
+                UIImage(
+                    systemName: "arrow.right.to.line",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                ),
+                for: .normal
+            )
             btn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
             btn.tintColor = .white
             btn.setTitleColor(.white, for: .normal)
             btn.layer.borderWidth = 0
+            tabButtonWidthConstraint?.constant = 33
         } else {
+            btn.setTitle(nil, for: .normal)
+            btn.setImage(
+                UIImage(
+                    systemName: "arrow.right.to.line",
+                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                ),
+                for: .normal
+            )
             btn.backgroundColor = regularButtonBackgroundColor
             btn.tintColor = regularButtonForegroundColor
             btn.setTitleColor(regularButtonForegroundColor, for: .normal)
             btn.layer.borderWidth = isDarkAppearance ? 0 : 0.5
             btn.layer.borderColor = UIColor.black.withAlphaComponent(0.12).cgColor
+            tabButtonWidthConstraint?.constant = 33
         }
     }
 
@@ -459,9 +500,30 @@ public final class ProCodingAccessoryBar: UIInputView {
         }
         row2Stack.addArrangedSubview(aiBtn)
 
-        let tabBtn = makeActionButton(title: nil, systemIcon: "arrow.right.to.line", accent: false) { [weak self] in
+        let tabBtn = UIButton(type: .system)
+        tabBtn.translatesAutoresizingMaskIntoConstraints = false
+        tabBtn.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+        tabBtn.tintColor = .white
+        tabBtn.layer.cornerRadius = 7
+        tabBtn.setImage(
+            UIImage(
+                systemName: "arrow.right.to.line",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            ),
+            for: .normal
+        )
+        let tabWidthConstraint = tabBtn.widthAnchor.constraint(equalToConstant: 33)
+        NSLayoutConstraint.activate([
+            tabWidthConstraint,
+            tabBtn.heightAnchor.constraint(equalToConstant: 29)
+        ])
+        tabBtn.addAction(UIAction { [weak self] _ in
             guard let self, let tv = self.targetTextView else { return }
             self.feedback.impactOccurred()
+            if self.hasActiveGhostSuggestion, let acceptGhost = self.onAcceptGhostSuggestion {
+                acceptGhost()
+                return
+            }
             if self.onAcceptPrimaryCompletion?() == true {
                 return
             }
@@ -474,11 +536,11 @@ public final class ProCodingAccessoryBar: UIInputView {
             }
             tv.insertText(indentText)
             self.onAfterProgrammaticEdit?(tv)
-        }
+        }, for: .touchUpInside)
+        regularButtons.append(tabBtn)
         self.tabButton = tabBtn
-        if hasActiveCompletion {
-            tabBtn.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
-        }
+        self.tabButtonWidthConstraint = tabWidthConstraint
+        updateTabButtonStyle()
         row2Stack.addArrangedSubview(tabBtn)
 
         let flickConfigs: [(String, String, Bool)] = [

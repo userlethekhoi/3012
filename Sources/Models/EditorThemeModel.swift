@@ -697,6 +697,9 @@ public final class EditorPreferences: ObservableObject {
     @Published public var enableCodeCompletion: Bool {
         didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableCodeCompletion, forKey: "3012.codeCompletion") } }
     }
+    @Published public var enableInlineGhostText: Bool {
+        didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableInlineGhostText, forKey: "3012.editor.enableInlineGhostText.v1") } }
+    }
     @Published public var enableLiveDiagnostics: Bool {
         didSet { if !isReloadingFromDefaults { UserDefaults.standard.set(enableLiveDiagnostics, forKey: "3012.liveDiagnostics") } }
     }
@@ -761,6 +764,7 @@ public final class EditorPreferences: ObservableObject {
         self.showInvisibleCharacters = UserDefaults.standard.object(forKey: "3012.showInvisibles") as? Bool ?? false
         self.enableCodeFolding = UserDefaults.standard.object(forKey: "3012.codeFolding") as? Bool ?? true
         self.enableCodeCompletion = UserDefaults.standard.object(forKey: "3012.codeCompletion") as? Bool ?? true
+        self.enableInlineGhostText = UserDefaults.standard.object(forKey: "3012.editor.enableInlineGhostText.v1") as? Bool ?? true
         self.enableLiveDiagnostics = UserDefaults.standard.object(forKey: "3012.liveDiagnostics") as? Bool ?? true
         self.enableAutoSave = UserDefaults.standard.object(forKey: "3012.autoSave") as? Bool ?? true
         self.formatOnSave = UserDefaults.standard.object(forKey: "3012.formatOnSave") as? Bool ?? true
@@ -812,6 +816,7 @@ public final class EditorPreferences: ObservableObject {
         showInvisibleCharacters = defaults.object(forKey: "3012.showInvisibles") as? Bool ?? false
         enableCodeFolding = defaults.object(forKey: "3012.codeFolding") as? Bool ?? true
         enableCodeCompletion = defaults.object(forKey: "3012.codeCompletion") as? Bool ?? true
+        enableInlineGhostText = defaults.object(forKey: "3012.editor.enableInlineGhostText.v1") as? Bool ?? true
         enableLiveDiagnostics = defaults.object(forKey: "3012.liveDiagnostics") as? Bool ?? true
         enableAutoSave = defaults.object(forKey: "3012.autoSave") as? Bool ?? true
         formatOnSave = defaults.object(forKey: "3012.formatOnSave") as? Bool ?? true

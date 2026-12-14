@@ -1,0 +1,606 @@
+import Combine
+import Darwin
+import Foundation
+
+public enum MCPServiceError: LocalizedError, Sendable {
+    case unsafeURL(String)
+    case dnsBlocked(String)
+    case serverNotFound(String)
+    case serverDisabled(String)
+    case invalidToolName(String)
+    case invalidRequestPayload
+    case httpError(Int, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsafeURL(let raw):
+            return L10n.tr(
+                "URL MCP không hợp lệ hoặc bị chặn bởi hàng rào SSRF (chỉ chấp nhận HTTPS công khai): \(raw)",
+                "Invalid or SSRF-blocked MCP URL (public HTTPS required): \(raw)"
+            )
+        case .dnsBlocked(let host):
+            return L10n.tr(
+                "Tên miền MCP '\(host)' phân giải về IP nội bộ/không công khai (bị chặn bởi SSRF DNS Guard).",
+                "MCP host '\(host)' resolved to a non-public/private IP (blocked by SSRF DNS Guard)."
+            )
+        case .serverNotFound(let slug):
+            return L10n.tr(
+                "Không tìm thấy máy chủ MCP khớp với '\(slug)'.",
+                "No MCP server found matching '\(slug)'."
+            )
+        case .serverDisabled(let name):
+            return L10n.tr(
+                "Máy chủ MCP '\(name)' đang tắt.",
+                "MCP server '\(name)' is currently disabled."
+            )
+        case .invalidToolName(let name):
+            return L10n.tr(
+                "Tên công cụ MCP không hợp lệ: \(name)",
+                "Invalid qualified MCP tool name: \(name)"
+            )
+        case .invalidRequestPayload:
+            return L10n.tr(
+                "Không thể đóng gói yêu cầu JSON-RPC cho công cụ MCP.",
+                "Could not encode JSON-RPC payload for MCP request."
+            )
+        case .httpError(let status, let detail):
+            return detail.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(detail)"
+        }
+    }
+}
+
+private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let originalHost: String
+    private let originalPort: Int
+    private let authHeaderName: String
+
+    init(originalHost: String, originalPort: Int?, authHeaderName: String) {
+        self.originalHost = originalHost.lowercased()
+        self.originalPort = originalPort ?? 443
+        self.authHeaderName = authHeaderName
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURLObj = request.url,
+              MCPClientCore.isSafePublicHTTPSURL(targetURLObj.absoluteString),
+              let targetHost = targetURLObj.host,
+              MCPClientService.resolveAndValidatePublicHost(targetHost) else {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        let targetPort = targetURLObj.port ?? 443
+        let isCrossOrigin = (targetHost.lowercased() != originalHost) || (targetPort != originalPort)
+        if isCrossOrigin {
+            var blockedLower: Set<String> = [
+                "authorization",
+                "cookie",
+                "mcp-session-id"
+            ]
+            let loweredAuth = authHeaderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !loweredAuth.isEmpty {
+                blockedLower.insert(loweredAuth)
+            }
+            if let existingHeaders = sanitized.allHTTPHeaderFields {
+                for key in existingHeaders.keys where blockedLower.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Mcp-Session-Id")
+            if !authHeaderName.isEmpty {
+                sanitized.setValue(nil, forHTTPHeaderField: authHeaderName)
+            }
+        }
+        completionHandler(sanitized)
+    }
+}
+
+/// Manages remote HTTPS MCP (Model Context Protocol) servers, Keychain-backed auth tokens,
+/// tool discovery (`initialize` + `tools/list`), and SSRF-guarded JSON-RPC `tools/call` dispatch.
+@MainActor
+public final class MCPClientService: ObservableObject {
+    public static let shared = MCPClientService()
+
+    private static let serversStorageKey = "3012.mcp.servers.v1"
+    private static let discoveryTimeoutSeconds: TimeInterval = 15
+    private static let callTimeoutSeconds: TimeInterval = 30
+    private static let maxResponseBytes: Int = 2 * 1024 * 1024
+    private static let reservedAuthHeaderNames: Set<String> = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "mcp-session-id",
+        "content-type",
+        "accept"
+    ]
+
+    @Published public private(set) var servers: [MCPServerConfig] = []
+    @Published public private(set) var toolsByServer: [UUID: [MCPToolDescriptor]] = [:]
+    @Published public private(set) var serverErrors: [UUID: String] = [:]
+    @Published public private(set) var isRefreshing: Bool = false
+
+    private var sessionIDsByServer: [UUID: String] = [:]
+    private var nextRequestID: Int = 1
+
+    public var allEnabledTools: [MCPToolDescriptor] {
+        var result: [MCPToolDescriptor] = []
+        var seenQualified: Set<String> = []
+        for server in servers where server.isEnabled {
+            guard let list = toolsByServer[server.id] else { continue }
+            for tool in list {
+                if seenQualified.insert(tool.qualifiedName).inserted {
+                    result.append(tool)
+                }
+            }
+        }
+        return result
+    }
+
+    public init() {
+        loadServers()
+    }
+
+    // MARK: - Server Management & Keychain Auth
+
+    @discardableResult
+    public func addServer(
+        name: String,
+        endpointURL: String,
+        isEnabled: Bool = true,
+        authHeaderName: String = "Authorization",
+        authHeaderPrefix: String = "Bearer ",
+        authToken: String? = nil
+    ) -> MCPServerConfig {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanURL = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHeader = Self.sanitizedAuthHeaderName(authHeaderName)
+        let cleanPrefix = Self.sanitizedAuthHeaderPrefix(authHeaderPrefix)
+        let config = MCPServerConfig(
+            name: cleanName.isEmpty ? "MCP Server" : cleanName,
+            endpointURL: cleanURL,
+            isEnabled: isEnabled,
+            authHeaderName: cleanHeader,
+            authHeaderPrefix: cleanPrefix
+        )
+        addServer(config, authToken: authToken)
+        return config
+    }
+
+    public func addServer(_ config: MCPServerConfig, authToken: String? = nil) {
+        let cleanConfig = Self.sanitizedServerConfig(config)
+        servers.append(cleanConfig)
+        persistServers()
+        if let token = authToken {
+            setAuthToken(token, for: cleanConfig.id)
+        }
+    }
+
+    public func updateServer(_ config: MCPServerConfig) {
+        guard let idx = servers.firstIndex(where: { $0.id == config.id }) else { return }
+        let cleanConfig = Self.sanitizedServerConfig(config)
+        let endpointChanged = (servers[idx].endpointURL != cleanConfig.endpointURL)
+        servers[idx] = cleanConfig
+        if endpointChanged {
+            sessionIDsByServer[cleanConfig.id] = nil
+            toolsByServer[cleanConfig.id] = nil
+            serverErrors[cleanConfig.id] = nil
+        }
+        if !cleanConfig.isEnabled {
+            serverErrors[cleanConfig.id] = nil
+        }
+        persistServers()
+    }
+
+    public func deleteServer(id: UUID) {
+        if let existing = servers.first(where: { $0.id == id }) {
+            KeychainVault.delete(forKey: existing.keychainAccountKey)
+        } else {
+            KeychainVault.delete(forKey: "mcp_server_token_\(id.uuidString)")
+        }
+        servers.removeAll { $0.id == id }
+        toolsByServer[id] = nil
+        serverErrors[id] = nil
+        sessionIDsByServer[id] = nil
+        persistServers()
+    }
+
+    public func setAuthToken(_ token: String, for serverID: UUID) {
+        let accountKey = servers.first(where: { $0.id == serverID })?.keychainAccountKey
+            ?? "mcp_server_token_\(serverID.uuidString)"
+        let trimmed = Self.stripHeaderLineBreaks(token).trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            KeychainVault.delete(forKey: accountKey)
+        } else {
+            KeychainVault.saveString(trimmed, forKey: accountKey)
+        }
+        sessionIDsByServer[serverID] = nil
+    }
+
+    public func hasAuthToken(for serverID: UUID) -> Bool {
+        let accountKey = servers.first(where: { $0.id == serverID })?.keychainAccountKey
+            ?? "mcp_server_token_\(serverID.uuidString)"
+        guard let raw = KeychainVault.loadString(forKey: accountKey) else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func descriptor(forQualifiedName qualifiedName: String) -> MCPToolDescriptor? {
+        allEnabledTools.first(where: { $0.qualifiedName == qualifiedName })
+    }
+
+    // MARK: - Discovery & Refresh
+
+    public func refreshTools(for serverID: UUID) async {
+        guard let server = servers.first(where: { $0.id == serverID }) else { return }
+        guard MCPClientCore.isSafePublicHTTPSURL(server.endpointURL) else {
+            toolsByServer[serverID] = []
+            serverErrors[serverID] = MCPServiceError.unsafeURL(server.endpointURL).localizedDescription
+            return
+        }
+
+        do {
+            try await validatePublicEndpoint(server.endpointURL)
+            if let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()) {
+                let initResponse = try await postJSONRPC(
+                    body: initBody,
+                    to: server,
+                    timeout: Self.discoveryTimeoutSeconds
+                )
+                if let sid = initResponse.sessionID, !sid.isEmpty {
+                    sessionIDsByServer[serverID] = sid
+                }
+            }
+
+            guard let listBody = MCPClientCore.buildListToolsRequest(id: allocateRequestID()) else {
+                throw MCPServiceError.invalidRequestPayload
+            }
+            let listResponse = try await postJSONRPC(
+                body: listBody,
+                to: server,
+                timeout: Self.discoveryTimeoutSeconds
+            )
+            if let sid = listResponse.sessionID, !sid.isEmpty {
+                sessionIDsByServer[serverID] = sid
+            }
+
+            let discovered = try MCPClientCore.parseToolsListResponse(
+                listResponse.data,
+                server: server,
+                contentType: listResponse.contentType
+            )
+            toolsByServer[serverID] = discovered
+            serverErrors[serverID] = nil
+        } catch {
+            if Task.isCancelled { return }
+            serverErrors[serverID] = error.localizedDescription
+        }
+    }
+
+    public func refreshAllEnabledServers() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        let enabledIDs = servers.filter(\.isEnabled).map(\.id)
+        for id in enabledIDs {
+            if Task.isCancelled { break }
+            await refreshTools(for: id)
+        }
+    }
+
+    // MARK: - Tool Invocation
+
+    public func callTool(qualifiedName: String, arguments: [String: Any]) async throws -> MCPToolCallResult {
+        let server: MCPServerConfig
+        let actualToolName: String
+
+        if let exactDescriptor = descriptor(forQualifiedName: qualifiedName),
+           let matchedServer = servers.first(where: { $0.id == exactDescriptor.serverID }) {
+            server = matchedServer
+            actualToolName = exactDescriptor.name
+        } else if let parsed = MCPClientCore.parseQualifiedToolName(qualifiedName) {
+            guard let matchedServer = servers.first(where: { $0.slug == parsed.serverSlug }) else {
+                throw MCPServiceError.serverNotFound(parsed.serverSlug)
+            }
+            server = matchedServer
+            actualToolName = parsed.toolName
+        } else {
+            throw MCPServiceError.invalidToolName(qualifiedName)
+        }
+
+        guard server.isEnabled else {
+            throw MCPServiceError.serverDisabled(server.name)
+        }
+
+        // Always enforce SSRF public HTTPS + DNS validation before every outbound MCP request.
+        try await validatePublicEndpoint(server.endpointURL)
+
+        if sessionIDsByServer[server.id] == nil,
+           let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()) {
+            if let initRes = try? await postJSONRPC(
+                body: initBody,
+                to: server,
+                timeout: Self.discoveryTimeoutSeconds
+            ), let sid = initRes.sessionID, !sid.isEmpty {
+                sessionIDsByServer[server.id] = sid
+            }
+        }
+
+        guard let callBody = MCPClientCore.buildCallToolRequest(
+            id: allocateRequestID(),
+            toolName: actualToolName,
+            arguments: arguments
+        ) else {
+            throw MCPServiceError.invalidRequestPayload
+        }
+
+        do {
+            let response = try await postJSONRPC(
+                body: callBody,
+                to: server,
+                timeout: Self.callTimeoutSeconds
+            )
+            if let sid = response.sessionID, !sid.isEmpty {
+                sessionIDsByServer[server.id] = sid
+            }
+            return try MCPClientCore.parseToolCallResponse(
+                response.data,
+                contentType: response.contentType
+            )
+        } catch MCPServiceError.httpError(let code, _) where (code == 404 || code == 400) && sessionIDsByServer[server.id] != nil {
+            // Session expired on Streamable HTTP server: re-initialize once and retry cleanly.
+            sessionIDsByServer[server.id] = nil
+            if let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()),
+               let initRes = try? await postJSONRPC(body: initBody, to: server, timeout: Self.discoveryTimeoutSeconds),
+               let sid = initRes.sessionID, !sid.isEmpty {
+                sessionIDsByServer[server.id] = sid
+            }
+            guard let retryBody = MCPClientCore.buildCallToolRequest(
+                id: allocateRequestID(),
+                toolName: actualToolName,
+                arguments: arguments
+            ) else {
+                throw MCPServiceError.invalidRequestPayload
+            }
+            let retryResponse = try await postJSONRPC(
+                body: retryBody,
+                to: server,
+                timeout: Self.callTimeoutSeconds
+            )
+            if let sid = retryResponse.sessionID, !sid.isEmpty {
+                sessionIDsByServer[server.id] = sid
+            }
+            return try MCPClientCore.parseToolCallResponse(
+                retryResponse.data,
+                contentType: retryResponse.contentType
+            )
+        }
+    }
+
+    // MARK: - Persistence
+
+    private func loadServers() {
+        guard let data = UserDefaults.standard.data(forKey: Self.serversStorageKey),
+              let decoded = try? JSONDecoder().decode([MCPServerConfig].self, from: data) else {
+            servers = []
+            return
+        }
+        servers = decoded.map(Self.sanitizedServerConfig)
+    }
+
+    private func persistServers() {
+        if let data = try? JSONEncoder().encode(servers) {
+            UserDefaults.standard.set(data, forKey: Self.serversStorageKey)
+        }
+    }
+
+    private func allocateRequestID() -> Int {
+        let id = nextRequestID
+        nextRequestID = (nextRequestID >= Int.max - 1) ? 1 : (nextRequestID + 1)
+        return id
+    }
+
+    private func loadAuthToken(for server: MCPServerConfig) -> String? {
+        guard let raw = KeychainVault.loadString(forKey: server.keychainAccountKey) else { return nil }
+        let trimmed = Self.stripHeaderLineBreaks(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func stripHeaderLineBreaks(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r", with: "")
+           .replacingOccurrences(of: "\n", with: "")
+    }
+
+    private static func isValidHTTPHeaderName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return v > 0x20 && v < 0x7F && v != 0x3A
+        }
+    }
+
+    private static func sanitizedAuthHeaderName(_ raw: String) -> String {
+        let cleaned = stripHeaderLineBreaks(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidHTTPHeaderName(cleaned) else { return "Authorization" }
+        if reservedAuthHeaderNames.contains(cleaned.lowercased()) {
+            return "Authorization"
+        }
+        return cleaned
+    }
+
+    private static func sanitizedAuthHeaderPrefix(_ raw: String) -> String {
+        stripHeaderLineBreaks(raw)
+    }
+
+    private static func sanitizedServerConfig(_ config: MCPServerConfig) -> MCPServerConfig {
+        var copy = config
+        copy.authHeaderName = sanitizedAuthHeaderName(config.authHeaderName)
+        copy.authHeaderPrefix = sanitizedAuthHeaderPrefix(config.authHeaderPrefix)
+        return copy
+    }
+
+    // MARK: - SSRF-Guarded HTTPS Transport
+
+    private func validatePublicEndpoint(_ rawURL: String) async throws {
+        guard MCPClientCore.isSafePublicHTTPSURL(rawURL),
+              let url = URL(string: rawURL),
+              let host = url.host,
+              !host.isEmpty else {
+            throw MCPServiceError.unsafeURL(rawURL)
+        }
+        let allowed = await Task.detached(priority: .userInitiated) {
+            MCPClientService.resolveAndValidatePublicHost(host)
+        }.value
+        guard allowed else {
+            throw MCPServiceError.dnsBlocked(host)
+        }
+    }
+
+    private func postJSONRPC(
+        body: Data,
+        to server: MCPServerConfig,
+        timeout: TimeInterval
+    ) async throws -> (data: Data, contentType: String?, sessionID: String?) {
+        guard MCPClientCore.isSafePublicHTTPSURL(server.endpointURL),
+              let url = URL(string: server.endpointURL),
+              let host = url.host,
+              !host.isEmpty else {
+            throw MCPServiceError.unsafeURL(server.endpointURL)
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+
+        let headerName = Self.sanitizedAuthHeaderName(server.authHeaderName)
+        let delegate = SafeMCPRedirectDelegate(
+            originalHost: host,
+            originalPort: url.port,
+            authHeaderName: headerName
+        )
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+
+        if let rawSID = sessionIDsByServer[server.id] {
+            let cleanSID = Self.stripHeaderLineBreaks(rawSID).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSID.isEmpty {
+                req.setValue(cleanSID, forHTTPHeaderField: "Mcp-Session-Id")
+            }
+        }
+        if let token = loadAuthToken(for: server), !headerName.isEmpty {
+            let rawPrefix = Self.sanitizedAuthHeaderPrefix(server.authHeaderPrefix)
+            let effectivePrefix: String
+            if rawPrefix.caseInsensitiveCompare("Bearer") == .orderedSame
+                || rawPrefix.caseInsensitiveCompare("Basic") == .orderedSame
+                || rawPrefix.caseInsensitiveCompare("Token") == .orderedSame {
+                effectivePrefix = rawPrefix + " "
+            } else {
+                effectivePrefix = rawPrefix
+            }
+            req.setValue("\(effectivePrefix)\(token)", forHTTPHeaderField: headerName)
+        }
+
+        let (bytes, response) = try await session.bytes(for: req)
+        if let finalURL = response.url?.absoluteString,
+           !MCPClientCore.isSafePublicHTTPSURL(finalURL) {
+            throw MCPServiceError.unsafeURL(finalURL)
+        }
+
+        var data = Data()
+        data.reserveCapacity(16 * 1024)
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            data.append(byte)
+            if data.count >= Self.maxResponseBytes {
+                break
+            }
+        }
+
+        var contentType: String? = nil
+        var sessionID: String? = nil
+        if let http = response as? HTTPURLResponse {
+            contentType = http.value(forHTTPHeaderField: "Content-Type")
+            sessionID = http.value(forHTTPHeaderField: "Mcp-Session-Id")
+            if !(200..<300).contains(http.statusCode) {
+                let snippet = String(decoding: data.prefix(400), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw MCPServiceError.httpError(http.statusCode, snippet)
+            }
+        }
+        return (data, contentType, sessionID)
+    }
+
+    fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+}

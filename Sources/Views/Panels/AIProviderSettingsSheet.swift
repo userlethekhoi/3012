@@ -86,8 +86,8 @@ public struct AIProviderSettingsSheet: View {
                     Text(L10n.tr("AI Miễn Phí (Sẵn dùng 0đ)", "Free AI (Zero-Cost Ready)"))
                 } footer: {
                     Text(L10n.tr(
-                        "3012 Free AI (Kilo Gateway) và AI Horde dùng ngay không cần API Key hay đăng ký. GitHub Models tự dùng lại GitHub Token trong 3012. Gemini, Groq, Cerebras, OpenRouter :free đều có gói miễn phí cho lập trình viên.",
-                        "3012 Free AI (Kilo Gateway) and AI Horde work immediately with zero API key or signup. GitHub Models reuses your 3012 GitHub Token. Gemini, Groq, Cerebras, and OpenRouter :free provide developer free tiers."
+                        "Kilo AI Gateway (Free) và AI Horde dùng ngay không cần API Key hay đăng ký. GitHub Models tự dùng lại GitHub Token trong 3012. Gemini, Groq, Cerebras, OpenRouter :free đều có gói miễn phí cho lập trình viên.",
+                        "Kilo AI Gateway (Free) and AI Horde work immediately with zero API key or signup. GitHub Models reuses your 3012 GitHub Token. Gemini, Groq, Cerebras, and OpenRouter :free provide developer free tiers."
                     ))
                 }
 
@@ -111,6 +111,8 @@ public struct AIProviderSettingsSheet: View {
                 } footer: {
                     Text("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.")
                 }
+
+                MCPServersSettingsSection()
 
                 Section {
                     DisclosureGroup(
@@ -202,7 +204,7 @@ public struct AIProviderSettingsSheet: View {
                 AIProviderLogo(brand: .kilo, size: 22)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text("3012 Free AI")
+                        Text("Kilo Free")
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
                         Text("0 Key")

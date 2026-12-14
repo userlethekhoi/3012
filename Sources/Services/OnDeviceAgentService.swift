@@ -1,4 +1,7 @@
 import Combine
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 import Darwin
 import Foundation
 
@@ -133,6 +136,21 @@ public final class OnDeviceAgentService: ObservableObject {
     @Published public private(set) var liveStreamingText: String = ""
     @Published public var activePlan: AgentExecutionPlan? = nil
     @Published public private(set) var currentToolSummary: String = ""
+    /// Ordered list of workspace-relative paths modified during the most recent Agent run.
+    @Published public private(set) var lastRunModifiedFiles: [String] = []
+    /// Newest-first Checkpoint IDs created during the most recent Agent run (ready for LIFO 1-tap rollback).
+    @Published public private(set) var lastRunCheckpointIDs: [UUID] = []
+
+    private struct PlannedToolCall: Sendable {
+        let callID: String
+        let invocation: AgentToolInvocation
+        let mcpDescriptor: MCPToolDescriptor?
+    }
+
+    private static let parallelSafeLocalReadTools: Set<AgentToolKind> = [
+        .listFiles, .readFile, .searchCode, .semanticSearch,
+        .findSymbol, .gitStatus, .gitDiff, .getDiagnostics
+    ]
 
     private struct SemanticIndexCacheKey: Equatable {
         let workspaceRootPath: String
@@ -187,9 +205,16 @@ public final class OnDeviceAgentService: ObservableObject {
         liveThinkingText = ""
         liveStreamingText = ""
         currentToolSummary = ""
+        lastRunModifiedFiles = []
+        lastRunCheckpointIDs = []
         activePlan = nil
         statusBanner = nil
         currentTurn = 0
+    }
+
+    public func clearLastRunSummary() {
+        lastRunModifiedFiles = []
+        lastRunCheckpointIDs = []
     }
 
     private func finalizeActiveStreamingMessage(interrupted: Bool) {
@@ -198,8 +223,20 @@ public final class OnDeviceAgentService: ObservableObject {
             activeAIService = nil
             return
         }
+        ai.streamState.flushNow()
+        let activeStreamID = ai.streamState.activeMessageID
+        let liveText = ai.streamState.streamingText
+        let liveReasoning = ai.streamState.streamingReasoning
         ai.mutateMessage(msgID) { msg in
             if msg.isStreaming {
+                if msg.id == activeStreamID {
+                    if liveText.count > msg.text.count {
+                        msg.text = liveText
+                    }
+                    if liveReasoning.count > (msg.thinkingText?.count ?? 0) {
+                        msg.thinkingText = liveReasoning
+                    }
+                }
                 if interrupted {
                     let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty {
@@ -211,6 +248,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 msg.isStreaming = false
             }
         }
+        ai.streamState.finish()
         ai.bumpStreamRevision()
         ai.flushHistoryToDisk()
         activeAssistantMessageID = nil
@@ -297,10 +335,12 @@ public final class OnDeviceAgentService: ObservableObject {
         liveThinkingText = ""
         liveStreamingText = ""
         currentToolSummary = ""
+        lastRunModifiedFiles = []
+        lastRunCheckpointIDs = []
         if mode == .plan {
             activePlan = nil
         }
-        statusBanner = L10n.tr("Đang khởi động Agent v2...", "Starting Agent v2...")
+        statusBanner = L10n.tr("Đang khởi động Agent...", "Starting Agent...")
         currentTurn = 0
         isRunning = true
 
@@ -334,6 +374,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 runID: runID,
                 userPrompt: userText,
                 mode: mode,
+                attachedImages: attachedImages,
                 boundRoot: boundRoot,
                 aiService: aiService,
                 workspace: workspace,
@@ -355,6 +396,7 @@ public final class OnDeviceAgentService: ObservableObject {
         runID: UUID,
         userPrompt: String,
         mode: AgentChatMode,
+        attachedImages: [AIAttachmentImage],
         boundRoot: URL,
         aiService: AIAgentService,
         workspace: WorkspaceManager,
@@ -404,9 +446,13 @@ public final class OnDeviceAgentService: ObservableObject {
         guard self.activeRunID == runID, !Task.isCancelled else { return }
 
         let effectivePermission: AgentPermissionLevel = (mode == .agent) ? permissionLevel : .readOnly
+        let builtInTools: [AgentToolKind] = AgentToolKind.allCases.filter { $0 != .mcpTool }
         let enabledTools: [AgentToolKind] = (mode == .agent)
-            ? AgentToolKind.allCases
-            : AgentToolKind.allCases.filter(\.isReadOnly)
+            ? builtInTools
+            : builtInTools.filter(\.isReadOnly)
+        let enabledMCPTools: [MCPToolDescriptor] = (effectivePermission == .readOnly)
+            ? []
+            : MCPClientService.shared.allEnabledTools
 
         let systemPrompt = buildUnifiedSystemPrompt(
             mode: mode,
@@ -419,7 +465,8 @@ public final class OnDeviceAgentService: ObservableObject {
             workspaceRulesBlock: workspaceRulesBlock,
             semanticContextBlock: semanticContextBlock,
             diagnosticsSummary: diagnosticsSummary,
-            lastConsoleOutput: lastConsoleOutput
+            lastConsoleOutput: lastConsoleOutput,
+            mcpTools: enabledMCPTools
         )
 
         // Auto-compact long multi-turn threads before building history
@@ -429,7 +476,7 @@ public final class OnDeviceAgentService: ObservableObject {
 
         var turns = aiService.conversationHistoryTurns(maxTurns: 14)
         if turns.isEmpty {
-            turns = [AIChatTurn(role: .user, text: userPrompt)]
+            turns = [AIChatTurn(role: .user, text: userPrompt, attachments: attachedImages)]
         }
 
         var placeholder = AIChatMessage(
@@ -446,6 +493,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let assistantMessageID = placeholder.id
         activeAssistantMessageID = assistantMessageID
         activeAIService = aiService
+        aiService.streamState.begin(messageID: assistantMessageID)
         defer {
             if self.activeRunID == runID && self.activeAssistantMessageID == assistantMessageID {
                 self.finalizeActiveStreamingMessage(interrupted: Task.isCancelled)
@@ -467,6 +515,7 @@ public final class OnDeviceAgentService: ObservableObject {
         var editedPathsThisRun: Set<String> = []
         var selfHealCycles = 0
         var lastCheckpointID: UUID? = nil
+        var lastResolvedTurnMetadata: (modelLabel: String, providerLabel: String, providerBrandID: String?)? = nil
 
         for turn in 1...effectiveMaxTurns {
             if Task.isCancelled || shouldStopLoop || self.activeRunID != runID { break }
@@ -482,7 +531,6 @@ public final class OnDeviceAgentService: ObservableObject {
 
             currentTurn = turn
             currentToolSummary = ""
-            liveStreamingText = ""
             statusBanner = L10n.tr("Lượt \(turn)/\(effectiveMaxTurns): Đang suy luận...", "Turn \(turn)/\(effectiveMaxTurns): Reasoning...")
 
             let streamOutcome = await streamSingleTurnWithFallback(
@@ -491,6 +539,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 systemPrompt: systemPrompt,
                 history: turns,
                 tools: enabledTools,
+                mcpTools: enabledMCPTools,
                 aiService: aiService,
                 assistantMessageID: assistantMessageID,
                 priorNarrative: fullVisibleNarrative,
@@ -499,10 +548,14 @@ public final class OnDeviceAgentService: ObservableObject {
 
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
-                aiService.mutateMessage(assistantMessageID) {
-                    $0.text = (fullVisibleNarrative.isEmpty ? "" : fullVisibleNarrative + "\n\n") + "_(Đã dừng)_"
-                    $0.isStreaming = false
-                }
+                commitStoppedMessage(
+                    assistantMessageID: assistantMessageID,
+                    in: aiService,
+                    visibleNarrative: fullVisibleNarrative,
+                    thinkingNarrative: fullThinkingNarrative,
+                    thinkingDurationSec: totalThinkingSec,
+                    resolvedMetadata: lastResolvedTurnMetadata
+                )
                 return
             }
 
@@ -522,11 +575,17 @@ public final class OnDeviceAgentService: ObservableObject {
                     $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
                     $0.isStreaming = false
                 }
+                aiService.streamState.finish()
                 aiService.bumpStreamRevision()
                 return
 
             case .success(let turnOutput):
-                lastUsedModelLabel = "\(turnOutput.profileName) • \(turnOutput.modelLabel)"
+                lastUsedModelLabel = "\(turnOutput.displayProviderLabel) • \(turnOutput.modelLabel)"
+                lastResolvedTurnMetadata = (
+                    modelLabel: turnOutput.modelLabel,
+                    providerLabel: turnOutput.displayProviderLabel,
+                    providerBrandID: turnOutput.providerBrandID
+                )
                 if !turnOutput.thinkingText.isEmpty {
                     if !fullThinkingNarrative.isEmpty { fullThinkingNarrative += "\n\n" }
                     fullThinkingNarrative += turnOutput.thinkingText
@@ -546,22 +605,82 @@ public final class OnDeviceAgentService: ObservableObject {
                 )
                 MultiAgentOrchestratorService.shared.reloadUsageFromPersistence()
 
-                // Combine native tool calls + XML <agent_tool> fallback invocations cleanly
+                // Combine native tool calls (built-in + mcp__*) & XML <agent_tool> fallback invocations cleanly
                 let xmlParsed = OnDeviceAgentToolParser.extract(from: turnOutput.text)
-                var mergedInvocations: [AgentToolInvocation] = []
+                var plannedCalls: [PlannedToolCall] = []
                 var seenKeys: Set<String> = []
+
+                func makeAuthoritativeMCPCall(callID: String, qualifiedName: String, argumentsJSON: String) -> PlannedToolCall {
+                    let desc = MCPClientService.shared.descriptor(forQualifiedName: qualifiedName)
+                    let resolvedArgs: [String: String] = [
+                        "qualified_name": qualifiedName,
+                        "arguments_json": argumentsJSON.isEmpty ? "{}" : argumentsJSON,
+                        "server_name": desc?.serverName ?? "",
+                        "tool_name": desc?.name ?? qualifiedName,
+                        "read_only_hint": (desc?.readOnlyHint == true) ? "true" : "false",
+                        "destructive_hint": (desc?.destructiveHint ?? true) ? "true" : "false"
+                    ]
+                    let inv = AgentToolInvocation(tool: .mcpTool, arguments: resolvedArgs, rawBody: argumentsJSON)
+                    return PlannedToolCall(callID: callID, invocation: inv, mcpDescriptor: desc)
+                }
+
                 for nativeCall in turnOutput.toolCalls {
-                    if let inv = nativeCall.toInvocation() {
-                        let key = "\(inv.tool.rawValue)|\(inv.targetSummary)|\(inv.rawBody.prefix(64))"
+                    let trimmedName = nativeCall.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedName.hasPrefix("mcp__") || MCPClientCore.parseQualifiedToolName(trimmedName) != nil {
+                        let planned = makeAuthoritativeMCPCall(
+                            callID: nativeCall.id,
+                            qualifiedName: trimmedName,
+                            argumentsJSON: nativeCall.argumentsJSON
+                        )
+                        let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
                         if seenKeys.insert(key).inserted {
-                            mergedInvocations.append(inv)
+                            plannedCalls.append(planned)
+                        }
+                    } else if let inv = nativeCall.toInvocation() {
+                        if inv.tool == .mcpTool {
+                            let rawQualified = (inv.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let qName = rawQualified.isEmpty
+                                ? (inv.arguments["tool_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                : rawQualified
+                            let rawArgs = inv.arguments["arguments_json"] ?? nativeCall.argumentsJSON
+                            let planned = makeAuthoritativeMCPCall(
+                                callID: nativeCall.id,
+                                qualifiedName: qName,
+                                argumentsJSON: rawArgs
+                            )
+                            let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
+                            if seenKeys.insert(key).inserted {
+                                plannedCalls.append(planned)
+                            }
+                        } else {
+                            let key = "\(inv.tool.rawValue)|\(inv.targetSummary)|\(inv.rawBody.prefix(64))"
+                            if seenKeys.insert(key).inserted {
+                                plannedCalls.append(PlannedToolCall(callID: nativeCall.id, invocation: inv, mcpDescriptor: nil))
+                            }
                         }
                     }
                 }
                 for xmlInv in xmlParsed.invocations {
-                    let key = "\(xmlInv.tool.rawValue)|\(xmlInv.targetSummary)|\(xmlInv.rawBody.prefix(64))"
-                    if seenKeys.insert(key).inserted {
-                        mergedInvocations.append(xmlInv)
+                    if xmlInv.tool == .mcpTool {
+                        let rawQualified = (xmlInv.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qName = rawQualified.isEmpty
+                            ? (xmlInv.arguments["tool_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            : rawQualified
+                        let rawArgs = xmlInv.arguments["arguments_json"] ?? xmlInv.rawBody
+                        let planned = makeAuthoritativeMCPCall(
+                            callID: xmlInv.id.uuidString,
+                            qualifiedName: qName,
+                            argumentsJSON: rawArgs
+                        )
+                        let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
+                        if seenKeys.insert(key).inserted {
+                            plannedCalls.append(planned)
+                        }
+                    } else {
+                        let key = "\(xmlInv.tool.rawValue)|\(xmlInv.targetSummary)|\(xmlInv.rawBody.prefix(64))"
+                        if seenKeys.insert(key).inserted {
+                            plannedCalls.append(PlannedToolCall(callID: xmlInv.id.uuidString, invocation: xmlInv, mcpDescriptor: nil))
+                        }
                     }
                 }
 
@@ -597,18 +716,20 @@ public final class OnDeviceAgentService: ObservableObject {
                 let currentDurationSnapshot = totalThinkingSec
                 aiService.mutateMessage(assistantMessageID) {
                     $0.modelLabel = turnOutput.modelLabel
-                    $0.providerLabel = turnOutput.profileName
-                    if let brand = turnOutput.providerBrandID { $0.providerBrandID = brand }
+                    $0.providerLabel = turnOutput.displayProviderLabel
+                    $0.providerBrandID = turnOutput.providerBrandID
                     $0.text = currentTextSnapshot
                     $0.thinkingText = currentThinkingSnapshot.isEmpty ? nil : currentThinkingSnapshot
                     $0.thinkingDurationSec = currentDurationSnapshot > 0 ? currentDurationSnapshot : nil
                     if let extractedPlan { $0.executionPlan = extractedPlan }
                     if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                 }
+                aiService.streamState.setBuffered(text: currentTextSnapshot, reasoning: currentThinkingSnapshot)
+                aiService.streamState.flushNow()
                 aiService.bumpStreamRevision()
 
                 // If the model emitted no tool calls: run optional autonomous post-edit verification before finishing
-                if mergedInvocations.isEmpty {
+                if plannedCalls.isEmpty {
                     if mode == .agent && autoVerifyAfterEdit && !editedPathsThisRun.isEmpty && selfHealCycles < 2 && turn < effectiveMaxTurns {
                         let verifyErrors = runPostEditVerification(editedPaths: Array(editedPathsThisRun).sorted(), workspace: workspace)
                         editedPathsThisRun.removeAll()
@@ -660,6 +781,9 @@ public final class OnDeviceAgentService: ObservableObject {
                         : testProposal.text
 
                     aiService.mutateMessage(assistantMessageID) {
+                        $0.modelLabel = turnOutput.modelLabel
+                        $0.providerLabel = turnOutput.displayProviderLabel
+                        $0.providerBrandID = turnOutput.providerBrandID
                         $0.text = finalDisplay
                         $0.proposedEdits = scopedEdits
                         $0.proposedTestCommand = testProposal.command
@@ -668,145 +792,298 @@ public final class OnDeviceAgentService: ObservableObject {
                         if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                         $0.isStreaming = false
                     }
+                    aiService.streamState.finish()
                     aiService.bumpStreamRevision()
 
                     statusBanner = L10n.tr(
                         "Hoàn tất sau \(turn) lượt (\(executedTools) công cụ) • \(turnOutput.modelLabel)",
                         "Completed in \(turn) turn(s) (\(executedTools) tool calls) • \(turnOutput.modelLabel)"
                     )
-                    await projectAgent.record("On-Device Agent v2", "[\(mode.shortLabel)] \(String(userPrompt.prefix(80))) — \(executedTools) tools", project: boundRoot)
+                    await projectAgent.record("On-Device Agent", "[\(mode.shortLabel)] \(String(userPrompt.prefix(80))) — \(executedTools) tools", project: boundRoot)
                     return
                 }
 
-                // Execute tool invocations (up to 6 per turn)
+                // Execute tool invocations (up to 6 per turn), parallelizing batches of 2+ read-only tools up to 4 concurrent tasks
+                let batch = Array(plannedCalls.prefix(6))
                 var toolFeedbackBlocks: [String] = []
-                for invocation in mergedInvocations.prefix(6) {
-                    if Task.isCancelled || shouldStopLoop || self.activeRunID != runID { break }
-                    guard workspace.rootURL == boundRoot else {
-                        shouldStopLoop = true
-                        break
+                let allBatchReadOnly = batch.count >= 2 && batch.allSatisfy { isParallelReadOnlyEligible($0) }
+
+                if allBatchReadOnly {
+                    var stepIDByIndex: [Int: UUID] = [:]
+                    var deniedFeedbackByIndex: [Int: String] = [:]
+                    var runnableItems: [(index: Int, planned: PlannedToolCall)] = []
+
+                    for (idx, planned) in batch.enumerated() {
+                        let inv = planned.invocation
+                        let decision = OnDeviceAgentPolicyEvaluator.evaluate(
+                            invocation: inv,
+                            level: effectivePermission,
+                            sessionAllowedTools: sessionAllowedTools,
+                            mcpReadOnlyHint: inv.tool == .mcpTool ? (planned.mcpDescriptor?.readOnlyHint ?? false) : nil,
+                            mcpDestructiveHint: inv.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false
+                        )
+                        let stepID = UUID()
+                        stepIDByIndex[idx] = stepID
+                        let toolLabel = inv.tool == .mcpTool ? (inv.arguments["qualified_name"] ?? inv.tool.rawValue) : inv.tool.rawValue
+                        switch decision {
+                        case .allow:
+                            steps.append(OnDeviceAgentStep(
+                                id: stepID,
+                                stepIndex: steps.count + 1,
+                                tool: inv.tool,
+                                summary: inv.targetSummary,
+                                status: .running,
+                                detail: ""
+                            ))
+                            runnableItems.append((idx, planned))
+                        case .deny(let reason), .requireApproval(let reason):
+                            steps.append(OnDeviceAgentStep(
+                                id: stepID,
+                                stepIndex: steps.count + 1,
+                                tool: inv.tool,
+                                summary: inv.targetSummary,
+                                status: .denied,
+                                detail: reason
+                            ))
+                            deniedFeedbackByIndex[idx] = "<tool_result id=\"\(planned.callID)\" tool=\"\(toolLabel)\" status=\"denied\">\(reason)</tool_result>"
+                        }
+                    }
+                    syncInlineToolSteps(to: assistantMessageID, in: aiService)
+
+                    if !runnableItems.isEmpty {
+                        currentToolSummary = L10n.tr(
+                            "Chạy song song \(runnableItems.count) công cụ đọc",
+                            "Running \(runnableItems.count) read tools in parallel"
+                        )
+                        statusBanner = currentToolSummary
                     }
 
-                    let decision = OnDeviceAgentPolicyEvaluator.evaluate(
-                        invocation: invocation,
-                        level: effectivePermission,
-                        sessionAllowedTools: sessionAllowedTools
-                    )
-                    let stepNumber = steps.count + 1
-                    let stepID = UUID()
+                    let maxConcurrency = 4
+                    var resultsByIndex: [Int: (ok: Bool, output: String, durationMs: Int)] = [:]
+                    await withTaskGroup(of: (index: Int, ok: Bool, output: String, durationMs: Int).self) { group in
+                        var nextSlot = 0
+                        var inFlight = 0
 
-                    switch decision {
-                    case .deny(let reason):
-                        steps.append(OnDeviceAgentStep(
-                            id: stepID,
-                            stepIndex: stepNumber,
-                            tool: invocation.tool,
-                            summary: invocation.targetSummary,
-                            status: .denied,
-                            detail: reason
-                        ))
-                        syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                        toolFeedbackBlocks.append("<tool_result tool=\"\(invocation.tool.rawValue)\" status=\"denied\">\(reason)</tool_result>")
-                        continue
+                        while nextSlot < runnableItems.count && inFlight < maxConcurrency {
+                            let item = runnableItems[nextSlot]
+                            nextSlot += 1
+                            inFlight += 1
+                            group.addTask { @MainActor [weak self] in
+                                guard let self, self.activeRunID == runID, !Task.isCancelled else {
+                                    return (item.index, false, "Cancelled", 0)
+                                }
+                                let t0 = Date()
+                                let exec = await self.runTool(
+                                    item.planned.invocation,
+                                    runID: runID,
+                                    workspace: workspace,
+                                    runner: runner,
+                                    projectAgent: projectAgent,
+                                    sshService: sshService,
+                                    gitService: gitService,
+                                    intelligence: intelligence,
+                                    theosService: theosService,
+                                    lastConsoleOutput: lastConsoleOutput
+                                )
+                                let elapsed = Int(Date().timeIntervalSince(t0) * 1000)
+                                return (item.index, exec.ok, exec.output, elapsed)
+                            }
+                        }
 
-                    case .requireApproval(let reason):
-                        steps.append(OnDeviceAgentStep(
-                            id: stepID,
-                            stepIndex: stepNumber,
-                            tool: invocation.tool,
-                            summary: invocation.targetSummary,
-                            status: .awaitingApproval,
-                            detail: reason
-                        ))
-                        syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                        currentToolSummary = "\(invocation.tool.rawValue): \(invocation.targetSummary)"
-                        statusBanner = L10n.tr(
-                            "Chờ bạn duyệt: \(invocation.tool.rawValue) (\(invocation.targetSummary))",
-                            "Awaiting approval: \(invocation.tool.rawValue) (\(invocation.targetSummary))"
-                        )
-                        let choice = await requestApproval(runID: runID, invocation: invocation, reason: reason)
-                        guard self.activeRunID == runID else { return }
-                        switch choice {
-                        case .approveOnce:
-                            break
-                        case .allowToolForSession:
-                            sessionAllowedTools.insert(invocation.tool)
-                        case .deny:
-                            updateStep(stepID) {
-                                $0.status = .denied
-                                $0.detail = L10n.tr("Người dùng đã từ chối thao tác này.", "User denied this action.")
+                        while let completed = await group.next() {
+                            inFlight -= 1
+                            resultsByIndex[completed.index] = (completed.ok, completed.output, completed.durationMs)
+                            if let stepID = stepIDByIndex[completed.index] {
+                                updateStep(stepID) {
+                                    $0.status = completed.ok ? .succeeded : .failed
+                                    $0.detail = String(completed.output.prefix(2000))
+                                    $0.durationMs = completed.durationMs
+                                }
                             }
-                            syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                            toolFeedbackBlocks.append("<tool_result tool=\"\(invocation.tool.rawValue)\" status=\"denied\">User denied execution.</tool_result>")
-                            continue
-                        case .stopRun:
-                            updateStep(stepID) {
-                                $0.status = .denied
-                                $0.detail = L10n.tr("Đã dừng bởi người dùng.", "Stopped by user.")
+                            if nextSlot < runnableItems.count && !Task.isCancelled && self.activeRunID == runID {
+                                let item = runnableItems[nextSlot]
+                                nextSlot += 1
+                                inFlight += 1
+                                group.addTask { @MainActor [weak self] in
+                                    guard let self, self.activeRunID == runID, !Task.isCancelled else {
+                                        return (item.index, false, "Cancelled", 0)
+                                    }
+                                    let t0 = Date()
+                                    let exec = await self.runTool(
+                                        item.planned.invocation,
+                                        runID: runID,
+                                        workspace: workspace,
+                                        runner: runner,
+                                        projectAgent: projectAgent,
+                                        sshService: sshService,
+                                        gitService: gitService,
+                                        intelligence: intelligence,
+                                        theosService: theosService,
+                                        lastConsoleOutput: lastConsoleOutput
+                                    )
+                                    let elapsed = Int(Date().timeIntervalSince(t0) * 1000)
+                                    return (item.index, exec.ok, exec.output, elapsed)
+                                }
                             }
-                            syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                        }
+                    }
+
+                    guard self.activeRunID == runID else { return }
+                    executedTools += resultsByIndex.count
+                    syncInlineToolSteps(to: assistantMessageID, in: aiService)
+
+                    // Preserve exact original toolCallID order in tool results
+                    for (idx, planned) in batch.enumerated() {
+                        if let deniedBlock = deniedFeedbackByIndex[idx] {
+                            toolFeedbackBlocks.append(deniedBlock)
+                        } else if let res = resultsByIndex[idx] {
+                            let inv = planned.invocation
+                            let toolLabel = inv.tool == .mcpTool ? (inv.arguments["qualified_name"] ?? inv.tool.rawValue) : inv.tool.rawValue
+                            let clippedForModel = String(res.output.prefix(8000))
+                            toolFeedbackBlocks.append("<tool_result id=\"\(planned.callID)\" tool=\"\(toolLabel)\" status=\"\(res.ok ? "ok" : "error")\">\n\(clippedForModel)\n</tool_result>")
+                        }
+                    }
+                } else {
+                    for planned in batch {
+                        let invocation = planned.invocation
+                        if Task.isCancelled || shouldStopLoop || self.activeRunID != runID { break }
+                        guard workspace.rootURL == boundRoot else {
                             shouldStopLoop = true
                             break
                         }
 
-                    case .allow:
-                        steps.append(OnDeviceAgentStep(
-                            id: stepID,
-                            stepIndex: stepNumber,
-                            tool: invocation.tool,
-                            summary: invocation.targetSummary,
-                            status: .running,
-                            detail: ""
-                        ))
+                        let toolLabel = invocation.tool == .mcpTool
+                            ? (invocation.arguments["qualified_name"] ?? invocation.tool.rawValue)
+                            : invocation.tool.rawValue
+                        let decision = OnDeviceAgentPolicyEvaluator.evaluate(
+                            invocation: invocation,
+                            level: effectivePermission,
+                            sessionAllowedTools: sessionAllowedTools,
+                            mcpReadOnlyHint: invocation.tool == .mcpTool ? (planned.mcpDescriptor?.readOnlyHint ?? false) : nil,
+                            mcpDestructiveHint: invocation.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false
+                        )
+                        let stepNumber = steps.count + 1
+                        let stepID = UUID()
+
+                        switch decision {
+                        case .deny(let reason):
+                            steps.append(OnDeviceAgentStep(
+                                id: stepID,
+                                stepIndex: stepNumber,
+                                tool: invocation.tool,
+                                summary: invocation.targetSummary,
+                                status: .denied,
+                                detail: reason
+                            ))
+                            syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                            toolFeedbackBlocks.append("<tool_result id=\"\(planned.callID)\" tool=\"\(toolLabel)\" status=\"denied\">\(reason)</tool_result>")
+                            continue
+
+                        case .requireApproval(let reason):
+                            steps.append(OnDeviceAgentStep(
+                                id: stepID,
+                                stepIndex: stepNumber,
+                                tool: invocation.tool,
+                                summary: invocation.targetSummary,
+                                status: .awaitingApproval,
+                                detail: reason
+                            ))
+                            syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                            currentToolSummary = "\(toolLabel): \(invocation.targetSummary)"
+                            statusBanner = L10n.tr(
+                                "Chờ bạn duyệt: \(toolLabel) (\(invocation.targetSummary))",
+                                "Awaiting approval: \(toolLabel) (\(invocation.targetSummary))"
+                            )
+                            let choice = await requestApproval(runID: runID, invocation: invocation, reason: reason)
+                            guard self.activeRunID == runID else { return }
+                            switch choice {
+                            case .approveOnce:
+                                break
+                            case .allowToolForSession:
+                                sessionAllowedTools.insert(invocation.tool)
+                            case .deny:
+                                updateStep(stepID) {
+                                    $0.status = .denied
+                                    $0.detail = L10n.tr("Người dùng đã từ chối thao tác này.", "User denied this action.")
+                                }
+                                syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                                toolFeedbackBlocks.append("<tool_result id=\"\(planned.callID)\" tool=\"\(toolLabel)\" status=\"denied\">User denied execution.</tool_result>")
+                                continue
+                            case .stopRun:
+                                updateStep(stepID) {
+                                    $0.status = .denied
+                                    $0.detail = L10n.tr("Đã dừng bởi người dùng.", "Stopped by user.")
+                                }
+                                syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                                shouldStopLoop = true
+                                break
+                            }
+
+                        case .allow:
+                            steps.append(OnDeviceAgentStep(
+                                id: stepID,
+                                stepIndex: stepNumber,
+                                tool: invocation.tool,
+                                summary: invocation.targetSummary,
+                                status: .running,
+                                detail: ""
+                            ))
+                            syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                        }
+
+                        if shouldStopLoop || Task.isCancelled || self.activeRunID != runID { break }
+                        updateStep(stepID) { $0.status = .running }
                         syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                    }
+                        currentToolSummary = "\(toolLabel): \(invocation.targetSummary)"
+                        statusBanner = L10n.tr(
+                            "Đang chạy \(toolLabel): \(invocation.targetSummary)",
+                            "Running \(toolLabel): \(invocation.targetSummary)"
+                        )
 
-                    if shouldStopLoop || Task.isCancelled || self.activeRunID != runID { break }
-                    updateStep(stepID) { $0.status = .running }
-                    syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                    currentToolSummary = "\(invocation.tool.rawValue): \(invocation.targetSummary)"
-                    statusBanner = L10n.tr(
-                        "Đang chạy \(invocation.tool.rawValue): \(invocation.targetSummary)",
-                        "Running \(invocation.tool.rawValue): \(invocation.targetSummary)"
-                    )
+                        let t0 = Date()
+                        let exec = await runTool(
+                            invocation,
+                            runID: runID,
+                            workspace: workspace,
+                            runner: runner,
+                            projectAgent: projectAgent,
+                            sshService: sshService,
+                            gitService: gitService,
+                            intelligence: intelligence,
+                            theosService: theosService,
+                            lastConsoleOutput: lastConsoleOutput
+                        )
+                        guard self.activeRunID == runID else { return }
+                        let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+                        executedTools += 1
 
-                    let t0 = Date()
-                    let exec = await runTool(
-                        invocation,
-                        runID: runID,
-                        workspace: workspace,
-                        runner: runner,
-                        projectAgent: projectAgent,
-                        sshService: sshService,
-                        gitService: gitService,
-                        intelligence: intelligence,
-                        theosService: theosService,
-                        lastConsoleOutput: lastConsoleOutput
-                    )
-                    guard self.activeRunID == runID else { return }
-                    let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
-                    executedTools += 1
-
-                    if exec.ok && !exec.mutatedPaths.isEmpty {
-                        editedPathsThisRun.formUnion(exec.mutatedPaths)
-                        semanticIndexMutationEpoch &+= 1
-                        semanticIndexCache = nil
-                        if let latestCP = projectAgent.checkpoints.first?.id {
-                            lastCheckpointID = latestCP
-                            aiService.mutateMessage(assistantMessageID) {
-                                $0.recordCheckpoint(latestCP)
+                        if exec.ok && !exec.mutatedPaths.isEmpty {
+                            editedPathsThisRun.formUnion(exec.mutatedPaths)
+                            for path in exec.mutatedPaths where !lastRunModifiedFiles.contains(path) {
+                                lastRunModifiedFiles.append(path)
+                            }
+                            semanticIndexMutationEpoch &+= 1
+                            semanticIndexCache = nil
+                            if let latestCP = projectAgent.checkpoints.first?.id {
+                                lastCheckpointID = latestCP
+                                if !lastRunCheckpointIDs.contains(latestCP) {
+                                    lastRunCheckpointIDs.insert(latestCP, at: 0)
+                                }
+                                aiService.mutateMessage(assistantMessageID) {
+                                    $0.recordCheckpoint(latestCP)
+                                }
                             }
                         }
-                    }
 
-                    updateStep(stepID) {
-                        $0.status = exec.ok ? .succeeded : .failed
-                        $0.detail = String(exec.output.prefix(2000))
-                        $0.durationMs = elapsedMs
+                        updateStep(stepID) {
+                            $0.status = exec.ok ? .succeeded : .failed
+                            $0.detail = String(exec.output.prefix(2000))
+                            $0.durationMs = elapsedMs
+                        }
+                        syncInlineToolSteps(to: assistantMessageID, in: aiService)
+                        let clippedForModel = String(exec.output.prefix(8000))
+                        toolFeedbackBlocks.append("<tool_result id=\"\(planned.callID)\" tool=\"\(toolLabel)\" status=\"\(exec.ok ? "ok" : "error")\">\n\(clippedForModel)\n</tool_result>")
                     }
-                    syncInlineToolSteps(to: assistantMessageID, in: aiService)
-                    let clippedForModel = String(exec.output.prefix(8000))
-                    toolFeedbackBlocks.append("<tool_result tool=\"\(invocation.tool.rawValue)\" status=\"\(exec.ok ? "ok" : "error")\">\n\(clippedForModel)\n</tool_result>")
                 }
 
                 if shouldStopLoop || Task.isCancelled || self.activeRunID != runID { break }
@@ -820,29 +1097,85 @@ public final class OnDeviceAgentService: ObservableObject {
 
         guard self.activeRunID == runID else { return }
         if Task.isCancelled || shouldStopLoop {
-            aiService.mutateMessage(assistantMessageID) {
-                if $0.text.isEmpty {
-                    $0.text = "_(Đã dừng)_"
-                } else {
-                    $0.text += "\n\n_(Đã dừng)_"
-                }
-                $0.isStreaming = false
-            }
-            aiService.bumpStreamRevision()
+            commitStoppedMessage(
+                assistantMessageID: assistantMessageID,
+                in: aiService,
+                visibleNarrative: fullVisibleNarrative,
+                thinkingNarrative: fullThinkingNarrative,
+                thinkingDurationSec: totalThinkingSec,
+                resolvedMetadata: lastResolvedTurnMetadata
+            )
         } else {
             let budgetBanner = L10n.tr(
                 "Đạt giới hạn \(effectiveMaxTurns) lượt (\(executedTools) công cụ). Bạn có thể tăng số lượt hoặc yêu cầu chạy tiếp.",
                 "Reached \(effectiveMaxTurns)-turn budget (\(executedTools) tool calls). You can continue or increase max turns."
             )
             statusBanner = budgetBanner
+            let resolvedMeta = lastResolvedTurnMetadata
             aiService.mutateMessage(assistantMessageID) {
+                if let meta = resolvedMeta {
+                    $0.modelLabel = meta.modelLabel
+                    $0.providerLabel = meta.providerLabel
+                    $0.providerBrandID = meta.providerBrandID
+                }
                 $0.text = fullVisibleNarrative.isEmpty ? budgetBanner : fullVisibleNarrative + "\n\n_\(budgetBanner)_"
                 $0.thinkingText = fullThinkingNarrative.isEmpty ? nil : fullThinkingNarrative
                 $0.thinkingDurationSec = totalThinkingSec > 0 ? totalThinkingSec : nil
                 $0.isStreaming = false
             }
+            aiService.streamState.finish()
             aiService.bumpStreamRevision()
         }
+    }
+
+    private func commitStoppedMessage(
+        assistantMessageID: UUID,
+        in aiService: AIAgentService,
+        visibleNarrative: String,
+        thinkingNarrative: String,
+        thinkingDurationSec: Double,
+        resolvedMetadata: (modelLabel: String, providerLabel: String, providerBrandID: String?)?
+    ) {
+        aiService.streamState.flushNow()
+        let activeStreamID = aiService.streamState.activeMessageID
+        let liveText = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingText : ""
+        let liveReasoning = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingReasoning : ""
+        aiService.mutateMessage(assistantMessageID) {
+            if let meta = resolvedMetadata {
+                $0.modelLabel = meta.modelLabel
+                $0.providerLabel = meta.providerLabel
+                $0.providerBrandID = meta.providerBrandID
+            }
+            let bestText = [$0.text, visibleNarrative, liveText]
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .max(by: { $0.count < $1.count }) ?? ""
+            let bestThinking = [$0.thinkingText ?? "", thinkingNarrative, liveReasoning]
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .max(by: { $0.count < $1.count }) ?? ""
+
+            let trimmedBest = bestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedBest.isEmpty {
+                $0.text = "_(Đã dừng)_"
+            } else if trimmedBest.hasSuffix("_(Đã dừng)_") {
+                $0.text = bestText
+            } else {
+                $0.text = bestText + "\n\n_(Đã dừng)_"
+            }
+            $0.thinkingText = bestThinking.isEmpty ? nil : bestThinking
+            if thinkingDurationSec > 0 {
+                $0.thinkingDurationSec = thinkingDurationSec
+            }
+            $0.isStreaming = false
+        }
+        aiService.streamState.finish()
+        aiService.bumpStreamRevision()
+    }
+
+    private func isParallelReadOnlyEligible(_ planned: PlannedToolCall) -> Bool {
+        if planned.invocation.tool == .mcpTool {
+            return planned.mcpDescriptor?.readOnlyHint == true
+        }
+        return Self.parallelSafeLocalReadTools.contains(planned.invocation.tool)
     }
 
     // MARK: - Single Turn Streaming with Rate-Limit Auto-Fallback
@@ -857,6 +1190,11 @@ public final class OnDeviceAgentService: ObservableObject {
         let modelLabel: String
         let profileName: String
         let providerBrandID: String?
+        let usedFallback: Bool
+
+        var displayProviderLabel: String {
+            usedFallback ? "\(profileName) (Fallback)" : profileName
+        }
     }
 
     private func streamSingleTurnWithFallback(
@@ -865,6 +1203,7 @@ public final class OnDeviceAgentService: ObservableObject {
         systemPrompt: String,
         history: [AIChatTurn],
         tools: [AgentToolKind],
+        mcpTools: [MCPToolDescriptor],
         aiService: AIAgentService,
         assistantMessageID: UUID,
         priorNarrative: String,
@@ -901,12 +1240,18 @@ public final class OnDeviceAgentService: ObservableObject {
                 continue
 
             case .success(let creds):
+                if aiService.streamState.activeMessageID != assistantMessageID {
+                    aiService.streamState.begin(messageID: assistantMessageID)
+                }
+                aiService.streamState.setBuffered(text: priorNarrative, reasoning: priorThinking)
+
                 let stream = AIProviderClient.streamAgentEvents(
                     profile: creds.profile,
                     apiKey: creds.apiKey,
                     systemPrompt: systemPrompt,
                     history: history,
                     tools: tools,
+                    mcpTools: mcpTools,
                     extraHeaders: creds.extraHeaders
                 )
 
@@ -917,24 +1262,26 @@ public final class OnDeviceAgentService: ObservableObject {
                 var nativeCalls: [AgentNativeToolCall] = []
                 var inTok: Int? = nil
                 var outTok: Int? = nil
-                var lastFlush = Date.distantPast
+                var lastCheckpointAt = CFAbsoluteTimeGetCurrent()
+                var committedLiveMetadata = (idx == 0)
 
                 do {
                     for try await chunk in stream {
                         if Task.isCancelled || self.activeRunID != runID {
                             return .failure(.unavailable("Cancelled"))
                         }
+                        var streamChanged = false
                         switch chunk {
                         case .thinking(let t):
                             if thinkingStart == nil { thinkingStart = Date() }
                             turnThinking += t
-                            liveThinkingText = priorThinking.isEmpty ? turnThinking : priorThinking + "\n\n" + turnThinking
+                            streamChanged = true
                         case .text(let s):
                             if let start = thinkingStart, thinkingDur == 0 {
                                 thinkingDur = max(0.1, Date().timeIntervalSince(start))
                             }
                             turnText += s
-                            liveStreamingText = turnText
+                            streamChanged = true
                         case .toolCall(let tc):
                             nativeCalls.append(tc)
                         case .usage(let i, let o):
@@ -942,8 +1289,7 @@ public final class OnDeviceAgentService: ObservableObject {
                             if o > 0 { outTok = o }
                         }
 
-                        let now = Date()
-                        if now.timeIntervalSince(lastFlush) > 0.06 {
+                        if streamChanged {
                             let displayStreaming = stripIncompleteAgentToolForDisplay(turnText)
                             let combinedText = priorNarrative.isEmpty
                                 ? displayStreaming
@@ -951,17 +1297,22 @@ public final class OnDeviceAgentService: ObservableObject {
                             let combinedThinking = priorThinking.isEmpty
                                 ? turnThinking
                                 : (turnThinking.isEmpty ? priorThinking : priorThinking + "\n\n" + turnThinking)
-                            let liveDur = thinkingDur > 0 ? thinkingDur : (thinkingStart.map { max(0.1, now.timeIntervalSince($0)) } ?? 0)
-                            aiService.mutateMessage(assistantMessageID) {
-                                $0.text = combinedText
-                                $0.thinkingText = combinedThinking.isEmpty ? nil : combinedThinking
-                                $0.thinkingDurationSec = liveDur > 0 ? liveDur : nil
-                                $0.modelLabel = creds.model
-                                $0.providerLabel = idx > 0 ? "\(creds.profile.name) (Fallback)" : creds.profile.name
-                                $0.providerBrandID = creds.profile.chatBrand?.rawValue
+                            aiService.streamState.setBuffered(text: combinedText, reasoning: combinedThinking)
+
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if !committedLiveMetadata || now - lastCheckpointAt >= 2.5 {
+                                let liveDur = thinkingDur > 0 ? thinkingDur : (thinkingStart.map { max(0.1, Date().timeIntervalSince($0)) } ?? 0)
+                                aiService.mutateMessage(assistantMessageID) {
+                                    $0.text = combinedText
+                                    $0.thinkingText = combinedThinking.isEmpty ? nil : combinedThinking
+                                    $0.thinkingDurationSec = liveDur > 0 ? liveDur : nil
+                                    $0.modelLabel = creds.model
+                                    $0.providerLabel = idx > 0 ? "\(creds.profile.name) (Fallback)" : creds.profile.name
+                                    $0.providerBrandID = creds.profile.chatBrand?.rawValue
+                                }
+                                committedLiveMetadata = true
+                                lastCheckpointAt = now
                             }
-                            aiService.bumpStreamRevision()
-                            lastFlush = now
                         }
                     }
 
@@ -977,7 +1328,8 @@ public final class OnDeviceAgentService: ObservableObject {
                         outputTokens: outTok,
                         modelLabel: creds.model,
                         profileName: creds.profile.name,
-                        providerBrandID: creds.profile.chatBrand?.rawValue
+                        providerBrandID: creds.profile.chatBrand?.rawValue,
+                        usedFallback: idx > 0
                     ))
                 } catch {
                     lastError = error
@@ -1087,6 +1439,12 @@ public final class OnDeviceAgentService: ObservableObject {
             return "git commit -m \"\(msg)\""
         case .webFetchDocs:
             return "HTTPS GET: \(invocation.arguments["url"] ?? "")"
+        case .mcpTool:
+            let server = invocation.arguments["server_name"] ?? ""
+            let qName = invocation.arguments["qualified_name"] ?? invocation.arguments["tool_name"] ?? "mcp_tool"
+            let rawArgs = invocation.arguments["arguments_json"] ?? invocation.rawBody
+            let header = server.isEmpty ? "MCP Tool: \(qName)" : "MCP [\(server)]: \(qName)"
+            return "\(header)\n" + String(rawArgs.prefix(500))
         default:
             return invocation.targetSummary
         }
@@ -1879,6 +2237,30 @@ public final class OnDeviceAgentService: ObservableObject {
                 return (false, "Blocked unsafe or non-public HTTPS URL (SSRF guard): \(rawURL)", [])
             }
             return await fetchPublicDocs(url: url)
+
+        case .mcpTool:
+            let qName = (invocation.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !qName.isEmpty else {
+                return (false, "Missing qualified MCP tool name.", [])
+            }
+            let rawArgsJSON = (invocation.arguments["arguments_json"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var argsDict: [String: Any] = [:]
+            if !rawArgsJSON.isEmpty,
+               let data = rawArgsJSON.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                argsDict = parsed
+            }
+            do {
+                let mcpResult = try await MCPClientService.shared.callTool(qualifiedName: qName, arguments: argsDict)
+                let auditStatus = mcpResult.isError ? "error" : "ok"
+                await projectAgent.record("MCP Tool", "\(qName) (\(auditStatus))", project: workspace.rootURL)
+                let text = mcpResult.contentText.isEmpty ? "(MCP tool returned empty output)" : mcpResult.contentText
+                return (!mcpResult.isError, text, [])
+            } catch {
+                await projectAgent.record("MCP Tool", "\(qName) (failed: \(error.localizedDescription))", project: workspace.rootURL)
+                return (false, "MCP tool '\(qName)' failed: \(error.localizedDescription)", [])
+            }
         }
     }
 
@@ -2042,12 +2424,23 @@ public final class OnDeviceAgentService: ObservableObject {
         workspaceRulesBlock: String,
         semanticContextBlock: String,
         diagnosticsSummary: String,
-        lastConsoleOutput: String
+        lastConsoleOutput: String,
+        mcpTools: [MCPToolDescriptor] = []
     ) -> String {
+        let mcpSummaryBlock: String
+        if mcpTools.isEmpty {
+            mcpSummaryBlock = ""
+        } else {
+            let toolList = mcpTools.prefix(40).map { tool -> String in
+                let modeTag = tool.readOnlyHint ? "read-only" : "mutating"
+                return "`\(tool.qualifiedName)` (\(tool.serverName), \(modeTag))"
+            }.joined(separator: ", ")
+            mcpSummaryBlock = "\nMCP External Tools: \(toolList)."
+        }
+
         var sections: [String] = [
             """
-            You are **3012 Autonomous Coding Agent v2** running natively inside 3012 Mobile IDE on iOS.
-            Reply in the user's language. Be concise, precise, and mobile-friendly.
+            You are an AI coding assistant with access to local workspace tools. Use tools when needed to inspect, search, edit, or verify code; be concise and reply in the user's language.
             Current Mode: \(mode.shortLabel) | Permission Level: \(permissionLevel.shortBadge).
             SSH VPS Connected: \(sshConnected ? "YES" : "NO") | Theos Workspace: \(theosAvailable ? "YES" : "NO").
             Active Editor File: \(activeFile ?? "(none)").
@@ -2064,7 +2457,7 @@ public final class OnDeviceAgentService: ObservableObject {
             Available Tools:
             Read/Inspect: `list_files`, `read_file`, `search_code`, `semantic_search`, `find_symbol`, `get_diagnostics`, `get_console_logs`, `git_status`, `git_diff`, `git_log`.
             Write/Mutate: `patch_file`, `multi_edit`, `write_file`, `rename_move_file`, `delete_file`.
-            Run/Verify/Web: `run_local_js`, `run_local_sql`, `run_ssh_command`, `run_tests`, `trigger_theos_build`, `git_commit`, `web_fetch_docs`.
+            Run/Verify/Web: `run_local_js`, `run_local_sql`, `run_ssh_command`, `run_tests`, `trigger_theos_build`, `git_commit`, `web_fetch_docs`.\(mcpSummaryBlock)
 
             Hard Guardrails:
             - Always inspect files before modifying them. Never fabricate contents.

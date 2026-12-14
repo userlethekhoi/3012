@@ -154,10 +154,12 @@ struct App3012Main: App {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
+                    PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
                 }
             } else {
                 Task { @MainActor in
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
+                    PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
                 }
             }
         }
@@ -190,6 +192,8 @@ public struct MainIDEWorkspaceView: View {
 
     @State private var showLeftExplorer: Bool = false
     @State private var showRightAIPanel: Bool = false
+    @State private var isAIChatFullScreenOnPad: Bool = false
+    @State private var isWideWorkspaceLayout: Bool = false
     @State private var showBottomPanel: Bool = false
     @State private var bottomTab: BottomPanelTab = .terminal
     @State private var bottomDetent: BottomPanelDetent = .half
@@ -219,7 +223,12 @@ public struct MainIDEWorkspaceView: View {
     @State private var showConnectionsHubSheet: Bool = false
     @State private var showProjectAgentToolsSheet: Bool = false
     @State private var showAIConfigSheet: Bool = false
+    @State private var showMergeConflictSheet: Bool = false
     @State private var activeV7StudioSheet: V7StudioSheetRoute? = nil
+
+    @State private var inlineGhostSuggestion: String? = nil
+    @State private var ghostCompletionTask: Task<Void, Never>? = nil
+    @State private var ghostCompletionRunID: UInt64 = 0
 
     @State private var stickyScopeText: String = ""
     @State private var stickyScopeLine: Int = 1
@@ -287,10 +296,12 @@ public struct MainIDEWorkspaceView: View {
 
             GeometryReader { geo in
                 let isWideLayout = geo.size.width >= 680
+                let isPadAIFullScreen = !isFullScreenZenMode && showRightAIPanel && isWideLayout && isAIChatFullScreenOnPad
+                let isCompactAIFullScreen = showRightAIPanel && !isWideLayout
 
                 ZStack(alignment: .topTrailing) {
                     VStack(spacing: 0) {
-                        if !isFullScreenZenMode {
+                        if !isFullScreenZenMode && !isPadAIFullScreen {
                             // 1. Ultra-Slim Top Header Bar (Responsive down to 320pt iPad Slide Over & 375pt iPhone 7/8)
                             topHeaderBar(palette: palette, containerWidth: geo.size.width)
                             continuityStatusBar
@@ -309,7 +320,7 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
 
-                        // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side Agent)
+                        // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side or Full-Screen Agent)
                         HStack(spacing: 0) {
                             VStack(spacing: 0) {
                                 if let activeTab = workspace.activeTab {
@@ -320,7 +331,8 @@ public struct MainIDEWorkspaceView: View {
                                                     && !vaultService.isLocked
                                                     && workspace.openTabs.count > 1
                                                     && !showLeftExplorer
-                                                    && !(showRightAIPanel && !isWideLayout),
+                                                    && !isCompactAIFullScreen
+                                                    && !isPadAIFullScreen,
                                                 onSwipeLeft: { cycleOpenTab(step: 1) },
                                                 onSwipeRight: { cycleOpenTab(step: -1) }
                                             )
@@ -329,18 +341,24 @@ public struct MainIDEWorkspaceView: View {
                                     emptyEditorPlaceholder(palette: palette)
                                 }
 
-                                if !isFullScreenZenMode && showBottomPanel {
+                                if !isFullScreenZenMode && !isPadAIFullScreen && showBottomPanel {
                                     bottomSplitSection(totalHeight: geo.size.height, palette: palette)
                                 }
                             }
+                            .frame(width: isPadAIFullScreen ? 0 : nil)
+                            .opacity(isPadAIFullScreen ? 0 : 1)
+                            .allowsHitTesting(!isPadAIFullScreen)
+                            .clipped()
 
-                            // Side-by-side Coding Agent Panel when screen is wide (Landscape iPhone / iPad)
+                            // Side-by-side (or toggleable full-screen) Coding Agent Panel when screen is wide (Landscape iPhone / iPad)
                             if !isFullScreenZenMode && showRightAIPanel && isWideLayout {
                                 rightAISplitSection(totalWidth: geo.size.width, palette: palette)
                             }
                         }
                     }
                     .background(Color(hex: palette.editorBackground))
+                    .allowsHitTesting(!isCompactAIFullScreen)
+                    .accessibilityHidden(isCompactAIFullScreen)
 
                     // Subtle Floating Button to Exit Full-Screen Zen Mode
                     if isFullScreenZenMode {
@@ -364,9 +382,20 @@ public struct MainIDEWorkspaceView: View {
                         .zIndex(9)
                     }
                 }
+                .onAppear {
+                    if isWideWorkspaceLayout != isWideLayout {
+                        isWideWorkspaceLayout = isWideLayout
+                    }
+                }
+                .onChange(of: isWideLayout) { wide in
+                    if isWideWorkspaceLayout != wide {
+                        isWideWorkspaceLayout = wide
+                    }
+                }
                 .gesture(
                     DragGesture(minimumDistance: 22, coordinateSpace: .local)
                         .onEnded { value in
+                            guard !isCompactAIFullScreen, !isPadAIFullScreen else { return }
                             guard abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
                             if value.startLocation.x < 24 && value.translation.width > 55 {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -382,7 +411,7 @@ public struct MainIDEWorkspaceView: View {
             }
             .ignoresSafeArea(
                 .container,
-                edges: (!isFullScreenZenMode && showBottomPanel) ? [] : .bottom
+                edges: (!isFullScreenZenMode && (showBottomPanel || (showRightAIPanel && isAIChatFullScreenOnPad))) ? [] : .bottom
             )
 
             // Portrait Overlay Drawers Layer (Respects Safe Area & Keyboard)
@@ -390,14 +419,13 @@ public struct MainIDEWorkspaceView: View {
                 let isWideLayout = overlayGeo.size.width >= 680
 
                 ZStack(alignment: .leading) {
-                    // Dimming Backdrop for Portrait Drawers
-                    if showLeftExplorer || (showRightAIPanel && !isWideLayout) {
+                    // Dimming Backdrop for Left Explorer Drawer Only (AI Chat on iPhone is 100% full-screen edge-to-edge)
+                    if showLeftExplorer {
                         Color.black.opacity(0.42)
                             .ignoresSafeArea()
                             .onTapGesture {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showLeftExplorer = false
-                                    if !isWideLayout { showRightAIPanel = false }
                                 }
                             }
                     }
@@ -475,30 +503,35 @@ public struct MainIDEWorkspaceView: View {
                         .zIndex(10)
                     }
 
-                    // Right Coding Agent Drawer (Portrait Overlay mode)
+                    // Full-Screen Mobile AI Chat Workspace (100% edge-to-edge on iPhone / compact width)
                     if showRightAIPanel && !isWideLayout {
-                        HStack(spacing: 0) {
-                            Spacer()
-                            AIAgentSidePanel(
-                                aiService: aiService,
-                                onDeviceAgent: onDeviceAgent,
-                                workspace: workspace,
-                                runner: runner,
-                                preferences: preferences,
-                                projectAgent: projectAgent,
-                                sshService: sshService,
-                                intelligence: intelligence,
-                                gitService: gitService,
-                                theosService: theosService,
-                                onClose: {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showRightAIPanel = false
-                                    }
+                        AIAgentSidePanel(
+                            aiService: aiService,
+                            onDeviceAgent: onDeviceAgent,
+                            workspace: workspace,
+                            runner: runner,
+                            preferences: preferences,
+                            projectAgent: projectAgent,
+                            sshService: sshService,
+                            intelligence: intelligence,
+                            gitService: gitService,
+                            theosService: theosService,
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showRightAIPanel = false
                                 }
-                            )
-                            .frame(width: min(overlayGeo.size.width * 0.88, 360))
-                            .shadow(color: .black.opacity(0.45), radius: 14, x: -4, y: 0)
-                        }
+                            },
+                            isFullScreenMode: true,
+                            onToggleFullScreen: nil,
+                            onCaptureLivePreview: {
+                                await LivePreviewSnapshotBridge.shared.captureJPEGData()
+                            },
+                            onInsertCodeInEditor: { code in
+                                insertAICodeAtCursor(code)
+                            }
+                        )
+                        .frame(width: overlayGeo.size.width, height: overlayGeo.size.height)
+                        .background(Color(hex: palette.editorBackground).ignoresSafeArea())
                         .transition(.move(edge: .trailing))
                         .zIndex(11)
                     }
@@ -515,6 +548,7 @@ public struct MainIDEWorkspaceView: View {
                 handleRootFileDrop(providers)
             }
             .onDisappear {
+                dismissInlineGhostSuggestion()
                 stickyScopeRunID &+= 1
                 stickyScopeUpdateTask?.cancel()
                 stickyScopeUpdateTask = nil
@@ -528,6 +562,8 @@ public struct MainIDEWorkspaceView: View {
                 pendingSaveSideEffectTask = nil
             }
             .onAppear {
+                PerformanceWatchdogService.shared.start()
+                PerformanceWatchdogService.shared.setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
                 aiService.codexAccount.attach(sshService)
                 aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
                 Task { await projectAgent.activate(workspace.rootURL) }
@@ -573,6 +609,7 @@ public struct MainIDEWorkspaceView: View {
                 scheduleStickyScopeUpdate(immediate: true)
             }
             .onChange(of: scenePhase) { newPhase in
+                PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
                 switch newPhase {
                 case .active:
                     pcSyncService.autoConnectIfConfigured()
@@ -599,6 +636,7 @@ public struct MainIDEWorkspaceView: View {
                 intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
             }
             .onChange(of: workspace.rootURL) { newRoot in
+                dismissInlineGhostSuggestion()
                 if onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil {
                     onDeviceAgent.stop()
                 }
@@ -622,6 +660,7 @@ public struct MainIDEWorkspaceView: View {
                 scheduleStickyScopeUpdate(immediate: true)
             }
             .onChange(of: workspace.activeTabID) { _ in
+                dismissInlineGhostSuggestion()
                 flushPendingSaveSideEffects()
                 intelligence.clearCompletions()
                 if workspace.activeTab?.language != .markdown {
@@ -673,6 +712,23 @@ public struct MainIDEWorkspaceView: View {
             .onChange(of: preferences.enableCodeCompletion) { enabled in
                 if !enabled {
                     intelligence.clearCompletions()
+                }
+            }
+            .onChange(of: preferences.enableInlineGhostText) { enabled in
+                if !enabled {
+                    dismissInlineGhostSuggestion()
+                }
+            }
+            .onChange(of: showRightAIPanel) { isOpen in
+                PerformanceWatchdogService.shared.setActiveScreenTag(isOpen ? "ai_chat" : "editor")
+                if !isOpen {
+                    isAIChatFullScreenOnPad = false
+                    scheduleStickyScopeUpdate(immediate: true)
+                }
+            }
+            .onChange(of: isAIPanelObscuringEditor) { obscuring in
+                if obscuring {
+                    dismissInlineGhostSuggestion()
                 }
             }
             .onOpenURL { url in
@@ -867,6 +923,29 @@ public struct MainIDEWorkspaceView: View {
                 } else {
                     missingActiveFileSheetFallback(palette: palette) {
                         showInlineAIEditSheet = false
+                    }
+                }
+            }
+            .sheet(isPresented: $showMergeConflictSheet) {
+                if let activeTab = workspace.activeTab {
+                    let relPath = workspace.relativePath(for: activeTab.fileURL)
+                    let displayFileName = workspace.relativePathIfInsideRoot(activeTab.fileURL) ?? activeTab.title
+                    let isSensitive = AgentContextSecretGuard.isSensitivePath(relPath)
+                        || AgentContextSecretGuard.isSensitivePath(activeTab.fileURL.path)
+                        || AgentContextSecretGuard.isSensitivePath(activeTab.title)
+                    GitMergeConflictSheet(
+                        fileName: displayFileName,
+                        initialContent: activeTab.content,
+                        onApplyResolved: { resolvedText in
+                            applyMergeConflictResolution(resolvedText, for: activeTab)
+                        },
+                        onAskAIMerge: isSensitive ? nil : { block in
+                            askAIToResolveMergeConflict(fileName: displayFileName, block: block)
+                        }
+                    )
+                } else {
+                    missingActiveFileSheetFallback(palette: palette) {
+                        showMergeConflictSheet = false
                     }
                 }
             }
@@ -1231,25 +1310,30 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private func rightAISplitSection(totalWidth: CGFloat, palette: IDEColorPalette) -> some View {
         let maxAIW = max(280, totalWidth * 0.65)
-        let activeAIW = min(max(totalWidth * rightAIPanelRatio, 240), maxAIW)
-        resizableSplitBar(
-            isHorizontal: false,
-            palette: palette,
-            onDragChanged: { value in
-                if dragStartRightAIWidth == nil {
-                    dragStartRightAIWidth = activeAIW
+        let activeAIW = isAIChatFullScreenOnPad
+            ? totalWidth
+            : min(max(totalWidth * rightAIPanelRatio, 240), maxAIW)
+
+        if !isAIChatFullScreenOnPad {
+            resizableSplitBar(
+                isHorizontal: false,
+                palette: palette,
+                onDragChanged: { value in
+                    if dragStartRightAIWidth == nil {
+                        dragStartRightAIWidth = activeAIW
+                    }
+                    let baseW = dragStartRightAIWidth ?? activeAIW
+                    let clampedW = min(max(baseW - value.translation.width, 240), maxAIW)
+                    rightAIPanelRatio = clampedW / max(totalWidth, 1)
+                },
+                onDragEnded: {
+                    dragStartRightAIWidth = nil
+                },
+                onDoubleTapReset: {
+                    rightAIPanelRatio = 0.38
                 }
-                let baseW = dragStartRightAIWidth ?? activeAIW
-                let clampedW = min(max(baseW - value.translation.width, 240), maxAIW)
-                rightAIPanelRatio = clampedW / max(totalWidth, 1)
-            },
-            onDragEnded: {
-                dragStartRightAIWidth = nil
-            },
-            onDoubleTapReset: {
-                rightAIPanelRatio = 0.38
-            }
-        )
+            )
+        }
         AIAgentSidePanel(
             aiService: aiService,
             onDeviceAgent: onDeviceAgent,
@@ -1264,7 +1348,20 @@ public struct MainIDEWorkspaceView: View {
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showRightAIPanel = false
+                    isAIChatFullScreenOnPad = false
                 }
+            },
+            isFullScreenMode: isAIChatFullScreenOnPad,
+            onToggleFullScreen: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isAIChatFullScreenOnPad.toggle()
+                }
+            },
+            onCaptureLivePreview: {
+                await LivePreviewSnapshotBridge.shared.captureJPEGData()
+            },
+            onInsertCodeInEditor: { code in
+                insertAICodeAtCursor(code)
             }
         )
         .frame(width: activeAIW)
@@ -1312,89 +1409,16 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private func editorWithAutocompleteOverlay(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
+            if !activeTab.isReadOnlyLargeFile && GitMergeConflictCore.hasConflictMarkers(activeTab.content) {
+                mergeConflictInlineBanner(activeTab: activeTab, palette: palette)
+            }
+
             if stickyScrollEnabled && !stickyScopeText.isEmpty {
                 stickyScrollScopeBar(palette: palette)
             }
 
             ZStack(alignment: .bottomLeading) {
-                RunestoneEditorView(
-                    fileURL: activeTab.fileURL,
-                    text: activeTab.content,
-                    language: activeTab.language,
-                    preferences: preferences,
-                    isEditable: !workspace.isApplyingAgentCheckpoint && !activeTab.isReadOnlyLargeFile,
-                    initialSelection: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
-                    highlightedRanges: mergedHighlightedRanges(for: activeTab),
-                    ghostSuggestion: preferences.enableCodeCompletion ? intelligence.completions.first : nil,
-                    completionRequest: completionRequest,
-                    jumpRequest: jumpRequest,
-                    selectRangeRequest: selectRangeRequest,
-                    quickActionRequest: quickActionRequest,
-                    toggleCommentToken: toggleCommentToken,
-                    onAcceptPrimaryCompletion: {
-                        guard preferences.enableCodeCompletion, let top = intelligence.completions.first else {
-                            return false
-                        }
-                        applyCompletionCandidate(top)
-                        return true
-                    },
-                    onTextChange: { updatedCode, range in
-                        guard workspace.activeTabID == activeTab.id else { return }
-                        workspace.updateActiveContent(updatedCode, selectedRange: range, autoSave: preferences.enableAutoSave)
-                        let allSnips = extStore.snippets
-                        intelligence.updateCompletions(
-                            in: updatedCode,
-                            selectedRange: range,
-                            language: activeTab.language,
-                            snippets: allSnips,
-                            enabled: preferences.enableCodeCompletion
-                        )
-                        intelligence.scheduleAnalysis(
-                            code: updatedCode,
-                            language: activeTab.language,
-                            fileName: activeTab.title,
-                            cursorLocation: range.location,
-                            diagnosticsEnabled: preferences.enableLiveDiagnostics,
-                            sshService: sshService
-                        )
-                        if showInlineFindBar {
-                            recomputeFindMatches(in: updatedCode, jumpToFirst: false)
-                        }
-                        scheduleStickyScopeUpdate(immediate: false)
-                    },
-                    onSelectionChange: { range in
-                        guard workspace.activeTabID == activeTab.id else { return }
-                        workspace.updateSelectionOnly(range)
-                        let liveText = workspace.activeTab?.content ?? activeTab.content
-                        intelligence.updateActiveBreadcrumb(cursorLocation: range.location, in: liveText)
-                        if range.length > 0 {
-                            intelligence.clearCompletions()
-                        } else if let top = intelligence.completions.first,
-                                  range.location < top.replaceRange.location || range.location > top.replaceRange.upperBound {
-                            intelligence.clearCompletions()
-                        }
-                        scheduleStickyScopeUpdate(immediate: false)
-                    },
-                    onToggleAI: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showRightAIPanel.toggle()
-                        }
-                    },
-                    onTriggerGoToLine: {
-                        let cursor = cursorLineAndColumn(in: activeTab.content, location: activeTab.selectedRangeLocation)
-                        goToLineInput = "\(cursor.line)"
-                        showGoToLineAlert = true
-                    },
-                    onTriggerFindBar: {
-                        openInlineFindBar()
-                    },
-                    onEditingChanged: { active in
-                        isEditorKeyboardActive = active
-                        if !active {
-                            intelligence.clearCompletions()
-                        }
-                    }
-                )
+                makeRunestoneEditor(activeTab: activeTab)
 
                 // Floating VS Code Smart IntelliSense & Parameter Signature Widget (hidden when keyboard closes)
                 if isEditorKeyboardActive && preferences.enableCodeCompletion && (!intelligence.completions.isEmpty || intelligence.activeSignatureHint != nil) {
@@ -1404,6 +1428,145 @@ public struct MainIDEWorkspaceView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
+        }
+    }
+
+    private func makeRunestoneEditor(activeTab: OpenTab) -> RunestoneEditorView {
+        var editor = RunestoneEditorView(
+            fileURL: activeTab.fileURL,
+            text: activeTab.content,
+            language: activeTab.language,
+            preferences: preferences,
+            isEditable: !workspace.isApplyingAgentCheckpoint && !activeTab.isReadOnlyLargeFile,
+            initialSelection: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
+            highlightedRanges: mergedHighlightedRanges(for: activeTab),
+            completionRequest: completionRequest,
+            jumpRequest: jumpRequest,
+            selectRangeRequest: selectRangeRequest,
+            quickActionRequest: quickActionRequest,
+            toggleCommentToken: toggleCommentToken,
+            onAcceptPrimaryCompletion: {
+                guard preferences.enableCodeCompletion, let top = intelligence.completions.first else {
+                    return false
+                }
+                applyCompletionCandidate(top)
+                return true
+            },
+            onTextChange: { updatedCode, range in
+                guard workspace.activeTabID == activeTab.id else { return }
+                workspace.updateActiveContent(updatedCode, selectedRange: range, autoSave: preferences.enableAutoSave)
+                let allSnips = extStore.snippets
+                intelligence.updateCompletions(
+                    in: updatedCode,
+                    selectedRange: range,
+                    language: activeTab.language,
+                    snippets: allSnips,
+                    enabled: preferences.enableCodeCompletion
+                )
+                intelligence.scheduleAnalysis(
+                    code: updatedCode,
+                    language: activeTab.language,
+                    fileName: activeTab.title,
+                    cursorLocation: range.location,
+                    diagnosticsEnabled: preferences.enableLiveDiagnostics,
+                    sshService: sshService
+                )
+                if showInlineFindBar {
+                    recomputeFindMatches(in: updatedCode, jumpToFirst: false)
+                }
+                scheduleStickyScopeUpdate(immediate: false)
+                scheduleInlineGhostCompletion(
+                    for: activeTab.id,
+                    text: updatedCode,
+                    cursorRange: range,
+                    fileName: activeTab.title,
+                    language: activeTab.language
+                )
+            },
+            onSelectionChange: { range in
+                guard workspace.activeTabID == activeTab.id else { return }
+                let previousLocation = workspace.activeTab?.selectedRangeLocation ?? activeTab.selectedRangeLocation
+                let previousLength = workspace.activeTab?.selectedRangeLength ?? activeTab.selectedRangeLength
+                let selectionChanged = (range.location != previousLocation || range.length != previousLength)
+                workspace.updateSelectionOnly(range)
+                if selectionChanged || range.length > 0 {
+                    dismissInlineGhostSuggestion()
+                }
+                let liveText = workspace.activeTab?.content ?? activeTab.content
+                intelligence.updateActiveBreadcrumb(cursorLocation: range.location, in: liveText)
+                if range.length > 0 {
+                    intelligence.clearCompletions()
+                } else if let top = intelligence.completions.first,
+                          range.location < top.replaceRange.location || range.location > top.replaceRange.upperBound {
+                    intelligence.clearCompletions()
+                }
+                scheduleStickyScopeUpdate(immediate: false)
+            },
+            onToggleAI: {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    showRightAIPanel.toggle()
+                }
+            },
+            onTriggerGoToLine: {
+                let cursor = cursorLineAndColumn(in: activeTab.content, location: activeTab.selectedRangeLocation)
+                goToLineInput = "\(cursor.line)"
+                showGoToLineAlert = true
+            },
+            onTriggerFindBar: {
+                openInlineFindBar()
+            },
+            onEditingChanged: { active in
+                isEditorKeyboardActive = active
+                if !active {
+                    intelligence.clearCompletions()
+                    dismissInlineGhostSuggestion()
+                }
+            },
+            ghostSuggestion: preferences.enableInlineGhostText ? inlineGhostSuggestion : nil,
+            onAcceptGhostSuggestion: {
+                acceptInlineGhostSuggestion()
+            },
+            onDismissGhostSuggestion: {
+                dismissInlineGhostSuggestion()
+            }
+        )
+        editor.completionGhostSuggestion = preferences.enableCodeCompletion ? intelligence.completions.first : nil
+        return editor
+    }
+
+    @ViewBuilder
+    private func mergeConflictInlineBanner(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.merge")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(.orange)
+
+            Text(preferences.tr("Phát hiện xung đột Git Merge", "Git Merge Conflicts Detected"))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(Color(hex: palette.foreground))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                showMergeConflictSheet = true
+            } label: {
+                Text(preferences.tr("Giải quyết 3-Way", "Resolve 3-Way"))
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Color.orange)
+                    .foregroundColor(.white)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(preferences.tr("Giải quyết xung đột Git Merge cho \(activeTab.title)", "Resolve 3-Way Git Merge Conflicts for \(activeTab.title)"))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(Color.orange.opacity(palette.isDark ? 0.16 : 0.12))
+        .overlay(alignment: .bottom) {
+            Divider().overlay(Color.orange.opacity(0.32))
         }
     }
 
@@ -3623,7 +3786,7 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func insertTextIntoActiveTab(_ snippet: String) {
-        guard let active = workspace.activeTab else { return }
+        guard let active = workspace.activeTab, !active.isReadOnlyLargeFile else { return }
         if active.language == .markdown && markdownMode == .preview {
             markdownMode = .editor
         }
@@ -3638,6 +3801,221 @@ public struct MainIDEWorkspaceView: View {
             cursorOffset: (snippet as NSString).length
         )
         refreshIntelligenceForActiveTab()
+    }
+
+    private func insertAICodeAtCursor(_ code: String) {
+        guard !vaultService.isLocked, !code.isEmpty else { return }
+        dismissInlineGhostSuggestion()
+        insertTextIntoActiveTab(code)
+    }
+
+    private func dismissInlineGhostSuggestion() {
+        ghostCompletionRunID &+= 1
+        ghostCompletionTask?.cancel()
+        ghostCompletionTask = nil
+        if inlineGhostSuggestion != nil {
+            inlineGhostSuggestion = nil
+        }
+    }
+
+    private var isAIPanelObscuringEditor: Bool {
+        guard showRightAIPanel else { return false }
+        if !isWideWorkspaceLayout {
+            return true
+        }
+        return !isFullScreenZenMode && isAIChatFullScreenOnPad
+    }
+
+    private func scheduleInlineGhostCompletion(
+        for tabID: URL,
+        text: String,
+        cursorRange: NSRange,
+        fileName: String,
+        language: CodeLanguage
+    ) {
+        ghostCompletionRunID &+= 1
+        let runID = ghostCompletionRunID
+        ghostCompletionTask?.cancel()
+        ghostCompletionTask = nil
+        if inlineGhostSuggestion != nil {
+            inlineGhostSuggestion = nil
+        }
+
+        guard preferences.enableInlineGhostText,
+              !vaultService.isLocked,
+              !isAIPanelObscuringEditor,
+              cursorRange.length == 0,
+              !text.isEmpty,
+              text.utf8.count <= 256 * 1024 else {
+            return
+        }
+
+        if let active = workspace.activeTab, active.id == tabID {
+            let relPath = workspace.relativePath(for: active.fileURL)
+            guard !active.isReadOnlyLargeFile,
+                  !AgentContextSecretGuard.isSensitivePath(relPath),
+                  !AgentContextSecretGuard.isSensitivePath(fileName) else {
+                return
+            }
+        }
+
+        let cursorOffset = cursorRange.location
+        let languageName = language.rawValue
+
+        ghostCompletionTask = Task { @MainActor () -> Void in
+            defer {
+                if ghostCompletionRunID == runID {
+                    ghostCompletionTask = nil
+                }
+            }
+            try? await Task.sleep(nanoseconds: 480_000_000)
+            guard !Task.isCancelled,
+                  ghostCompletionRunID == runID,
+                  preferences.enableInlineGhostText,
+                  !vaultService.isLocked,
+                  !isAIPanelObscuringEditor,
+                  let currentTab = workspace.activeTab,
+                  currentTab.id == tabID,
+                  !currentTab.isReadOnlyLargeFile,
+                  currentTab.selectedRangeLength == 0,
+                  currentTab.selectedRangeLocation == cursorOffset,
+                  currentTab.content == text else {
+                return
+            }
+
+            let suggestion = await aiService.requestInlineGhostCompletion(
+                fullText: text,
+                cursorUTF16Offset: cursorOffset,
+                fileName: fileName,
+                language: languageName
+            )
+
+            guard !Task.isCancelled,
+                  ghostCompletionRunID == runID,
+                  preferences.enableInlineGhostText,
+                  !vaultService.isLocked,
+                  !isAIPanelObscuringEditor,
+                  let latestTab = workspace.activeTab,
+                  latestTab.id == tabID,
+                  !latestTab.isReadOnlyLargeFile,
+                  latestTab.selectedRangeLength == 0,
+                  latestTab.selectedRangeLocation == cursorOffset,
+                  latestTab.content == text,
+                  let suggestion,
+                  !suggestion.isEmpty else {
+                return
+            }
+            inlineGhostSuggestion = suggestion
+        }
+    }
+
+    private func acceptInlineGhostSuggestion() {
+        guard let suggestion = inlineGhostSuggestion,
+              !suggestion.isEmpty,
+              !vaultService.isLocked,
+              let active = workspace.activeTab,
+              !active.isReadOnlyLargeFile,
+              !workspace.isApplyingAgentCheckpoint else {
+            dismissInlineGhostSuggestion()
+            return
+        }
+        dismissInlineGhostSuggestion()
+        intelligence.clearCompletions()
+        let ns = active.content as NSString
+        let loc = min(max(0, active.selectedRangeLocation), ns.length)
+        let len = min(max(0, active.selectedRangeLength), ns.length - loc)
+        let insertionLength = (suggestion as NSString).length
+        let nextToken = (completionRequest?.token ?? 0) + 1
+        completionRequest = CompletionReplacementRequest(
+            token: nextToken,
+            range: NSRange(location: loc, length: len),
+            replacement: suggestion,
+            cursorOffset: insertionLength
+        )
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func applyMergeConflictResolution(_ resolvedText: String, for tab: OpenTab) {
+        showMergeConflictSheet = false
+        guard !vaultService.isLocked,
+              !tab.isReadOnlyLargeFile,
+              !tab.requiresDiskReview,
+              !workspace.isApplyingAgentCheckpoint else {
+            return
+        }
+
+        let targetTabID = tab.id
+        let targetURL = tab.fileURL
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+
+        if let rel = workspace.relativePathIfInsideRoot(targetURL),
+           AgentFilePatchEngine.isSafeRelativePath(rel),
+           !AgentContextSecretGuard.isSensitivePath(rel),
+           !hasSymlinkInRelativeChain(rel, under: workspace.rootURL),
+           isRegularNonSymlinkFilePath(targetURL.path) {
+            Task { @MainActor () -> Void in
+                if workspace.saveAllTabs(),
+                   let diskBefore = try? ProjectFileAccess.text(at: targetURL) {
+                    do {
+                        let change = ProjectFileChange(path: rel, before: diskBefore, after: resolvedText)
+                        try await projectAgent.applyVPSChanges(
+                            [change],
+                            label: "3-Way Merge: \(rel)",
+                            workspace: workspace
+                        )
+                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else { return }
+                        timelineService.recordSnapshot(for: targetURL, content: resolvedText, label: "3-Way Merge")
+                        refreshIntelligenceForActiveTab()
+                        scheduleStickyScopeUpdate(immediate: true)
+                        return
+                    } catch {
+                        // Fall through to in-editor replacement if checkpoint preconditions changed
+                    }
+                }
+                guard workspace.activeTabID == targetTabID else { return }
+                applyExternalActiveTabContentReplacement(resolvedText)
+                timelineService.recordSnapshot(for: targetURL, content: resolvedText, label: "3-Way Merge")
+            }
+            return
+        }
+
+        guard workspace.activeTabID == targetTabID else { return }
+        applyExternalActiveTabContentReplacement(resolvedText)
+        timelineService.recordSnapshot(for: targetURL, content: resolvedText, label: "3-Way Merge")
+    }
+
+    private func askAIToResolveMergeConflict(fileName: String, block: GitMergeConflictBlock) {
+        guard !AgentContextSecretGuard.isSensitivePath(fileName) else { return }
+        showMergeConflictSheet = false
+        activeV7StudioSheet = nil
+        let baseSection: String
+        if let baseContent = block.baseContent {
+            baseSection = """
+            Base (\(block.baseLabel ?? "base")):
+            ```
+            \(baseContent)
+            ```
+            """
+        } else {
+            baseSection = ""
+        }
+        let prompt = """
+        Resolve the Git merge conflict in `\(fileName)` (Conflict #\(block.index + 1), lines \(block.startLine)-\(block.endLine)).
+        Current (\(block.currentLabel.isEmpty ? "HEAD" : block.currentLabel)):
+        ```
+        \(block.currentContent)
+        ```
+        \(baseSection)
+        Incoming (\(block.incomingLabel.isEmpty ? "incoming" : block.incomingLabel)):
+        ```
+        \(block.incomingContent)
+        ```
+        Propose the cleanly merged code for this file using <file_patch> or <file_edit>.
+        """
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard !vaultService.isLocked else { return }
+            dispatchFixWithAIPrompt(prompt)
+        }
     }
 
     private func buildPaletteCommands() -> [(title: String, icon: String, action: () -> Void)] {
@@ -3679,6 +4057,14 @@ public struct MainIDEWorkspaceView: View {
             }),
             (preferences.tr("Skill Hub — Thư viện & .3012/skills/*.md", "Skill Hub — Curated & Workspace Skills"), "square.stack.3d.up", {
                 showSkillHubSheet = true
+            }),
+            (preferences.tr("Giải quyết xung đột Git Merge (3-Way)", "Resolve Git Merge Conflicts (3-Way)"), "arrow.triangle.merge", {
+                if workspace.activeTab != nil {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                        guard !vaultService.isLocked, workspace.activeTab != nil else { return }
+                        showMergeConflictSheet = true
+                    }
+                }
             }),
             (preferences.tr("GitHub Pull Requests & Issues (Review / Merge)", "GitHub Pull Requests & Issues (Review / Merge)"), "arrow.triangle.pull", {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -3973,7 +4359,10 @@ public struct MainIDEWorkspaceView: View {
                 preferences: preferences,
                 timelineService: timelineService,
                 githubAuth: githubAuth,
-                initialTab: initialTab
+                initialTab: initialTab,
+                onAskAIMergeConflict: { fileName, block in
+                    askAIToResolveMergeConflict(fileName: fileName, block: block)
+                }
             )
         case .debugTestOps(let initialTab):
             DebugTestOpsSheet(
@@ -4070,6 +4459,9 @@ public struct MainIDEWorkspaceView: View {
         showConnectionsHubSheet = false
         showProjectAgentToolsSheet = false
         showAIConfigSheet = false
+        showMergeConflictSheet = false
+        isAIChatFullScreenOnPad = false
+        dismissInlineGhostSuggestion()
         showQuickNewFileAlert = false
         showGoToLineAlert = false
         showLeftExplorer = false

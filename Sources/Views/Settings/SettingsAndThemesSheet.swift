@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -7,12 +8,14 @@ public struct SettingsAndThemesSheet: View {
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var daemonService: LocalDaemonService
+    @ObservedObject private var watchdog = PerformanceWatchdogService.shared
     var onOpenDaemonManager: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     @State private var showThemeStudio: Bool = false
     @State private var copiedBanner: Bool = false
     @State private var copiedTelegram: Bool = false
+    @State private var copiedWatchdogReport: Bool = false
     @State private var themeImportMessage: String? = nil
     @State private var pendingDismissAction: (() -> Void)? = nil
 
@@ -217,6 +220,7 @@ public struct SettingsAndThemesSheet: View {
                 // MARK: - 3. Code Intelligence, Auto-Format & Inline Diagnostics Toggles
                 Section {
                     Toggle(preferences.tr("Bật gợi ý code thông minh như VS Code (IntelliSense)", "Enable VS Code Smart IntelliSense", zh: "启用智能代码补全 (IntelliSense)", ja: "スマートコード補完を有効化 (IntelliSense)", ko: "스마트 코드 완성 활성화 (IntelliSense)", ru: "Умное автодополнение (IntelliSense)", es: "Autocompletado inteligente (IntelliSense)"), isOn: $preferences.enableCodeCompletion)
+                    Toggle(preferences.tr("Gợi ý code mờ (Inline Ghost Text • Tab)", "Inline Ghost Text Suggestions (Tab)", zh: "内联灰色代码提示 (Inline Ghost Text • Tab)", ja: "インラインゴースト補完 (Inline Ghost Text • Tab)", ko: "인라인 고스트 코드 제안 (Inline Ghost Text • Tab)", ru: "Встроенные подсказки (Inline Ghost Text • Tab)", es: "Sugerencias fantasma en línea (Inline Ghost Text • Tab)"), isOn: $preferences.enableInlineGhostText)
                     Toggle(preferences.tr("Bật tô sáng & báo lỗi trực tiếp (Inline Diagnostics)", "Enable Inline Error Diagnostics", zh: "启用实时内联错误诊断", ja: "インラインエラー診断を有効化", ko: "인라인 오류 진단 활성화", ru: "Встроенная диагностика ошибок", es: "Diagnóstico de errores en línea"), isOn: $preferences.enableLiveDiagnostics)
                     Toggle(preferences.tr("Tự động Format Code theo ngôn ngữ khi Lưu / Chạy", "Auto-Format Code on Save / Run", zh: "保存/运行时自动格式化代码", ja: "保存・実行時に自動フォーマット", ko: "저장/실행 시 자동 코드 포맷", ru: "Автоформатирование при сохранении/запуске", es: "Formateo automático al guardar / ejecutar"), isOn: $preferences.formatOnSave)
                     Toggle(preferences.tr("Tự động thụt lề thông minh khi nhấn Enter", "Smart Auto-Indent on Return", zh: "回车时智能自动缩进", ja: "改行時にスマートインデント", ko: "Enter 시 스마트 자동 들여쓰기", ru: "Умный автоотступ по Enter", es: "Sangría automática inteligente al pulsar Enter"), isOn: $preferences.autoIndentOnReturn)
@@ -503,6 +507,9 @@ public struct SettingsAndThemesSheet: View {
                     .foregroundColor(.secondary)
                 }
 
+                // MARK: - 7b. Local Performance & Crash Diagnostics (Zero-Telemetry)
+                performanceWatchdogSection
+
                 // MARK: - 8. Hardware Keyboard Shortcuts Reference
                 Section(preferences.tr("Phím Tắt Bàn Phím Bluetooth / Magic Keyboard", "Hardware Keyboard Shortcuts", zh: "外接键盘快捷键", ja: "ハードウェアキーボードショートカット", ko: "외장 키보드 단축키", ru: "Сочетания клавиш (Magic Keyboard)", es: "Atajos de Teclado Físico")) {
                     shortcutRow("Cmd + S", preferences.tr("Lưu file & tự động Format (nếu bật)", "Save & Auto-Format (if enabled)"))
@@ -541,6 +548,168 @@ public struct SettingsAndThemesSheet: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var performanceWatchdogSection: some View {
+        let freezeCount = watchdog.events.filter { $0.kind == .mainThreadFreeze }.count
+        let uncleanCount = watchdog.events.filter { $0.kind == .uncleanExit }.count
+        let memWarnCount = watchdog.events.filter { $0.kind == .memoryWarning }.count
+
+        Section {
+            HStack(spacing: 8) {
+                diagnosticCounterBadge(
+                    label: "Freeze",
+                    count: freezeCount,
+                    color: freezeCount > 0 ? .orange : .green
+                )
+                diagnosticCounterBadge(
+                    label: "Crash/OOM",
+                    count: uncleanCount,
+                    color: uncleanCount > 0 ? .red : .green
+                )
+                if memWarnCount > 0 {
+                    diagnosticCounterBadge(
+                        label: "RAM",
+                        count: memWarnCount,
+                        color: .orange
+                    )
+                }
+                Spacer(minLength: 4)
+                Text(String(format: "%.1f MB", watchdog.lastKnownFootprintMB))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.vertical, 2)
+
+            if watchdog.events.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield")
+                        .foregroundColor(.green)
+                    Text(
+                        preferences.tr(
+                            "Hoạt động ổn định — chưa ghi nhận treo luồng chính hay thoát bất thường.",
+                            "Running smoothly — no main-thread freezes or unclean exits recorded."
+                        )
+                    )
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                }
+            } else {
+                ForEach(Array(watchdog.events.prefix(5))) { event in
+                    watchdogEventRow(event)
+                }
+                if watchdog.events.count > 5 {
+                    Text(
+                        preferences.tr(
+                            "Hiển thị 5/\(watchdog.events.count) sự kiện gần nhất (báo cáo sao chép gồm đầy đủ).",
+                            "Showing latest 5 of \(watchdog.events.count) events (copied report includes all)."
+                        )
+                    )
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                }
+            }
+
+            Button {
+                UIPasteboard.general.string = watchdog.exportCleanReport()
+                copiedWatchdogReport = true
+            } label: {
+                Label(
+                    copiedWatchdogReport
+                        ? preferences.tr("Đã sao chép báo cáo sạch!", "Copied Clean Report!")
+                        : preferences.tr("Sao chép báo cáo sạch", "Copy Clean Report"),
+                    systemImage: copiedWatchdogReport ? "checkmark.circle.fill" : "doc.on.doc"
+                )
+                .font(.body.weight(.semibold))
+            }
+
+            Button(role: .destructive) {
+                watchdog.clearDiagnostics()
+                copiedWatchdogReport = false
+            } label: {
+                Label(
+                    preferences.tr("Xoá nhật ký", "Clear Diagnostics"),
+                    systemImage: "trash"
+                )
+            }
+            .disabled(watchdog.events.isEmpty)
+        } header: {
+            Text(
+                preferences.tr(
+                    "Chẩn đoán Hiệu năng & Crash cục bộ (Zero-Telemetry)",
+                    "Local Performance & Crash Diagnostics (Zero-Telemetry)"
+                )
+            )
+        } footer: {
+            Text(
+                preferences.tr(
+                    "Giám sát cục bộ 100% trên thiết bị (Zero-Telemetry). Báo cáo xuất ra chỉ gồm số liệu thời gian, màn hình và bộ nhớ — không chứa mật khẩu hay mã nguồn.",
+                    "100% local on-device monitoring (zero telemetry). Exported reports contain timing, screen tag, and memory stats only — never secrets or source code."
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func diagnosticCounterBadge(label: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold))
+            Text("\(count)")
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule(style: .continuous).fill(color.opacity(0.15)))
+        .foregroundColor(color)
+    }
+
+    @ViewBuilder
+    private func watchdogEventRow(_ event: WatchdogDiagnosticEvent) -> some View {
+        let iconName: String = {
+            switch event.kind {
+            case .mainThreadFreeze: return "clock.badge.exclamationmark"
+            case .uncleanExit: return "exclamationmark.octagon"
+            case .memoryWarning: return "memorychip"
+            }
+        }()
+        let tint: Color = {
+            switch event.kind {
+            case .mainThreadFreeze: return .orange
+            case .uncleanExit: return .red
+            case .memoryWarning: return .orange
+            }
+        }()
+
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(tint)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(event.kind.displayTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if event.durationMs > 0 {
+                        Text("\(event.durationMs) ms")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(tint)
+                    }
+                }
+                Text(
+                    "\(event.timestamp.formatted(date: .abbreviated, time: .shortened)) • \(event.screenTag) • \(String(format: "%.1f MB", event.residentMemoryMB))"
+                )
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder

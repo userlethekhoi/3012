@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v8.0.0-2563eb?style=flat-square" alt="Version v8.0.0" />
+    <img src="https://img.shields.io/badge/Version-v8.5.0-2563eb?style=flat-square" alt="Version v8.5.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,16 @@
 
 ## Tổng quan
 
-**3012 v8.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v8.5.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v8.0.0
+### Điểm mới nổi bật trên v8.5.0
+- **Thiết kế lại AI Chat Toàn Màn Hình cho Di động (Zero Forced Persona):** Hiển thị AI Chat **100% tràn viền (edge-to-edge)** trên iPhone và hỗ trợ chuyển đổi linh hoạt Split / Toàn màn hình trên iPad; gỡ bỏ hoàn toàn nhân cách ép buộc để phản hồi kỹ thuật tự nhiên, trung lập và nhất quán theo ngữ cảnh người dùng.
+- **Tối ưu Streaming 60–120fps & Bộ nhận diện 18 Logo AI Chuẩn Vector:** Tách trạng thái token streaming (`AIAgentStreamState`), gộp delta theo chu kỳ ~55ms (`AIStreamCoalescerCore`), kết hợp trình phân tích Markdown tuyến tính O(n) (`AIMarkdownBlockParser`) không gây giật khi cuộn; hoàn thiện lại toàn bộ **18 logo nhà cung cấp AI** sắc nét trên cả Light/Dark Mode.
+- **Vision AI + Chụp nhanh Live Preview 1 Chạm & Inline Ghost Text (`Tab`):** Chụp ảnh trực tiếp từ khung Live Web Preview (`WKWebView`) gửi thẳng cho Vision AI để soát lỗi giao diện; tích hợp **Inline Ghost Text Autocomplete** (Fill-In-the-Middle) ngay tại con trỏ, nhận nhanh bằng phím `Tab` hoặc nút chèn trên Pro Coding Bar.
+- **Trình Giải quyết Xung đột Git Merge 3-Way Trực quan:** Tự động phát hiện khối xung đột (`<<<<<<<` / `|||||||` diff3 / `=======` / `>>>>>>>`), hiển thị banner 1 chạm trên Editor và trong Git Pro Studio để chọn giữ bản Current / Incoming / Both / Custom an toàn kèm Checkpoint, hoặc chuyển nhanh sang AI hỗ trợ hòa trộn.
+- **Remote MCP Client, Bộ sưu tập `.http` / GraphQL / WebSocket, Parallel Read Tools & Local Watchdog:** Hỗ trợ kết nối máy chủ **Remote MCP** chuẩn JSON-RPC 2.0 / SSE (kèm hàng rào chống SSRF và phân quyền `readOnlyHint`), thực thi & xuất mã (`curl` / `fetch` / `URLSession` ẩn bí mật) cho tệp **`.http` / GraphQL / `wss://`**, chạy song song các công cụ đọc của Agent để giảm độ trễ, và **Local Performance Watchdog** (100% cục bộ, không telemetry) ghi nhận treo luồng chính / thoát bất thường (OOM Jetsam).
+
+### Nền tảng từ v8.0.0
 - **3012 Free AI (Dùng ngay không cần API Key) & Danh mục Free-LLM:** Tự động sẵn sàng ngay lần mở đầu tiên qua **Kilo AI Gateway** (`kilo-auto/free`, 0 API key) kèm nguồn dự phòng **AI Horde** và danh mục 90+ nhà cung cấp miễn phí cập nhật hằng ngày từ dự án mã nguồn mở `nejib1/Free-LLM` (chỉ chấp nhận HTTPS công khai & chuẩn OpenAI-compatible).
 - **Unified AI Agent Chat v2 (`Ask` / `Plan` / `Agent`):** Hợp nhất Chat và On-Device Autonomous Agent với **22 Native Tools** (workspace, QuickJS, SQLite, SSH, Git, Theos, docs fetch), **Thinking / Reasoning Drawer**, bảng duyệt **Per-Hunk Diff** (Accept/Reject từng đoạn), **Time-Travel Restore & Fork**, **Auto-Compaction** quản lý ngữ cảnh dài, **Prompt Caching**, hàng đợi prompt và nút **1-Tap `Fix with AI`** trực tiếp từ Output, Web F12 (JS/Network) và Theos Build Log.
 - **Unified Local AI Account Hub (Zero-VPS OAuth):** Đăng nhập trực tiếp trên thiết bị (`ASWebAuthenticationSession` + PKCE / Device Flow, lưu token trong Keychain) cho OpenAI / ChatGPT, Anthropic Claude, Google Gemini, OpenRouter và GitHub Copilot — hỗ trợ **tách biệt Workspace ChatGPT Personal / Business (SSO)** và tự động chuyển nhà cung cấp dự phòng.

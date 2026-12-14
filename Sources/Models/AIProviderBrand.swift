@@ -35,7 +35,7 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case .apple: return "Apple"
         case .ollama: return "Ollama"
         case .lmstudio: return "LM Studio"
-        case .kilo: return "3012 Free AI"
+        case .kilo: return "Kilo Free"
         case .aihorde: return "AI Horde"
         case .github: return "GitHub"
         case .cerebras: return "Cerebras"
