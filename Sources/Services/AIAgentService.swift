@@ -3219,7 +3219,7 @@ public final class AIAgentService: ObservableObject {
         from rawText: String,
         existingFileReader: (String) -> String?
     ) -> (String, [AgentProposedEdit]) {
-        let safeReader: (String) -> String? = { raw in
+        func safeReader(_ raw: String) -> String? {
             let clean = raw.hasPrefix("./") ? String(raw.dropFirst(2)) : raw
             guard !AgentContextSecretGuard.isSensitivePath(clean) else { return nil }
             return existingFileReader(clean)
