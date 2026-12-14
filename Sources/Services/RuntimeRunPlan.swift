@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+#if canImport(CoreFoundation)
 import CoreFoundation
 #endif
 
@@ -98,10 +98,10 @@ enum RunnerResponse {
         return (output, exit != 0)
     }
     static func code(_ raw: Any?) -> Int? {
-        #if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
+        #if canImport(CoreFoundation)
         if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
         #else
-        if raw is Bool { return nil }
+        if type(of: raw as Any) == Bool.self { return nil }
         #endif
         if let number = raw as? Int { return number }
         if let text = raw as? String { return Int(text) }
