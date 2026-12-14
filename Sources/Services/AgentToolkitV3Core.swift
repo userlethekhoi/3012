@@ -2170,12 +2170,8 @@ public enum AgentToolkitV3Core {
             guard items.count < maxItems else { break }
             guard let dict = entry as? [String: Any] else { continue }
 
-            let rawTitle = (dict["title"] as? String)
-                ?? (dict["text"] as? String)
-                ?? (dict["task"] as? String)
-                ?? (dict["content"] as? String)
-                ?? (dict["label"] as? String)
-                ?? ""
+            let titleKeys = ["title", "text", "task", "content", "label"]
+            let rawTitle = titleKeys.lazy.compactMap { dict[$0] as? String }.first ?? ""
             let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { continue }
 

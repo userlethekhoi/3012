@@ -157,17 +157,11 @@ public struct AgentNativeToolCall: Identifiable, Codable, Equatable, Sendable {
             }
         }
 
-        let rawBody = args["content"]
-            ?? args["patch"]
-            ?? args["diff"]
-            ?? args["edits"]
-            ?? args["todos"]
-            ?? args["custom_content"]
-            ?? args["body"]
-            ?? args["code"]
-            ?? args["sql"]
-            ?? args["command"]
-            ?? ""
+        let bodyKeys = [
+            "content", "patch", "diff", "edits", "todos",
+            "custom_content", "body", "code", "sql", "command"
+        ]
+        let rawBody = bodyKeys.lazy.compactMap { args[$0] }.first ?? ""
 
         return AgentToolInvocation(tool: kind, arguments: args, rawBody: rawBody)
     }
