@@ -771,7 +771,9 @@ public final class EditorPreferences: ObservableObject {
         self.autoIndentOnReturn = UserDefaults.standard.object(forKey: "3012.autoIndentReturn") as? Bool ?? true
         self.showBreadcrumbs = UserDefaults.standard.object(forKey: "3012.showBreadcrumbs") as? Bool ?? true
         self.keepServerInBackground = UserDefaults.standard.object(forKey: "3012.keepServerBg") as? Bool ?? true
+        isReloadingFromDefaults = true
         loadCustomThemes()
+        isReloadingFromDefaults = false
         self.syncObserver = NotificationCenter.default.addObserver(
             forName: .editorPreferencesDidSync,
             object: nil,
@@ -795,7 +797,7 @@ public final class EditorPreferences: ObservableObject {
         let savedLang = defaults.string(forKey: AppLanguage.storageKey)
             .flatMap(AppLanguage.init(rawValue:)) ?? .vietnamese
         appLanguage = savedLang
-        AppLanguage.current = savedLang
+        AppLanguage.syncCachedCurrentFromDefaults(savedLang)
 
         selectedThemeID = defaults.string(forKey: "3012.themeID") ?? "tokyo-night"
         customAccentHex = defaults.string(forKey: "3012.customAccentHex") ?? ""
@@ -861,6 +863,8 @@ public final class EditorPreferences: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: "3012.customThemes"),
            let decoded = try? JSONDecoder().decode([IDEColorPalette].self, from: data) {
             self.customThemes = decoded
+        } else {
+            self.customThemes = []
         }
     }
 }

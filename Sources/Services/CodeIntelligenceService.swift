@@ -220,6 +220,10 @@ public final class CodeIntelligenceService: ObservableObject {
             for url in urls {
                 guard !Task.isCancelled else { return }
                 guard bytesRead < 8 * 1024 * 1024, collected.count < 10_000 else { break }
+                if AgentContextSecretGuard.isSensitivePath(url.path)
+                    || AgentContextSecretGuard.isSensitivePath(url.resolvingSymlinksInPath().path) {
+                    continue
+                }
                 // Bound actual reads as well as metadata: files can grow during indexing.
                 let content: String? = autoreleasepool {
                     guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
@@ -1076,10 +1080,12 @@ public final class CodeIntelligenceService: ObservableObject {
 
     // MARK: - Emmet HTML / JSX Abbreviation Expander
     private static func tryExpandEmmet(linePrefix: String, cursor: Int) -> CompletionCandidate? {
+        guard let last = linePrefix.last, !last.isWhitespace else { return nil }
         let trimmedLeft = linePrefix.trimmingCharacters(in: .whitespaces)
         guard !trimmedLeft.isEmpty, !trimmedLeft.contains(" "), !trimmedLeft.hasPrefix("<") else { return nil }
 
         let repLen = (trimmedLeft as NSString).length
+        guard cursor >= repLen else { return nil }
         let repRange = NSRange(location: cursor - repLen, length: repLen)
 
         if trimmedLeft == "!" {
@@ -1324,6 +1330,8 @@ public final class CodeIntelligenceService: ObservableObject {
         let gen = analysisGeneration
 
         symbolTask = Task { [weak self] () -> Void in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
             let extracted = await Task.detached(priority: .utility) { () -> [DocumentSymbolItem] in
                 Self.extractSymbols(from: code, language: language)
             }.value
@@ -1369,10 +1377,16 @@ public final class CodeIntelligenceService: ObservableObject {
             activeBreadcrumbSymbol = nil
             return
         }
-        let ns = code as NSString
-        let safeLoc = min(max(0, cursorLocation), ns.length)
-        let prefix = ns.substring(to: safeLoc)
-        let currentLine = prefix.components(separatedBy: "\n").count
+        let safeLoc = max(0, cursorLocation)
+        var currentLine = 1
+        var seen = 0
+        for unit in code.utf16 {
+            if seen >= safeLoc { break }
+            if unit == 0x0A {
+                currentLine += 1
+            }
+            seen += 1
+        }
 
         var currentSym: String? = nil
         for sym in symbols where sym.line <= currentLine {
@@ -1418,7 +1432,7 @@ public final class CodeIntelligenceService: ObservableObject {
             }
         }
 
-        if language == .javascript {
+        if language == .javascript && code.utf8.count <= 512 * 1024 {
             let trimmedLines = lines.map { $0.trimmingCharacters(in: .whitespaces) }
             let usesESModuleOrTopLevelAwait = trimmedLines.contains {
                 $0.hasPrefix("import ") || $0.hasPrefix("export ") || $0.contains("await ")
@@ -1503,6 +1517,7 @@ public final class CodeIntelligenceService: ObservableObject {
             let matchingClose: [Character: Character] = ["(": ")", "{": "}", "[": "]"]
             var inBlockComment = false
             var tripleQuote: Character? = nil
+            var inBacktickString = false
             let hashCommentLangs: Set<CodeLanguage> = [.python, .ruby, .perl, .r, .julia, .elixir, .yaml, .toml, .shell, .fish, .powershell, .dockerfile, .makefile, .cmake, .hcl, .nix]
 
             for (idx, line) in lines.enumerated() {
@@ -1537,6 +1552,18 @@ public final class CodeIntelligenceService: ObservableObject {
                         continue
                     }
 
+                    if inBacktickString {
+                        if c == "\\" && language != .go {
+                            cIdx += 2
+                            continue
+                        }
+                        if c == "`" {
+                            inBacktickString = false
+                        }
+                        cIdx += 1
+                        continue
+                    }
+
                     if let q = inStringQuote {
                         if c == "\\" {
                             cIdx += 2
@@ -1560,8 +1587,14 @@ public final class CodeIntelligenceService: ObservableObject {
                         }
                     }
 
-                    if c == "\"" || c == "'" || c == "`" {
-                        if c != "`" && cIdx + 2 < chars.count && chars[cIdx + 1] == c && chars[cIdx + 2] == c {
+                    if c == "`" {
+                        inBacktickString = true
+                        cIdx += 1
+                        continue
+                    }
+
+                    if c == "\"" || c == "'" {
+                        if cIdx + 2 < chars.count && chars[cIdx + 1] == c && chars[cIdx + 2] == c {
                             tripleQuote = c
                             cIdx += 3
                             continue
@@ -1740,6 +1773,7 @@ public final class CodeIntelligenceService: ObservableObject {
 
     // MARK: - Universal Symbol & Signature Extractor (Across Languages)
     nonisolated public static func extractSymbols(from code: String, language: CodeLanguage) -> [DocumentSymbolItem] {
+        guard code.utf8.count <= 512 * 1024 else { return [] }
         let lines = code.components(separatedBy: "\n")
         let offsets = computeLineUTF16Offsets(lines: lines)
         var items: [DocumentSymbolItem] = []

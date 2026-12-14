@@ -20,6 +20,131 @@ private final class SQLiteCancellationFlag: @unchecked Sendable {
     }
 }
 
+private enum CodeRunnerHTTPError: LocalizedError, Sendable {
+    case blockedURL(String)
+    case responseTooLarge(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .blockedURL(let detail):
+            return "Blocked unsafe runner URL or redirect (\(detail))."
+        case .responseTooLarge(let limit):
+            return "Runner response exceeds \(limit / (1024 * 1024)) MiB limit."
+        }
+    }
+}
+
+private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let originalScheme: String
+    private let originalHost: String
+    private let originalPort: Int?
+    private let pinnedHost: String?
+
+    private let stateLock = NSLock()
+    private var _didBlockUnsafeTarget = false
+
+    var didBlockUnsafeTarget: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didBlockUnsafeTarget
+    }
+
+    private func markBlocked() {
+        stateLock.lock()
+        _didBlockUnsafeTarget = true
+        stateLock.unlock()
+    }
+
+    private static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    init(originalURL: URL, pinnedHost: String?) {
+        self.originalScheme = originalURL.scheme?.lowercased() ?? ""
+        self.originalHost = originalURL.host?.lowercased() ?? ""
+        self.originalPort = Self.effectivePort(for: originalURL)
+        self.pinnedHost = pinnedHost?.lowercased()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url,
+              let targetScheme = targetURL.scheme?.lowercased(),
+              (targetScheme == "https" || targetScheme == "http"),
+              let targetHost = targetURL.host?.lowercased(),
+              !targetHost.isEmpty else {
+            markBlocked()
+            completionHandler(nil)
+            return
+        }
+
+        // Block HTTPS -> HTTP downgrade
+        if originalScheme == "https" && targetScheme != "https" {
+            markBlocked()
+            completionHandler(nil)
+            return
+        }
+
+        // For Tiers A/B (godbolt.org / wandbox.org), block redirects off the pinned host
+        if let pinnedHost {
+            guard CodeRunnerService.isSafePinnedPublicHTTPSURL(targetURL, expectedHost: pinnedHost) else {
+                markBlocked()
+                completionHandler(nil)
+                return
+            }
+        } else {
+            // Custom VPS runner: block cloud metadata and link-local hosts/IPs (including DNS resolution)
+            guard !CodeRunnerService.isMetadataOrLinkLocalHost(targetHost),
+                  CodeRunnerService.resolvedHostIsNotMetadataOrLinkLocal(targetHost) else {
+                markBlocked()
+                completionHandler(nil)
+                return
+            }
+        }
+
+        var sanitized = request
+        let targetPort = Self.effectivePort(for: targetURL)
+        if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
+            let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+            if let headers = sanitized.allHTTPHeaderFields {
+                for key in headers.keys where sensitiveLower.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(sanitized)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        for tx in metrics.transactionMetrics {
+            if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
+                if CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP) {
+                    markBlocked()
+                    task.cancel()
+                    return
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 public final class CodeRunnerService: ObservableObject {
     @Published public var consoleOutput: String = "Ready. Tap Run to execute any file without configuring PATH or compilers.\n"
@@ -287,6 +412,253 @@ public final class CodeRunnerService: ObservableObject {
         return false
     }
 
+    private nonisolated static let maxRunnerResponseBytes = 2 * 1024 * 1024
+
+    fileprivate nonisolated static func isMetadataOrLinkLocalIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        let bytes = withUnsafeBytes(of: &copy) { Array($0) }
+        guard bytes.count == 16 else { return true }
+        if bytes.allSatisfy({ $0 == 0 }) { return true }
+        // Link-local fe80::/10
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
+        // AWS IMDSv2 IPv6 fd00:ec2::254
+        if bytes[0] == 0xfd && bytes[1] == 0x00 && bytes[2] == 0x0e && bytes[3] == 0xc2
+            && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0
+            && bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0
+            && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0x02 && bytes[15] == 0x54 {
+            return true
+        }
+        // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d
+        let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
+        let isV4Compat = bytes[0..<12].allSatisfy({ $0 == 0 })
+        if isV4Mapped || isV4Compat {
+            let a = bytes[12]
+            let b = bytes[13]
+            if a == 0 || (a == 169 && b == 254) { return true }
+        }
+        return false
+    }
+
+    fileprivate nonisolated static func isMetadataOrLinkLocalHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let pct = host.firstIndex(of: "%") {
+            host = String(host[..<pct])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return true }
+
+        let blockedExact: Set<String> = [
+            "metadata",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "169.254.169.254",
+            "fd00:ec2::254"
+        ]
+        if blockedExact.contains(host) || host.hasSuffix(".metadata.google.internal") {
+            return true
+        }
+        if host.contains(":") {
+            var addr6 = in6_addr()
+            if Darwin.inet_pton(AF_INET6, host, &addr6) == 1 {
+                return isMetadataOrLinkLocalIPv6(addr6)
+            }
+            return true
+        }
+
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let looksNumeric = !parts.isEmpty && parts.allSatisfy { part in
+            if part.isEmpty { return true }
+            if part.hasPrefix("0x") {
+                let hex = part.dropFirst(2)
+                return !hex.isEmpty && hex.allSatisfy(\.isHexDigit)
+            }
+            return part.allSatisfy(\.isNumber)
+        }
+        if looksNumeric {
+            guard parts.count == 4 else { return true }
+            var octets: [UInt8] = []
+            octets.reserveCapacity(4)
+            for p in parts {
+                if p.count > 1 && p.hasPrefix("0") { return true }
+                guard let val = UInt8(p) else { return true }
+                octets.append(val)
+            }
+            return octets[0] == 0 || (octets[0] == 169 && octets[1] == 254)
+        }
+        return false
+    }
+
+    fileprivate nonisolated static func resolvedHostIsNotMetadataOrLinkLocal(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, nil, &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else {
+            // Let URLSession report genuine offline/DNS failure when unresolved
+            return true
+        }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { continue }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+                if bytes.count == 4 && (bytes[0] == 0 || (bytes[0] == 169 && bytes[1] == 254)) {
+                    return false
+                }
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                if isMetadataOrLinkLocalIPv6(sin6.sin6_addr) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private final class RunnerTestProtocolBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var classes: [AnyClass] = []
+
+        func set(_ newClasses: [AnyClass]) {
+            lock.lock()
+            classes = newClasses
+            lock.unlock()
+        }
+
+        func current() -> [AnyClass] {
+            lock.lock()
+            defer { lock.unlock() }
+            return classes
+        }
+    }
+
+    private nonisolated static let testProtocolBox = RunnerTestProtocolBox()
+
+    nonisolated static func setTestURLProtocolClasses(_ classes: [AnyClass]) {
+        testProtocolBox.set(classes)
+    }
+
+    fileprivate nonisolated static func isSafePinnedPublicHTTPSURL(_ url: URL, expectedHost: String) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty,
+              host == expectedHost.lowercased(),
+              url.port == nil || url.port == 443,
+              url.user == nil,
+              url.password == nil,
+              !url.absoluteString.contains("\\"),
+              !isMetadataOrLinkLocalHost(host) else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func performBoundedRunnerRequest(
+        _ request: URLRequest,
+        pinnedHost: String?,
+        maxBytes: Int = maxRunnerResponseBytes
+    ) async throws -> (Data, URLResponse) {
+        guard let initialURL = request.url,
+              let scheme = initialURL.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = initialURL.host?.lowercased(),
+              !host.isEmpty else {
+            throw CodeRunnerHTTPError.blockedURL("invalid URL")
+        }
+
+        let injectedProtocols = testProtocolBox.current()
+
+        if let pinnedHost {
+            guard isSafePinnedPublicHTTPSURL(initialURL, expectedHost: pinnedHost) else {
+                throw CodeRunnerHTTPError.blockedURL(host)
+            }
+        } else {
+            guard !isMetadataOrLinkLocalHost(host) else {
+                throw CodeRunnerHTTPError.blockedURL(host)
+            }
+            if injectedProtocols.isEmpty {
+                let dnsSafe = await Task.detached(priority: .userInitiated) {
+                    CodeRunnerService.resolvedHostIsNotMetadataOrLinkLocal(host)
+                }.value
+                guard dnsSafe else {
+                    throw CodeRunnerHTTPError.blockedURL(host)
+                }
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = max(10, request.timeoutInterval)
+        cfg.timeoutIntervalForResource = max(20, request.timeoutInterval + 10)
+        if !injectedProtocols.isEmpty {
+            cfg.protocolClasses = injectedProtocols + (cfg.protocolClasses ?? [])
+        }
+
+        let delegate = CodeRunnerRedirectDelegate(originalURL: initialURL, pinnedHost: pinnedHost)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if delegate.didBlockUnsafeTarget {
+            throw CodeRunnerHTTPError.blockedURL("redirect or remote IP")
+        }
+        if let finalURL = response.url, let finalHost = finalURL.host?.lowercased() {
+            let finalScheme = finalURL.scheme?.lowercased() ?? ""
+            if scheme == "https" && finalScheme != "https" {
+                throw CodeRunnerHTTPError.blockedURL("https downgrade")
+            }
+            if let pinnedHost, finalHost != pinnedHost.lowercased() {
+                throw CodeRunnerHTTPError.blockedURL(finalHost)
+            }
+            if isMetadataOrLinkLocalHost(finalHost) {
+                throw CodeRunnerHTTPError.blockedURL(finalHost)
+            }
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw CodeRunnerHTTPError.responseTooLarge(maxBytes)
+        }
+
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw CodeRunnerHTTPError.responseTooLarge(maxBytes)
+            }
+            data.append(byte)
+        }
+        if delegate.didBlockUnsafeTarget {
+            throw CodeRunnerHTTPError.blockedURL("remote IP")
+        }
+        return (data, response)
+    }
+
     private func executeViaFastGodbolt(language: CodeLanguage, code: String, stdin: String) async -> (output: String, failed: Bool, backend: String)? {
         let compilerID: String
         let userArgs: String
@@ -322,7 +694,7 @@ public final class CodeRunnerService: ObservableObject {
 
         let unconfirmed = (output: "[Execution unconfirmed] Compiler request failed or timed out. No fallback started; the server may still be executing.", failed: true, backend: "Fast Engine (\(compilerID))")
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await Self.performBoundedRunnerRequest(req, pinnedHost: "godbolt.org")
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return unconfirmed
@@ -466,7 +838,7 @@ public final class CodeRunnerService: ObservableObject {
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await Self.performBoundedRunnerRequest(req, pinnedHost: "wandbox.org")
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return ("[Runtime Error] Compiler service returned an invalid response (HTTP \(status)).", true)
@@ -478,7 +850,14 @@ public final class CodeRunnerService: ObservableObject {
     }
 
     private func executeOnCustomVPS(endpoint: String, code: String, language: CodeLanguage, fileName: String, stdin: String) async -> (output: String, failed: Bool) {
-        guard let url = URL(string: endpoint), ["http", "https"].contains(url.scheme ?? "") else { return ("[Runtime Error] Invalid private runner URL.", true) }
+        guard let url = URL(string: endpoint),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host,
+              !host.isEmpty,
+              !Self.isMetadataOrLinkLocalHost(host) else {
+            return ("[Runtime Error] Invalid or blocked private runner URL.", true)
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 30
@@ -494,7 +873,7 @@ public final class CodeRunnerService: ObservableObject {
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await Self.performBoundedRunnerRequest(req, pinnedHost: nil)
             return RunnerResponse.custom(data, httpStatus: (response as? HTTPURLResponse)?.statusCode ?? 0)
         } catch {
             return ("[Network Error] Private runner failed: \(error.localizedDescription). Source was not sent to another backend.", true)
@@ -509,32 +888,72 @@ public final class CodeRunnerService: ObservableObject {
         allowRoot: Bool
     ) -> URL? {
         let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        guard !trimmed.isEmpty, !trimmed.contains("\0"), !trimmed.contains("\\") else { return nil }
         let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let rootCanonURL = URL(fileURLWithPath: rootCanon, isDirectory: true)
+        let rawRootStd = workspaceRoot.standardizedFileURL.path
+        let rawRootPrefix = rawRootStd == "/" ? "/" : rawRootStd + "/"
 
-        let candidate: URL
+        let cwdCanon = WorkspaceManager.canonicalPath(cwd)
+        guard cwdCanon == rootCanon || cwdCanon.hasPrefix(rootPrefix) else { return nil }
+        let cwdCanonURL = URL(fileURLWithPath: cwdCanon, isDirectory: true)
+
+        let logicalURL: URL
         if trimmed == "~" || trimmed == "/" {
-            candidate = workspaceRoot
+            logicalURL = rootCanonURL
         } else if trimmed.hasPrefix("~/") {
-            candidate = workspaceRoot.appendingPathComponent(String(trimmed.dropFirst(2))).standardizedFileURL
+            logicalURL = rootCanonURL.appendingPathComponent(String(trimmed.dropFirst(2))).standardizedFileURL
         } else if trimmed.hasPrefix("/") {
-            let absURL = URL(fileURLWithPath: trimmed).standardizedFileURL
-            let absCanon = WorkspaceManager.canonicalPath(absURL)
-            guard absCanon == rootCanon || absCanon.hasPrefix(rootPrefix) else { return nil }
-            candidate = absURL
+            let absStd = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+            if absStd == rootCanon || absStd.hasPrefix(rootPrefix) {
+                logicalURL = URL(fileURLWithPath: absStd)
+            } else if absStd == rawRootStd {
+                logicalURL = rootCanonURL
+            } else if absStd.hasPrefix(rawRootPrefix) {
+                let tail = String(absStd.dropFirst(rawRootPrefix.count))
+                logicalURL = rootCanonURL.appendingPathComponent(tail).standardizedFileURL
+            } else {
+                return nil
+            }
         } else {
-            candidate = cwd.appendingPathComponent(trimmed).standardizedFileURL
+            logicalURL = cwdCanonURL.appendingPathComponent(trimmed).standardizedFileURL
         }
 
-        let targetCanon = WorkspaceManager.canonicalPath(candidate)
-        if targetCanon == rootCanon {
+        let logicalPath = logicalURL.path
+        if logicalPath == rootCanon {
             return allowRoot ? workspaceRoot : nil
         }
+        guard logicalPath.hasPrefix(rootPrefix) else { return nil }
+
+        let relPath = String(logicalPath.dropFirst(rootPrefix.count))
+        let components = relPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            return nil
+        }
+
+        // Walk every component from workspaceRoot using Darwin.lstat so any existing symlink ancestor is rejected
+        // even when trailing path components do not exist yet (e.g., `touch escape/newdir/pwn.txt`).
+        var current = rootCanonURL
+        for part in components {
+            current.appendPathComponent(part)
+            var st = Darwin.stat()
+            if Darwin.lstat(current.path, &st) == 0 {
+                if (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK) {
+                    return nil
+                }
+            }
+        }
+
+        guard let validatedTarget = try? ProjectFileAccess.target(relPath, root: workspaceRoot) else {
+            return nil
+        }
+        let targetCanon = WorkspaceManager.canonicalPath(validatedTarget)
         guard targetCanon.hasPrefix(rootPrefix) else { return nil }
-        let parentCanon = WorkspaceManager.canonicalPath(candidate.deletingLastPathComponent())
+        let parentCanon = WorkspaceManager.canonicalPath(validatedTarget.deletingLastPathComponent())
         guard parentCanon == rootCanon || parentCanon.hasPrefix(rootPrefix) else { return nil }
-        return candidate
+        return validatedTarget
     }
 
     public func executeLocalShellCommand(_ rawCommand: String, workspaceRoot: URL, onFilesystemMutated: () -> Void) {
@@ -608,12 +1027,17 @@ public final class CodeRunnerService: ObservableObject {
                 shellHistory.append("cat: refusing to read path outside workspace: \(arg)")
                 return
             }
-            if let fileSize = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize),
-               fileSize > 2 * 1024 * 1024 {
+            var st = Darwin.stat()
+            guard Darwin.lstat(target.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                shellHistory.append("cat: not a regular file: \(arg)")
+                return
+            }
+            if st.st_size > Int64(2 * 1024 * 1024) {
                 shellHistory.append("cat: file exceeds 2 MiB limit: \(arg)")
                 return
             }
-            if let text = try? String(contentsOf: target, encoding: .utf8) {
+            if let text = TextFileTransaction.readSnapshot(at: target, maxBytes: 2 * 1024 * 1024) {
                 shellHistory.append(text)
             } else {
                 shellHistory.append("cat: cannot read \(arg)")

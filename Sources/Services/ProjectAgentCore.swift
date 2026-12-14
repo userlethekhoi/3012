@@ -91,6 +91,14 @@ enum ProjectFileAccess {
         }
         let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
         let url = root.appendingPathComponent(path)
+        var current = root
+        for part in parts {
+            current.appendPathComponent(String(part))
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: current.path),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                throw ProjectAgentFailure.invalidPath(path)
+            }
+        }
         // Darwin Foundation may leave symlink components unresolved when the
         // final file does not exist. Resolve the deepest existing ancestor first.
         var ancestor = url

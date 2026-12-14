@@ -7,34 +7,79 @@ public final class LivePreviewSnapshotBridge {
     public static let shared = LivePreviewSnapshotBridge()
 
     private weak var activeWebView: WKWebView?
+    private var pendingSnapshots: [UUID: CheckedContinuation<Data?, Never>] = [:]
+    private var pendingSnapshotTimeouts: [UUID: Task<Void, Never>] = [:]
 
     private init() {}
 
     public func register(webView: WKWebView?) {
+        if activeWebView !== webView {
+            cancelAllPendingSnapshots()
+        }
         activeWebView = webView
     }
 
     public func unregisterIfCurrent(_ webView: WKWebView) {
         if activeWebView === webView {
             activeWebView = nil
+            cancelAllPendingSnapshots()
         }
     }
 
     public var isAvailable: Bool {
-        activeWebView != nil
+        activeWebView?.window != nil
+    }
+
+    private func finishSnapshot(id: UUID, data: Data?) {
+        pendingSnapshotTimeouts.removeValue(forKey: id)?.cancel()
+        guard let continuation = pendingSnapshots.removeValue(forKey: id) else { return }
+        continuation.resume(returning: data)
+    }
+
+    private func cancelAllPendingSnapshots() {
+        let ids = Array(pendingSnapshots.keys)
+        for id in ids {
+            finishSnapshot(id: id, data: nil)
+        }
     }
 
     public func captureJPEGData(compressionQuality: CGFloat = 0.82) async -> Data? {
-        guard let webView = activeWebView,
+        guard !Task.isCancelled,
+              let webView = activeWebView,
+              webView.window != nil,
               webView.bounds.width > 1,
               webView.bounds.height > 1 else {
             return nil
         }
         let quality = min(max(compressionQuality, 0.1), 1.0)
-        return await withCheckedContinuation { continuation in
-            webView.takeSnapshot(with: nil) { image, _ in
-                let jpegData = image?.jpegData(compressionQuality: quality)
-                continuation.resume(returning: jpegData)
+        let id = UUID()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.pendingSnapshots[id] = continuation
+                self.pendingSnapshotTimeouts[id] = Task { @MainActor in
+                    do {
+                        try await Task.sleep(nanoseconds: 5_000_000_000)
+                    } catch {
+                        return
+                    }
+                    LivePreviewSnapshotBridge.shared.finishSnapshot(id: id, data: nil)
+                }
+
+                webView.takeSnapshot(with: nil) { image, _ in
+                    let jpegData = image?.jpegData(compressionQuality: quality)
+                    Task { @MainActor in
+                        LivePreviewSnapshotBridge.shared.finishSnapshot(id: id, data: jpegData)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                LivePreviewSnapshotBridge.shared.finishSnapshot(id: id, data: nil)
             }
         }
     }
@@ -466,7 +511,7 @@ public struct BottomConsolePreviewPanel: View {
                                             }
                                         } else {
                                             let dir = sshService.remoteDirectoryBound(to: workspace.rootURL) ?? sshService.currentRemoteDirectory
-                                            let cmd = "cd \(SSHWorkspaceService.shellQuote(dir)) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && make -j2 package FINALPACKAGE=1"
+                                            let cmd = "cd \(SSHWorkspaceService.shellQuote(dir)) && { [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done; } && make -j2 package FINALPACKAGE=1"
                                             sshService.sendPTYCommand(cmd)
                                         }
                                     } label: {

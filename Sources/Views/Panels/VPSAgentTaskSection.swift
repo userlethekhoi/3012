@@ -9,10 +9,27 @@ struct VPSAgentTaskSection: View {
     @State private var goal = ""
     @State private var testCommand = ""
     @State private var steps = 16
-    @State private var confirmStart = false
-    @State private var confirmApply = false
-    @State private var confirmRemove = false
-    @State private var confirmForceClear = false
+    private enum VPSAgentAlert {
+        case forceClear
+        case start
+        case apply
+        case remove
+
+        var title: String {
+            switch self {
+            case .forceClear:
+                return L10n.tr("Xóa bản ghi tác vụ trên máy?", "Discard local task record?")
+            case .start:
+                return "Giao việc cho VPS? / Start VPS Agent?"
+            case .apply:
+                return "Áp dụng thay đổi? / Apply changes?"
+            case .remove:
+                return "Xóa bản sao VPS? / Remove remote copy?"
+            }
+        }
+    }
+
+    @State private var activeAlert: VPSAgentAlert?
     @State private var previewChanges = false
     @State private var commandPresets: [ProjectTestPreset] = []
 
@@ -42,14 +59,14 @@ struct VPSAgentTaskSection: View {
                 if let result = agent.result {
                     Text(result.summary).font(.caption)
                     Button("Xem \(result.changes.count) file thay đổi / Review changes") { previewChanges = true }
-                    Button(job.applied ? "Đã áp dụng / Applied" : "Áp dụng với checkpoint / Apply with checkpoint") { confirmApply = true }
+                    Button(job.applied ? "Đã áp dụng / Applied" : "Áp dụng với checkpoint / Apply with checkpoint") { activeAlert = .apply }
                         .disabled(job.applied || result.changes.isEmpty || projectAgent.isApplying || projectAgent.isRunningTest)
                 }
                 if let state = agent.status?.state, ["completed", "needsReview", "cancelled", "failed", "interrupted"].contains(state) {
-                    Button(L10n.tr("Xóa tác vụ và bản sao VPS", "Remove task & remote copy"), role: .destructive) { confirmRemove = true }
+                    Button(L10n.tr("Xóa tác vụ và bản sao VPS", "Remove task & remote copy"), role: .destructive) { activeAlert = .remove }
                 }
                 Button(L10n.tr("Xóa bản ghi trên máy (khi VPS mất/khởi động lại)", "Discard local task record (if VPS was reset)"), role: .destructive) {
-                    confirmForceClear = true
+                    activeAlert = .forceClear
                 }
                 .font(.caption)
             } else {
@@ -79,7 +96,7 @@ struct VPSAgentTaskSection: View {
                 Stepper("Tối đa \(steps) lượt / turns", value: $steps, in: 4...24, step: 4)
                 Text("Bản đầu hỗ trợ provider OpenAI-compatible HTTPS. API key được chuyển qua SSH đến VPS bạn chọn, lưu riêng cho tác vụ và xóa khi worker kết thúc. Lệnh chạy bằng quyền SSH, không phải sandbox hệ điều hành. Phí API theo tài khoản của bạn; tối đa 20 phút, 180 giây mỗi lần test.")
                     .font(.caption).foregroundColor(.secondary)
-                Button("Duyệt và giao việc / Review & start") { confirmStart = true }
+                Button("Duyệt và giao việc / Review & start") { activeAlert = .start }
                     .disabled(!ssh.isConnected || goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || testCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || projectAgent.isApplying || projectAgent.isRunningTest)
             }
             if agent.busy { ProgressView() }
@@ -106,31 +123,42 @@ struct VPSAgentTaskSection: View {
         .onChange(of: agent.busy) { busy in
             if !busy { agent.activate(workspace.rootURL) }
         }
-        .alert(L10n.tr("Xóa bản ghi tác vụ trên máy?", "Discard local task record?"), isPresented: $confirmForceClear) {
-            Button(L10n.tr("Xóa bản ghi", "Discard record"), role: .destructive) { agent.forceClearLocalJob() }
-            Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
-        } message: {
-            Text(L10n.tr(
-                "Chỉ xóa nhật ký trên iPhone để bạn có thể giao việc mới nếu VPS đã khởi động lại hoặc mất thư mục tạm. Không xóa file trên VPS.",
-                "Only clears the local iOS job record so you can start a new task if the VPS rebooted or lost its temp directory."
-            ))
-        }
-        .alert("Giao việc cho VPS? / Start VPS Agent?", isPresented: $confirmStart) {
-            Button("Giao việc / Start") {
-                Task { await agent.start(goal: goal, testCommand: testCommand, steps: steps, workspace: workspace, ssh: ssh, ai: ai) }
+        .alert(
+            activeAlert?.title ?? "",
+            isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } }),
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .forceClear:
+                Button(L10n.tr("Xóa bản ghi", "Discard record"), role: .destructive) { agent.forceClearLocalJob() }
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+            case .start:
+                Button("Giao việc / Start") {
+                    Task { await agent.start(goal: goal, testCommand: testCommand, steps: steps, workspace: workspace, ssh: ssh, ai: ai) }
+                }
+                Button("Hủy / Cancel", role: .cancel) {}
+            case .apply:
+                Button("Áp dụng / Apply") { Task { await agent.apply(workspace: workspace, projectAgent: projectAgent) } }
+                Button("Hủy / Cancel", role: .cancel) {}
+            case .remove:
+                Button("Xóa / Remove", role: .destructive) { Task { await agent.remove(ssh: ssh) } }
+                Button("Hủy / Cancel", role: .cancel) {}
             }
-            Button("Hủy / Cancel", role: .cancel) {}
-        } message: {
-            Text("\(goal)\n\nTest: \(testCommand)\n\nSource và API key được gửi đến VPS đã kết nối. Agent được sửa bản sao và chạy test nhiều lần. Thay đổi trên điện thoại cần bạn xem và áp dụng.")
+        } message: { alert in
+            switch alert {
+            case .forceClear:
+                Text(L10n.tr(
+                    "Chỉ xóa nhật ký trên iPhone để bạn có thể giao việc mới nếu VPS đã khởi động lại hoặc mất thư mục tạm. Không xóa file trên VPS.",
+                    "Only clears the local iOS job record so you can start a new task if the VPS rebooted or lost its temp directory."
+                ))
+            case .start:
+                Text("\(goal)\n\nTest: \(testCommand)\n\nSource và API key được gửi đến VPS đã kết nối. Agent được sửa bản sao và chạy test nhiều lần. Thay đổi trên điện thoại cần bạn xem và áp dụng.")
+            case .apply:
+                Text("Kiểm tra diff và kết quả test trước. Checkpoint giữ bản trước khi sửa; nếu file local đã thay đổi thì dừng để bạn xử lý xung đột.")
+            case .remove:
+                Text("Xóa source, kết quả và log của tác vụ trên VPS. Hãy áp dụng hoặc lưu kết quả cần giữ trước.")
+            }
         }
-        .alert("Áp dụng thay đổi? / Apply changes?", isPresented: $confirmApply) {
-            Button("Áp dụng / Apply") { Task { await agent.apply(workspace: workspace, projectAgent: projectAgent) } }
-            Button("Hủy / Cancel", role: .cancel) {}
-        } message: { Text("Kiểm tra diff và kết quả test trước. Checkpoint giữ bản trước khi sửa; nếu file local đã thay đổi thì dừng để bạn xử lý xung đột.") }
-        .alert("Xóa bản sao VPS? / Remove remote copy?", isPresented: $confirmRemove) {
-            Button("Xóa / Remove", role: .destructive) { Task { await agent.remove(ssh: ssh) } }
-            Button("Hủy / Cancel", role: .cancel) {}
-        } message: { Text("Xóa source, kết quả và log của tác vụ trên VPS. Hãy áp dụng hoặc lưu kết quả cần giữ trước.") }
         .sheet(isPresented: $previewChanges) {
             CompatibleNavigationContainer {
                 List {

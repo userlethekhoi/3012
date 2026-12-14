@@ -954,6 +954,62 @@ public final class WorkspaceManager: ObservableObject {
         return true
     }
 
+    /// Explicit user-action save for the workspace root `.env` file (Visual `.env` Editor).
+    /// Bypasses AI-agent `AgentContextSecretGuard` while enforcing regular-file non-symlink,
+    /// canonical workspace containment, and 512 KiB size limits.
+    @discardableResult
+    public func saveUserDotEnvFile(newContent: String) -> Bool {
+        guard !isApplyingAgentCheckpoint else { return false }
+        let maxDotEnvBytes = 512 * 1024
+        guard newContent.utf8.count <= maxDotEnvBytes else { return false }
+
+        let target = rootURL.appendingPathComponent(".env")
+        var st = Darwin.stat()
+        if Darwin.lstat(target.path, &st) == 0 {
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            guard fileType == UInt32(S_IFREG),
+                  st.st_size <= Int64(maxDotEnvBytes) else {
+                return false
+            }
+        }
+
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let targetCanon = canonicalPath(target)
+        guard targetCanon == rootPrefix + ".env",
+              targetCanon.hasPrefix(rootPrefix) else {
+            return false
+        }
+
+        do {
+            try TextFileTransaction.write(newContent, to: target)
+            try? syncFileChangeBackToExternalMirror(localFileURL: target, content: newContent)
+        } catch {
+            reportSaveError(error, at: target)
+            return false
+        }
+
+        deletedGhostContents.removeValue(forKey: ".env")
+        saveDeletedGhostsMeta()
+
+        if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
+            pendingAutoSaves[openTabs[idx].id]?.cancel()
+            pendingAutoSaves[openTabs[idx].id] = nil
+            let diskContent = readTextWithEncodingFallback(from: target) ?? newContent
+            openTabs[idx].content = diskContent
+            openTabs[idx].savedContent = diskContent
+            openTabs[idx].isReadOnlyLargeFile = false
+            openTabs[idx].isRecoveredDraft = false
+            openTabs[idx].requiresDiskReview = false
+            openTabs[idx].selectedRangeLocation = min(openTabs[idx].selectedRangeLocation, (diskContent as NSString).length)
+            openTabs[idx].selectedRangeLength = 0
+        }
+
+        reloadTree()
+        onFileSavedOrChanged?()
+        return true
+    }
+
     public func applyProposedAgentEdit(_ edit: AgentProposedEdit, reverting: Bool = false) -> Bool {
         if let origin = edit.workspacePath, origin != canonicalPath(rootURL) {
             reportSaveError(TextFileTransaction.Failure.conflict, at: rootURL.appendingPathComponent(edit.relativePath))

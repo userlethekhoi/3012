@@ -34,6 +34,16 @@ public enum SnapshotTarArchive {
         for relative in files {
             try validateRelativePath(relative)
             let (prefix, name) = try splitUstarPath(relative)
+            var walkURL = resolvedRoot
+            for component in relative.split(separator: "/") {
+                walkURL.appendPathComponent(String(component))
+                guard let compAttrs = try? fm.attributesOfItem(atPath: walkURL.path) else {
+                    throw SnapshotTarError.unreadableFile(relative)
+                }
+                if (compAttrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                    throw SnapshotTarError.unsafePath(relative)
+                }
+            }
             let fileURL = resolvedRoot.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
             guard fileURL.path.hasPrefix(rootPrefix) else {
                 throw SnapshotTarError.unsafePath(relative)
@@ -42,11 +52,36 @@ public enum SnapshotTarArchive {
                   (attrs[.type] as? FileAttributeType) == .typeRegular else {
                 throw SnapshotTarError.unreadableFile(relative)
             }
-            guard let content = try? Data(contentsOf: fileURL) else {
+            guard maxBytes >= 1536, archive.count <= maxBytes - 1536 else {
+                throw SnapshotTarError.archiveTooLarge(maxBytes)
+            }
+            let remaining = maxBytes - 1536 - archive.count
+            let rawFileSize: Int64? = (attrs[.size] as? NSNumber)?.int64Value
+                ?? (attrs[.size] as? UInt64).flatMap { Int64(exactly: $0) }
+                ?? (attrs[.size] as? Int).map(Int64.init)
+            guard let metaSize = rawFileSize, metaSize >= 0 else {
                 throw SnapshotTarError.unreadableFile(relative)
             }
+            guard metaSize <= Int64(remaining) else {
+                throw SnapshotTarError.archiveTooLarge(maxBytes)
+            }
+            let expectedPaddedLen = ((Int(metaSize) + 511) / 512) * 512
+            if expectedPaddedLen > remaining {
+                throw SnapshotTarError.archiveTooLarge(maxBytes)
+            }
+            let content: Data
+            do {
+                let handle = try FileHandle(forReadingFrom: fileURL)
+                defer { try? handle.close() }
+                content = try handle.read(upToCount: remaining + 1) ?? Data()
+            } catch {
+                throw SnapshotTarError.unreadableFile(relative)
+            }
+            guard content.count <= remaining else {
+                throw SnapshotTarError.archiveTooLarge(maxBytes)
+            }
             let paddedContentLen = ((content.count + 511) / 512) * 512
-            if archive.count + 512 + paddedContentLen + 1024 > maxBytes {
+            if paddedContentLen > remaining {
                 throw SnapshotTarError.archiveTooLarge(maxBytes)
             }
             let rawPerm = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0o644
@@ -61,6 +96,9 @@ public enum SnapshotTarArchive {
             }
         }
 
+        if archive.count + 1024 > maxBytes {
+            throw SnapshotTarError.archiveTooLarge(maxBytes)
+        }
         // POSIX tar end-of-archive marker: two 512-byte zero blocks.
         archive.append(Data(count: 1024))
         return archive

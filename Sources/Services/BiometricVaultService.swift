@@ -15,6 +15,71 @@ public enum BiometricVaultSettingsKeys {
 
 // MARK: - Biometric Vault & Privacy Blur Service (#31)
 
+private final class BiometricAuthEvaluationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let context: LAContext
+    private var continuation: CheckedContinuation<(Bool, String?), Never>?
+    private var pendingOutcome: (Bool, String?)?
+    private var isResolved = false
+
+    init(context: LAContext) {
+        self.context = context
+    }
+
+    func install(_ continuation: CheckedContinuation<(Bool, String?), Never>) -> Bool {
+        lock.lock()
+        if isResolved {
+            let outcome = pendingOutcome ?? (false, nil)
+            pendingOutcome = nil
+            lock.unlock()
+            continuation.resume(returning: outcome)
+            return false
+        }
+        if Task.isCancelled {
+            isResolved = true
+            lock.unlock()
+            context.invalidate()
+            continuation.resume(returning: (false, nil))
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func finish(success: Bool, errorMessage: String?) {
+        lock.lock()
+        guard !isResolved else {
+            lock.unlock()
+            return
+        }
+        isResolved = true
+        let cont = continuation
+        continuation = nil
+        if cont == nil {
+            pendingOutcome = (success, errorMessage)
+        }
+        lock.unlock()
+        cont?.resume(returning: (success, errorMessage))
+    }
+
+    func cancel() {
+        lock.lock()
+        let shouldResolve = !isResolved
+        isResolved = true
+        let cont = continuation
+        continuation = nil
+        if shouldResolve && cont == nil {
+            pendingOutcome = (false, nil)
+        }
+        lock.unlock()
+        context.invalidate()
+        if shouldResolve {
+            cont?.resume(returning: (false, nil))
+        }
+    }
+}
+
 @MainActor
 public final class BiometricVaultService: ObservableObject {
     public static let shared = BiometricVaultService()
@@ -276,10 +341,16 @@ public final class BiometricVaultService: ObservableObject {
             ? L10n.tr("Mở khóa 3012 Mobile IDE", "Unlock 3012 Mobile IDE")
             : cleanReason
 
-        let outcome: (Bool, String?) = await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: prompt) { success, error in
-                continuation.resume(returning: (success, error?.localizedDescription))
+        let gate = BiometricAuthEvaluationGate(context: context)
+        let outcome: (Bool, String?) = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, String?), Never>) in
+                guard gate.install(continuation) else { return }
+                context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: prompt) { success, error in
+                    gate.finish(success: success, errorMessage: error?.localizedDescription)
+                }
             }
+        } onCancel: {
+            gate.cancel()
         }
 
         if !outcome.0 {

@@ -16,6 +16,7 @@ public struct AICustomPostInspectorSheet: View {
     @State private var testPrompt: String = "Hey"
     @State private var isRunning: Bool = false
     @State private var runTask: Task<Void, Never>? = nil
+    @State private var runGeneration: UInt64 = 0
     @State private var currentResult: AICustomPostInspectionResult? = nil
     @State private var history: [AICustomPostInspectionResult] = []
     @State private var showExtractedBanner: Bool = false
@@ -99,6 +100,7 @@ public struct AICustomPostInspectorSheet: View {
             }
         }
         .onDisappear {
+            runGeneration &+= 1
             runTask?.cancel()
             runTask = nil
         }
@@ -107,7 +109,9 @@ public struct AICustomPostInspectorSheet: View {
     private var topBar: some View {
         HStack {
             Button {
+                runGeneration &+= 1
                 runTask?.cancel()
+                runTask = nil
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
@@ -141,6 +145,7 @@ public struct AICustomPostInspectorSheet: View {
 
             Button {
                 if isRunning {
+                    runGeneration &+= 1
                     runTask?.cancel()
                     runTask = nil
                     isRunning = false
@@ -392,6 +397,8 @@ public struct AICustomPostInspectorSheet: View {
 
     private func startInspection() {
         runTask?.cancel()
+        runGeneration &+= 1
+        let gen = runGeneration
         selectedTab = 1
         copiedNotice = nil
         isRunning = true
@@ -412,15 +419,18 @@ public struct AICustomPostInspectorSheet: View {
                 temperature: tempCopy,
                 maxOutputTokens: maxTokCopy,
                 onLiveUpdate: { partial in
+                    guard !Task.isCancelled, self.runGeneration == gen else { return }
                     self.currentResult = partial
                 }
             )
+            guard !Task.isCancelled, self.runGeneration == gen else { return }
             self.currentResult = final
             self.history.insert(final, at: 0)
             if self.history.count > 10 {
                 self.history = Array(self.history.prefix(10))
             }
             self.isRunning = false
+            self.runTask = nil
         }
     }
 }

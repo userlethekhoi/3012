@@ -25,16 +25,62 @@ private final class GistAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate, 
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let targetURL = request.url, targetURL.scheme?.lowercased() == "https" else {
+        guard let targetURL = request.url,
+              targetURL.scheme?.lowercased() == "https",
+              targetURL.port == nil || targetURL.port == 443,
+              targetURL.user == nil,
+              targetURL.password == nil,
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL.absoluteString) else {
             completionHandler(nil)
             return
         }
         var sanitized = request
         let isTrustedGitHubAPI = targetURL.host?.lowercased() == "api.github.com"
+            && (targetURL.port == nil || targetURL.port == 443)
+            && targetURL.user == nil
+            && targetURL.password == nil
         if !isTrustedGitHubAPI {
+            let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+            if let existing = sanitized.allHTTPHeaderFields {
+                for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+}
+
+private final class GistAPISessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+
+    func getOrCreate() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = session {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        let created = URLSession(configuration: cfg, delegate: GistAPIRedirectSanitizer(), delegateQueue: nil)
+        session = created
+        return created
+    }
+
+    func invalidateAndCancel() {
+        lock.lock()
+        let existing = session
+        session = nil
+        lock.unlock()
+        existing?.invalidateAndCancel()
     }
 }
 
@@ -83,14 +129,46 @@ public final class GitHubGistAndCollabService: ObservableObject {
     private var lastAcceptedPairRevision: Int? = nil
     private var lastObservedPairTabContent: String? = nil
 
-    private lazy var apiSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 60
-        return URLSession(configuration: cfg, delegate: GistAPIRedirectSanitizer(), delegateQueue: nil)
-    }()
+    private let apiSessionBox = GistAPISessionBox()
 
     public init() {}
+
+    deinit {
+        apiSessionBox.invalidateAndCancel()
+    }
+
+    private nonisolated func performBoundedGistRequest(
+        _ request: URLRequest,
+        maxBytes: Int = 2 * 1024 * 1024
+    ) async throws -> (Data, URLResponse) {
+        let session = apiSessionBox.getOrCreate()
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if let finalURL = response.url,
+           !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            throw NSError(domain: "GitHubGistAndCollabService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
+            ])
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "GitHubGistAndCollabService", code: -1004, userInfo: [
+                NSLocalizedDescriptionKey: "Gist API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+            ])
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw NSError(domain: "GitHubGistAndCollabService", code: -1004, userInfo: [
+                    NSLocalizedDescriptionKey: "Gist API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+                ])
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
 
     // MARK: - Strict Workspace Path, Symlink & SecretGuard Validation
 
@@ -228,7 +306,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
         }
 
         do {
-            let (data, resp) = try await apiSession.data(for: req)
+            let (data, resp) = try await performBoundedGistRequest(req)
             guard self.gistListRunID == runID,
                   GitHubAccountService.shared.activeAccountID == capturedAccountID,
                   GitHubAccountService.shared.activeToken == token else {
@@ -343,7 +421,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
         defer { isPublishingGist = false }
 
         do {
-            let (data, resp) = try await apiSession.data(for: req)
+            let (data, resp) = try await performBoundedGistRequest(req)
             guard let http = resp as? HTTPURLResponse else {
                 errorMessage = L10n.tr("Không nhận được phản hồi HTTP từ GitHub.", "No HTTP response from GitHub.")
                 return nil
@@ -402,7 +480,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
         }
 
         do {
-            let (data, resp) = try await apiSession.data(for: req)
+            let (data, resp) = try await performBoundedGistRequest(req)
             guard self.gistDetailRunID == runID else { return nil }
             guard let http = resp as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),

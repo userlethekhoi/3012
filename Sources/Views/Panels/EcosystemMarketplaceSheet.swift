@@ -620,6 +620,71 @@ private struct PendingSandboxDestroy: Equatable {
     let session: CloudSandboxSession
 }
 
+private struct PendingMarketplaceFile: Equatable, Sendable {
+    let relativePath: String
+    let content: String
+}
+
+private enum PendingMarketplaceSuccessAction: Equatable {
+    case skill(slashCommand: String, title: String, instruction: String, relativePath: String)
+    case template(fileCount: Int, folderName: String)
+}
+
+private struct PendingMarketplaceOverwrite: Equatable {
+    let itemName: String
+    let files: [PendingMarketplaceFile]
+    let checkpointLabel: String
+    let folderToVerify: String
+    let expectedRootCanon: String
+    let collidingPaths: [String]
+    let successAction: PendingMarketplaceSuccessAction
+}
+
+private enum EcosystemConfirmAlert: Equatable {
+    case provisionSandbox(PendingSandboxProvision)
+    case destroySandbox(PendingSandboxDestroy)
+    case overwriteMarketplaceFiles(PendingMarketplaceOverwrite)
+
+    var title: String {
+        switch self {
+        case .provisionSandbox:
+            return L10n.tr("Khởi tạo Cloud Linux Sandbox?", "Provision Cloud Linux Sandbox?")
+        case .destroySandbox:
+            return L10n.tr("Hủy phiên Cloud Sandbox?", "Destroy Cloud Sandbox?")
+        case .overwriteMarketplaceFiles:
+            return L10n.tr("Ghi đè tệp đã tồn tại?", "Overwrite Existing Files?")
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .provisionSandbox(let bound):
+            let host = URL(string: bound.brokerURL)?.host ?? bound.brokerURL
+            return L10n.tr(
+                "Gửi yêu cầu tạo phiên \(bound.template.displayName) tại vùng \(bound.region) (TTL \(bound.ttlMinutes) phút) tới broker \(host).",
+                "Send a request to provision a \(bound.template.displayName) sandbox in region \(bound.region) (TTL \(bound.ttlMinutes)m) on broker \(host)."
+            )
+        case .destroySandbox(let bound):
+            let host = URL(string: bound.brokerURL)?.host ?? bound.brokerURL
+            return L10n.tr(
+                "Phiên \(bound.session.id) sẽ bị chấm dứt và giải phóng trên máy chủ broker \(host).",
+                "Sandbox \(bound.session.id) will be terminated on broker \(host)."
+            )
+        case .overwriteMarketplaceFiles(let pending):
+            let previewLimit = 5
+            let listed = pending.collidingPaths.prefix(previewLimit).joined(separator: "\n")
+            let extraCount = pending.collidingPaths.count - previewLimit
+            let suffix = extraCount > 0
+                ? "\n" + L10n.tr("... và \(extraCount) tệp khác.", "... and \(extraCount) more file(s).")
+                : ""
+            return L10n.tr(
+                "Cài đặt '\(pending.itemName)' sẽ ghi đè \(pending.collidingPaths.count) tệp hiện có trong workspace (có tạo Checkpoint để hoàn tác):\n\(listed)\(suffix)",
+                "Installing '\(pending.itemName)' will overwrite \(pending.collidingPaths.count) existing workspace file(s) (an atomic Checkpoint will be created for undo):\n\(listed)\(suffix)"
+            )
+        }
+    }
+}
+
 public struct EcosystemMarketplaceSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var workspace: WorkspaceManager
@@ -655,7 +720,7 @@ public struct EcosystemMarketplaceSheet: View {
     @State private var errorNotice: String? = nil
 
     // Tab 0 — AI Gateway (#39)
-    @State private var gatewayDisplayName: String = "3012 AI Gateway"
+    @State private var gatewayDisplayName: String = "Custom AI Gateway"
     @State private var gatewayBaseURL: String = ""
     @State private var gatewayDefaultModel: String = ""
     @State private var gatewayOrgID: String = ""
@@ -681,10 +746,7 @@ public struct EcosystemMarketplaceSheet: View {
     @State private var sandboxExecTimeout: Int = 30
     @State private var lastExecResult: CloudSandboxExecResult? = nil
     @State private var isRunningSandboxOp: Bool = false
-    @State private var pendingProvision: PendingSandboxProvision? = nil
-    @State private var showProvisionConfirmAlert: Bool = false
-    @State private var pendingDestroy: PendingSandboxDestroy? = nil
-    @State private var showDestroyConfirmAlert: Bool = false
+    @State private var activeAlert: EcosystemConfirmAlert? = nil
     @State private var sandboxOpTask: Task<Void, Never>? = nil
     @State private var sandboxOpRunID: UInt64 = 0
 
@@ -757,10 +819,22 @@ public struct EcosystemMarketplaceSheet: View {
             injected.customAccentHex = hex
         } else {
             UserDefaults.standard.set(hex, forKey: "3012.customAccentHex")
+            NotificationCenter.default.post(name: .editorPreferencesDidSync, object: nil)
         }
         if hasScannedShowcase {
             refreshCachedShowcaseCardImage()
         }
+    }
+
+    private var isAlertPresented: Binding<Bool> {
+        Binding(
+            get: { activeAlert != nil },
+            set: { presented in
+                if !presented {
+                    activeAlert = nil
+                }
+            }
+        )
     }
 
     private func boundedPreview(_ text: String) -> String {
@@ -849,58 +923,42 @@ public struct EcosystemMarketplaceSheet: View {
                     selectedSandboxID = nil
                     lastExecResult = nil
                     sessionsBrokerURL = ""
-                    pendingProvision = nil
-                    pendingDestroy = nil
-                    showProvisionConfirmAlert = false
-                    showDestroyConfirmAlert = false
+                    if case .provisionSandbox = activeAlert {
+                        activeAlert = nil
+                    } else if case .destroySandbox = activeAlert {
+                        activeAlert = nil
+                    }
                 }
             }
             .onDisappear {
                 cancelAllBackgroundTasks()
             }
             .alert(
-                L10n.tr("Khởi tạo Cloud Linux Sandbox?", "Provision Cloud Linux Sandbox?"),
-                isPresented: $showProvisionConfirmAlert
-            ) {
-                Button(L10n.tr("Khởi tạo", "Provision")) {
-                    if let bound = pendingProvision {
+                activeAlert?.title ?? "",
+                isPresented: isAlertPresented,
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .provisionSandbox(let bound):
+                    Button(L10n.tr("Khởi tạo", "Provision")) {
                         provisionSandbox(bound)
                     }
-                    pendingProvision = nil
-                }
-                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {
-                    pendingProvision = nil
-                }
-            } message: {
-                let host = pendingProvision.flatMap { URL(string: $0.brokerURL)?.host } ?? (pendingProvision?.brokerURL ?? "")
-                let tplName = pendingProvision?.template.displayName ?? selectedSandboxTemplate.displayName
-                let region = pendingProvision?.region ?? sandboxRegion
-                let ttl = pendingProvision?.ttlMinutes ?? sandboxTTLMinutes
-                Text(L10n.tr(
-                    "Gửi yêu cầu tạo phiên \(tplName) tại vùng \(region) (TTL \(ttl) phút) tới broker \(host).",
-                    "Send a request to provision a \(tplName) sandbox in region \(region) (TTL \(ttl)m) on broker \(host)."
-                ))
-            }
-            .alert(
-                L10n.tr("Hủy phiên Cloud Sandbox?", "Destroy Cloud Sandbox?"),
-                isPresented: $showDestroyConfirmAlert
-            ) {
-                Button(L10n.tr("Xóa phiên", "Destroy"), role: .destructive) {
-                    if let bound = pendingDestroy {
+                    Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+
+                case .destroySandbox(let bound):
+                    Button(L10n.tr("Xóa phiên", "Destroy"), role: .destructive) {
                         destroySandbox(bound)
                     }
-                    pendingDestroy = nil
+                    Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+
+                case .overwriteMarketplaceFiles(let pending):
+                    Button(L10n.tr("Ghi đè & Cài đặt", "Overwrite & Install"), role: .destructive) {
+                        confirmPendingMarketplaceOverwrite(pending)
+                    }
+                    Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
                 }
-                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {
-                    pendingDestroy = nil
-                }
-            } message: {
-                let host = pendingDestroy.flatMap { URL(string: $0.brokerURL)?.host } ?? (pendingDestroy?.brokerURL ?? "")
-                let sbxID = pendingDestroy?.session.id ?? ""
-                Text(L10n.tr(
-                    "Phiên \(sbxID) sẽ bị chấm dứt và giải phóng trên máy chủ broker \(host).",
-                    "Sandbox \(sbxID) will be terminated on broker \(host)."
-                ))
+            } message: { alert in
+                Text(alert.message)
             }
         }
     }
@@ -924,7 +982,7 @@ public struct EcosystemMarketplaceSheet: View {
 
                     labeledTextField(
                         title: L10n.tr("Tên hiển thị", "Display Name"),
-                        placeholder: "3012 AI Gateway",
+                        placeholder: "Custom AI Gateway",
                         text: $gatewayDisplayName
                     )
 
@@ -1299,13 +1357,12 @@ public struct EcosystemMarketplaceSheet: View {
                             persistSandboxNonSecretConfig()
                             let boundBroker = sandboxBrokerURL.trimmingCharacters(in: .whitespacesAndNewlines)
                             let cleanRegion = sandboxRegion.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            pendingProvision = PendingSandboxProvision(
+                            activeAlert = .provisionSandbox(PendingSandboxProvision(
                                 brokerURL: boundBroker,
                                 template: selectedSandboxTemplate,
                                 region: cleanRegion,
                                 ttlMinutes: sandboxTTLMinutes
-                            )
-                            showProvisionConfirmAlert = true
+                            ))
                         } label: {
                             HStack(spacing: 5) {
                                 if isRunningSandboxOp {
@@ -1436,8 +1493,7 @@ public struct EcosystemMarketplaceSheet: View {
                         errorNotice = L10n.tr("Broker URL không hợp lệ.", "Invalid broker URL.")
                         return
                     }
-                    pendingDestroy = PendingSandboxDestroy(brokerURL: boundBroker, session: session)
-                    showDestroyConfirmAlert = true
+                    activeAlert = .destroySandbox(PendingSandboxDestroy(brokerURL: boundBroker, session: session))
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 12))
@@ -2078,7 +2134,7 @@ public struct EcosystemMarketplaceSheet: View {
     private func loadPersistedNonSecretConfigs() {
         if let data = UserDefaults.standard.data(forKey: Self.gatewayConfigDefaultsKey),
            let cfg = try? JSONDecoder().decode(AIGatewayConfig.self, from: data) {
-            gatewayDisplayName = cfg.displayName.isEmpty ? "3012 AI Gateway" : cfg.displayName
+            gatewayDisplayName = cfg.displayName.isEmpty ? "Custom AI Gateway" : cfg.displayName
             if cfg.baseURLString.isEmpty || AIGatewayConnectorCore.normalizeBaseURL(cfg.baseURLString) != nil {
                 gatewayBaseURL = cfg.baseURLString
             }
@@ -2133,7 +2189,7 @@ public struct EcosystemMarketplaceSheet: View {
 
         let cleanName = gatewayDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cfg = AIGatewayConfig(
-            displayName: (cleanName.isEmpty || ecosystemContainsControlOrNewline(cleanName)) ? "3012 AI Gateway" : cleanName,
+            displayName: (cleanName.isEmpty || ecosystemContainsControlOrNewline(cleanName)) ? "Custom AI Gateway" : cleanName,
             baseURLString: persistedBaseURL,
             defaultModel: gatewayDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
             organizationID: cleanOrg
@@ -2316,7 +2372,7 @@ public struct EcosystemMarketplaceSheet: View {
         }
 
         let cleanName = gatewayDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let profileName = (cleanName.isEmpty || ecosystemContainsControlOrNewline(cleanName)) ? "3012 AI Gateway" : cleanName
+        let profileName = (cleanName.isEmpty || ecosystemContainsControlOrNewline(cleanName)) ? "Custom AI Gateway" : cleanName
         let cleanModel = gatewayDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let existingID: UUID? = {
@@ -2375,7 +2431,7 @@ public struct EcosystemMarketplaceSheet: View {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã cấu hình & kích hoạt '\(profileName)' làm AI Agent chính (\(openAIBase)).",
-            "Configured & activated '\(profileName)' in 3012 AI Agent (\(openAIBase))."
+            "Configured & activated '\(profileName)' as active AI Agent (\(openAIBase))."
         )
     }
 
@@ -2770,20 +2826,18 @@ public struct EcosystemMarketplaceSheet: View {
             }
             let slug = ((skillRelPath as NSString).lastPathComponent as NSString).deletingPathExtension
             installWorkspaceFilesAtomically(
-                files: [(relativePath: skillRelPath, content: skillMarkdown)],
+                itemName: item.name,
+                files: [PendingMarketplaceFile(relativePath: skillRelPath, content: skillMarkdown)],
                 checkpointLabel: "Marketplace Skill • \(item.name)",
-                folderToVerify: ".3012/skills"
-            ) {
-                aiService.addCustomSkill(
+                folderToVerify: ".3012/skills",
+                successAction: .skill(
                     slashCommand: "/\(slug)",
                     title: item.name,
-                    instruction: skillMarkdown
-                )
-                actionNotice = L10n.tr(
-                    "Đã cài skill /\(slug) và lưu tại \(skillRelPath) qua Checkpoint!",
-                    "Installed /\(slug) skill and wrote \(skillRelPath) via atomic Checkpoint!"
-                )
-            }
+                    instruction: skillMarkdown,
+                    relativePath: skillRelPath
+                ),
+                allowOverwrite: false
+            )
 
         case .template:
             let folderName = (templateFolderDrafts[item.id] ?? defaultFolderName(for: item))
@@ -2796,23 +2850,61 @@ public struct EcosystemMarketplaceSheet: View {
                 return
             }
             installWorkspaceFilesAtomically(
-                files: targetFiles,
+                itemName: item.name,
+                files: targetFiles.map { PendingMarketplaceFile(relativePath: $0.relativePath, content: $0.content) },
                 checkpointLabel: "Marketplace Template • \(folderName)",
-                folderToVerify: folderName
-            ) {
-                actionNotice = L10n.tr(
-                    "Đã tạo \(targetFiles.count) tệp trong \(folderName)/ qua Checkpoint!",
-                    "Created \(targetFiles.count) starter file(s) in \(folderName)/ via atomic Checkpoint!"
-                )
-            }
+                folderToVerify: folderName,
+                successAction: .template(fileCount: targetFiles.count, folderName: folderName),
+                allowOverwrite: false
+            )
+        }
+    }
+
+    private func confirmPendingMarketplaceOverwrite(_ pending: PendingMarketplaceOverwrite) {
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.expectedRootCanon else {
+            errorNotice = L10n.tr(
+                "Đã hủy ghi đè vì workspace đã thay đổi trong lúc chờ xác nhận.",
+                "Cancelled overwrite because the active workspace changed before confirmation."
+            )
+            return
+        }
+        installWorkspaceFilesAtomically(
+            itemName: pending.itemName,
+            files: pending.files,
+            checkpointLabel: pending.checkpointLabel,
+            folderToVerify: pending.folderToVerify,
+            successAction: pending.successAction,
+            allowOverwrite: true
+        )
+    }
+
+    private func handleMarketplaceInstallSuccess(_ action: PendingMarketplaceSuccessAction) {
+        switch action {
+        case .skill(let slashCommand, let title, let instruction, let relativePath):
+            aiService.addCustomSkill(
+                slashCommand: slashCommand,
+                title: title,
+                instruction: instruction
+            )
+            actionNotice = L10n.tr(
+                "Đã cài skill \(slashCommand) và lưu tại \(relativePath) qua Checkpoint!",
+                "Installed \(slashCommand) skill and wrote \(relativePath) via atomic Checkpoint!"
+            )
+        case .template(let fileCount, let folderName):
+            actionNotice = L10n.tr(
+                "Đã tạo \(fileCount) tệp trong \(folderName)/ qua Checkpoint!",
+                "Created \(fileCount) starter file(s) in \(folderName)/ via atomic Checkpoint!"
+            )
         }
     }
 
     private func installWorkspaceFilesAtomically(
-        files: [(relativePath: String, content: String)],
+        itemName: String,
+        files: [PendingMarketplaceFile],
         checkpointLabel: String,
         folderToVerify: String,
-        onSuccess: @escaping @MainActor () -> Void
+        successAction: PendingMarketplaceSuccessAction,
+        allowOverwrite: Bool
     ) {
         guard !isInstallingItem, !workspace.isApplyingAgentCheckpoint else {
             errorNotice = L10n.tr("Một thao tác checkpoint khác đang chạy.", "Another checkpoint operation is already in progress.")
@@ -2844,6 +2936,7 @@ public struct EcosystemMarketplaceSheet: View {
                 .map { WorkspaceManager.canonicalPath($0.fileURL).lowercased() }
         )
 
+        var collidingPaths: [String] = []
         for file in files {
             guard AgentFilePatchEngine.isSafeRelativePath(file.relativePath),
                   !AgentContextSecretGuard.isSensitivePath(file.relativePath),
@@ -2863,6 +2956,25 @@ public struct EcosystemMarketplaceSheet: View {
                 )
                 return
             }
+            if !allowOverwrite {
+                var existingStat = Darwin.stat()
+                if Darwin.lstat(targetURL.path, &existingStat) == 0 {
+                    collidingPaths.append(file.relativePath)
+                }
+            }
+        }
+
+        if !allowOverwrite && !collidingPaths.isEmpty {
+            activeAlert = .overwriteMarketplaceFiles(PendingMarketplaceOverwrite(
+                itemName: itemName,
+                files: files,
+                checkpointLabel: checkpointLabel,
+                folderToVerify: folderToVerify,
+                expectedRootCanon: capturedRootCanon,
+                collidingPaths: collidingPaths,
+                successAction: successAction
+            ))
+            return
         }
 
         if workspace.openTabs.contains(where: { $0.requiresDiskReview && $0.isDirty }) {
@@ -2944,8 +3056,23 @@ public struct EcosystemMarketplaceSheet: View {
                     errorNotice = err.localizedDescription
                 }
             case .success(let changes):
+                if !allowOverwrite {
+                    let lateCollisions = changes.compactMap { $0.before != nil ? $0.path : nil }
+                    if !lateCollisions.isEmpty {
+                        activeAlert = .overwriteMarketplaceFiles(PendingMarketplaceOverwrite(
+                            itemName: itemName,
+                            files: files,
+                            checkpointLabel: checkpointLabel,
+                            folderToVerify: folderToVerify,
+                            expectedRootCanon: capturedRootCanon,
+                            collidingPaths: lateCollisions,
+                            successAction: successAction
+                        ))
+                        return
+                    }
+                }
                 if changes.isEmpty {
-                    onSuccess()
+                    handleMarketplaceInstallSuccess(successAction)
                     return
                 }
                 do {
@@ -2959,7 +3086,7 @@ public struct EcosystemMarketplaceSheet: View {
                           WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon else {
                         return
                     }
-                    onSuccess()
+                    handleMarketplaceInstallSuccess(successAction)
                 } catch {
                     if !Task.isCancelled && marketplaceInstallRunID == runID {
                         errorNotice = error.localizedDescription
@@ -3094,6 +3221,9 @@ public struct EcosystemMarketplaceSheet: View {
         marketplaceInstallTask = nil
         marketplaceInstallRunID &+= 1
         isInstallingItem = false
+        if case .overwriteMarketplaceFiles = activeAlert {
+            activeAlert = nil
+        }
 
         showcaseScanTask?.cancel()
         showcaseScanTask = nil

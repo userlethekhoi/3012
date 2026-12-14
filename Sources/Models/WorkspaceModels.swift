@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Runestone
 import TreeSitterAstroRunestone
@@ -457,8 +458,13 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
     }
 
     private static func readSamplePrefix(from url: URL, maxBytes: Int) -> String? {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+        guard url.isFileURL else { return nil }
+        guard !AgentContextSecretGuard.isSensitivePath(url.path) else {
+            return nil
+        }
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
             return nil
         }
         guard let handle = try? FileHandle(forReadingFrom: url) else {

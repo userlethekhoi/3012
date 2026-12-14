@@ -2,6 +2,71 @@ import Combine
 import Foundation
 import UIKit
 
+private final class GitHubAccountRedirectSanitizer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url,
+              targetURL.scheme?.lowercased() == "https",
+              targetURL.port == nil || targetURL.port == 443,
+              targetURL.user == nil,
+              targetURL.password == nil,
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL.absoluteString) else {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        let host = targetURL.host?.lowercased() ?? ""
+        let isTrustedGitHubHost = (host == "api.github.com" || host == "github.com")
+        if !isTrustedGitHubHost {
+            let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+            if let existing = sanitized.allHTTPHeaderFields {
+                for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(sanitized)
+    }
+}
+
+private final class GitHubAccountSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+
+    func getOrCreate() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = session {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        let created = URLSession(configuration: cfg, delegate: GitHubAccountRedirectSanitizer(), delegateQueue: nil)
+        session = created
+        return created
+    }
+
+    func invalidateAndCancel() {
+        lock.lock()
+        let existing = session
+        session = nil
+        lock.unlock()
+        existing?.invalidateAndCancel()
+    }
+}
+
 public struct GitHubAccountProfile: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public var login: String
@@ -164,6 +229,44 @@ public final class GitHubAccountService: ObservableObject {
     private var repoFetchGeneration: UInt64 = 0
     private var deviceFlowGeneration: UInt64 = 0
     private var authGeneration: UInt64 = 0
+    private let apiSessionBox = GitHubAccountSessionBox()
+
+    deinit {
+        apiSessionBox.invalidateAndCancel()
+    }
+
+    private nonisolated func performBoundedRequest(
+        _ request: URLRequest,
+        maxBytes: Int = 10 * 1024 * 1024
+    ) async throws -> (Data, URLResponse) {
+        let session = apiSessionBox.getOrCreate()
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if let finalURL = response.url,
+           !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            throw NSError(domain: "GitHubAccountService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
+            ])
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "GitHubAccountService", code: -1004, userInfo: [
+                NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+            ])
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw NSError(domain: "GitHubAccountService", code: -1004, userInfo: [
+                    NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+                ])
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
 
     public var effectiveOAuthClientID: String {
         let custom = customOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,7 +440,7 @@ public final class GitHubAccountService: ObservableObject {
 
             do {
                 guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await self.performBoundedRequest(req)
                 guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -404,7 +507,7 @@ public final class GitHubAccountService: ObservableObject {
                         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
                     ])
 
-                    let pollResult = try? await URLSession.shared.data(for: pollReq)
+                    let pollResult = try? await self.performBoundedRequest(pollReq)
                     guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                     guard let (pollData, _) = pollResult,
                           let pollJSON = try? JSONSerialization.jsonObject(with: pollData) as? [String: Any] else {
@@ -513,7 +616,7 @@ public final class GitHubAccountService: ObservableObject {
         do {
             guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
             let userReq = makeGitHubAPIRequest(url: userURL, token: token)
-            let (data, resp) = try await URLSession.shared.data(for: userReq)
+            let (data, resp) = try await performBoundedRequest(userReq)
             guard !Task.isCancelled, self.authGeneration == currentAuthGen else { return false }
             guard let http = resp as? HTTPURLResponse else {
                 if !silentMigration {
@@ -615,7 +718,7 @@ public final class GitHubAccountService: ObservableObject {
     private func fetchPrimaryEmail(token: String) async -> String? {
         guard let url = githubAPIURL(pathSegments: ["user", "emails"]) else { return nil }
         let req = makeGitHubAPIRequest(url: url, token: token)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedRequest(req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return nil
@@ -641,7 +744,7 @@ public final class GitHubAccountService: ObservableObject {
             return false
         }
         let req = makeGitHubAPIRequest(url: url, token: token)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedRequest(req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -766,7 +869,7 @@ public final class GitHubAccountService: ObservableObject {
 
         do {
             let repoReq = makeGitHubAPIRequest(url: reposURL, token: token)
-            async let repoResponse = URLSession.shared.data(for: repoReq)
+            async let repoResponse = performBoundedRequest(repoReq)
 
             var fetchedStarred: [GitHubRepoItem]? = nil
             var starredIDs = Set(starredRepositories.map(\.id))
@@ -777,7 +880,7 @@ public final class GitHubAccountService: ObservableObject {
                    queryItems: [URLQueryItem(name: "per_page", value: "100")]
                ) {
                 let starReq = makeGitHubAPIRequest(url: starURL, token: token)
-                if let (starData, starResp) = try? await URLSession.shared.data(for: starReq),
+                if let (starData, starResp) = try? await performBoundedRequest(starReq),
                    let starHTTP = starResp as? HTTPURLResponse,
                    (200...299).contains(starHTTP.statusCode),
                    let starArray = try? JSONSerialization.jsonObject(with: starData) as? [[String: Any]] {
@@ -844,7 +947,7 @@ public final class GitHubAccountService: ObservableObject {
             return []
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedRequest(req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -882,7 +985,7 @@ public final class GitHubAccountService: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         guard let http = resp as? HTTPURLResponse else {
             throw NSError(domain: "GitHubAccountService", code: 500, userInfo: [
                 NSLocalizedDescriptionKey: L10n.tr("Không nhận được phản hồi từ GitHub.", "No response from GitHub.")
@@ -912,7 +1015,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid repository URL"])
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -962,7 +1065,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid run URL"])
         }
         let req = makeGitHubAPIRequest(url: url, method: "POST", token: token)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
@@ -980,7 +1083,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid releases URL"])
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -1032,7 +1135,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid PR URL"])
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
@@ -1051,7 +1154,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid PR files URL"])
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
@@ -1087,7 +1190,7 @@ public final class GitHubAccountService: ObservableObject {
             payload["body"] = "Reviewed from 3012 Mobile IDE"
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
@@ -1120,7 +1223,7 @@ public final class GitHubAccountService: ObservableObject {
             payload["commit_title"] = title
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (200...299).contains(status) else {
@@ -1143,7 +1246,7 @@ public final class GitHubAccountService: ObservableObject {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid issues URL"])
         }
         let req = makeGitHubAPIRequest(url: url, token: activeToken)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
@@ -1168,7 +1271,7 @@ public final class GitHubAccountService: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let payload: [String: Any] = ["title": title, "body": body]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await performBoundedRequest(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status),
               let parsed = GitHubPRCore.parseIssues(from: Data("[\(String(data: data, encoding: .utf8) ?? "{}")]".utf8), owner: owner, repo: repo).first else {

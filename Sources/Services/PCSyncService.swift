@@ -143,6 +143,39 @@ private final class PCSyncContinuationBox: @unchecked Sendable {
     }
 }
 
+private final class PCSyncPingTimerBox: @unchecked Sendable {
+    private final class TimerRef: @unchecked Sendable {
+        let timer: Timer
+        init(_ timer: Timer) { self.timer = timer }
+    }
+
+    private let lock = NSLock()
+    private var timerRef: TimerRef?
+
+    func replace(with newTimer: Timer?) {
+        lock.lock()
+        let old = timerRef
+        timerRef = newTimer.map(TimerRef.init)
+        lock.unlock()
+        Self.invalidate(old)
+    }
+
+    func invalidate() {
+        replace(with: nil)
+    }
+
+    private static func invalidate(_ ref: TimerRef?) {
+        guard let ref else { return }
+        if Thread.isMainThread {
+            ref.timer.invalidate()
+        } else {
+            DispatchQueue.main.async {
+                ref.timer.invalidate()
+            }
+        }
+    }
+}
+
 @MainActor
 public final class PCSyncService: NSObject, ObservableObject {
     nonisolated public static let defaultRelayBaseURL = "https://build.kaydus.xyz"
@@ -219,7 +252,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     private let monitorQueue = DispatchQueue(label: "com.dev.app3012.pcsync.net")
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
-    private var pingTimer: Timer?
+    private let pingTimerBox = PCSyncPingTimerBox()
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var outbox: [SyncOutboxItem] = [] { didSet { outgoingReviewItems = outbox } }
@@ -274,6 +307,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     deinit {
         pathMonitor.cancel()
+        pingTimerBox.invalidate()
         continuationBox.drainAll(
             commandMessage: "Disconnected from PC Sync",
             reviewError: EditorContinuityFailure.invalid("PC Sync disconnected"),
@@ -415,52 +449,119 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     // MARK: - 1-Tap Pairing Code Parser (`3012sync://pair?...` or `ws://` / `wss://`)
+    nonisolated private static func isValidPairingRelayURL(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 1024 else { return false }
+        let forbiddenMeta: Set<UnicodeScalar> = ["'", "\"", ";", "&", "|", "$", "`", "\\"]
+        for scalar in raw.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F
+                || CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar)
+                || forbiddenMeta.contains(scalar) {
+                return false
+            }
+        }
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss",
+              comps.user == nil,
+              comps.password == nil,
+              let host = comps.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    nonisolated private static func isValidPairingToken(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 128 else { return false }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2E // .
+                || v == 0x5F // _
+                || v == 0x3A // :
+                || v == 0x2D // -
+        }
+    }
+
+    nonisolated private static func isValidPairingPIN(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 16 else { return false }
+        return raw.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+    }
+
     @discardableResult
     public func applyPairingString(_ rawInput: String) -> Bool {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        if trimmed.lowercased().hasPrefix("3012sync://"),
-           let comps = URLComponents(string: trimmed),
-           let items = comps.queryItems {
+        if trimmed.lowercased().hasPrefix("3012sync://") {
+            guard let comps = URLComponents(string: trimmed),
+                  let items = comps.queryItems else {
+                return false
+            }
+            var parsedRelay: String?
+            var parsedKey: String?
+            var parsedPin: String?
+            var parsedLAN: String?
+            var parsedWAN: String?
+            var parsedToken: String?
             var updated = false
+
             for item in items {
                 guard let val = item.value, !val.isEmpty else { continue }
                 switch item.name.lowercased() {
                 case "relay":
-                    relayServerURL = val
+                    guard Self.isValidPairingRelayURL(val) else { return false }
+                    parsedRelay = val
                     updated = true
                 case "key":
-                    permanentSyncKey = val
-                    authToken = val
+                    guard Self.isValidPairingToken(val) else { return false }
+                    parsedKey = val
                     updated = true
                 case "pin":
-                    quickPairPin = val
+                    guard Self.isValidPairingPIN(val) else { return false }
+                    parsedPin = val
                     updated = true
                 case "lan", "ws":
-                    lanWebSocketURL = val
+                    guard Self.isValidPairingRelayURL(val) else { return false }
+                    parsedLAN = val
                     updated = true
                 case "wan", "wss", "tunnel", "internet":
-                    internetWebSocketURL = val
+                    guard Self.isValidPairingRelayURL(val) else { return false }
+                    parsedWAN = val
                     updated = true
                 case "token", "secret":
-                    authToken = val
-                    if permanentSyncKey.isEmpty {
-                        permanentSyncKey = val
-                    }
+                    guard Self.isValidPairingToken(val) else { return false }
+                    parsedToken = val
                     updated = true
                 default:
                     break
                 }
             }
-            if updated {
-                appendLog("SYS", "Đã nạp cấu hình ghép đôi PC Sync thành công.")
-                statusMessage = "Đã lưu thông số ghép đôi. Bấm Kết nối."
-                return true
+            guard updated else { return false }
+            if let parsedRelay { relayServerURL = parsedRelay }
+            if let parsedKey {
+                permanentSyncKey = parsedKey
+                authToken = parsedKey
             }
+            if let parsedPin { quickPairPin = parsedPin }
+            if let parsedLAN { lanWebSocketURL = parsedLAN }
+            if let parsedWAN { internetWebSocketURL = parsedWAN }
+            if let parsedToken {
+                authToken = parsedToken
+                if permanentSyncKey.isEmpty {
+                    permanentSyncKey = parsedToken
+                }
+            }
+            appendLog("SYS", "Đã nạp cấu hình ghép đôi PC Sync thành công.")
+            statusMessage = "Đã lưu thông số ghép đôi. Bấm Kết nối."
+            return true
         }
 
         if trimmed.lowercased().hasPrefix("wss://") {
+            guard Self.isValidPairingRelayURL(trimmed) else { return false }
             if trimmed.lowercased().contains("/v1/sync") {
                 relayServerURL = trimmed
             } else {
@@ -470,15 +571,17 @@ public final class PCSyncService: NSObject, ObservableObject {
             return true
         }
         if trimmed.lowercased().hasPrefix("ws://") {
+            guard Self.isValidPairingRelayURL(trimmed) else { return false }
             lanWebSocketURL = trimmed
             appendLog("SYS", "Đã cập nhật Wi-Fi LAN URL: \(trimmed)")
             return true
         }
-        if trimmed.count == 6, trimmed.allSatisfy({ $0.isNumber }) {
+        if trimmed.count == 6, Self.isValidPairingPIN(trimmed) {
             quickPairPin = trimmed
             return true
         }
         if trimmed.hasPrefix("3012-") && trimmed.count >= 12 {
+            guard Self.isValidPairingToken(trimmed) else { return false }
             permanentSyncKey = trimmed
             authToken = trimmed
             return true
@@ -588,8 +691,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     private func disconnectInternal(keepDesired: Bool) {
         connectionGeneration &+= 1
-        pingTimer?.invalidate()
-        pingTimer = nil
+        pingTimerBox.invalidate()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         urlSession?.invalidateAndCancel()
@@ -802,19 +904,24 @@ public final class PCSyncService: NSObject, ObservableObject {
         task: URLSessionWebSocketTask,
         timeoutSeconds: TimeInterval
     ) async throws -> URLSessionWebSocketTask.Message {
-        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
-            group.addTask {
-                try await task.receive()
+        try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+                group.addTask {
+                    try await task.receive()
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.5, timeoutSeconds) * 1_000_000_000))
+                    task.cancel(with: .goingAway, reason: nil)
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return result
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(max(0.5, timeoutSeconds) * 1_000_000_000))
-                throw URLError(.timedOut)
-            }
-            guard let result = try await group.next() else {
-                throw URLError(.cannotConnectToHost)
-            }
-            group.cancelAll()
-            return result
+        } onCancel: {
+            task.cancel(with: .goingAway, reason: nil)
         }
     }
 
@@ -840,8 +947,8 @@ public final class PCSyncService: NSObject, ObservableObject {
             var promotedToActive = false
             defer {
                 if !promotedToActive {
-                    lanTask.cancel()
-                    lanSession.finishTasksAndInvalidate()
+                    lanTask.cancel(with: .goingAway, reason: nil)
+                    lanSession.invalidateAndCancel()
                 }
             }
             lanTask.resume()
@@ -874,8 +981,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 }
 
                 // Switch cleanly to ultra-fast <5ms direct Wi-Fi LAN socket
-                self.pingTimer?.invalidate()
-                self.pingTimer = nil
+                self.pingTimerBox.invalidate()
                 self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
                 self.urlSession?.invalidateAndCancel()
 
@@ -928,8 +1034,11 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     private func startPingLoop(generation: UInt64) {
-        pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: true) { [weak self] timer in
+            guard self != nil else {
+                timer.invalidate()
+                return
+            }
             Task { @MainActor [weak self] () -> Void in
                 guard let self,
                       self.connectionGeneration == generation,
@@ -945,6 +1054,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 }
             }
         }
+        pingTimerBox.replace(with: timer)
     }
 
     private func scheduleReconnectIfNeeded() {

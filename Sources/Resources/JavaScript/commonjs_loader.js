@@ -13,7 +13,7 @@
             try {
                 if (resolved.json) module.exports = JSON.parse(resolved.source.replace(/^\uFEFF/, ''));
                 else new Function('exports', 'require', 'module', '__filename', '__dirname',
-                    resolved.source.replace(/^#![^\n]*(\n|$)/, '') + '\n//# sourceURL=' + resolved.path.replace(/[\r\n]/g, ''))
+                    resolved.source.replace(/^\uFEFF/, '').replace(/^#![^\n]*(\n|$)/, '') + '\n//# sourceURL=' + resolved.path.replace(/[\r\n]/g, ''))
                     .call(module.exports, module.exports, loader(resolved.path), module, resolved.path, dirname(resolved.path));
             } catch (error) { delete cache[resolved.path]; throw error; }
             return module.exports;
@@ -29,7 +29,7 @@
         global.__filename = entry;
         global.__dirname = dirname(entry);
         return new Function('exports', 'require', 'module', '__filename', '__dirname',
-            source.replace(/^#![^\n]*(\n|$)/, '') + '\n//# sourceURL=' + entry.replace(/[\r\n]/g, ''))
+            source.replace(/^\uFEFF/, '').replace(/^#![^\n]*(\n|$)/, '') + '\n//# sourceURL=' + entry.replace(/[\r\n]/g, ''))
             .call(module.exports, module.exports, global.require, module, entry, dirname(entry));
     };
 })(this);

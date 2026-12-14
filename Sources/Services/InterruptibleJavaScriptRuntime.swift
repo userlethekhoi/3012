@@ -87,10 +87,20 @@ final class InterruptibleJavaScriptRuntime: @unchecked Sendable {
         lock.lock()
         if closing { lock.unlock(); completion?(Outcome(code: 2, message: "[JavaScript Stopped] Runtime closed.")); return }
         if pending >= 64 {
+            let outcome = Outcome(code: 1, message: "[Runtime Error] Callback backlog exceeded (64).")
+            closing = true
+            let shouldNotify = (terminal == nil)
+            if shouldNotify {
+                terminal = outcome
+            }
             lock.unlock()
-            close { [self] in
-                let outcome = Outcome(code: 1, message: "[Runtime Error] Callback backlog exceeded (64).")
-                onTerminal?(outcome); completion?(outcome)
+            appjs_control_cancel(control)
+            queue.async { [self] in
+                dispose()
+                if shouldNotify {
+                    onTerminal?(outcome)
+                }
+                completion?(outcome)
             }
             return
         }
@@ -121,8 +131,12 @@ final class InterruptibleJavaScriptRuntime: @unchecked Sendable {
             }
             if result.failed {
                 dispose()
-                lock.lock(); terminal = result; closing = true; lock.unlock()
-                onTerminal?(result)
+                lock.lock()
+                let shouldNotify = (terminal == nil)
+                if shouldNotify { terminal = result }
+                closing = true
+                lock.unlock()
+                if shouldNotify { onTerminal?(result) }
             }
             completion?(result) // Failed eval has unwound and VM has been freed before acknowledgment.
         }

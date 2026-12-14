@@ -794,6 +794,9 @@ public enum OnDeviceAgentPolicyEvaluator {
                 }
                 return .requireApproval(reason: "Mutating MCP tool '\(label)' requires approval at Level 2.")
             case .fullAutoGuardrailed:
+                if effectiveDestructive {
+                    return .requireApproval(reason: "Destructive or unverified external MCP tool '\(label)' requires explicit confirmation even at Level 3.")
+                }
                 return .allow
             }
         }

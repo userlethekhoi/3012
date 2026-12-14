@@ -438,7 +438,7 @@ public enum AIQuotaAndUsageCore {
 
         func firstDouble(_ keys: [String]) -> Double? {
             for k in keys {
-                if let raw = lower[k], let val = Double(raw) {
+                if let raw = lower[k], let val = Double(raw), val.isFinite, val >= 0 {
                     return val
                 }
             }
@@ -517,39 +517,54 @@ public enum AIQuotaAndUsageCore {
 
     /// Parses duration strings like `"1h23m4s"`, `"45s"`, `"2m30s"`, `"500ms"`, UNIX epoch seconds/ms, or ISO-8601 timestamps.
     public static func parseResetTimestamp(_ raw: String, now: TimeInterval) -> TimeInterval? {
+        guard now.isFinite else { return nil }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
+        let maxAllowedReset = now + 366 * 86_400
 
         // Pure numeric: could be delta seconds, epoch seconds, or epoch ms
         if let num = Double(s) {
+            guard num.isFinite && num >= 0 else { return nil }
+            let resolved: TimeInterval
             if num > 1_000_000_000_000 {
-                return num / 1000.0
+                resolved = num / 1000.0
+            } else if num > 1_600_000_000 {
+                resolved = num
+            } else {
+                resolved = now + num
             }
-            if num > 1_600_000_000 {
-                return num
-            }
-            return now + max(0, num)
+            guard resolved.isFinite && resolved <= maxAllowedReset else { return nil }
+            return resolved
         }
 
         // ISO-8601 (e.g. Anthropic `2026-12-14T15:30:00Z`)
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let d = iso.date(from: s) {
-            return d.timeIntervalSince1970
+            let ts = d.timeIntervalSince1970
+            return (ts.isFinite && ts <= maxAllowedReset) ? ts : nil
         }
         iso.formatOptions = [.withInternetDateTime]
         if let d = iso.date(from: s) {
-            return d.timeIntervalSince1970
+            let ts = d.timeIntervalSince1970
+            return (ts.isFinite && ts <= maxAllowedReset) ? ts : nil
         }
 
         // Go-style duration (e.g. `1h2m3s`, `12m4.5s`, `350ms`)
         var totalSeconds: TimeInterval = 0
         var matchedAny = false
+        var invalidNumber = false
         var numBuf = ""
         var unitBuf = ""
 
         func flushUnit() {
-            guard !numBuf.isEmpty, let val = Double(numBuf) else {
+            guard !numBuf.isEmpty else {
+                numBuf = ""
+                unitBuf = ""
+                return
+            }
+            guard let val = Double(numBuf), val.isFinite, val >= 0 else {
+                invalidNumber = true
                 numBuf = ""
                 unitBuf = ""
                 return
@@ -575,7 +590,10 @@ public enum AIQuotaAndUsageCore {
             }
         }
         flushUnit()
-        return matchedAny ? (now + max(0, totalSeconds)) : nil
+        guard matchedAny, !invalidNumber, totalSeconds.isFinite, totalSeconds >= 0 else { return nil }
+        let resolved = now + totalSeconds
+        guard resolved.isFinite && resolved <= maxAllowedReset else { return nil }
+        return resolved
     }
 
     /// Appends a usage event and prunes stale (>7 days) and excess (>1200) records.
@@ -605,9 +623,21 @@ public enum AIQuotaAndUsageCore {
         if payload.events.count > maxRetainedEvents {
             payload.events.removeFirst(payload.events.count - maxRetainedEvents)
         }
-        // Expire live snapshots older than 24 hours
+        // Retain live snapshots within 24h OR while primary/weekly live windows remain active.
         let snapCutoff = now - 86_400
-        payload.liveSnapshots = payload.liveSnapshots.filter { $0.value.capturedAt >= snapCutoff }
+        payload.liveSnapshots = payload.liveSnapshots.filter { _, snap in
+            if snap.capturedAt >= snapCutoff {
+                return true
+            }
+            if snap.primaryResetAt.map({ $0 >= now }) == true {
+                return true
+            }
+            if snap.weeklyUsedPercent != nil,
+               (snap.weeklyResetAt.map({ $0 >= now }) ?? (now - snap.capturedAt <= AIQuotaWindowKind.sevenDays.durationSeconds)) {
+                return true
+            }
+            return false
+        }
     }
 
     /// Computes hourly (1h), primary (1h/5h/24h), and weekly (7d) quota + token summaries for an account.
@@ -722,6 +752,10 @@ public enum AIQuotaAndUsageCore {
                     usedServerPrimary = true
                 }
             }
+            if (live.retryAfterSeconds ?? 0) > 0 || live.primaryRemainingRequests == 0 {
+                liveFraction = 1.0
+                usedServerPrimary = true
+            }
             if usedServerPrimary {
                 primary = AIQuotaWindowSummary(
                     window: effectivePrimaryWindow,
@@ -775,8 +809,10 @@ public enum AIQuotaAndUsageCore {
     }
 
     public static func formatResetCountdown(resetAt: TimeInterval?, now: TimeInterval, isVietnamese: Bool) -> String? {
-        guard let resetAt else { return nil }
-        let delta = Int(resetAt - now)
+        guard let resetAt, resetAt.isFinite, now.isFinite else { return nil }
+        let rawDelta = resetAt - now
+        guard rawDelta.isFinite, rawDelta > 0 else { return nil }
+        let delta = Int(min(rawDelta, Double(366 * 86_400)))
         guard delta > 0 else { return nil }
         let days = delta / 86_400
         let hours = (delta % 86_400) / 3_600

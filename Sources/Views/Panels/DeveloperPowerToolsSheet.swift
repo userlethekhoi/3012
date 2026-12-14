@@ -19,6 +19,340 @@ public struct CPTestCaseItem: Identifiable, Codable, Equatable {
     }
 }
 
+// MARK: - Hardened Ephemeral HTTP Client & Atomic File Helpers
+
+private enum PowerToolsHTTPClientError: LocalizedError {
+    case invalidURL
+    case responseTooLarge(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid HTTP/HTTPS URL"
+        case .responseTooLarge(let limit):
+            let mb = max(1, limit / (1024 * 1024))
+            return "Response exceeds \(mb) MiB safety limit"
+        }
+    }
+}
+
+private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let initialScheme: String
+    private let initialHost: String
+    private let initialPort: Int
+
+    init(initialURL: URL) {
+        let scheme = initialURL.scheme?.lowercased() ?? ""
+        self.initialScheme = scheme
+        self.initialHost = initialURL.host?.lowercased() ?? ""
+        self.initialPort = initialURL.port ?? (scheme == "https" ? 443 : 80)
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              let nextScheme = nextURL.scheme?.lowercased(),
+              (nextScheme == "http" || nextScheme == "https"),
+              let nextHost = nextURL.host?.lowercased(),
+              !nextHost.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+        let nextPort = nextURL.port ?? (nextScheme == "https" ? 443 : 80)
+        let prevScheme = response.url?.scheme?.lowercased() ?? initialScheme
+        let isDowngrade = (prevScheme == "https" && nextScheme == "http")
+        let isCrossOrigin = (nextScheme != initialScheme)
+            || (nextHost != initialHost)
+            || (nextPort != initialPort)
+
+        var sanitized = request
+        if isCrossOrigin || isDowngrade {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+        }
+        completionHandler(sanitized)
+    }
+}
+
+private enum PowerToolsBoundedHTTPClient {
+    static let maxResponseBytes: Int = 2 * 1024 * 1024
+    static let maxPreviewBytes: Int = 64 * 1024
+
+    static func perform(
+        _ request: URLRequest,
+        maxBytes: Int = PowerToolsBoundedHTTPClient.maxResponseBytes
+    ) async throws -> (statusCode: Int, data: Data) {
+        guard let initialURL = request.url else {
+            throw PowerToolsHTTPClientError.invalidURL
+        }
+        let config = URLSessionConfiguration.ephemeral
+        let reqTimeout = request.timeoutInterval > 0 ? request.timeoutInterval : 20
+        config.timeoutIntervalForRequest = max(5, reqTimeout)
+        config.timeoutIntervalForResource = max(30, config.timeoutIntervalForRequest + 15)
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let delegate = PowerToolsHTTPRedirectDelegate(initialURL: initialURL)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
+
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw PowerToolsHTTPClientError.responseTooLarge(maxBytes)
+        }
+
+        var buffer = Data()
+        buffer.reserveCapacity(min(maxBytes, 65_536))
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if buffer.count >= maxBytes {
+                throw PowerToolsHTTPClientError.responseTooLarge(maxBytes)
+            }
+            buffer.append(byte)
+        }
+
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        completedNormally = true
+        return (status, buffer)
+    }
+
+    static func formatResponseBodyPreview(
+        from data: Data,
+        maxPreviewBytes: Int = PowerToolsBoundedHTTPClient.maxPreviewBytes
+    ) -> String {
+        let rawText: String
+        if data.count <= maxPreviewBytes,
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let prettyStr = String(data: pretty, encoding: .utf8) {
+            rawText = prettyStr
+        } else if let text = String(data: data, encoding: .utf8) {
+            rawText = text
+        } else {
+            return "<\(data.count) bytes>"
+        }
+        return truncateUTF8Preview(rawText, maxBytes: maxPreviewBytes)
+    }
+
+    static func truncateUTF8Preview(
+        _ text: String,
+        maxBytes: Int = PowerToolsBoundedHTTPClient.maxPreviewBytes
+    ) -> String {
+        let utf8Count = text.utf8.count
+        guard utf8Count > maxBytes else { return text }
+        var endIdx = text.startIndex
+        var byteTotal = 0
+        for idx in text.indices {
+            let charBytes = text[idx].utf8.count
+            if byteTotal + charBytes > maxBytes {
+                break
+            }
+            byteTotal += charBytes
+            endIdx = text.index(after: idx)
+        }
+        let omittedBytes = utf8Count - byteTotal
+        return String(text[..<endIdx]) + "\n\n... [Truncated at 64 KiB preview cap; +\(omittedBytes) bytes omitted]"
+    }
+}
+
+private enum DeveloperPowerToolsFileHelper {
+    enum AtomicTextReadResult {
+        case missing
+        case success(String)
+        case symlinkOrUnsafe
+        case notRegularFile
+        case tooLarge
+        case unreadable
+    }
+
+    static let maxDotEnvBytes: Int = 512 * 1024
+    static let maxHTTPCollectionFileBytes: Int = 512 * 1024
+    static let maxHTTPScanVisitedEntries: Int = 4_000
+    static let skipDirsLowercased: Set<String> = [
+        ".git", "node_modules", ".build", "deriveddata", "pods", ".swiftpm", ".ssh", ".aws"
+    ]
+
+    static func isSymbolicLinkPath(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    static func isRegularNonSymlinkFilePath(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+    }
+
+    static func isDirectoryNonSymlinkPath(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
+
+    static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in parts {
+            current = current.appendingPathComponent(String(part))
+            if isSymbolicLinkPath(current.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isCanonicalPathInsideRoot(_ url: URL, rootCanon: String) -> Bool {
+        let targetCanon = WorkspaceManager.canonicalPath(url)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        return targetCanon.hasPrefix(rootPrefix)
+    }
+
+    static func isCanonicalPathInsideOrEqualRoot(_ url: URL, rootCanon: String) -> Bool {
+        let targetCanon = WorkspaceManager.canonicalPath(url)
+        if targetCanon == rootCanon { return true }
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        return targetCanon.hasPrefix(rootPrefix)
+    }
+
+    static func relativePathIfInsideRoot(_ url: URL, rootCanon: String) -> String? {
+        let targetCanon = WorkspaceManager.canonicalPath(url)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        guard targetCanon.hasPrefix(rootPrefix) else { return nil }
+        return String(targetCanon.dropFirst(rootPrefix.count))
+    }
+
+    static func readRegularUTF8FileAtomically(at url: URL, maxBytes: Int) -> AtomicTextReadResult {
+        guard maxBytes > 0 && maxBytes < Int.max else { return .unreadable }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let err = errno
+            if err == ENOENT {
+                return .missing
+            }
+            if err == ELOOP {
+                return .symlinkOrUnsafe
+            }
+            return .unreadable
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            Darwin.close(fd)
+            return .unreadable
+        }
+        guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            Darwin.close(fd)
+            return .notRegularFile
+        }
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
+            Darwin.close(fd)
+            return .tooLarge
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()) else {
+            return .unreadable
+        }
+        guard data.count <= maxBytes else {
+            return .tooLarge
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            return .unreadable
+        }
+        return .success(text)
+    }
+
+    static func scanWorkspaceHTTPFiles(root: URL, rootCanon: String) -> [String] {
+        let fm = FileManager.default
+        var found: [String] = []
+        var seen: Set<String> = []
+
+        let requestsDir = root.appendingPathComponent(".3012/requests", isDirectory: true)
+        if !Task.isCancelled,
+           !hasSymlinkInRelativeChain(".3012/requests", under: root),
+           isDirectoryNonSymlinkPath(requestsDir.path),
+           isCanonicalPathInsideRoot(requestsDir, rootCanon: rootCanon),
+           let items = try? fm.contentsOfDirectory(at: requestsDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if Task.isCancelled { break }
+                let ext = url.pathExtension.lowercased()
+                guard ext == "http" || ext == "rest" else { continue }
+                guard isRegularNonSymlinkFilePath(url.path),
+                      let rel = relativePathIfInsideRoot(url, rootCanon: rootCanon),
+                      AgentFilePatchEngine.isSafeRelativePath(rel),
+                      !AgentContextSecretGuard.isSensitivePath(rel),
+                      !hasSymlinkInRelativeChain(rel, under: root) else {
+                    continue
+                }
+                if seen.insert(rel).inserted {
+                    found.append(rel)
+                }
+            }
+        }
+
+        if !Task.isCancelled,
+           let enumerator = fm.enumerator(
+               at: root,
+               includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+               options: []
+           ) {
+            var visited = 0
+            while let obj = enumerator.nextObject() as? URL {
+                if Task.isCancelled { break }
+                visited += 1
+                if visited > maxHTTPScanVisitedEntries { break }
+                // Never call skipDescendants() on symlinks or files on Darwin.
+                if isSymbolicLinkPath(obj.path) {
+                    continue
+                }
+                if isDirectoryNonSymlinkPath(obj.path) {
+                    let lowerName = obj.lastPathComponent.lowercased()
+                    if skipDirsLowercased.contains(lowerName)
+                        || !isCanonicalPathInsideRoot(obj, rootCanon: rootCanon) {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                guard isRegularNonSymlinkFilePath(obj.path) else { continue }
+                let ext = obj.pathExtension.lowercased()
+                guard ext == "http" || ext == "rest" else { continue }
+                guard let rel = relativePathIfInsideRoot(obj, rootCanon: rootCanon),
+                      AgentFilePatchEngine.isSafeRelativePath(rel),
+                      !AgentContextSecretGuard.isSensitivePath(rel),
+                      !hasSymlinkInRelativeChain(rel, under: root) else {
+                    continue
+                }
+                if seen.insert(rel).inserted {
+                    found.append(rel)
+                }
+                if found.count >= 40 { break }
+            }
+        }
+
+        return found
+    }
+}
+
 public struct DeveloperPowerToolsSheet: View {
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var runner: CodeRunnerService
@@ -47,6 +381,8 @@ public struct DeveloperPowerToolsSheet: View {
         CPTestCaseItem(input: "5\n42 7 19 88 3\n", expectedOutput: "3 7 19 42 88")
     ]
     @State private var isJudging: Bool = false
+    @State private var cpJudgeTask: Task<Void, Never>? = nil
+    @State private var cpJudgeRunID: UInt64 = 0
 
     // 2. Mini Postman State
     @State private var httpMethod: String = "GET"
@@ -58,6 +394,8 @@ public struct DeveloperPowerToolsSheet: View {
     @State private var responseBody: String = ""
     @State private var isSendingHTTP: Bool = false
     @State private var postmanNotice: String? = nil
+    @State private var httpRequestTask: Task<Void, Never>? = nil
+    @State private var httpRequestRunID: UInt64 = 0
 
     // 2b. .http Collection & Keychain Secret Vault State
     @State private var workspaceHTTPFiles: [String] = []
@@ -85,6 +423,8 @@ public struct DeveloperPowerToolsSheet: View {
     ### Echo WebSocket
     WS wss://echo.websocket.events
     """
+    @State private var parsedCollectionDoc: HTTPCollectionDocument = HTTPCollectionDocument(variables: [:], requests: [])
+    @State private var collectionReferencedSecretKeys: [String] = []
     @State private var isCollectionSourceExpanded: Bool = false
     @State private var showHTTPSecretVault: Bool = false
     @State private var secretVaultRefreshTick: Int = 0
@@ -95,6 +435,10 @@ public struct DeveloperPowerToolsSheet: View {
     @State private var collectionResponseBody: String = ""
     @State private var collectionNotice: String? = nil
     @State private var collectionErrorBanner: String? = nil
+    @State private var httpScanTask: Task<Void, Never>? = nil
+    @State private var httpScanRunID: UInt64 = 0
+    @State private var collectionRequestTask: Task<Void, Never>? = nil
+    @State private var collectionRequestRunID: UInt64 = 0
 
     // 2c. Live WebSocket Tester State
     @StateObject private var wsController = LiveWebSocketTesterController()
@@ -103,6 +447,7 @@ public struct DeveloperPowerToolsSheet: View {
 
     // 3. .env Visual Editor State
     @State private var envPairs: [(id: UUID, key: String, value: String, hidden: Bool)] = []
+    @State private var loadedEnvWorkspaceCanon: String = ""
     @State private var newEnvKey: String = ""
     @State private var newEnvValue: String = ""
     @State private var envSaveNotice: String? = nil
@@ -158,6 +503,8 @@ public struct DeveloperPowerToolsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(preferences.tr("Đóng", "Done")) {
                         if envHasUnsavedEdits { saveEnvPairs() }
+                        cancelActiveTasks()
+                        wsController.disconnect(silent: true)
                         dismiss()
                     }
                 }
@@ -165,24 +512,66 @@ public struct DeveloperPowerToolsSheet: View {
             .onChange(of: selectedTab) { _ in
                 if envHasUnsavedEdits { saveEnvPairs() }
             }
+            .onChange(of: httpCollectionSource) { newSource in
+                refreshParsedHTTPCollection(newSource)
+            }
+            .onChange(of: workspace.rootURL) { _ in
+                envHasUnsavedEdits = false
+                loadedEnvWorkspaceCanon = ""
+                envSaveNotice = nil
+                envSaveIsError = false
+                selectedHTTPFilePath = ""
+                workspaceHTTPFiles = []
+                cancelActiveTasks()
+                loadEnvPairs()
+                refreshWorkspaceHTTPFiles(loadFirstIfUnselected: true)
+            }
             .onDisappear {
                 if envHasUnsavedEdits { saveEnvPairs() }
+                cancelActiveTasks()
                 wsController.disconnect(silent: true)
             }
             .onAppear {
+                refreshParsedHTTPCollection(httpCollectionSource)
                 loadEnvPairs()
                 loadClipboardHistory()
                 refreshWorkspaceHTTPFiles(loadFirstIfUnselected: true)
             }
             .sheet(isPresented: $showHTTPSecretVault) {
                 HTTPCollectionSecretVaultSheet(
-                    referencedKeys: HTTPCollectionCore.referencedSecretKeys(in: httpCollectionSource),
+                    referencedKeys: collectionReferencedSecretKeys,
                     preferences: preferences
                 ) {
                     secretVaultRefreshTick += 1
                 }
             }
         }
+    }
+
+    private func refreshParsedHTTPCollection(_ source: String) {
+        parsedCollectionDoc = HTTPCollectionCore.parse(source)
+        collectionReferencedSecretKeys = HTTPCollectionCore.referencedSecretKeys(in: source)
+    }
+
+    private func cancelActiveTasks() {
+        cpJudgeRunID &+= 1
+        cpJudgeTask?.cancel()
+        cpJudgeTask = nil
+        isJudging = false
+
+        httpRequestRunID &+= 1
+        httpRequestTask?.cancel()
+        httpRequestTask = nil
+        isSendingHTTP = false
+
+        collectionRequestRunID &+= 1
+        collectionRequestTask?.cancel()
+        collectionRequestTask = nil
+        runningCollectionRequestID = nil
+
+        httpScanRunID &+= 1
+        httpScanTask?.cancel()
+        httpScanTask = nil
     }
 
     // MARK: - 1. Competitive Programming Multi-Test Judge
@@ -216,7 +605,7 @@ public struct DeveloperPowerToolsSheet: View {
                     Spacer()
 
                     IDEPillButton(prominence: .prominent, tint: .accentColor) {
-                        Task { await runAllTests() }
+                        startCPJudge()
                     } label: {
                         HStack(spacing: 6) {
                             if isJudging { ProgressView().scaleEffect(0.75) }
@@ -315,8 +704,22 @@ public struct DeveloperPowerToolsSheet: View {
         )
     }
 
-    private func runAllTests() async {
-        guard let tab = workspace.activeTab, workspace.saveAllTabs() else { return }
+    private func startCPJudge() {
+        cpJudgeTask?.cancel()
+        cpJudgeRunID &+= 1
+        let runID = cpJudgeRunID
+        cpJudgeTask = Task { @MainActor in
+            await runAllTests(runID: runID)
+        }
+    }
+
+    private func runAllTests(runID: UInt64) async {
+        guard let tab = workspace.activeTab, workspace.saveAllTabs() else {
+            if cpJudgeRunID == runID {
+                cpJudgeTask = nil
+            }
+            return
+        }
         let snapshot = testCases
         let codeSnapshot = tab.content
         let langSnapshot = tab.language
@@ -324,10 +727,15 @@ public struct DeveloperPowerToolsSheet: View {
         let rootSnapshot = workspace.rootURL
         let entrySnapshot = workspace.relativePath(for: tab.fileURL)
         isJudging = true
-        defer { isJudging = false }
+        defer {
+            if cpJudgeRunID == runID {
+                isJudging = false
+                cpJudgeTask = nil
+            }
+        }
 
         for item in snapshot {
-            guard workspace.rootURL == rootSnapshot else { break }
+            guard !Task.isCancelled, cpJudgeRunID == runID, workspace.rootURL == rootSnapshot else { break }
             let res = await runner.executeCodeSnapshot(
                 code: codeSnapshot,
                 language: langSnapshot,
@@ -338,6 +746,7 @@ public struct DeveloperPowerToolsSheet: View {
                 entryPath: entrySnapshot,
                 bypassCache: false
             )
+            guard !Task.isCancelled, cpJudgeRunID == runID, workspace.rootURL == rootSnapshot else { break }
             guard let idx = testCases.firstIndex(where: { $0.id == item.id }) else { continue }
             let normActual = normalizeCPOutput(res.output)
             let normExpected = normalizeCPOutput(testCases[idx].expectedOutput)
@@ -422,7 +831,7 @@ public struct DeveloperPowerToolsSheet: View {
                 }
 
                 IDEActionButton(prominence: .prominent, tint: .accentColor, fullWidth: true, compact: true) {
-                    Task { await sendHTTPRequest() }
+                    startHTTPRequest()
                 } label: {
                     HStack(spacing: 6) {
                         if isSendingHTTP { ProgressView().scaleEffect(0.75) }
@@ -498,8 +907,8 @@ public struct DeveloperPowerToolsSheet: View {
     // MARK: - 2b. .http / .rest Collection Runner & Code Exporter
 
     private var httpCollectionView: some View {
-        let parsedDoc = HTTPCollectionCore.parse(httpCollectionSource)
-        let secretKeys = HTTPCollectionCore.referencedSecretKeys(in: httpCollectionSource)
+        let parsedDoc = parsedCollectionDoc
+        let secretKeys = collectionReferencedSecretKeys
 
         return Form {
             Section {
@@ -756,7 +1165,7 @@ public struct DeveloperPowerToolsSheet: View {
 
             HStack(spacing: 8) {
                 IDEPillButton(prominence: .prominent, tint: req.kind == .websocket ? .teal : .accentColor) {
-                    Task { await runCollectionRequest(req, document: document) }
+                    startCollectionRequest(req, document: document)
                 } label: {
                     if isRunning {
                         ProgressView()
@@ -826,8 +1235,6 @@ public struct DeveloperPowerToolsSheet: View {
         }
     }
 
-    private static let maxHTTPCollectionFileBytes: Int64 = 512 * 1024
-
     private static func httpSecretKeychainKey(for secretName: String) -> String {
         "3012.http.secret.\(secretName)"
     }
@@ -845,53 +1252,19 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func isSymbolicLinkPath(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
-    }
-
-    private func isRegularNonSymlinkFilePath(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
-    }
-
-    private func isDirectoryNonSymlinkPath(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
-    }
-
-    private func regularNonSymlinkFileSize(_ path: String) -> Int64? {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return nil }
-        guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else { return nil }
-        return Int64(st.st_size)
+        DeveloperPowerToolsFileHelper.isSymbolicLinkPath(path)
     }
 
     private func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
-        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
-        var current = root
-        for part in parts {
-            current = current.appendingPathComponent(String(part))
-            if isSymbolicLinkPath(current.path) {
-                return true
-            }
-        }
-        return false
+        DeveloperPowerToolsFileHelper.hasSymlinkInRelativeChain(relativePath, under: root)
     }
 
     private func isCanonicalPathInsideRoot(_ url: URL, rootCanon: String) -> Bool {
-        let targetCanon = WorkspaceManager.canonicalPath(url)
-        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        return targetCanon.hasPrefix(rootPrefix)
+        DeveloperPowerToolsFileHelper.isCanonicalPathInsideRoot(url, rootCanon: rootCanon)
     }
 
     private func isCanonicalPathInsideOrEqualRoot(_ url: URL, rootCanon: String) -> Bool {
-        let targetCanon = WorkspaceManager.canonicalPath(url)
-        if targetCanon == rootCanon { return true }
-        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        return targetCanon.hasPrefix(rootPrefix)
+        DeveloperPowerToolsFileHelper.isCanonicalPathInsideOrEqualRoot(url, rootCanon: rootCanon)
     }
 
     private func scrubCollectionSecrets(_ text: String, secretValues: [String]) -> String {
@@ -969,80 +1342,38 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func refreshWorkspaceHTTPFiles(loadFirstIfUnselected: Bool) {
-        let root = workspace.rootURL
-        let rootCanon = WorkspaceManager.canonicalPath(root)
-        let fm = FileManager.default
-        var found: [String] = []
-        var seen: Set<String> = []
-        let skipDirs: Set<String> = [".git", "node_modules", ".build", "DerivedData", "Pods", ".swiftpm"]
+        httpScanTask?.cancel()
+        httpScanRunID &+= 1
+        let runID = httpScanRunID
+        let capturedRoot = workspace.rootURL
+        let capturedRootCanon = WorkspaceManager.canonicalPath(capturedRoot)
 
-        let requestsDir = root.appendingPathComponent(".3012/requests", isDirectory: true)
-        if !hasSymlinkInRelativeChain(".3012/requests", under: root),
-           isDirectoryNonSymlinkPath(requestsDir.path),
-           isCanonicalPathInsideRoot(requestsDir, rootCanon: rootCanon),
-           let items = try? fm.contentsOfDirectory(at: requestsDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let ext = url.pathExtension.lowercased()
-                guard ext == "http" || ext == "rest" else { continue }
-                guard isRegularNonSymlinkFilePath(url.path),
-                      isCanonicalPathInsideRoot(url, rootCanon: rootCanon),
-                      let rel = workspace.relativePathIfInsideRoot(url),
-                      AgentFilePatchEngine.isSafeRelativePath(rel),
-                      !AgentContextSecretGuard.isSensitivePath(rel),
-                      !hasSymlinkInRelativeChain(rel, under: root) else {
-                    continue
-                }
-                if seen.insert(rel).inserted {
-                    found.append(rel)
-                }
+        httpScanTask = Task { @MainActor in
+            let detached = Task.detached(priority: .utility) { () -> [String] in
+                DeveloperPowerToolsFileHelper.scanWorkspaceHTTPFiles(
+                    root: capturedRoot,
+                    rootCanon: capturedRootCanon
+                )
             }
-        }
-
-        if let enumerator = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsPackageDescendants]
-        ) {
-            while let obj = enumerator.nextObject() as? URL {
-                // Never call skipDescendants() on symlinks or files on Darwin.
-                if isSymbolicLinkPath(obj.path) {
-                    continue
-                }
-                if isDirectoryNonSymlinkPath(obj.path) {
-                    let name = obj.lastPathComponent
-                    let lowerName = name.lowercased()
-                    if skipDirs.contains(name)
-                        || lowerName == ".ssh"
-                        || lowerName == ".aws"
-                        || !isCanonicalPathInsideRoot(obj, rootCanon: rootCanon) {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-                guard isRegularNonSymlinkFilePath(obj.path) else { continue }
-                let ext = obj.pathExtension.lowercased()
-                guard ext == "http" || ext == "rest" else { continue }
-                guard isCanonicalPathInsideRoot(obj, rootCanon: rootCanon),
-                      let rel = workspace.relativePathIfInsideRoot(obj),
-                      AgentFilePatchEngine.isSafeRelativePath(rel),
-                      !AgentContextSecretGuard.isSensitivePath(rel),
-                      !hasSymlinkInRelativeChain(rel, under: root) else {
-                    continue
-                }
-                if seen.insert(rel).inserted {
-                    found.append(rel)
-                }
-                if found.count >= 40 { break }
+            let found = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
             }
-        }
-
-        workspaceHTTPFiles = found
-        if !selectedHTTPFilePath.isEmpty && !found.contains(selectedHTTPFilePath) {
-            selectedHTTPFilePath = ""
-        }
-        if loadFirstIfUnselected, selectedHTTPFilePath.isEmpty, let first = found.first {
-            selectedHTTPFilePath = first
-            loadSelectedHTTPFile(relativePath: first)
+            guard !Task.isCancelled,
+                  httpScanRunID == runID,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon else {
+                return
+            }
+            httpScanTask = nil
+            workspaceHTTPFiles = found
+            if !selectedHTTPFilePath.isEmpty && !found.contains(selectedHTTPFilePath) {
+                selectedHTTPFilePath = ""
+            }
+            if loadFirstIfUnselected, selectedHTTPFilePath.isEmpty, let first = found.first {
+                selectedHTTPFilePath = first
+                loadSelectedHTTPFile(relativePath: first)
+            }
         }
     }
 
@@ -1060,8 +1391,7 @@ public struct DeveloperPowerToolsSheet: View {
             return
         }
         let fileURL = rootURL.appendingPathComponent(relativePath)
-        guard let fileSize = regularNonSymlinkFileSize(fileURL.path),
-              isCanonicalPathInsideRoot(fileURL, rootCanon: rootCanon),
+        guard isCanonicalPathInsideRoot(fileURL, rootCanon: rootCanon),
               let resolvedRel = workspace.relativePathIfInsideRoot(fileURL),
               !AgentContextSecretGuard.isSensitivePath(resolvedRel) else {
             collectionErrorBanner = preferences.tr(
@@ -1070,18 +1400,25 @@ public struct DeveloperPowerToolsSheet: View {
             )
             return
         }
-        guard fileSize <= Self.maxHTTPCollectionFileBytes else {
+        switch DeveloperPowerToolsFileHelper.readRegularUTF8FileAtomically(
+            at: fileURL,
+            maxBytes: DeveloperPowerToolsFileHelper.maxHTTPCollectionFileBytes
+        ) {
+        case .success(let content):
+            httpCollectionSource = content
+            collectionNotice = preferences.tr("Đã mở \(relativePath)", "Loaded \(relativePath)")
+            collectionErrorBanner = nil
+        case .tooLarge:
             collectionErrorBanner = preferences.tr(
                 "File .http vượt quá giới hạn 512 KB.",
                 ".http file exceeds the 512 KB size limit."
             )
-            return
-        }
-        if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
-            httpCollectionSource = content
-            collectionNotice = preferences.tr("Đã mở \(relativePath)", "Loaded \(relativePath)")
-            collectionErrorBanner = nil
-        } else {
+        case .symlinkOrUnsafe, .notRegularFile:
+            collectionErrorBanner = preferences.tr(
+                "Không thể mở file (không phải tệp thường nằm trong workspace).",
+                "Could not open file (not a regular file inside the workspace)."
+            )
+        case .missing, .unreadable:
             collectionErrorBanner = preferences.tr(
                 "Không thể đọc nội dung UTF-8 của \(relativePath).",
                 "Could not read UTF-8 content from \(relativePath)."
@@ -1256,7 +1593,20 @@ public struct DeveloperPowerToolsSheet: View {
         collectionErrorBanner = nil
     }
 
-    private func runCollectionRequest(_ req: HTTPCollectionRequest, document: HTTPCollectionDocument) async {
+    private func startCollectionRequest(_ req: HTTPCollectionRequest, document: HTTPCollectionDocument) {
+        collectionRequestTask?.cancel()
+        collectionRequestRunID &+= 1
+        let runID = collectionRequestRunID
+        collectionRequestTask = Task { @MainActor in
+            await runCollectionRequest(req, document: document, runID: runID)
+        }
+    }
+
+    private func runCollectionRequest(
+        _ req: HTTPCollectionRequest,
+        document: HTTPCollectionDocument,
+        runID: UInt64
+    ) async {
         collectionNotice = nil
         collectionErrorBanner = nil
 
@@ -1290,6 +1640,9 @@ public struct DeveloperPowerToolsSheet: View {
             dedupMissing.append(key)
         }
         if !dedupMissing.isEmpty {
+            if collectionRequestRunID == runID {
+                collectionRequestTask = nil
+            }
             collectionErrorBanner = preferences.tr(
                 "Thiếu biến/secret: \(dedupMissing.joined(separator: ", ")). Hãy thêm trong Kho Secret (Keychain).",
                 "Missing variables/secrets: \(dedupMissing.joined(separator: ", ")). Add them in Keychain Secrets."
@@ -1321,6 +1674,9 @@ public struct DeveloperPowerToolsSheet: View {
 
         // WebSocket requests route directly to the Live WebSocket Tester tab
         if req.kind == .websocket {
+            if collectionRequestRunID == runID {
+                collectionRequestTask = nil
+            }
             wsEndpointURL = safeTemplateWSURL.isEmpty ? req.rawURL : safeTemplateWSURL
             if !req.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 wsMessageDraft = safeTemplateWSBody
@@ -1337,7 +1693,12 @@ public struct DeveloperPowerToolsSheet: View {
 
         guard let url = URL(string: cleanURL),
               let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            if collectionRequestRunID == runID {
+                collectionRequestTask = nil
+            }
             let safeURLDisplay = safeRedactedURL.isEmpty ? req.rawURL : safeRedactedURL
             collectionResponseTitle = req.name
             collectionResponseStatus = "INVALID URL"
@@ -1348,7 +1709,12 @@ public struct DeveloperPowerToolsSheet: View {
         runningCollectionRequestID = req.id
         collectionResponseTitle = req.name
         let start = Date()
-        defer { runningCollectionRequestID = nil }
+        defer {
+            if collectionRequestRunID == runID {
+                runningCollectionRequestID = nil
+                collectionRequestTask = nil
+            }
+        }
 
         var urlReq = URLRequest(url: url)
         let effectiveMethod: String
@@ -1382,21 +1748,18 @@ public struct DeveloperPowerToolsSheet: View {
         }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: urlReq)
+            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(urlReq)
+            guard !Task.isCancelled, collectionRequestRunID == runID else { return }
             collectionResponseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             collectionResponseStatus = "HTTP \(status)"
-            if let obj = try? JSONSerialization.jsonObject(with: data),
-               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-               let prettyStr = String(data: pretty, encoding: .utf8) {
-                collectionResponseBody = prettyStr
-            } else {
-                collectionResponseBody = String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
-            }
+            collectionResponseBody = PowerToolsBoundedHTTPClient.formatResponseBodyPreview(from: data)
         } catch {
+            guard !Task.isCancelled, collectionRequestRunID == runID else { return }
             collectionResponseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
             collectionResponseStatus = "ERROR"
-            collectionResponseBody = scrubCollectionSecrets(error.localizedDescription, secretValues: resolvedSecretValues)
+            collectionResponseBody = PowerToolsBoundedHTTPClient.truncateUTF8Preview(
+                scrubCollectionSecrets(error.localizedDescription, secretValues: resolvedSecretValues)
+            )
         }
     }
 
@@ -1574,12 +1937,24 @@ public struct DeveloperPowerToolsSheet: View {
         .cornerRadius(7)
     }
 
-    private func sendHTTPRequest() async {
+    private func startHTTPRequest() {
+        httpRequestTask?.cancel()
+        httpRequestRunID &+= 1
+        let runID = httpRequestRunID
+        httpRequestTask = Task { @MainActor in
+            await sendHTTPRequest(runID: runID)
+        }
+    }
+
+    private func sendHTTPRequest(runID: UInt64) async {
         guard let url = URL(string: requestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               let host = url.host,
               !host.isEmpty else {
+            if httpRequestRunID == runID {
+                httpRequestTask = nil
+            }
             responseStatusBadge = "INVALID URL"
             responseBody = preferences.tr(
                 "Chỉ hỗ trợ URL http:// hoặc https:// (chặn file:// và giao thức khác).",
@@ -1589,7 +1964,12 @@ public struct DeveloperPowerToolsSheet: View {
         }
         isSendingHTTP = true
         let start = Date()
-        defer { isSendingHTTP = false }
+        defer {
+            if httpRequestRunID == runID {
+                isSendingHTTP = false
+                httpRequestTask = nil
+            }
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = httpMethod
@@ -1602,21 +1982,16 @@ public struct DeveloperPowerToolsSheet: View {
         }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(req)
+            guard !Task.isCancelled, httpRequestRunID == runID else { return }
             responseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             responseStatusBadge = "HTTP \(status)"
-            if let obj = try? JSONSerialization.jsonObject(with: data),
-               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-               let prettyStr = String(data: pretty, encoding: .utf8) {
-                responseBody = prettyStr
-            } else {
-                responseBody = String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
-            }
+            responseBody = PowerToolsBoundedHTTPClient.formatResponseBodyPreview(from: data)
         } catch {
+            guard !Task.isCancelled, httpRequestRunID == runID else { return }
             responseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
             responseStatusBadge = "ERROR"
-            responseBody = error.localizedDescription
+            responseBody = PowerToolsBoundedHTTPClient.truncateUTF8Preview(error.localizedDescription)
         }
     }
 
@@ -1722,7 +2097,14 @@ public struct DeveloperPowerToolsSheet: View {
                         .textInputAutocapitalization(.never)
                     IDEPillButton(prominence: .prominent, tint: .accentColor) {
                         let k = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !k.isEmpty else { return }
+                        guard Self.isValidEnvKey(k) else {
+                            envSaveIsError = true
+                            envSaveNotice = preferences.tr(
+                                "Tên biến không hợp lệ (chỉ dùng A-Z, a-z, 0-9, _ và không bắt đầu bằng số).",
+                                "Invalid key name (must match ^[A-Za-z_][A-Za-z0-9_]*$)."
+                            )
+                            return
+                        }
                         envPairs.append((id: UUID(), key: k, value: newEnvValue, hidden: true))
                         newEnvKey = ""
                         newEnvValue = ""
@@ -1803,6 +2185,48 @@ public struct DeveloperPowerToolsSheet: View {
         )
     }
 
+    private static func isValidEnvKey(_ key: String) -> Bool {
+        guard let first = key.unicodeScalars.first?.value else { return false }
+        let isFirstValid = (0x41...0x5A).contains(first)
+            || (0x61...0x7A).contains(first)
+            || first == 0x5F
+        guard isFirstValid else { return false }
+        for scalar in key.unicodeScalars.dropFirst() {
+            let v = scalar.value
+            let isValid = (0x41...0x5A).contains(v)
+                || (0x61...0x7A).contains(v)
+                || (0x30...0x39).contains(v)
+                || v == 0x5F
+            if !isValid {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func unescapeDoubleQuotedEnvValue(_ inner: String) -> String {
+        var result = ""
+        result.reserveCapacity(inner.count)
+        var idx = inner.startIndex
+        while idx < inner.endIndex {
+            let ch = inner[idx]
+            if ch == "\\" {
+                let next = inner.index(after: idx)
+                if next < inner.endIndex {
+                    let escaped = inner[next]
+                    if escaped == "\"" || escaped == "\\" {
+                        result.append(escaped)
+                        idx = inner.index(after: next)
+                        continue
+                    }
+                }
+            }
+            result.append(ch)
+            idx = inner.index(after: idx)
+        }
+        return result
+    }
+
     private func parseEnvKeyValueLine(_ rawLine: String) -> (key: String, value: String)? {
         var trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
@@ -1813,8 +2237,10 @@ public struct DeveloperPowerToolsSheet: View {
         let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
         guard !key.isEmpty else { return nil }
         var value = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-        if value.count >= 2,
-           ((value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'"))) {
+        if value.count >= 2 && value.hasPrefix("\"") && value.hasSuffix("\"") {
+            let inner = String(value.dropFirst().dropLast())
+            value = unescapeDoubleQuotedEnvValue(inner)
+        } else if value.count >= 2 && value.hasPrefix("'") && value.hasSuffix("'") {
             value = String(value.dropFirst().dropLast())
         }
         return (key, value)
@@ -1827,6 +2253,7 @@ public struct DeveloperPowerToolsSheet: View {
         guard !isSymbolicLinkPath(envURL.path),
               isCanonicalPathInsideRoot(envURL, rootCanon: rootCanon) else {
             envPairs = []
+            loadedEnvWorkspaceCanon = ""
             envHasUnsavedEdits = false
             envSaveIsError = true
             envSaveNotice = preferences.tr(
@@ -1835,30 +2262,65 @@ public struct DeveloperPowerToolsSheet: View {
             )
             return
         }
-        var st = Darwin.stat()
-        if Darwin.lstat(envURL.path, &st) == 0 {
-            guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
-                envPairs = []
-                envHasUnsavedEdits = false
-                envSaveIsError = true
-                envSaveNotice = preferences.tr(
-                    "Từ chối đọc .env: đường dẫn không phải tệp thường.",
-                    "Blocked reading .env: path is not a regular file."
-                )
-                return
-            }
-        }
-        guard let text = try? String(contentsOf: envURL, encoding: .utf8) else {
+
+        switch DeveloperPowerToolsFileHelper.readRegularUTF8FileAtomically(
+            at: envURL,
+            maxBytes: DeveloperPowerToolsFileHelper.maxDotEnvBytes
+        ) {
+        case .missing:
             envPairs = []
-            return
+            loadedEnvWorkspaceCanon = rootCanon
+            envHasUnsavedEdits = false
+            envSaveIsError = false
+            envSaveNotice = nil
+        case .success(let text):
+            var loaded: [(id: UUID, key: String, value: String, hidden: Bool)] = []
+            for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+                guard let parsed = parseEnvKeyValueLine(rawLine) else { continue }
+                loaded.append((id: UUID(), key: parsed.key, value: parsed.value, hidden: true))
+            }
+            envPairs = loaded
+            loadedEnvWorkspaceCanon = rootCanon
+            envHasUnsavedEdits = false
+            envSaveIsError = false
+            envSaveNotice = nil
+        case .symlinkOrUnsafe:
+            envPairs = []
+            loadedEnvWorkspaceCanon = ""
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối đọc .env: tệp là symlink hoặc không an toàn.",
+                "Blocked reading .env: file is a symbolic link or unsafe."
+            )
+        case .notRegularFile:
+            envPairs = []
+            loadedEnvWorkspaceCanon = ""
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối đọc .env: đường dẫn không phải tệp thường.",
+                "Blocked reading .env: path is not a regular file."
+            )
+        case .tooLarge:
+            envPairs = []
+            loadedEnvWorkspaceCanon = ""
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối đọc .env: kích thước vượt quá giới hạn 512 KB.",
+                "Blocked reading .env: file exceeds the 512 KiB safety limit."
+            )
+        case .unreadable:
+            envPairs = []
+            loadedEnvWorkspaceCanon = ""
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Không thể đọc nội dung UTF-8 của .env.",
+                "Could not read UTF-8 content from .env."
+            )
         }
-        var loaded: [(id: UUID, key: String, value: String, hidden: Bool)] = []
-        for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            guard let parsed = parseEnvKeyValueLine(rawLine) else { continue }
-            loaded.append((id: UUID(), key: parsed.key, value: parsed.value, hidden: true))
-        }
-        envPairs = loaded
-        envHasUnsavedEdits = false
     }
 
     private func sanitizeEnvField(_ raw: String) -> String {
@@ -1868,9 +2330,15 @@ public struct DeveloperPowerToolsSheet: View {
     private func formatEnvLine(key: String, value: String) -> String {
         let k = sanitizeEnvField(key).trimmingCharacters(in: .whitespacesAndNewlines)
         let v = sanitizeEnvField(value)
-        let needsQuotes = v.contains("#") || v.hasPrefix(" ") || v.hasSuffix(" ")
+        let hasEdgeWhitespace = (v.first?.isWhitespace == true) || (v.last?.isWhitespace == true)
+        let needsQuotes = v.contains("\"")
+            || v.contains("\\")
+            || v.contains("#")
+            || hasEdgeWhitespace
         if needsQuotes {
-            let escaped = v.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let escaped = v
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
             return "\(k)=\"\(escaped)\""
         }
         return "\(k)=\(v)"
@@ -1879,6 +2347,15 @@ public struct DeveloperPowerToolsSheet: View {
     private func saveEnvPairs() {
         let rootURL = workspace.rootURL
         let rootCanon = WorkspaceManager.canonicalPath(rootURL)
+        guard !loadedEnvWorkspaceCanon.isEmpty, rootCanon == loadedEnvWorkspaceCanon else {
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Đã hủy lưu .env vì workspace đã thay đổi hoặc chưa nạp an toàn.",
+                "Blocked saving .env because the active workspace changed or .env was not safely loaded."
+            )
+            return
+        }
         let envURL = rootURL.appendingPathComponent(".env")
         guard !isSymbolicLinkPath(envURL.path),
               isCanonicalPathInsideRoot(envURL, rootCanon: rootCanon) else {
@@ -1890,28 +2367,60 @@ public struct DeveloperPowerToolsSheet: View {
             )
             return
         }
-        var existingStat = Darwin.stat()
-        if Darwin.lstat(envURL.path, &existingStat) == 0 {
-            guard (UInt32(existingStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
-                envHasUnsavedEdits = true
-                envSaveIsError = true
-                envSaveNotice = preferences.tr(
-                    "Từ chối lưu .env: đường dẫn không phải tệp thường.",
-                    "Blocked saving .env: path is not a regular file."
-                )
-                return
-            }
+
+        let existingText: String?
+        switch DeveloperPowerToolsFileHelper.readRegularUTF8FileAtomically(
+            at: envURL,
+            maxBytes: DeveloperPowerToolsFileHelper.maxDotEnvBytes
+        ) {
+        case .missing:
+            existingText = nil
+        case .success(let text):
+            existingText = text
+        case .symlinkOrUnsafe:
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối lưu .env: tệp là symlink hoặc nằm ngoài workspace.",
+                "Blocked saving .env: file is a symbolic link or resolves outside the workspace."
+            )
+            return
+        case .notRegularFile:
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối lưu .env: đường dẫn không phải tệp thường.",
+                "Blocked saving .env: path is not a regular file."
+            )
+            return
+        case .tooLarge:
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối lưu .env: tệp hiện có vượt quá giới hạn 512 KB.",
+                "Blocked saving .env: existing file exceeds the 512 KiB safety limit."
+            )
+            return
+        case .unreadable:
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối lưu .env: không thể đọc tệp hiện có để bảo toàn nội dung.",
+                "Blocked saving .env: could not safely read existing .env."
+            )
+            return
         }
+
         let sanitizedPairs = envPairs.compactMap { item -> (key: String, value: String)? in
             let k = sanitizeEnvField(item.key).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !k.isEmpty else { return nil }
+            guard Self.isValidEnvKey(k) else { return nil }
             return (key: k, value: sanitizeEnvField(item.value))
         }
 
         var outputLines: [String] = []
         var consumedIndices = Set<Int>()
 
-        if let existingText = try? String(contentsOf: envURL, encoding: .utf8) {
+        if let existingText {
             let existingLines = existingText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
             for (lineIndex, rawLine) in existingLines.enumerated() {
                 if lineIndex == existingLines.count - 1 && rawLine.isEmpty {
@@ -1938,7 +2447,7 @@ public struct DeveloperPowerToolsSheet: View {
         }
 
         let text = outputLines.isEmpty ? "" : outputLines.joined(separator: "\n") + "\n"
-        let saved = workspace.applyAgentFileEdit(relativePath: ".env", newContent: text)
+        let saved = workspace.saveUserDotEnvFile(newContent: text)
         if saved {
             envHasUnsavedEdits = false
             envSaveIsError = false
@@ -1947,8 +2456,8 @@ public struct DeveloperPowerToolsSheet: View {
             envHasUnsavedEdits = true
             envSaveIsError = true
             envSaveNotice = preferences.tr(
-                "Không thể lưu .env (bị Secret Guard hoặc kiểm tra an toàn từ chối).",
-                "Failed to save .env (blocked by Secret Guard or workspace safety checks)."
+                "Không thể lưu .env (vượt giới hạn 512 KB, lỗi kiểm tra an toàn hoặc đang áp dụng Checkpoint).",
+                "Failed to save .env (512 KiB limit, workspace safety check, or active Checkpoint)."
             )
         }
     }
@@ -2261,21 +2770,103 @@ private struct WebSocketLogEntry: Identifiable {
     }
 }
 
+private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let generation: UInt64
+    private let onOpen: @Sendable (UInt64, String?) -> Void
+    private let onClose: @Sendable (UInt64, Int, Data?) -> Void
+    private let onComplete: @Sendable (UInt64, String?) -> Void
+
+    init(
+        generation: UInt64,
+        onOpen: @escaping @Sendable (UInt64, String?) -> Void,
+        onClose: @escaping @Sendable (UInt64, Int, Data?) -> Void,
+        onComplete: @escaping @Sendable (UInt64, String?) -> Void
+    ) {
+        self.generation = generation
+        self.onOpen = onOpen
+        self.onClose = onClose
+        self.onComplete = onComplete
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onOpen(generation, `protocol`)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        onClose(generation, closeCode.rawValue, reason)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        onComplete(generation, error?.localizedDescription)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              let nextScheme = nextURL.scheme?.lowercased(),
+              ["ws", "wss", "http", "https"].contains(nextScheme),
+              let nextHost = nextURL.host?.lowercased(),
+              !nextHost.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+        let origURL = task.originalRequest?.url
+        let origScheme = origURL?.scheme?.lowercased() ?? ""
+        let origHost = origURL?.host?.lowercased() ?? ""
+        let origSecure = (origScheme == "wss" || origScheme == "https")
+        let nextSecure = (nextScheme == "wss" || nextScheme == "https")
+        let origPort = origURL?.port ?? (origSecure ? 443 : 80)
+        let nextPort = nextURL.port ?? (nextSecure ? 443 : 80)
+
+        var sanitized = request
+        if origHost != nextHost || origPort != nextPort || (origSecure && !nextSecure) {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+        }
+        completionHandler(sanitized)
+    }
+}
+
 private final class WebSocketCancellationBox: @unchecked Sendable {
     private let lock = NSLock()
+    private var session: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
 
-    func replace(webSocketTask: URLSessionWebSocketTask?, receiveTask: Task<Void, Never>?) {
+    func replace(session: URLSession?, webSocketTask: URLSessionWebSocketTask?, receiveTask: Task<Void, Never>?) {
         lock.lock()
+        let prevSession = self.session
         let prevWS = self.webSocketTask
         let prevReceive = self.receiveTask
+        self.session = session
         self.webSocketTask = webSocketTask
         self.receiveTask = receiveTask
         lock.unlock()
 
         prevReceive?.cancel()
         prevWS?.cancel(with: .normalClosure, reason: nil)
+        prevSession?.invalidateAndCancel()
     }
 
     func setReceiveTask(_ task: Task<Void, Never>?) {
@@ -2287,7 +2878,7 @@ private final class WebSocketCancellationBox: @unchecked Sendable {
     }
 
     func cancelAll() {
-        replace(webSocketTask: nil, receiveTask: nil)
+        replace(session: nil, webSocketTask: nil, receiveTask: nil)
     }
 
     deinit {
@@ -2319,6 +2910,26 @@ private final class LiveWebSocketTesterController: ObservableObject {
         return output
     }
 
+    private func handleDisconnect(generation: UInt64, isError: Bool, message: String) {
+        guard connectionGeneration == generation,
+              (isConnected || isConnecting || activeTask != nil) else {
+            return
+        }
+        let safeMessage = scrub(message)
+        connectionGeneration &+= 1
+        isConnecting = false
+        isConnected = false
+        activeTask = nil
+        activeSecretValues = []
+        cancellationBox.cancelAll()
+        if isError {
+            statusDetail = safeMessage
+            appendEntry(direction: .error, payload: safeMessage)
+        } else {
+            appendEntry(direction: .system, payload: safeMessage)
+        }
+    }
+
     func connect(
         rawURL: String,
         displayURL: String? = nil,
@@ -2328,7 +2939,9 @@ private final class LiveWebSocketTesterController: ObservableObject {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              scheme == "ws" || scheme == "wss" else {
+              scheme == "ws" || scheme == "wss",
+              let host = url.host,
+              !host.isEmpty else {
             statusDetail = L10n.tr("URL WebSocket phải bắt đầu bằng ws:// hoặc wss://", "WebSocket URL must start with ws:// or wss://")
             appendEntry(direction: .error, payload: statusDetail)
             return
@@ -2345,36 +2958,69 @@ private final class LiveWebSocketTesterController: ObservableObject {
             request.setValue(pair.value, forHTTPHeaderField: pair.key)
         }
 
-        let wsTask = URLSession.shared.webSocketTask(with: request)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let delegate = PowerToolsWebSocketDelegate(
+            generation: gen,
+            onOpen: { [weak self] openGen, negotiatedProtocol in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == openGen else { return }
+                    if !self.isConnected {
+                        self.isConnecting = false
+                        self.isConnected = true
+                        let protoLabel = negotiatedProtocol.map { " (\($0))" } ?? ""
+                        self.appendEntry(direction: .system, payload: "Connected\(protoLabel)")
+                    }
+                }
+            },
+            onClose: { [weak self] closeGen, closeCodeRaw, reasonData in
+                let reasonText = reasonData.flatMap { String(data: $0, encoding: .utf8) }
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == closeGen else { return }
+                    let detail: String
+                    if let reasonText, !reasonText.isEmpty {
+                        detail = "Closed (code \(closeCodeRaw)): \(reasonText)"
+                    } else {
+                        detail = "Closed (code \(closeCodeRaw))"
+                    }
+                    self.handleDisconnect(generation: closeGen, isError: false, message: detail)
+                }
+            },
+            onComplete: { [weak self] completeGen, errorDescription in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == completeGen else { return }
+                    if let errorDescription {
+                        let wasConnected = self.isConnected
+                        let prefix = wasConnected ? "Disconnected" : "Handshake failed"
+                        self.handleDisconnect(
+                            generation: completeGen,
+                            isError: !wasConnected,
+                            message: "\(prefix): \(errorDescription)"
+                        )
+                    } else {
+                        self.handleDisconnect(generation: completeGen, isError: false, message: "Disconnected")
+                    }
+                }
+            }
+        )
+
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let wsTask = session.webSocketTask(with: request)
         activeTask = wsTask
         isConnecting = true
         isConnected = false
         let safeShownURL = scrub(displayURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed)
         statusDetail = safeShownURL
-        cancellationBox.replace(webSocketTask: wsTask, receiveTask: nil)
+        cancellationBox.replace(session: session, webSocketTask: wsTask, receiveTask: nil)
 
         wsTask.resume()
         appendEntry(direction: .system, payload: "Connecting to \(safeShownURL)…")
-
-        wsTask.sendPing { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self, self.connectionGeneration == gen else { return }
-                if let error {
-                    let safeError = self.scrub(error.localizedDescription)
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.activeTask = nil
-                    self.activeSecretValues = []
-                    self.cancellationBox.cancelAll()
-                    self.statusDetail = safeError
-                    self.appendEntry(direction: .error, payload: "Handshake failed: \(safeError)")
-                } else {
-                    self.isConnecting = false
-                    self.isConnected = true
-                    self.appendEntry(direction: .system, payload: "Connected (ping OK)")
-                }
-            }
-        }
 
         let loop = Task { [weak self] in
             while !Task.isCancelled {
@@ -2387,22 +3033,25 @@ private final class LiveWebSocketTesterController: ObservableObject {
                     }
                     switch message {
                     case .string(let text):
-                        self.appendEntry(direction: .incoming, payload: text)
+                        let bounded = PowerToolsBoundedHTTPClient.truncateUTF8Preview(text)
+                        self.appendEntry(direction: .incoming, payload: bounded)
                     case .data(let data):
-                        let preview = String(data: data, encoding: .utf8) ?? "<Binary \(data.count) bytes>"
+                        let preview = PowerToolsBoundedHTTPClient.truncateUTF8Preview(
+                            String(data: data, encoding: .utf8) ?? "<Binary \(data.count) bytes>"
+                        )
                         self.appendEntry(direction: .incoming, payload: preview)
                     @unknown default:
                         self.appendEntry(direction: .incoming, payload: "<Unknown WebSocket frame>")
                     }
                 } catch {
                     guard let self, self.connectionGeneration == gen else { break }
-                    let safeError = self.scrub(error.localizedDescription)
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.activeTask = nil
-                    self.activeSecretValues = []
-                    self.cancellationBox.cancelAll()
-                    self.appendEntry(direction: .system, payload: "Disconnected: \(safeError)")
+                    let wasConnected = self.isConnected
+                    let prefix = wasConnected ? "Disconnected" : "Handshake failed"
+                    self.handleDisconnect(
+                        generation: gen,
+                        isError: !wasConnected,
+                        message: "\(prefix): \(error.localizedDescription)"
+                    )
                     break
                 }
             }

@@ -1,4 +1,5 @@
 import AuthenticationServices
+import Darwin
 import Foundation
 import Network
 import UIKit
@@ -563,6 +564,260 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
     }
 }
 
+// MARK: - HTTPS-Only Redirect-Sanitizing Session & Lifecycle Boxes
+
+private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url,
+              targetURL.scheme?.lowercased() == "https",
+              targetURL.user == nil,
+              targetURL.password == nil,
+              let rawTargetHost = targetURL.host,
+              !rawTargetHost.isEmpty,
+              Self.isSafePublicHost(rawTargetHost) else {
+            completionHandler(nil)
+            return
+        }
+
+        var sanitized = request
+        let targetHost = rawTargetHost.lowercased()
+        let targetPort = targetURL.port ?? 443
+        let origURL = task.originalRequest?.url
+        let prevURL = response.url
+        let origChanged = origURL.map {
+            ($0.host?.lowercased() ?? "") != targetHost || ($0.port ?? 443) != targetPort
+        } ?? true
+        let prevChanged = prevURL.map {
+            ($0.host?.lowercased() ?? "") != targetHost || ($0.port ?? 443) != targetPort
+        } ?? true
+        if origChanged || prevChanged {
+            let sensitive: Set<String> = ["authorization", "cookie"]
+            if let headers = sanitized.allHTTPHeaderFields {
+                for key in headers.keys where sensitive.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(sanitized)
+    }
+
+    private static func cleanHostLiteral(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    private static func isPublicIPv4(_ addr: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        let b2 = (ip >> 8) & 0xFF
+        if b0 == 0 { return false } // 0.0.0.0/8
+        if b0 == 10 { return false } // 10.0.0.0/8
+        if b0 == 100 && (b1 & 0xC0) == 64 { return false } // 100.64.0.0/10 CGNAT / metadata
+        if b0 == 127 { return false } // 127.0.0.0/8 loopback
+        if b0 == 169 && b1 == 254 { return false } // 169.254.0.0/16 link-local / IMDS
+        if b0 == 172 && (b1 & 0xF0) == 16 { return false } // 172.16.0.0/12
+        if b0 == 192 && b1 == 0 && b2 == 0 { return false } // 192.0.0.0/24
+        if b0 == 192 && b1 == 0 && b2 == 2 { return false } // 192.0.2.0/24
+        if b0 == 192 && b1 == 168 { return false } // 192.168.0.0/16
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false } // 198.18.0.0/15
+        if b0 == 198 && b1 == 51 && b2 == 100 { return false } // 198.51.100.0/24
+        if b0 == 203 && b1 == 0 && b2 == 113 { return false } // 203.0.113.0/24
+        if b0 >= 224 { return false } // multicast & reserved
+        return true
+    }
+
+    private static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        let bytes: [UInt8] = withUnsafeBytes(of: &copy) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        if bytes.allSatisfy({ $0 == 0 }) { return false } // ::
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return false } // ::1
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false } // deprecated IPv4-compatible
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if (bytes[0] & 0xFE) == 0xFC { return false } // fc00::/7 ULA (includes fd00:ec2::254)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false } // fe80::/10 link-local
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false } // fec0::/10 site-local
+        if bytes[0] == 0xFF { return false } // ff00::/8 multicast
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return false } // 2001:db8::/32
+        if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) { return false } // 100::/64
+        return true
+    }
+
+    private static func isSafePublicHost(_ rawHost: String) -> Bool {
+        let host = cleanHostLiteral(rawHost)
+        guard !host.isEmpty else { return false }
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host == "metadata.google.internal"
+            || host == "metadata.goog"
+            || host == "metadata"
+            || host == "instance-data" {
+            return false
+        }
+
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isPublicIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isPublicIPv6(v6)
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(host, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                guard isPublicIPv4(sin.sin_addr) else { return false }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                guard isPublicIPv6(sin6.sin6_addr) else { return false }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+}
+
+private final class LocalAIAuthSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedSession: URLSession?
+    private var isInvalidated = false
+
+    func session() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cachedSession, !isInvalidated {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        cfg.waitsForConnectivity = false
+        let created = URLSession(
+            configuration: cfg,
+            delegate: LocalAIAuthRedirectSanitizer(),
+            delegateQueue: nil
+        )
+        if isInvalidated {
+            created.invalidateAndCancel()
+        } else {
+            cachedSession = created
+        }
+        return created
+    }
+
+    func invalidateAndCancel() {
+        lock.lock()
+        isInvalidated = true
+        let existing = cachedSession
+        cachedSession = nil
+        lock.unlock()
+        existing?.invalidateAndCancel()
+    }
+}
+
+private final class LocalAIAuthResourcesBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var devicePollingTask: Task<Void, Never>?
+    private var activeLoopbackServer: LoopbackOAuthServer?
+
+    func setDevicePollingTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        let previous = devicePollingTask
+        devicePollingTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancelDevicePollingTask() {
+        lock.lock()
+        let task = devicePollingTask
+        devicePollingTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func setLoopbackServer(_ server: LoopbackOAuthServer?) {
+        lock.lock()
+        let previous = activeLoopbackServer
+        activeLoopbackServer = server
+        lock.unlock()
+        if previous !== server {
+            previous?.stop()
+        }
+    }
+
+    func stopLoopbackServer() {
+        lock.lock()
+        let server = activeLoopbackServer
+        activeLoopbackServer = nil
+        lock.unlock()
+        server?.stop()
+    }
+
+    func tearDown() {
+        lock.lock()
+        let task = devicePollingTask
+        let server = activeLoopbackServer
+        devicePollingTask = nil
+        activeLoopbackServer = nil
+        lock.unlock()
+        task?.cancel()
+        server?.stop()
+    }
+}
+
 // MARK: - Unified On-Device Local AI Account Service
 
 @MainActor
@@ -587,21 +842,20 @@ public final class LocalAIAuthService: ObservableObject {
 
     private let anchor = WebAuthPresentationAnchor()
     private var activeWebSession: ASWebAuthenticationSession?
-    private var activeLoopbackServer: LoopbackOAuthServer?
-    private var devicePollingTask: Task<Void, Never>?
+    private let resourcesBox = LocalAIAuthResourcesBox()
     private var deviceFlowGeneration: UInt64 = 0
 
-    private let httpSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 60
-        cfg.waitsForConnectivity = false
-        return URLSession(configuration: cfg)
-    }()
+    private let httpSessionBox = LocalAIAuthSessionBox()
+    private var httpSession: URLSession { httpSessionBox.session() }
 
     public init() {
         self.googleCustomClientID = UserDefaults.standard.string(forKey: Self.googleClientIDStorageKey) ?? ""
         loadAccounts()
+    }
+
+    deinit {
+        resourcesBox.tearDown()
+        httpSessionBox.invalidateAndCancel()
     }
 
     // MARK: - Account Lookup & Persistence (Metadata Only — ZERO Secrets in UserDefaults)
@@ -689,13 +943,12 @@ public final class LocalAIAuthService: ObservableObject {
         defer {
             isAuthenticating = false
             activeWebSession = nil
-            activeLoopbackServer?.stop()
-            activeLoopbackServer = nil
+            resourcesBox.stopLoopbackServer()
         }
 
         let pkce = PKCEPair.generate()
         let server = LoopbackOAuthServer(expectedPath: LocalOAuthEndpoints.openAICodexCallbackPath)
-        activeLoopbackServer = server
+        resourcesBox.setLoopbackServer(server)
 
         do {
             let port = try await server.start(preferredPort: LocalOAuthEndpoints.openAICodexDefaultPort)
@@ -759,7 +1012,7 @@ public final class LocalAIAuthService: ObservableObject {
         errorMessage = nil
         statusMessage = L10n.tr("Đang tạo mã thiết bị ChatGPT trên iPhone...", "Requesting ChatGPT device code on iPhone...")
 
-        devicePollingTask = Task { @MainActor [weak self] () -> Void in
+        let pollingTask = Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
             do {
                 guard let userCodeURL = URL(string: "https://auth.openai.com/api/accounts/deviceauth/usercode") else {
@@ -835,6 +1088,7 @@ public final class LocalAIAuthService: ObservableObject {
                 }
             }
         }
+        resourcesBox.setDevicePollingTask(pollingTask)
     }
 
     private func pollChatGPTDeviceAuth(
@@ -1401,7 +1655,7 @@ public final class LocalAIAuthService: ObservableObject {
         errorMessage = nil
         statusMessage = L10n.tr("Đang xin mã đăng nhập GitHub Copilot...", "Requesting GitHub Copilot device code...")
 
-        devicePollingTask = Task { @MainActor [weak self] () -> Void in
+        let pollingTask = Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
             do {
                 guard let codeURL = URL(string: "https://github.com/login/device/code") else {
@@ -1473,6 +1727,7 @@ public final class LocalAIAuthService: ObservableObject {
                 }
             }
         }
+        resourcesBox.setDevicePollingTask(pollingTask)
     }
 
     private func pollGitHubCopilotDeviceFlow(
@@ -1723,13 +1978,12 @@ public final class LocalAIAuthService: ObservableObject {
         defer {
             isAuthenticating = false
             activeWebSession = nil
-            activeLoopbackServer?.stop()
-            activeLoopbackServer = nil
+            resourcesBox.stopLoopbackServer()
         }
 
         let pkce = PKCEPair.generate()
         let server = LoopbackOAuthServer(expectedPath: "/auth/callback")
-        activeLoopbackServer = server
+        resourcesBox.setLoopbackServer(server)
 
         do {
             let port = try await server.start(preferredPort: nil)
@@ -1868,13 +2122,12 @@ public final class LocalAIAuthService: ObservableObject {
         defer {
             isAuthenticating = false
             activeWebSession = nil
-            activeLoopbackServer?.stop()
-            activeLoopbackServer = nil
+            resourcesBox.stopLoopbackServer()
         }
 
         let pkce = PKCEPair.generate()
         let server = LoopbackOAuthServer(expectedPath: "/callback")
-        activeLoopbackServer = server
+        resourcesBox.setLoopbackServer(server)
 
         do {
             let port = try await server.start(preferredPort: nil)
@@ -2139,8 +2392,7 @@ public final class LocalAIAuthService: ObservableObject {
 
     public func cancelActiveDeviceFlow() {
         deviceFlowGeneration &+= 1
-        devicePollingTask?.cancel()
-        devicePollingTask = nil
+        resourcesBox.cancelDevicePollingTask()
         activeDeviceChallenge = nil
         statusMessage = nil
     }

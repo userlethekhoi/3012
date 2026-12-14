@@ -81,6 +81,78 @@ private struct SemanticCandidateFile: Sendable {
 }
 
 private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let stateLock = NSLock()
+    private var _didFinishMetrics = false
+    private var _didConnectToNonPublicIP = false
+    private var _blockedPeerIP: String?
+    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+
+    var didConnectToNonPublicIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToNonPublicIP
+    }
+
+    var blockedPeerIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedPeerIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return false
+        }
+        _metricsWaiter = continuation
+        stateLock.unlock()
+        return true
+    }
+
+    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+        stateLock.lock()
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        return waiter
+    }
+
+    private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
+        stateLock.lock()
+        if let nonPublicIP {
+            _didConnectToNonPublicIP = true
+            if _blockedPeerIP == nil {
+                _blockedPeerIP = nonPublicIP
+            }
+        }
+        _didFinishMetrics = true
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        waiter?.resume()
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
+        if hasFinishedMetrics() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !installMetricsWaiter(continuation) {
+                continuation.resume()
+                return
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.takeMetricsWaiter()?.resume()
+            }
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -100,6 +172,25 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         completionHandler(sanitized)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blockedIP: String? = nil
+        for transaction in metrics.transactionMetrics {
+            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !OnDeviceAgentService.isPublicIPAddressString(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+        }
+        recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
+    }
 }
 
 private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -112,6 +203,10 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
     private let stateLock = NSLock()
     private var _didBlockUnsafeRedirect = false
     private var _blockedRedirectTarget: String?
+    private var _didFinishMetrics = false
+    private var _didConnectToNonPublicIP = false
+    private var _blockedPeerIP: String?
+    private var _metricsWaiter: CheckedContinuation<Void, Never>?
 
     var didBlockUnsafeRedirect: Bool {
         stateLock.lock()
@@ -125,11 +220,88 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         return _blockedRedirectTarget
     }
 
+    var didConnectToNonPublicIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToNonPublicIP
+    }
+
+    var blockedPeerIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedPeerIP
+    }
+
     private func markBlockedRedirect(_ target: String) {
         stateLock.lock()
         _didBlockUnsafeRedirect = true
         _blockedRedirectTarget = target
         stateLock.unlock()
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return false
+        }
+        _metricsWaiter = continuation
+        stateLock.unlock()
+        return true
+    }
+
+    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+        stateLock.lock()
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        return waiter
+    }
+
+    private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
+        stateLock.lock()
+        if let nonPublicIP {
+            _didConnectToNonPublicIP = true
+            if _blockedPeerIP == nil {
+                _blockedPeerIP = nonPublicIP
+            }
+        }
+        _didFinishMetrics = true
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        waiter?.resume()
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
+        if hasFinishedMetrics() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !installMetricsWaiter(continuation) {
+                continuation.resume()
+                return
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.takeMetricsWaiter()?.resume()
+            }
+        }
+    }
+
+    private static func normalizedIPString(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        if let pct = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<pct])
+        }
+        return cleaned
     }
 
     private static func effectivePort(for url: URL) -> Int? {
@@ -187,6 +359,40 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blockedIP: String? = nil
+        for transaction in metrics.transactionMetrics {
+            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            let txURL = transaction.request.url
+            let txHost = txURL?.host?.lowercased() ?? ""
+            let txIsAllowedLoopback = initialWasLocalhost
+                && txURL?.scheme?.lowercased() == "http"
+                && (txHost == "127.0.0.1" || txHost == "localhost")
+                && allowedLiveServerPort != nil
+                && txURL?.port == allowedLiveServerPort
+            if txIsAllowedLoopback {
+                let normalized = Self.normalizedIPString(rawAddress)
+                if normalized != "127.0.0.1" && normalized != "::1" && normalized != "::ffff:127.0.0.1" {
+                    blockedIP = rawAddress
+                    break
+                }
+                continue
+            }
+            if !OnDeviceAgentService.isPublicIPAddressString(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+        }
+        recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }
 }
 
@@ -2296,15 +2502,16 @@ public final class OnDeviceAgentService: ObservableObject {
                 for d in diags.prefix(40) {
                     reportLines.append("\(target.rel):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)")
                 }
-            } else {
-                if let intelligence, !intelligence.diagnostics.isEmpty {
-                    let activeName = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) } ?? "(active)"
-                    for d in intelligence.diagnostics.prefix(30) {
-                        reportLines.append("\(activeName):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)")
-                    }
-                } else if let tab = workspace.activeTab, !tab.isReadOnlyLargeFile {
-                    let rel = workspace.relativePath(for: tab.fileURL)
-                    if !AgentContextSecretGuard.isSensitivePath(rel) {
+            } else if let tab = workspace.activeTab {
+                let rel = workspace.relativePath(for: tab.fileURL)
+                let canon = WorkspaceManager.canonicalPath(tab.fileURL)
+                if !AgentContextSecretGuard.isSensitivePath(rel)
+                    && !AgentContextSecretGuard.isSensitivePath(canon) {
+                    if let intelligence, !intelligence.diagnostics.isEmpty {
+                        for d in intelligence.diagnostics.prefix(30) {
+                            reportLines.append("\(rel):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)")
+                        }
+                    } else if !tab.isReadOnlyLargeFile {
                         let diags = CodeIntelligenceService.runFastOfflineDiagnostics(code: tab.content, language: tab.language)
                         for d in diags.prefix(30) {
                             reportLines.append("\(rel):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)")
@@ -2375,8 +2582,15 @@ public final class OnDeviceAgentService: ObservableObject {
                     return (false, "Item #\(idx + 1) targets read-only large file: \(target.rel)", [])
                 }
                 if originalByPath.index(forKey: target.rel) == nil {
-                    let disk = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024)
-                    originalByPath.updateValue(disk, forKey: target.rel)
+                    let inspection = Self.inspectExistingTextSnapshotForCheckpoint(
+                        at: target.url,
+                        rel: target.rel,
+                        mustExist: false
+                    )
+                    guard inspection.ok else {
+                        return (false, "Item #\(idx + 1): \(inspection.error ?? "Cannot inspect \(target.rel)")", [])
+                    }
+                    originalByPath.updateValue(inspection.snapshot, forKey: target.rel)
                     orderedPaths.append(target.rel)
                 }
 
@@ -2436,7 +2650,15 @@ public final class OnDeviceAgentService: ObservableObject {
                 return (false, "Could not save open editor tabs before writing \(target.rel).", [])
             }
             let newContent = invocation.arguments["content"] ?? invocation.rawBody
-            let existing = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024)
+            let inspection = Self.inspectExistingTextSnapshotForCheckpoint(
+                at: target.url,
+                rel: target.rel,
+                mustExist: false
+            )
+            guard inspection.ok else {
+                return (false, inspection.error ?? "Cannot inspect existing file: \(target.rel)", [])
+            }
+            let existing = inspection.snapshot
             let change = ProjectFileChange(path: target.rel, before: existing, after: newContent)
             do {
                 try await projectAgent.applyVPSChanges([change], label: "Agent Write \(target.rel)", workspace: workspace)
@@ -2487,13 +2709,28 @@ public final class OnDeviceAgentService: ObservableObject {
             guard let rawPath = invocation.arguments["path"], let target = resolveSafeFile(rawPath, workspace: workspace) else {
                 return (false, "Invalid or restricted file path.", [])
             }
-            guard FileManager.default.fileExists(atPath: target.url.path) else {
+            var preStat = Darwin.stat()
+            guard Darwin.lstat(target.url.path, &preStat) == 0 else {
                 return (false, "File does not exist: \(target.rel)", [])
+            }
+            let preType = UInt32(preStat.st_mode) & UInt32(S_IFMT)
+            if preType == UInt32(S_IFDIR) {
+                return (false, "Cannot delete directory with delete_file: \(target.rel)", [])
+            }
+            guard preType == UInt32(S_IFREG) else {
+                return (false, "Cannot delete non-regular file (symlink/special file): \(target.rel)", [])
             }
             guard workspace.saveAllTabs() else {
                 return (false, "Could not save open editor tabs before deleting \(target.rel).", [])
             }
-            let existing = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024)
+            let inspection = Self.inspectExistingTextSnapshotForCheckpoint(
+                at: target.url,
+                rel: target.rel,
+                mustExist: true
+            )
+            guard inspection.ok, let existing = inspection.snapshot else {
+                return (false, inspection.error ?? "Cannot snapshot file before deleting: \(target.rel)", [])
+            }
             let change = ProjectFileChange(path: target.rel, before: existing, after: nil)
             do {
                 try await projectAgent.applyVPSChanges([change], label: "Agent Delete \(target.rel)", workspace: workspace)
@@ -2716,7 +2953,9 @@ public final class OnDeviceAgentService: ObservableObject {
             guard !msg.isEmpty else { return (false, "Missing 'message' argument for git_commit.", []) }
             var selectedSet: Set<String>? = nil
             if let rawPaths = invocation.arguments["paths"], !rawPaths.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let items = rawPaths.split(separator: ",").map { Self.normalizeRelativePath(String($0)) }.filter { !$0.isEmpty }
+                let items = OnDeviceAgentPolicyEvaluator.parsePathList(from: rawPaths)
+                    .map { Self.normalizeRelativePath($0) }
+                    .filter { !$0.isEmpty }
                 for item in items {
                     guard resolveSafeFile(item, workspace: workspace) != nil else {
                         return (false, "Unsafe or sensitive path rejected for commit: \(item)", [])
@@ -3199,12 +3438,16 @@ public final class OnDeviceAgentService: ObservableObject {
             let diagTrimmed = diagnosticsSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             if !diagTrimmed.isEmpty {
                 parts.append("Workspace Diagnostics:\n\(String(diagTrimmed.prefix(2000)))")
-            } else if let intelligence, !intelligence.diagnostics.isEmpty {
-                let activeName = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) } ?? "(active)"
-                let lines = intelligence.diagnostics.prefix(25).map { d in
-                    "\(activeName):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)"
+            } else if let intelligence, !intelligence.diagnostics.isEmpty, let tab = workspace.activeTab {
+                let rel = workspace.relativePath(for: tab.fileURL)
+                let canon = WorkspaceManager.canonicalPath(tab.fileURL)
+                if !AgentContextSecretGuard.isSensitivePath(rel)
+                    && !AgentContextSecretGuard.isSensitivePath(canon) {
+                    let lines = intelligence.diagnostics.prefix(25).map { d in
+                        "\(rel):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)"
+                    }
+                    parts.append("Active File Diagnostics:\n" + lines.joined(separator: "\n"))
                 }
-                parts.append("Active File Diagnostics:\n" + lines.joined(separator: "\n"))
             }
             return (true, parts.isEmpty ? "No build or syntax errors detected." : parts.joined(separator: "\n\n"), [])
 
@@ -3341,6 +3584,65 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    private static func inspectExistingTextSnapshotForCheckpoint(
+        at url: URL,
+        rel: String,
+        mustExist: Bool
+    ) -> (ok: Bool, snapshot: String?, error: String?) {
+        var st = Darwin.stat()
+        let existsOnDisk = Darwin.lstat(url.path, &st) == 0
+        if !existsOnDisk {
+            if mustExist {
+                return (false, nil, "File does not exist: \(rel)")
+            }
+            return (true, nil, nil)
+        }
+        let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+        if fileType == UInt32(S_IFDIR) {
+            return (false, nil, "Target path is a directory, not a regular file: \(rel)")
+        }
+        guard fileType == UInt32(S_IFREG) else {
+            return (false, nil, "Target path is not a regular file (symlinks/special files are not allowed): \(rel)")
+        }
+        guard let snapshot = TextFileTransaction.readSnapshot(at: url, maxBytes: 2 * 1024 * 1024) else {
+            return (false, nil, "Existing file '\(rel)' could not be snapshotted (must be UTF-8 text <= 2 MiB without NUL bytes) for safe checkpoint rollback.")
+        }
+        return (true, snapshot, nil)
+    }
+
+    fileprivate nonisolated static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+        var cleaned = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        if let pct = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<pct])
+        }
+        guard !cleaned.isEmpty else { return false }
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, cleaned, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            let ip = String(cString: buffer)
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/")
+        }
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, cleaned, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            let ip = String(cString: buffer)
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/")
+        }
+
+        return false
+    }
+
     fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {
         var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
@@ -3431,7 +3733,7 @@ public final class OnDeviceAgentService: ObservableObject {
             initialWasLocalhost: isLocalLiveServer
         )
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -3502,7 +3804,15 @@ public final class OnDeviceAgentService: ObservableObject {
             for try await byte in bytes {
                 try Task.checkCancellation()
                 data.append(byte)
-                if data.count >= maxReadBytes { break }
+                if data.count >= maxReadBytes {
+                    bytes.task.cancel()
+                    break
+                }
+            }
+            await delegate.waitForMetricsIfNeeded()
+            if delegate.didConnectToNonPublicIP {
+                let peer = delegate.blockedPeerIP ?? "(non-public IP)"
+                return (false, "Blocked response from non-public or private peer IP (SSRF DNS rebinding guard): \(peer)", [])
             }
 
             let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
@@ -3600,7 +3910,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 initialWasLocalhost: false
             )
             let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
+            defer { session.invalidateAndCancel() }
 
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
@@ -3635,7 +3945,16 @@ public final class OnDeviceAgentService: ObservableObject {
                 for try await byte in bytes {
                     try Task.checkCancellation()
                     data.append(byte)
-                    if data.count >= maxBytes { break }
+                    if data.count >= maxBytes {
+                        bytes.task.cancel()
+                        break
+                    }
+                }
+                await delegate.waitForMetricsIfNeeded()
+                if delegate.didConnectToNonPublicIP {
+                    let peer = delegate.blockedPeerIP ?? "(non-public IP)"
+                    lastErrorDescription = "Blocked web search response from non-public peer IP (SSRF guard): \(peer)"
+                    continue
                 }
 
                 let html = String(decoding: data, as: UTF8.self)
@@ -3681,7 +4000,7 @@ public final class OnDeviceAgentService: ObservableObject {
         cfg.httpCookieAcceptPolicy = .never
         let delegate = SafeDocsRedirectDelegate()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -3704,7 +4023,15 @@ public final class OnDeviceAgentService: ObservableObject {
             for try await byte in bytes {
                 try Task.checkCancellation()
                 data.append(byte)
-                if data.count >= maxBytes { break }
+                if data.count >= maxBytes {
+                    bytes.task.cancel()
+                    break
+                }
+            }
+            await delegate.waitForMetricsIfNeeded()
+            if delegate.didConnectToNonPublicIP {
+                let peer = delegate.blockedPeerIP ?? "(non-public IP)"
+                return (false, "Blocked docs response from non-public or private peer IP (SSRF DNS rebinding guard): \(peer)", [])
             }
             let rawText = String(decoding: data, as: UTF8.self)
             let cleaned = Self.stripHTMLToPlainText(rawText)

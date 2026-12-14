@@ -173,8 +173,13 @@ final class CodexAccountService: ObservableObject {
     }
 
     private func performRefresh() async {
+        guard let expectedHost = currentHostKey else {
+            errorMessage = ProjectAgentFailure.recovery("Kết nối đúng VPS SSH đã gắn với tài khoản Codex / Connect the bound SSH host.").localizedDescription
+            return
+        }
         do {
-            let reply = try await call(CodexAccountStatus.self, action: "status")
+            let reply = try await call(CodexAccountStatus.self, action: "status", host: expectedHost)
+            guard currentHostKey == expectedHost else { return }
             guard reply.protocolVersion == 1, reply.version == "0.177.3",
                   !reply.ready || reply.bridgeRevision == 2 else {
                 throw ProjectAgentFailure.recovery("Codex bridge version mismatch; set up this app's bridge again.")
@@ -184,12 +189,13 @@ final class CodexAccountService: ObservableObject {
             }
             status = reply
             challenge = reply.challenge
-            observedHost = currentHostKey
+            observedHost = expectedHost
             observedHostLabel = hostLabel
             errorMessage = reply.loginError ?? reply.install?.detail
             if reply.account?.isChatGPT == true {
                 do {
-                    let catalog = try await call(CodexWorkspaces.self, action: "workspaces")
+                    let catalog = try await call(CodexWorkspaces.self, action: "workspaces", host: expectedHost)
+                    guard currentHostKey == expectedHost else { return }
                     workspaceCatalog = catalog
                     workspaceError = catalog.selectedWorkspaceId == nil
                         ? "Phiên đăng nhập chưa cung cấp danh sách workspace. Đăng nhập lại để chọn Personal/Business." : nil
@@ -213,6 +219,7 @@ final class CodexAccountService: ObservableObject {
                         )
                     }
                 } catch {
+                    guard currentHostKey == expectedHost else { return }
                     workspaceCatalog = nil
                     workspaceError = "Không tải được workspace: \(error.localizedDescription). Có thể đăng xuất/đăng nhập lại."
                 }
@@ -221,6 +228,7 @@ final class CodexAccountService: ObservableObject {
                 workspaceError = nil
             }
         } catch {
+            guard currentHostKey == expectedHost else { return }
             errorMessage = error.localizedDescription
         }
     }

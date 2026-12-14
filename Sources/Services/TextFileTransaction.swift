@@ -24,9 +24,27 @@ enum TextFileTransaction {
     /// Check both the editor buffer and disk so external changes cannot be
     /// silently overwritten. nil means the file must not exist.
     static func validate(at url: URL, expected: String?, buffer: String?, savedBuffer: String?) throws {
+        let attributes: [FileAttributeKey: Any]?
+        do {
+            attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        } catch let error as NSError {
+            let missingCocoa = error.domain == NSCocoaErrorDomain &&
+                (error.code == CocoaError.fileNoSuchFile.rawValue || error.code == CocoaError.fileReadNoSuchFile.rawValue)
+            let missingPOSIX = error.domain == NSPOSIXErrorDomain && error.code == 2
+            let missingUnderlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map {
+                $0.domain == NSPOSIXErrorDomain && $0.code == 2
+            } ?? false
+            guard missingCocoa || missingPOSIX || missingUnderlying else { throw error }
+            attributes = nil
+        }
         let disk: String?
-        if FileManager.default.fileExists(atPath: url.path) {
-            disk = try String(contentsOf: url, encoding: .utf8)
+        if let attributes {
+            let type = attributes[.type] as? FileAttributeType
+            guard type != .typeSymbolicLink, type == .typeRegular,
+                  let snapshot = readSnapshot(at: URL(fileURLWithPath: url.path), maxBytes: 2 * 1024 * 1024) else {
+                throw Failure.conflict
+            }
+            disk = snapshot
         } else {
             disk = nil
         }

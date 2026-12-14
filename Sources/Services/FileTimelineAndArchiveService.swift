@@ -1,6 +1,252 @@
 import CryptoKit
+import Darwin
 import Foundation
 import ZIPFoundation
+
+public enum SafeZipExtractor {
+    public enum ExtractionError: LocalizedError, Sendable {
+        case invalidArchive
+        case symlinkNotAllowed(String)
+        case unsafeEntryPath(String)
+        case tooManyEntries(Int)
+        case entryTooLarge(String, Int64)
+        case archiveTooLarge(Int64)
+        case pathEscapesDestination(String)
+        case ioFailure(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidArchive:
+                return "Invalid or unreadable ZIP archive."
+            case .symlinkNotAllowed(let path):
+                return "Archive contains disallowed symbolic link: \(path)"
+            case .unsafeEntryPath(let path):
+                return "Archive contains unsafe entry path: \(path)"
+            case .tooManyEntries(let limit):
+                return "Archive exceeds maximum entry limit (\(limit))."
+            case .entryTooLarge(let path, let limit):
+                return "Archive entry '\(path)' exceeds \(limit / (1024 * 1024)) MiB limit."
+            case .archiveTooLarge(let limit):
+                return "Archive uncompressed size exceeds \(limit / (1024 * 1024)) MiB limit."
+            case .pathEscapesDestination(let path):
+                return "Archive entry escapes destination directory: \(path)"
+            case .ioFailure(let path):
+                return "Failed writing extracted archive entry: \(path)"
+            }
+        }
+    }
+
+    public static func extract(
+        from archiveURL: URL,
+        to destinationRoot: URL,
+        maxEntries: Int = 5_000,
+        maxTotalUncompressedBytes: Int64 = 250 * 1024 * 1024,
+        maxSingleFileBytes: Int64 = 50 * 1024 * 1024
+    ) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+        let destCanon = WorkspaceManager.canonicalPath(destinationRoot)
+        let destPrefix = destCanon == "/" ? "/" : destCanon + "/"
+
+        let archive: Archive
+        do {
+            archive = try Archive(url: archiveURL, accessMode: .read)
+        } catch {
+            throw ExtractionError.invalidArchive
+        }
+
+        var entryCount = 0
+        var totalExtractedBytes: Int64 = 0
+
+        for entry in archive {
+            try Task.checkCancellation()
+            entryCount += 1
+            guard entryCount <= maxEntries else {
+                throw ExtractionError.tooManyEntries(maxEntries)
+            }
+
+            let rawPath = resolveEntryPath(entry)
+            if entry.type == .symlink {
+                throw ExtractionError.symlinkNotAllowed(rawPath)
+            }
+            guard entry.type == .file || entry.type == .directory else {
+                throw ExtractionError.unsafeEntryPath(rawPath)
+            }
+
+            guard let components = try sanitizedEntryComponents(
+                rawPath: rawPath,
+                isDirectory: entry.type == .directory
+            ) else {
+                continue
+            }
+
+            if entry.type == .directory {
+                try createSafeDirectoryChain(
+                    components: components,
+                    under: destinationRoot,
+                    destCanon: destCanon,
+                    destPrefix: destPrefix,
+                    rawPath: rawPath
+                )
+                continue
+            }
+
+            if entry.uncompressedSize > UInt64(max(0, maxSingleFileBytes)) {
+                throw ExtractionError.entryTooLarge(rawPath, maxSingleFileBytes)
+            }
+
+            let parentComponents = Array(components.dropLast())
+            if !parentComponents.isEmpty {
+                try createSafeDirectoryChain(
+                    components: parentComponents,
+                    under: destinationRoot,
+                    destCanon: destCanon,
+                    destPrefix: destPrefix,
+                    rawPath: rawPath
+                )
+            }
+
+            var targetURL = destinationRoot
+            for component in components {
+                targetURL.appendPathComponent(component)
+            }
+
+            let parentCanon = WorkspaceManager.canonicalPath(targetURL.deletingLastPathComponent())
+            guard parentCanon == destCanon || parentCanon.hasPrefix(destPrefix) else {
+                throw ExtractionError.pathEscapesDestination(rawPath)
+            }
+
+            if let existingType = fileTypeViaLstat(targetURL.path) {
+                if existingType == UInt32(S_IFLNK) {
+                    throw ExtractionError.symlinkNotAllowed(rawPath)
+                }
+                if existingType == UInt32(S_IFDIR) {
+                    throw ExtractionError.unsafeEntryPath(rawPath)
+                }
+                try fm.removeItem(at: targetURL)
+            }
+
+            let targetCanonBefore = WorkspaceManager.canonicalPath(targetURL)
+            guard targetCanonBefore.hasPrefix(destPrefix) else {
+                throw ExtractionError.pathEscapesDestination(rawPath)
+            }
+
+            let fd = Darwin.open(targetURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+            guard fd >= 0 else {
+                throw ExtractionError.ioFailure(rawPath)
+            }
+
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            var entryBytes: Int64 = 0
+            do {
+                defer { try? handle.close() }
+                _ = try archive.extract(entry, skipCRC32: false) { chunk in
+                    let chunkLen = Int64(chunk.count)
+                    entryBytes += chunkLen
+                    if entryBytes > maxSingleFileBytes {
+                        throw ExtractionError.entryTooLarge(rawPath, maxSingleFileBytes)
+                    }
+                    totalExtractedBytes += chunkLen
+                    if totalExtractedBytes > maxTotalUncompressedBytes {
+                        throw ExtractionError.archiveTooLarge(maxTotalUncompressedBytes)
+                    }
+                    if !chunk.isEmpty {
+                        try handle.write(contentsOf: chunk)
+                    }
+                }
+            } catch {
+                try? fm.removeItem(at: targetURL)
+                throw error
+            }
+
+            guard fileTypeViaLstat(targetURL.path) == UInt32(S_IFREG),
+                  WorkspaceManager.canonicalPath(targetURL).hasPrefix(destPrefix) else {
+                try? fm.removeItem(at: targetURL)
+                throw ExtractionError.pathEscapesDestination(rawPath)
+            }
+        }
+    }
+
+    private static func resolveEntryPath(_ entry: Entry) -> String {
+        let utf8Path = entry.path(using: .utf8)
+        if !utf8Path.isEmpty {
+            return utf8Path
+        }
+        let latin1Path = entry.path(using: .isoLatin1)
+        if !latin1Path.isEmpty {
+            return latin1Path
+        }
+        return entry.path
+    }
+
+    private static func sanitizedEntryComponents(rawPath: String, isDirectory: Bool) throws -> [String]? {
+        guard !rawPath.isEmpty,
+              !rawPath.hasPrefix("/"),
+              !rawPath.contains("\\"),
+              !rawPath.contains("\0") else {
+            throw ExtractionError.unsafeEntryPath(rawPath)
+        }
+
+        var working = rawPath
+        if isDirectory && working.hasSuffix("/") {
+            working.removeLast()
+        }
+        while working.hasPrefix("./") {
+            working.removeFirst(2)
+        }
+        if working.isEmpty || working == "." {
+            if isDirectory {
+                return nil
+            }
+            throw ExtractionError.unsafeEntryPath(rawPath)
+        }
+
+        let rawParts = working.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !rawParts.isEmpty else {
+            throw ExtractionError.unsafeEntryPath(rawPath)
+        }
+        for part in rawParts {
+            if part.isEmpty || part == "." || part == ".." {
+                throw ExtractionError.unsafeEntryPath(rawPath)
+            }
+        }
+        return rawParts
+    }
+
+    private static func createSafeDirectoryChain(
+        components: [String],
+        under destinationRoot: URL,
+        destCanon: String,
+        destPrefix: String,
+        rawPath: String
+    ) throws {
+        let fm = FileManager.default
+        var current = destinationRoot
+        for part in components {
+            current.appendPathComponent(part, isDirectory: true)
+            if let existingType = fileTypeViaLstat(current.path) {
+                if existingType == UInt32(S_IFLNK) {
+                    throw ExtractionError.symlinkNotAllowed(rawPath)
+                }
+                guard existingType == UInt32(S_IFDIR) else {
+                    throw ExtractionError.unsafeEntryPath(rawPath)
+                }
+            } else {
+                try fm.createDirectory(at: current, withIntermediateDirectories: false)
+            }
+            let canon = WorkspaceManager.canonicalPath(current)
+            guard canon == destCanon || canon.hasPrefix(destPrefix) else {
+                throw ExtractionError.pathEscapesDestination(rawPath)
+            }
+        }
+    }
+
+    static func fileTypeViaLstat(_ path: String) -> UInt32? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return nil }
+        return UInt32(st.st_mode) & UInt32(S_IFMT)
+    }
+}
 
 public struct FileTimelineSnapshot: Identifiable, Codable, Equatable {
     public let id: UUID
@@ -27,10 +273,20 @@ public final class FileTimelineAndArchiveService: ObservableObject {
     private let storageRoot: URL
     private var currentlyLoadedFileCanonicalPath: String?
 
+    nonisolated private static let maxSnapshotContentBytes = 512 * 1024
+    nonisolated private static let maxExternalZipCopyBytes: Int64 = 150 * 1024 * 1024
+    nonisolated private static let maxExportProjectBytes: Int64 = 150 * 1024 * 1024
+    nonisolated private static let copyChunkBytes = 512 * 1024
+
     public init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        self.storageRoot = appSupport.appendingPathComponent("3012FileTimeline", isDirectory: true)
-        try? FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+        let root = appSupport.appendingPathComponent("3012FileTimeline", isDirectory: true)
+        self.storageRoot = root
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var mutableRoot = root
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? mutableRoot.setResourceValues(resourceValues)
     }
 
     private func canonicalPath(for fileURL: URL) -> String {
@@ -58,6 +314,12 @@ public final class FileTimelineAndArchiveService: ObservableObject {
 
     public func recordSnapshot(for fileURL: URL, content: String, label: String = "Auto-Save") {
         let canonical = canonicalPath(for: fileURL)
+        guard !AgentContextSecretGuard.isSensitivePath(fileURL.path),
+              !AgentContextSecretGuard.isSensitivePath(canonical),
+              content.utf8.count <= Self.maxSnapshotContentBytes else {
+            return
+        }
+
         let storeURL = timelineJSONURL(for: fileURL)
         var history: [FileTimelineSnapshot] = []
         if let data = try? Data(contentsOf: storeURL),
@@ -120,209 +382,477 @@ public final class FileTimelineAndArchiveService: ObservableObject {
 
     // MARK: - Export & Import Project .zip
     public func exportProjectZip(workspaceRoot: URL, preferredArchiveName: String? = nil) -> URL? {
+        let result = Self.performExportProjectZip(workspaceRoot: workspaceRoot, preferredArchiveName: preferredArchiveName)
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    public func exportProjectZipAsync(workspaceRoot: URL, preferredArchiveName: String? = nil) async -> URL? {
+        let result = await Task.detached(priority: .userInitiated) {
+            FileTimelineAndArchiveService.performExportProjectZip(workspaceRoot: workspaceRoot, preferredArchiveName: preferredArchiveName)
+        }.value
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    public func importProjectZip(from zipURL: URL, into documentsRoot: URL) -> URL? {
+        let result = Self.performImportOrExtract(
+            from: zipURL,
+            into: documentsRoot,
+            defaultBaseName: "ImportedProject",
+            isProjectImport: true
+        )
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    public func importProjectZipAsync(from zipURL: URL, into documentsRoot: URL) async -> URL? {
+        let result = await Task.detached(priority: .userInitiated) {
+            FileTimelineAndArchiveService.performImportOrExtract(
+                from: zipURL,
+                into: documentsRoot,
+                defaultBaseName: "ImportedProject",
+                isProjectImport: true
+            )
+        }.value
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    public func extractZipInPlace(from zipURL: URL, into destinationParent: URL? = nil) -> URL? {
+        let parentDir = destinationParent ?? zipURL.deletingLastPathComponent()
+        let result = Self.performImportOrExtract(
+            from: zipURL,
+            into: parentDir,
+            defaultBaseName: "Extracted",
+            isProjectImport: false
+        )
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    public func extractZipInPlaceAsync(from zipURL: URL, into destinationParent: URL? = nil) async -> URL? {
+        let parentDir = destinationParent ?? zipURL.deletingLastPathComponent()
+        let result = await Task.detached(priority: .userInitiated) {
+            FileTimelineAndArchiveService.performImportOrExtract(
+                from: zipURL,
+                into: parentDir,
+                defaultBaseName: "Extracted",
+                isProjectImport: false
+            )
+        }.value
+        archiveStatusMessage = result.statusMessage
+        return result.url
+    }
+
+    private enum ExternalCopyOutcome: Sendable {
+        case copied
+        case tooLarge
+        case failed
+    }
+
+    private enum ExportStageError: LocalizedError {
+        case exportSizeLimitExceeded(Int64)
+        case invalidWorkspace
+
+        var errorDescription: String? {
+            switch self {
+            case .exportSizeLimitExceeded(let limit):
+                return "Dự án vượt giới hạn xuất \(limit / (1024 * 1024)) MiB."
+            case .invalidWorkspace:
+                return "Không thể đọc thư mục dự án để nén."
+            }
+        }
+    }
+
+    nonisolated private static func sanitizeFolderName(_ raw: String, fallback: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." || cleaned.hasPrefix(".") {
+            return fallback
+        }
+        return cleaned
+    }
+
+    nonisolated private static func performExportProjectZip(
+        workspaceRoot: URL,
+        preferredArchiveName: String?
+    ) -> (url: URL?, statusMessage: String) {
         let fm = FileManager.default
         let candidateName = (preferredArchiveName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
         } ?? workspaceRoot.lastPathComponent
-        let sanitized = candidateName
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let projectName = (sanitized.isEmpty || sanitized.hasPrefix(".")) ? "3012Project" : sanitized
+        let projectName = sanitizeFolderName(candidateName, fallback: "3012Project")
         let destZip = fm.temporaryDirectory.appendingPathComponent("\(projectName).zip")
         if fm.fileExists(atPath: destZip.path) {
             try? fm.removeItem(at: destZip)
         }
+
+        let stageRoot = fm.temporaryDirectory.appendingPathComponent("export_stage_\(UUID().uuidString)", isDirectory: true)
+        let stagedProjectDir = stageRoot.appendingPathComponent(projectName, isDirectory: true)
+        defer { try? fm.removeItem(at: stageRoot) }
+
         do {
-            try fm.zipItem(at: workspaceRoot, to: destZip, shouldKeepParent: true)
-            archiveStatusMessage = "Đã đóng gói \(projectName).zip sẵn sàng chia sẻ."
-            return destZip
+            try fm.createDirectory(at: stagedProjectDir, withIntermediateDirectories: true)
+            try stageSanitizedWorkspaceForExport(from: workspaceRoot, into: stagedProjectDir, maxTotalBytes: maxExportProjectBytes)
+            try fm.zipItem(at: stagedProjectDir, to: destZip, shouldKeepParent: true)
+            return (destZip, "Đã đóng gói \(projectName).zip sẵn sàng chia sẻ.")
         } catch {
-            archiveStatusMessage = "Lỗi nén .zip: \(error.localizedDescription)"
-            return nil
+            try? fm.removeItem(at: destZip)
+            return (nil, "Lỗi nén .zip: \(error.localizedDescription)")
         }
     }
 
-    public func importProjectZip(from zipURL: URL, into documentsRoot: URL) -> URL? {
+    nonisolated private static func stageSanitizedWorkspaceForExport(
+        from workspaceRoot: URL,
+        into stagedProjectDir: URL,
+        maxTotalBytes: Int64
+    ) throws {
+        let fm = FileManager.default
+        guard SafeZipExtractor.fileTypeViaLstat(workspaceRoot.path) == UInt32(S_IFDIR) else {
+            throw ExportStageError.invalidWorkspace
+        }
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let stageCanon = WorkspaceManager.canonicalPath(stagedProjectDir)
+        let stagePrefix = stageCanon == "/" ? "/" : stageCanon + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: workspaceRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            throw ExportStageError.invalidWorkspace
+        }
+
+        var totalExportedBytes: Int64 = 0
+
+        for case let itemURL as URL in enumerator {
+            guard let fileType = SafeZipExtractor.fileTypeViaLstat(itemURL.path) else { continue }
+            let name = itemURL.lastPathComponent
+            let isDir = (fileType == UInt32(S_IFDIR))
+
+            if fileType == UInt32(S_IFLNK) {
+                continue
+            }
+            if name == ".git" || name == ".DS_Store" || name == "__MACOSX" || name.hasPrefix(".3012") {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+
+            let itemCanon = WorkspaceManager.canonicalPath(itemURL)
+            guard itemCanon.hasPrefix(rootPrefix) else {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+            let relPath = String(itemCanon.dropFirst(rootPrefix.count))
+            guard AgentFilePatchEngine.isSafeRelativePath(relPath) else {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+
+            if AgentContextSecretGuard.isSensitivePath(itemURL.path)
+                || AgentContextSecretGuard.isSensitivePath(itemCanon)
+                || AgentContextSecretGuard.isSensitivePath(relPath) {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+
+            if isDir {
+                let targetDir = stagedProjectDir.appendingPathComponent(relPath, isDirectory: true)
+                let targetDirCanon = WorkspaceManager.canonicalPath(targetDir)
+                guard targetDirCanon.hasPrefix(stagePrefix) else { continue }
+                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                continue
+            }
+
+            guard fileType == UInt32(S_IFREG) else { continue }
+
+            let dstURL = stagedProjectDir.appendingPathComponent(relPath)
+            let dstCanon = WorkspaceManager.canonicalPath(dstURL)
+            guard dstCanon.hasPrefix(stagePrefix) else { continue }
+            try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            let remaining = maxTotalBytes - totalExportedBytes
+            guard remaining >= 0 else {
+                throw ExportStageError.exportSizeLimitExceeded(maxTotalBytes)
+            }
+            let copied = try streamCopySingleFile(from: itemURL, to: dstURL, maxBytes: remaining)
+            totalExportedBytes += copied
+            if totalExportedBytes > maxTotalBytes {
+                throw ExportStageError.exportSizeLimitExceeded(maxTotalBytes)
+            }
+        }
+    }
+
+    nonisolated private static func performImportOrExtract(
+        from zipURL: URL,
+        into parentDir: URL,
+        defaultBaseName: String,
+        isProjectImport: Bool
+    ) -> (url: URL?, statusMessage: String) {
         let fm = FileManager.default
         let didAccess = zipURL.startAccessingSecurityScopedResource()
         defer {
             if didAccess { zipURL.stopAccessingSecurityScopedResource() }
         }
 
-        try? fm.createDirectory(at: documentsRoot, withIntermediateDirectories: true)
-
-        let rawBase = zipURL.deletingPathExtension().lastPathComponent
-        let baseName = rawBase.isEmpty ? "ImportedProject" : rawBase
-
-        // Copy archive to local temporary storage first using NSFileCoordinator so iCloud / FileProvider URLs never fail
-        let localZipCopy = fm.temporaryDirectory.appendingPathComponent("zip_in_\(UUID().uuidString)_\(zipURL.lastPathComponent)")
-        defer { try? fm.removeItem(at: localZipCopy) }
-
-        var copiedArchive = copyExternalFileToLocalTemp(sourceURL: zipURL, destinationURL: localZipCopy)
-        if !copiedArchive && fm.fileExists(atPath: zipURL.path) {
-            do {
-                try fm.copyItem(at: zipURL, to: localZipCopy)
-                copiedArchive = true
-            } catch {}
-        }
-
-        let archiveToRead = copiedArchive ? localZipCopy : zipURL
-
-        let tempExtract = fm.temporaryDirectory.appendingPathComponent("import_\(UUID().uuidString)", isDirectory: true)
-        try? fm.createDirectory(at: tempExtract, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempExtract) }
-
-        do {
-            try unzipArchiveWithFallbackEncodings(from: archiveToRead, to: tempExtract)
-            purgeMacOSArchiveJunk(in: tempExtract)
-
-            let children = ((try? fm.contentsOfDirectory(
-                at: tempExtract,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: []
-            )) ?? []).filter { $0.lastPathComponent != "__MACOSX" && $0.lastPathComponent != ".DS_Store" }
-
-            let sourceDir: URL
-            let preferredFolderName: String
-            if children.count == 1,
-               ((try? children[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
-                sourceDir = children[0]
-                preferredFolderName = children[0].lastPathComponent
-            } else {
-                sourceDir = tempExtract
-                preferredFolderName = baseName
-            }
-
-            var targetFolder = documentsRoot.appendingPathComponent(preferredFolderName, isDirectory: true)
-            if fm.fileExists(atPath: targetFolder.path) {
-                targetFolder = documentsRoot.appendingPathComponent("\(preferredFolderName)-\(Int(Date().timeIntervalSince1970) % 10000)", isDirectory: true)
-            }
-            try fm.copyItem(at: sourceDir, to: targetFolder)
-            purgeMacOSArchiveJunk(in: targetFolder)
-            archiveStatusMessage = "Đã giải nén & nhập dự án: \(targetFolder.lastPathComponent)"
-            return targetFolder
-        } catch {
-            archiveStatusMessage = "Lỗi giải nén .zip: \(error.localizedDescription)"
-            return nil
-        }
-    }
-
-    public func extractZipInPlace(from zipURL: URL, into destinationParent: URL? = nil) -> URL? {
-        let fm = FileManager.default
-        let didAccess = zipURL.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess { zipURL.stopAccessingSecurityScopedResource() }
-        }
-
-        let parentDir = destinationParent ?? zipURL.deletingLastPathComponent()
         try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
         let rawBase = zipURL.deletingPathExtension().lastPathComponent
-        let baseName = rawBase.isEmpty ? "Extracted" : rawBase
+        let baseName = sanitizeFolderName(rawBase, fallback: defaultBaseName)
 
-        let localZipCopy = fm.temporaryDirectory.appendingPathComponent("zip_inplace_\(UUID().uuidString).zip")
+        // Copy archive to local temporary storage using bounded 512 KiB streaming (150 MiB cap)
+        let localZipCopy = fm.temporaryDirectory.appendingPathComponent("zip_in_\(UUID().uuidString).zip")
         defer { try? fm.removeItem(at: localZipCopy) }
-        let archiveToRead = copyExternalFileToLocalTemp(sourceURL: zipURL, destinationURL: localZipCopy) ? localZipCopy : zipURL
+
+        let copyOutcome = copyExternalFileToLocalTemp(
+            sourceURL: zipURL,
+            destinationURL: localZipCopy,
+            maxBytes: maxExternalZipCopyBytes
+        )
+        switch copyOutcome {
+        case .tooLarge:
+            return (nil, "Lỗi giải nén .zip: Tệp nén vượt giới hạn \(maxExternalZipCopyBytes / (1024 * 1024)) MiB.")
+        case .failed:
+            return (nil, "Lỗi giải nén .zip: Không thể đọc tệp lưu trữ nguồn.")
+        case .copied:
+            break
+        }
 
         let tempExtract = fm.temporaryDirectory.appendingPathComponent("extract_\(UUID().uuidString)", isDirectory: true)
         try? fm.createDirectory(at: tempExtract, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempExtract) }
 
         do {
-            try unzipArchiveWithFallbackEncodings(from: archiveToRead, to: tempExtract)
+            try SafeZipExtractor.extract(from: localZipCopy, to: tempExtract)
             purgeMacOSArchiveJunk(in: tempExtract)
 
             let children = ((try? fm.contentsOfDirectory(
                 at: tempExtract,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: []
             )) ?? []).filter { $0.lastPathComponent != "__MACOSX" && $0.lastPathComponent != ".DS_Store" }
 
-            let sourceToCopy: URL
-            let folderName: String
+            let sourceDir: URL
+            let preferredFolderName: String
             if children.count == 1,
-               ((try? children[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
-                sourceToCopy = children[0]
-                folderName = children[0].lastPathComponent
+               SafeZipExtractor.fileTypeViaLstat(children[0].path) == UInt32(S_IFDIR) {
+                sourceDir = children[0]
+                preferredFolderName = sanitizeFolderName(children[0].lastPathComponent, fallback: baseName)
             } else {
-                sourceToCopy = tempExtract
-                folderName = baseName
+                sourceDir = tempExtract
+                preferredFolderName = baseName
             }
 
-            var targetFolder = parentDir.appendingPathComponent(folderName, isDirectory: true)
+            let parentCanon = WorkspaceManager.canonicalPath(parentDir)
+            let parentPrefix = parentCanon == "/" ? "/" : parentCanon + "/"
+
+            var targetFolder = parentDir.appendingPathComponent(preferredFolderName, isDirectory: true)
             if fm.fileExists(atPath: targetFolder.path) {
-                targetFolder = parentDir.appendingPathComponent("\(folderName)-\(Int(Date().timeIntervalSince1970) % 10000)", isDirectory: true)
+                targetFolder = parentDir.appendingPathComponent("\(preferredFolderName)-\(Int(Date().timeIntervalSince1970) % 10000)", isDirectory: true)
             }
-            try fm.copyItem(at: sourceToCopy, to: targetFolder)
+            guard WorkspaceManager.canonicalPath(targetFolder).hasPrefix(parentPrefix) else {
+                throw SafeZipExtractor.ExtractionError.pathEscapesDestination(preferredFolderName)
+            }
+
+            try copyRegularTreeWithoutSymlinks(from: sourceDir, to: targetFolder)
             purgeMacOSArchiveJunk(in: targetFolder)
-            archiveStatusMessage = "Đã giải nén \(zipURL.lastPathComponent) -> \(targetFolder.lastPathComponent)/"
-            return targetFolder
+
+            let msg = isProjectImport
+                ? "Đã giải nén & nhập dự án: \(targetFolder.lastPathComponent)"
+                : "Đã giải nén \(zipURL.lastPathComponent) -> \(targetFolder.lastPathComponent)/"
+            return (targetFolder, msg)
         } catch {
-            archiveStatusMessage = "Lỗi giải nén .zip: \(error.localizedDescription)"
-            return nil
+            return (nil, "Lỗi giải nén .zip: \(error.localizedDescription)")
         }
     }
 
-    private func copyExternalFileToLocalTemp(sourceURL: URL, destinationURL: URL) -> Bool {
+    nonisolated private static func copyRegularTreeWithoutSymlinks(
+        from sourceRoot: URL,
+        to destinationRoot: URL
+    ) throws {
+        let fm = FileManager.default
+        guard SafeZipExtractor.fileTypeViaLstat(sourceRoot.path) == UInt32(S_IFDIR) else {
+            throw SafeZipExtractor.ExtractionError.invalidArchive
+        }
+        try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+
+        let srcCanon = WorkspaceManager.canonicalPath(sourceRoot)
+        let srcPrefix = srcCanon == "/" ? "/" : srcCanon + "/"
+        let dstCanon = WorkspaceManager.canonicalPath(destinationRoot)
+        let dstPrefix = dstCanon == "/" ? "/" : dstCanon + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: sourceRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            throw SafeZipExtractor.ExtractionError.invalidArchive
+        }
+
+        for case let itemURL as URL in enumerator {
+            guard let fileType = SafeZipExtractor.fileTypeViaLstat(itemURL.path) else { continue }
+            if fileType == UInt32(S_IFLNK) {
+                throw SafeZipExtractor.ExtractionError.symlinkNotAllowed(itemURL.lastPathComponent)
+            }
+            let name = itemURL.lastPathComponent
+            let isDir = (fileType == UInt32(S_IFDIR))
+            if name == "__MACOSX" || name == ".DS_Store" {
+                if isDir { enumerator.skipDescendants() }
+                continue
+            }
+
+            let itemCanon = WorkspaceManager.canonicalPath(itemURL)
+            guard itemCanon.hasPrefix(srcPrefix) else {
+                throw SafeZipExtractor.ExtractionError.pathEscapesDestination(name)
+            }
+            let relPath = String(itemCanon.dropFirst(srcPrefix.count))
+            guard AgentFilePatchEngine.isSafeRelativePath(relPath) else {
+                throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
+            }
+
+            let targetURL = destinationRoot.appendingPathComponent(relPath, isDirectory: isDir)
+            let targetCanon = WorkspaceManager.canonicalPath(targetURL)
+            guard targetCanon.hasPrefix(dstPrefix) else {
+                throw SafeZipExtractor.ExtractionError.pathEscapesDestination(relPath)
+            }
+
+            if isDir {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+            } else if fileType == UInt32(S_IFREG) {
+                try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                _ = try streamCopySingleFile(from: itemURL, to: targetURL, maxBytes: 50 * 1024 * 1024)
+            }
+        }
+    }
+
+    nonisolated private static func streamCopySingleFile(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        maxBytes: Int64
+    ) throws -> Int64 {
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path) {
             try? fm.removeItem(at: destinationURL)
         }
-        var copySuccess = false
+        let inHandle = try FileHandle(forReadingFrom: sourceURL)
+        defer { try? inHandle.close() }
+
+        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            throw SafeZipExtractor.ExtractionError.ioFailure(destinationURL.lastPathComponent)
+        }
+        let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var totalBytes: Int64 = 0
+        do {
+            defer { try? outHandle.close() }
+            while true {
+                guard let chunk = try inHandle.read(upToCount: copyChunkBytes), !chunk.isEmpty else {
+                    break
+                }
+                totalBytes += Int64(chunk.count)
+                if totalBytes > maxBytes {
+                    throw ExportStageError.exportSizeLimitExceeded(maxBytes)
+                }
+                try outHandle.write(contentsOf: chunk)
+            }
+        } catch {
+            try? fm.removeItem(at: destinationURL)
+            throw error
+        }
+        return totalBytes
+    }
+
+    nonisolated private static func copyExternalFileToLocalTemp(
+        sourceURL: URL,
+        destinationURL: URL,
+        maxBytes: Int64 = maxExternalZipCopyBytes
+    ) -> ExternalCopyOutcome {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        var outcome: ExternalCopyOutcome = .failed
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordError: NSError?
         coordinator.coordinate(readingItemAt: sourceURL, options: .withoutChanges, error: &coordError) { coordinatedURL in
-            do {
-                try fm.copyItem(at: coordinatedURL, to: destinationURL)
-                copySuccess = true
-            } catch {
-                if let data = try? Data(contentsOf: coordinatedURL) {
-                    try? data.write(to: destinationURL, options: .atomic)
-                    copySuccess = fm.fileExists(atPath: destinationURL.path)
-                }
+            outcome = streamCopyExternalBounded(from: coordinatedURL, to: destinationURL, maxBytes: maxBytes)
+        }
+        if outcome == .failed || coordError != nil {
+            if outcome != .copied && outcome != .tooLarge {
+                outcome = streamCopyExternalBounded(from: sourceURL, to: destinationURL, maxBytes: maxBytes)
             }
         }
-        if !copySuccess, let data = try? Data(contentsOf: sourceURL) {
-            try? data.write(to: destinationURL, options: .atomic)
-            copySuccess = fm.fileExists(atPath: destinationURL.path)
-        }
-        return copySuccess
+        return outcome
     }
 
-    private func unzipArchiveWithFallbackEncodings(from archiveURL: URL, to destinationURL: URL) throws {
+    nonisolated private static func streamCopyExternalBounded(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        maxBytes: Int64
+    ) -> ExternalCopyOutcome {
         let fm = FileManager.default
-        do {
-            try fm.unzipItem(at: archiveURL, to: destinationURL, skipCRC32: false, pathEncoding: .utf8)
-        } catch {
-            // Clear partial files before retry with isoLatin1 / Windows codepage fallback
-            if let items = try? fm.contentsOfDirectory(at: destinationURL, includingPropertiesForKeys: nil) {
-                for item in items { try? fm.removeItem(at: item) }
-            }
-            do {
-                try fm.unzipItem(at: archiveURL, to: destinationURL, skipCRC32: false, pathEncoding: .isoLatin1)
-            } catch {
-                if let items = try? fm.contentsOfDirectory(at: destinationURL, includingPropertiesForKeys: nil) {
-                    for item in items { try? fm.removeItem(at: item) }
-                }
-                try fm.unzipItem(at: archiveURL, to: destinationURL)
-            }
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
         }
+        guard let inHandle = try? FileHandle(forReadingFrom: sourceURL) else {
+            return .failed
+        }
+        defer { try? inHandle.close() }
+
+        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            return .failed
+        }
+        let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var totalBytes: Int64 = 0
+        var exceeded = false
+        var failed = false
+        do {
+            defer { try? outHandle.close() }
+            while true {
+                guard let chunk = try inHandle.read(upToCount: copyChunkBytes), !chunk.isEmpty else {
+                    break
+                }
+                totalBytes += Int64(chunk.count)
+                if totalBytes > maxBytes {
+                    exceeded = true
+                    break
+                }
+                try outHandle.write(contentsOf: chunk)
+            }
+        } catch {
+            failed = true
+        }
+        if exceeded {
+            try? fm.removeItem(at: destinationURL)
+            return .tooLarge
+        }
+        if failed || !fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+            return .failed
+        }
+        return .copied
     }
 
-    private func purgeMacOSArchiveJunk(in directory: URL) {
+    nonisolated private static func purgeMacOSArchiveJunk(in directory: URL) {
         let fm = FileManager.default
         if let items = try? fm.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
         ) {
             for item in items {
+                guard let fileType = SafeZipExtractor.fileTypeViaLstat(item.path) else { continue }
+                if fileType == UInt32(S_IFLNK) { continue }
                 let name = item.lastPathComponent
-                let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if vals?.isSymbolicLink == true { continue }
                 if name == "__MACOSX" || name == ".DS_Store" {
                     try? fm.removeItem(at: item)
-                } else if vals?.isDirectory ?? false {
+                } else if fileType == UInt32(S_IFDIR) {
                     purgeMacOSArchiveJunk(in: item)
                 }
             }

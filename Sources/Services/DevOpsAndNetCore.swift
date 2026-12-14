@@ -44,6 +44,16 @@ private func devOpsContainsControlOrNewline(_ raw: String) -> Bool {
     return false
 }
 
+private func devOpsContainsWhitespaceOrControl(_ raw: String) -> Bool {
+    for scalar in raw.unicodeScalars {
+        let v = scalar.value
+        if v <= 0x20 || (v >= 0x7F && v <= 0x9F) || v == 0x2028 || v == 0x2029 || scalar.properties.isWhitespace {
+            return true
+        }
+    }
+    return false
+}
+
 private func devOpsStripANSI(_ text: String) -> String {
     guard text.contains("\u{1B}"), let regex = DevOpsCoreRegex.ansi else { return text }
     let ns = text as NSString
@@ -1054,7 +1064,8 @@ public enum MultiDBQueryCore {
         "DROP", "DELETE", "TRUNCATE", "UPDATE", "ALTER", "INSERT", "CREATE",
         "GRANT", "REVOKE", "MERGE", "REPLACE", "COPY", "CALL", "DO", "VACUUM",
         "RENAME", "LOAD", "SET", "PURGE", "RESET", "EXECUTE", "REINDEX",
-        "CLUSTER", "LOCK"
+        "CLUSTER", "LOCK", "OUTFILE", "DUMPFILE", "SOURCE", "FLUSH", "KILL",
+        "SHUTDOWN", "IMPORT"
     ]
 
     private static let redisReadOnlyCommands: Set<String> = [
@@ -1083,8 +1094,11 @@ public enum MultiDBQueryCore {
                     return true
                 }
             }
-            let tokens = extractSQLKeywordTokens(trimmed, engine: engine)
-            return tokens.contains(where: { sqlMutatingKeywords.contains($0) })
+            let scan = scanSQLForMutation(trimmed, engine: engine)
+            if scan.hasUnquotedBackslash {
+                return true
+            }
+            return scan.tokens.contains(where: { sqlMutatingKeywords.contains($0) })
 
         case .redis:
             guard let tokens = tokenizeRedisCommand(trimmed), let first = tokens.first else {
@@ -1353,9 +1367,10 @@ public enum MultiDBQueryCore {
             || (ascii >= 48 && ascii <= 57) || ascii == 95
     }
 
-    private static func extractSQLKeywordTokens(_ sql: String, engine: DBEngineKind) -> [String] {
+    private static func scanSQLForMutation(_ sql: String, engine: DBEngineKind) -> (tokens: [String], hasUnquotedBackslash: Bool) {
         let chars = Array(sql)
         var tokens: [String] = []
+        var hasUnquotedBackslash = false
         var idx = 0
 
         while idx < chars.count {
@@ -1494,6 +1509,12 @@ public enum MultiDBQueryCore {
                 continue
             }
 
+            if ch == "\\" {
+                hasUnquotedBackslash = true
+                idx += 1
+                continue
+            }
+
             if ch.isLetter || ch == "_" {
                 let start = idx
                 idx += 1
@@ -1506,7 +1527,7 @@ public enum MultiDBQueryCore {
 
             idx += 1
         }
-        return tokens
+        return (tokens, hasUnquotedBackslash)
     }
 }
 
@@ -1616,24 +1637,70 @@ public enum CloudDeployCore {
     public static func isSafePublicHTTPSURL(_ rawURL: String) -> Bool {
         guard !rawURL.isEmpty,
               rawURL.count <= 2048,
-              !devOpsContainsControlOrNewline(rawURL),
-              !rawURL.contains(" "),
-              let comps = URLComponents(string: rawURL),
-              comps.scheme?.lowercased() == "https",
-              comps.user == nil,
-              comps.password == nil,
-              let rawHost = comps.host,
-              !rawHost.isEmpty else {
+              !devOpsContainsWhitespaceOrControl(rawURL),
+              !rawURL.contains("\\") else {
             return false
         }
 
-        // Reject all IPv6 literals (including expanded IPv4-mapped forms like [0:0:0:0:0:ffff:169.254.169.254]).
-        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard let schemeRange = rawURL.range(of: "://") else { return false }
+        let schemePart = String(rawURL[..<schemeRange.lowerBound]).lowercased()
+        guard schemePart == "https" else { return false }
+
+        let afterScheme = rawURL[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = String(afterScheme[..<authorityEnd])
+        guard !authority.isEmpty,
+              !authority.contains("@"),
+              !authority.contains("["),
+              !authority.contains("]") else {
+            return false
+        }
+
+        let authorityHost: String
+        if let colonIdx = authority.firstIndex(of: ":") {
+            let afterColon = authority[authority.index(after: colonIdx)...]
+            guard !afterColon.isEmpty,
+                  !afterColon.contains(":"),
+                  afterColon.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                  let parsedPort = Int(afterColon),
+                  (1...65535).contains(parsedPort) else {
+                return false
+            }
+            authorityHost = String(authority[..<colonIdx])
+        } else {
+            authorityHost = authority
+        }
+
+        guard let comps = URLComponents(string: rawURL),
+              comps.scheme?.lowercased() == "https",
+              comps.user == nil,
+              comps.password == nil,
+              let parsedHost = comps.host,
+              !parsedHost.isEmpty else {
+            return false
+        }
+
+        if let port = comps.port, !(1...65535).contains(port) {
+            return false
+        }
+
+        // Validate ASCII authorityHost directly so macOS 15 / iOS 18 IDNA-decoded `comps.host`
+        // does not falsely reject valid ASCII Punycode domains (`xn--...`).
+        guard !authorityHost.isEmpty,
+              authorityHost.count <= 253,
+              !devOpsContainsWhitespaceOrControl(authorityHost),
+              !authorityHost.contains(":"),
+              !authorityHost.contains("["),
+              !authorityHost.contains("]") else {
+            return false
+        }
+
+        let host = authorityHost.lowercased()
         guard !host.isEmpty,
-              !rawHost.contains(":"),
-              !host.contains(":"),
               !host.hasPrefix("."),
               !host.hasSuffix("."),
+              !host.hasPrefix("-"),
+              !host.hasSuffix("-"),
               !host.contains("..") else {
             return false
         }
@@ -1641,18 +1708,19 @@ public enum CloudDeployCore {
         if host == "localhost"
             || host.hasSuffix(".localhost")
             || host.hasSuffix(".local")
-            || host.hasSuffix(".internal") {
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".home.arpa")
+            || host.hasSuffix(".localdomain") {
             return false
         }
 
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return false }
 
-        // Check IPv4 dotted quad for private/loopback/link-local ranges
+        // Strict 4-octet decimal IPv4 check (blocks leading-zero octal + all RFC 6890 non-public blocks)
         if labels.count == 4 && labels.allSatisfy({ part in
             !part.isEmpty && part.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 })
         }) {
-            // Reject leading-zero octal ambiguity like 0177.0.0.1
             if labels.contains(where: { $0.count > 1 && $0.hasPrefix("0") }) {
                 return false
             }
@@ -1663,16 +1731,20 @@ public enum CloudDeployCore {
                 return false
             }
             if o0 == 0 || o0 == 10 || o0 == 127 { return false }
+            if o0 == 100 && (64...127).contains(o1) { return false }
             if o0 == 169 && o1 == 254 { return false }
             if o0 == 172 && (16...31).contains(o1) { return false }
+            if o0 == 192 && o1 == 0 && o2 == 0 { return false } // 192.0.0.0/24
+            if o0 == 192 && o1 == 0 && o2 == 2 { return false } // 192.0.2.0/24 TEST-NET-1
             if o0 == 192 && o1 == 168 { return false }
-            if o0 == 100 && (64...127).contains(o1) { return false }
+            if o0 == 198 && (18...19).contains(o1) { return false } // 198.18.0.0/15
+            if o0 == 198 && o1 == 51 && o2 == 100 { return false } // 198.51.100.0/24 TEST-NET-2
+            if o0 == 203 && o1 == 0 && o2 == 113 { return false } // 203.0.113.0/24 TEST-NET-3
             if o0 >= 224 { return false }
             return URL(string: rawURL) != nil
         }
 
-        // For non-IPv4-quad hosts, enforce strict DNS labels AND require final TLD label to contain
-        // at least one ASCII letter (blocks shorthand/hex/octal IPs like 127.1, 169.254.43518, 0x7f.0.0.1).
+        // Strict DNS labels + alphabetic or punycode (`xn--`) TLD
         for label in labels {
             guard !label.isEmpty, label.count <= 63,
                   !label.hasPrefix("-"), !label.hasSuffix("-") else {
@@ -1682,16 +1754,17 @@ public enum CloudDeployCore {
                 let v = scalar.value
                 let isLowerAlpha = (v >= 97 && v <= 122)
                 let isDigit = (v >= 48 && v <= 57)
-                if isLowerAlpha || isDigit || v == 45 { // a-z 0-9 -
+                if isLowerAlpha || isDigit || v == 45 {
                     continue
                 }
                 return false
             }
         }
 
-        guard let tld = labels.last,
-              tld.count >= 2,
-              tld.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) || tld.hasPrefix("xn--") else {
+        guard let tld = labels.last, tld.count >= 2 else { return false }
+        let isAllAlphaTLD = tld.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 })
+        let isPunycodeTLD = tld.hasPrefix("xn--") && tld.count >= 6
+        guard isAllAlphaTLD || isPunycodeTLD else {
             return false
         }
 

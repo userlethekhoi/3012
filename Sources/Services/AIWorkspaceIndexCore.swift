@@ -993,7 +993,7 @@ public enum NextEditPredictorCore {
                                 let updatedArgs: [String]
                                 if signature.newCount > signature.oldCount {
                                     let placeholders = signature.addedParams.map { param in
-                                        isPython ? "# \(param)" : "/* \(param) */"
+                                        isPython ? "\(param)=None" : "/* \(param) */"
                                     }
                                     updatedArgs = existingArgs + placeholders
                                 } else {

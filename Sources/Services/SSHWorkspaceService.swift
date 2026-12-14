@@ -150,6 +150,140 @@ private final class TunnelConnectionStore: @unchecked Sendable {
     }
 }
 
+private final class MainActorClosureBox: @unchecked Sendable {
+    private let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    @MainActor func invoke() { action() }
+}
+
+private final class HostKeyPromptGate: @unchecked Sendable {
+    private struct ActivePrompt {
+        let id: UUID
+        var continuation: CheckedContinuation<Bool, Never>?
+        var pendingDecision: Bool?
+        var dismiss: MainActorClosureBox?
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private let lock = NSLock()
+    private var active: ActivePrompt?
+
+    func begin(id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active == nil else { return false }
+        active = ActivePrompt(id: id)
+        return true
+    }
+
+    func consumeIfAlreadyFinished(id: UUID) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let prompt = active, prompt.id == id else { return false }
+        if let decision = prompt.pendingDecision {
+            active = nil
+            return decision
+        }
+        if Task.isCancelled {
+            active = nil
+            return false
+        }
+        return nil
+    }
+
+    func install(
+        id: UUID,
+        continuation: CheckedContinuation<Bool, Never>,
+        dismiss: MainActorClosureBox,
+        timeoutTask: Task<Void, Never>
+    ) {
+        lock.lock()
+        guard var prompt = active, prompt.id == id else {
+            lock.unlock()
+            timeoutTask.cancel()
+            Self.invokeDismiss(dismiss)
+            continuation.resume(returning: false)
+            return
+        }
+        if let decision = prompt.pendingDecision {
+            active = nil
+            lock.unlock()
+            timeoutTask.cancel()
+            Self.invokeDismiss(dismiss)
+            continuation.resume(returning: decision)
+            return
+        }
+        if Task.isCancelled {
+            active = nil
+            lock.unlock()
+            timeoutTask.cancel()
+            Self.invokeDismiss(dismiss)
+            continuation.resume(returning: false)
+            return
+        }
+        prompt.continuation = continuation
+        prompt.dismiss = dismiss
+        prompt.timeoutTask = timeoutTask
+        active = prompt
+        lock.unlock()
+    }
+
+    func finish(id: UUID? = nil, accepted: Bool) {
+        lock.lock()
+        guard var prompt = active else {
+            lock.unlock()
+            return
+        }
+        if let id, prompt.id != id {
+            lock.unlock()
+            return
+        }
+        let cont = prompt.continuation
+        let dismiss = prompt.dismiss
+        let timeout = prompt.timeoutTask
+        if cont != nil {
+            active = nil
+        } else {
+            prompt.pendingDecision = accepted
+            prompt.dismiss = nil
+            prompt.timeoutTask = nil
+            active = prompt
+        }
+        lock.unlock()
+
+        timeout?.cancel()
+        if let dismiss {
+            Self.invokeDismiss(dismiss)
+        }
+        cont?.resume(returning: accepted)
+    }
+
+    func releaseIfMatching(id: UUID) {
+        lock.lock()
+        guard let prompt = active, prompt.id == id else {
+            lock.unlock()
+            return
+        }
+        active = nil
+        let cont = prompt.continuation
+        let dismiss = prompt.dismiss
+        let timeout = prompt.timeoutTask
+        lock.unlock()
+
+        timeout?.cancel()
+        if let dismiss {
+            Self.invokeDismiss(dismiss)
+        }
+        cont?.resume(returning: false)
+    }
+
+    private static func invokeDismiss(_ box: MainActorClosureBox) {
+        Task { @MainActor in
+            box.invoke()
+        }
+    }
+}
+
 @MainActor
 public final class SSHWorkspaceService: ObservableObject {
     @Published public var savedProfiles: [VPSHostProfile] = [] {
@@ -208,10 +342,7 @@ public final class SSHWorkspaceService: ObservableObject {
     private var directoryBindings: [RemoteDirectoryBindingRecord] = []
     private var verifiedRemoteDirs: Set<String> = []
     private var connectGeneration: UInt64 = 0
-    private var hostKeyPromptID: UUID?
-    private var hostKeyContinuation: CheckedContinuation<Bool, Never>?
-    private var dismissHostKeyPrompt: (() -> Void)?
-    private var hostKeyTimeoutTask: Task<Void, Never>?
+    private let hostKeyPromptGate = HostKeyPromptGate()
     private var pendingSFTPMirrorWrites: [URL: (remotePath: String, content: String)] = [:]
     private var activeSFTPMirrorWriteURLs: Set<URL> = []
 
@@ -224,24 +355,15 @@ public final class SSHWorkspaceService: ObservableObject {
         loadDirectoryBindings()
     }
 
+    deinit {
+        hostKeyPromptGate.finish(accepted: false)
+    }
+
     // MARK: - Connection Lifecycle
     private static func hostFingerprint(_ key: String) -> String {
         let components = key.split(separator: " ")
         guard components.count >= 2, let wire = Data(base64Encoded: String(components[1])) else { return "Invalid key" }
         return "SHA256:" + Data(SHA256.hash(data: wire)).base64EncodedString().replacingOccurrences(of: "=", with: "")
-    }
-
-    private func finishHostKeyPrompt(accepted: Bool, id: UUID) {
-        guard hostKeyPromptID == id else { return }
-        hostKeyPromptID = nil
-        hostKeyTimeoutTask?.cancel()
-        hostKeyTimeoutTask = nil
-        let continuation = hostKeyContinuation
-        hostKeyContinuation = nil
-        let dismiss = dismissHostKeyPrompt
-        dismissHostKeyPrompt = nil
-        dismiss?()
-        continuation?.resume(returning: accepted)
     }
 
     private func validateServerKey(_ key: String, profile: VPSHostProfile, generation: UInt64) async throws {
@@ -250,24 +372,43 @@ public final class SSHWorkspaceService: ObservableObject {
         let account = "ssh.hostkey." + Data("\(host):\(profile.port)".utf8).base64EncodedString()
         let trusted = KeychainVault.loadString(forKey: account)
         if trusted == key { return }
-        guard hostKeyContinuation == nil else { throw SSHHostKeyVerificationFailure.notTrusted }
         let id = UUID()
+        let gate = hostKeyPromptGate
+        guard gate.begin(id: id) else { throw SSHHostKeyVerificationFailure.notTrusted }
+        defer { gate.releaseIfMatching(id: id) }
         let fingerprint = Self.hostFingerprint(key)
         let previous = trusted.map { "\n\n" + L10n.tr("Khóa đã lưu", "Saved key") + ":\n" + Self.hostFingerprint($0) } ?? ""
         let message = "\(host):\(profile.port)\n\n\(fingerprint)\(previous)\n\n" + L10n.tr(
             "Đối chiếu fingerprint với quản trị VPS trước khi tin cậy. Thay khóa có thể do cài lại VPS hoặc kết nối sai máy chủ.",
             "Verify this fingerprint with your VPS administrator. A changed key may mean a reinstalled VPS or a different server.")
-        let accepted = await withCheckedContinuation { continuation in
-            hostKeyPromptID = id
-            hostKeyContinuation = continuation
-            dismissHostKeyPrompt = NativeDocumentPickerPresenter.shared.presentSSHTrustPrompt(
-                title: trusted == nil ? L10n.tr("Xác thực VPS lần đầu", "Verify new VPS") : L10n.tr("Khóa VPS đã thay đổi", "VPS key changed"),
-                message: message, changed: trusted != nil,
-                onDecision: { [weak self] accepted in self?.finishHostKeyPrompt(accepted: accepted, id: id) })
-            hostKeyTimeoutTask = Task { [weak self] in
-                do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
-                self?.finishHostKeyPrompt(accepted: false, id: id)
+        let accepted = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if let alreadyDecided = gate.consumeIfAlreadyFinished(id: id) {
+                    continuation.resume(returning: alreadyDecided)
+                    return
+                }
+                let rawDismiss = NativeDocumentPickerPresenter.shared.presentSSHTrustPrompt(
+                    title: trusted == nil ? L10n.tr("Xác thực VPS lần đầu", "Verify new VPS") : L10n.tr("Khóa VPS đã thay đổi", "VPS key changed"),
+                    message: message,
+                    changed: trusted != nil,
+                    onDecision: { accepted in
+                        gate.finish(id: id, accepted: accepted)
+                    }
+                )
+                let dismissBox = MainActorClosureBox(rawDismiss)
+                let timeoutTask = Task {
+                    do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+                    gate.finish(id: id, accepted: false)
+                }
+                gate.install(
+                    id: id,
+                    continuation: continuation,
+                    dismiss: dismissBox,
+                    timeoutTask: timeoutTask
+                )
             }
+        } onCancel: {
+            gate.finish(id: id, accepted: false)
         }
         guard accepted, connectGeneration == generation else { throw SSHHostKeyVerificationFailure.notTrusted }
         KeychainVault.saveString(key, forKey: account)
@@ -350,7 +491,7 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func disconnect() async {
         connectGeneration &+= 1
-        if let id = hostKeyPromptID { finishHostKeyPrompt(accepted: false, id: id) }
+        hostKeyPromptGate.finish(accepted: false)
         ptyTask?.cancel()
         ptyTask = nil
         ptyStdinWriter = nil

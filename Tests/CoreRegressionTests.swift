@@ -45,10 +45,11 @@ enum CoreRegressionTests {
         testOnDeviceAgentV3ToolsPolicy()
         testAIWebSearchAndMemoryCore()
         try await testV960HardeningRegressions()
+        try await testV970DeepHardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -7174,5 +7175,398 @@ enum CoreRegressionTests {
         precondition(mergedAfterDeletion.contains("- Never bypass SecretGuard."))
         precondition(!mergedAfterDeletion.contains("Temporary project memory that user deletes later."))
         precondition(!mergedAfterDeletion.contains("Second managed-only memory bullet."))
+    }
+
+    static func testV970DeepHardeningRegressions() async throws {
+        let fm = FileManager.default
+
+        // 1. AIQuotaAndUsageCore: non-finite/huge headers never trap, 7d weekly survives 30h prune, HTTP 429 Retry-After / remaining == 0 surfaces 100% live primary
+        let now: TimeInterval = 1_760_000_000
+        precondition(AIQuotaAndUsageCore.parseResetTimestamp("inf", now: now) == nil)
+        precondition(AIQuotaAndUsageCore.parseResetTimestamp("nan", now: now) == nil)
+        precondition(AIQuotaAndUsageCore.parseResetTimestamp("1e25", now: now) == nil)
+        precondition(AIQuotaAndUsageCore.parseResetTimestamp("99999999999999999999d", now: now) == nil)
+        precondition(AIQuotaAndUsageCore.parseResetTimestamp("30s", now: Double.infinity) == nil)
+
+        let nonFiniteHeadersSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-codex-primary-used-percent": "inf",
+                "x-codex-primary-reset-after-seconds": "inf",
+                "x-codex-secondary-used-percent": "nan",
+                "x-ratelimit-reset-requests": "99999999999999999999d",
+                "Retry-After": "nan"
+            ],
+            accountKey: "acct:v970:nonfinite",
+            now: now
+        )
+        precondition(nonFiniteHeadersSnap == nil)
+
+        let hugeResetSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-codex-primary-used-percent": "25",
+                "x-codex-primary-reset-after-seconds": "1e25",
+                "Retry-After": "1e25"
+            ],
+            accountKey: "acct:v970:huge",
+            now: now
+        )
+        precondition(hugeResetSnap != nil)
+        let hugeCountdown = AIQuotaAndUsageCore.formatResetCountdown(
+            resetAt: hugeResetSnap?.primaryResetAt,
+            now: now,
+            isVietnamese: false
+        )
+        precondition(hugeCountdown == "366d 0h")
+        precondition(AIQuotaAndUsageCore.formatResetCountdown(resetAt: Double.infinity, now: now, isVietnamese: false) == nil)
+        precondition(AIQuotaAndUsageCore.formatResetCountdown(resetAt: Double.nan, now: now, isVietnamese: false) == nil)
+        precondition(AIQuotaAndUsageCore.formatResetCountdown(resetAt: 1e25, now: now, isVietnamese: true) == "366ng 0g")
+        precondition(AIQuotaAndUsageCore.formatResetCountdown(resetAt: now + 120, now: Double.nan, isVietnamese: false) == nil)
+
+        let hugeDurationHeaderSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-codex-primary-used-percent": "40",
+                "x-ratelimit-reset-requests": "99999999999999999999d"
+            ],
+            accountKey: "acct:v970:hugedur",
+            now: now
+        )
+        precondition(hugeDurationHeaderSnap != nil)
+        precondition(hugeDurationHeaderSnap?.primaryResetAt == nil)
+        precondition(
+            AIQuotaAndUsageCore.formatResetCountdown(
+                resetAt: hugeDurationHeaderSnap?.primaryResetAt,
+                now: now,
+                isVietnamese: false
+            ) == nil
+        )
+
+        // 7-day weekly live snapshot survives prune() after 30h (>24h), then expires after 8d
+        let weeklyKey = "acct:v970:weekly"
+        let weeklyPolicy = AIQuotaAndUsageCore.defaultPolicy(
+            presetID: "chatgpt",
+            providerName: "ChatGPT",
+            planLabel: "Plus"
+        )
+        var weeklyLedger = AIQuotaLedgerPayload()
+        let weeklySnap = AIRateLimitHeaderSnapshot(
+            accountKey: weeklyKey,
+            capturedAt: now,
+            primaryWindow: .fiveHours,
+            primaryUsedPercent: 15.0,
+            primaryResetAt: now + 5 * 3_600,
+            weeklyUsedPercent: 42.0,
+            weeklyResetAt: now + 5 * 86_400
+        )
+        AIQuotaAndUsageCore.recordLiveHeaders(weeklySnap, into: &weeklyLedger, now: now)
+        let after30h = now + 30 * 3_600
+        AIQuotaAndUsageCore.prune(payload: &weeklyLedger, now: after30h)
+        precondition(weeklyLedger.liveSnapshots[weeklyKey] != nil)
+        let weeklyStatus30h = AIQuotaAndUsageCore.summarize(
+            accountKey: weeklyKey,
+            displayName: "ChatGPT Weekly",
+            policy: weeklyPolicy,
+            payload: weeklyLedger,
+            now: after30h
+        )
+        precondition(weeklyStatus30h.weeklySummary.isLiveServerMetric)
+        precondition(abs((weeklyStatus30h.weeklySummary.usedFraction ?? 0) - 0.42) < 0.001)
+        precondition(!weeklyStatus30h.primarySummary.isLiveServerMetric)
+
+        let after8d = now + 8 * 86_400
+        AIQuotaAndUsageCore.prune(payload: &weeklyLedger, now: after8d)
+        precondition(weeklyLedger.liveSnapshots[weeklyKey] == nil)
+
+        // HTTP 429 Retry-After / remaining == 0 surfaces liveFraction == 1.0 & isLiveServerMetric == true
+        let retryKey = "acct:v970:retry429"
+        var retryLedger = AIQuotaLedgerPayload()
+        let retrySnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            ["Retry-After": "45"],
+            accountKey: retryKey,
+            now: now
+        )
+        precondition(retrySnap != nil)
+        if let retrySnap {
+            AIQuotaAndUsageCore.recordLiveHeaders(retrySnap, into: &retryLedger, now: now)
+        }
+        let retryStatus = AIQuotaAndUsageCore.summarize(
+            accountKey: retryKey,
+            displayName: "HTTP 429 Retry-After",
+            policy: weeklyPolicy,
+            payload: retryLedger,
+            now: now
+        )
+        precondition(retryStatus.primarySummary.isLiveServerMetric)
+        precondition(retryStatus.primarySummary.usedFraction == 1.0)
+        precondition(retryStatus.primarySummary.resetAt == now + 45)
+
+        let zeroRemKey = "acct:v970:zerorem"
+        var zeroRemLedger = AIQuotaLedgerPayload()
+        let zeroRemSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-ratelimit-remaining-requests": "0",
+                "x-ratelimit-reset-requests": "120s"
+            ],
+            accountKey: zeroRemKey,
+            now: now
+        )
+        precondition(zeroRemSnap != nil)
+        if let zeroRemSnap {
+            AIQuotaAndUsageCore.recordLiveHeaders(zeroRemSnap, into: &zeroRemLedger, now: now)
+        }
+        let zeroRemStatus = AIQuotaAndUsageCore.summarize(
+            accountKey: zeroRemKey,
+            displayName: "Remaining Zero",
+            policy: weeklyPolicy,
+            payload: zeroRemLedger,
+            now: now
+        )
+        precondition(zeroRemStatus.primarySummary.isLiveServerMetric)
+        precondition(zeroRemStatus.primarySummary.usedFraction == 1.0)
+
+        // 2. OnDeviceAgentCore: Level 3 .fullAutoGuardrailed gates destructive or unverified external MCP tools
+        let extMCPCall = AgentToolInvocation(
+            tool: .mcpTool,
+            arguments: ["qualified_name": "remote__mutate_state", "tool_name": "mutate_state"]
+        )
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: extMCPCall,
+            level: .fullAutoGuardrailed,
+            sessionAllowedTools: [.mcpTool],
+            mcpReadOnlyHint: false,
+            mcpDestructiveHint: true
+        ) {} else {
+            fatalError("Level 3 must require approval for destructive external MCP tools")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: extMCPCall,
+            level: .fullAutoGuardrailed,
+            sessionAllowedTools: [.mcpTool],
+            mcpReadOnlyHint: nil,
+            mcpDestructiveHint: false
+        ) {} else {
+            fatalError("Level 3 must require approval for unverified (mcpReadOnlyHint == nil) external MCP tools")
+        }
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: extMCPCall,
+                level: .fullAutoGuardrailed,
+                mcpReadOnlyHint: false,
+                mcpDestructiveHint: false
+            ) == .allow
+        )
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: extMCPCall,
+                level: .fullAutoGuardrailed,
+                mcpReadOnlyHint: true,
+                mcpDestructiveHint: false
+            ) == .allow
+        )
+
+        // 3. LocalAIAuthCore (LocalOAuthEndpoints.trustedVerificationURL): reject path traversal bypasses, accept official device URLs
+        let openAIHosts: Set<String> = ["auth.openai.com", "chatgpt.com"]
+        precondition(
+            LocalOAuthEndpoints.trustedVerificationURL(
+                "https://auth.openai.com/codex/device",
+                allowedHosts: openAIHosts,
+                requiredPathPrefix: "/codex/device"
+            ) != nil
+        )
+        precondition(
+            LocalOAuthEndpoints.trustedVerificationURL(
+                "https://auth.openai.com/codex/device?user_code=TEST-1234",
+                allowedHosts: openAIHosts,
+                requiredPathPrefix: "/codex/device"
+            ) != nil
+        )
+        precondition(
+            LocalOAuthEndpoints.trustedVerificationURL(
+                "https://github.com/login/device",
+                allowedHosts: ["github.com"],
+                requiredPathPrefix: "/login/device"
+            ) != nil
+        )
+        for badDeviceURL in [
+            "https://auth.openai.com/codex/device/../../oauth/token",
+            "https://auth.openai.com/codex/device/%2e%2e/oauth/token",
+            "https://auth.openai.com/codex/device/%2E%2E/oauth/token",
+            "https://auth.openai.com/codex/device\\..\\oauth/token",
+            "https://auth.openai.com/codex/device/%5c..%5coauth/token",
+            "https://auth.openai.com/codex/device/%5Cadmin"
+        ] {
+            precondition(
+                LocalOAuthEndpoints.trustedVerificationURL(
+                    badDeviceURL,
+                    allowedHosts: openAIHosts,
+                    requiredPathPrefix: "/codex/device"
+                ) == nil,
+                "Expected rejected device URL: \(badDeviceURL)"
+            )
+        }
+
+        // 4. ProjectFileAccess.target + SnapshotTarArchive + TextFileTransaction.validate: reject internal & dangling symlinks, allow normal & new files
+        let symBase = try fixture()
+        defer { try? fm.removeItem(at: symBase) }
+        let symRoot = symBase.appendingPathComponent("workspace")
+        let symStore = symBase.appendingPathComponent("store")
+        try fm.createDirectory(at: symRoot, withIntermediateDirectories: true)
+
+        let dotEnvURL = symRoot.appendingPathComponent(".env")
+        let normalFileURL = symRoot.appendingPathComponent("src/app.swift")
+        try TextFileTransaction.write("APP_ENV=local_fixture\n", to: dotEnvURL)
+        try TextFileTransaction.write("let release = 970\n", to: normalFileURL)
+
+        let internalLinkURL = symRoot.appendingPathComponent("notes.md")
+        try fm.createSymbolicLink(at: internalLinkURL, withDestinationURL: dotEnvURL)
+        let internalDirLinkURL = symRoot.appendingPathComponent("linked_src")
+        try fm.createSymbolicLink(at: internalDirLinkURL, withDestinationURL: symRoot.appendingPathComponent("src"))
+        let danglingLinkURL = symRoot.appendingPathComponent("dangling.swift")
+        try fm.createSymbolicLink(at: danglingLinkURL, withDestinationURL: symRoot.appendingPathComponent("does_not_exist.swift"))
+
+        expectFailure { _ = try ProjectFileAccess.target("notes.md", root: symRoot) }
+        expectFailure { _ = try ProjectFileAccess.target("linked_src/app.swift", root: symRoot) }
+        expectFailure { _ = try ProjectFileAccess.target("dangling.swift", root: symRoot) }
+        let resolvedNormal = try ProjectFileAccess.target("src/app.swift", root: symRoot)
+        precondition(resolvedNormal.lastPathComponent == "app.swift")
+        let resolvedNew = try ProjectFileAccess.target("src/fresh/created.swift", root: symRoot)
+        precondition(resolvedNew.lastPathComponent == "created.swift")
+
+        let symRepo = ProjectAgentRepository(root: symRoot, directory: symStore)
+        await expectAsyncFailure {
+            _ = try await symRepo.apply(
+                changes: [ProjectFileChange(path: "notes.md", before: "APP_ENV=local_fixture\n", after: "overwritten")],
+                label: "reject internal symlink",
+                messageID: nil,
+                editIDs: []
+            )
+        }
+        await expectAsyncFailure {
+            _ = try await symRepo.apply(
+                changes: [ProjectFileChange(path: "dangling.swift", before: nil, after: "overwritten")],
+                label: "reject dangling symlink",
+                messageID: nil,
+                editIDs: []
+            )
+        }
+        let okCheckpoint = try await symRepo.apply(
+            changes: [ProjectFileChange(path: "src/checkpoint_new.swift", before: nil, after: "let ok = 970\n")],
+            label: "allow normal new file",
+            messageID: nil,
+            editIDs: []
+        )
+        precondition(okCheckpoint.state == .applied)
+
+        expectFailure { _ = try SnapshotTarArchive.build(root: symRoot, files: ["notes.md"]) }
+        expectFailure { _ = try SnapshotTarArchive.build(root: symRoot, files: ["linked_src/app.swift"]) }
+        expectFailure { _ = try SnapshotTarArchive.build(root: symRoot, files: ["dangling.swift"]) }
+        let normalTar = try SnapshotTarArchive.build(root: symRoot, files: ["src/app.swift"])
+        precondition(normalTar.count >= 1536 && normalTar.count % 512 == 0)
+
+        expectFailure {
+            try TextFileTransaction.validate(at: internalLinkURL, expected: "APP_ENV=local_fixture\n", buffer: nil, savedBuffer: nil)
+        }
+        expectFailure {
+            try TextFileTransaction.validate(at: internalLinkURL, expected: nil, buffer: nil, savedBuffer: nil)
+        }
+        expectFailure {
+            try TextFileTransaction.validate(at: danglingLinkURL, expected: nil, buffer: nil, savedBuffer: nil)
+        }
+        expectFailure {
+            try TextFileTransaction.validate(at: danglingLinkURL, expected: "", buffer: nil, savedBuffer: nil)
+        }
+        try TextFileTransaction.validate(at: normalFileURL, expected: "let release = 970\n", buffer: nil, savedBuffer: nil)
+        let brandNewFileURL = symRoot.appendingPathComponent("src/brand_new.swift")
+        try TextFileTransaction.validate(at: brandNewFileURL, expected: nil, buffer: nil, savedBuffer: nil)
+        try TextFileTransaction.write("let fresh = true\n", to: brandNewFileURL)
+        try TextFileTransaction.validate(at: brandNewFileURL, expected: "let fresh = true\n", buffer: nil, savedBuffer: nil)
+
+        // 5. MultiDBQueryCore.isMutatingQuery + CloudDeployCore.isSafePublicHTTPSURL + DependencyAuditCore.isSafeHTTPSAdvisoryURL
+        precondition(MultiDBQueryCore.isMutatingQuery("SELECT 'x' INTO OUTFILE '/tmp/pwn'", engine: .mysql))
+        precondition(MultiDBQueryCore.isMutatingQuery("SELECT 'x' INTO OUTFILE '/tmp/pwn'", engine: .postgres))
+        precondition(MultiDBQueryCore.isMutatingQuery("SELECT 'x' INTO DUMPFILE '/tmp/pwn'", engine: .mysql))
+        precondition(MultiDBQueryCore.isMutatingQuery("/* c */ \\! id", engine: .postgres))
+        precondition(MultiDBQueryCore.isMutatingQuery("/* c */ \\! id", engine: .mysql))
+        precondition(MultiDBQueryCore.isMutatingQuery("SELECT 1; \\! id", engine: .postgres))
+        precondition(MultiDBQueryCore.isMutatingQuery("SELECT 1; \\! id", engine: .mysql))
+        precondition(!MultiDBQueryCore.isMutatingQuery("SELECT id, name FROM users WHERE active = 1;", engine: .postgres))
+        precondition(!MultiDBQueryCore.isMutatingQuery("SELECT id, name FROM users WHERE active = 1;", engine: .mysql))
+
+        for badHTTPS in [
+            "https://example.com\\@127.0.0.1/",
+            "https://example.com/path\\escape",
+            "https://example.com:0/deploy",
+            "https://198.18.0.1/hook",
+            "https://192.0.2.1/advisory",
+            "https://198.51.100.1/test",
+            "https://203.0.113.1/test",
+            "https://router.home.arpa/admin"
+        ] {
+            precondition(!CloudDeployCore.isSafePublicHTTPSURL(badHTTPS), "CloudDeployCore must reject: \(badHTTPS)")
+            precondition(!DependencyAuditCore.isSafeHTTPSAdvisoryURL(badHTTPS), "DependencyAuditCore must reject: \(badHTTPS)")
+        }
+        for goodHTTPS in [
+            "https://api.vercel.com/v1/hooks/deploy",
+            "https://github.com/advisories/GHSA-1234-5678-90ab",
+            "https://1.1.1.1/dns-query"
+        ] {
+            precondition(CloudDeployCore.isSafePublicHTTPSURL(goodHTTPS), "CloudDeployCore must accept: \(goodHTTPS)")
+            precondition(DependencyAuditCore.isSafeHTTPSAdvisoryURL(goodHTTPS), "DependencyAuditCore must accept: \(goodHTTPS)")
+        }
+
+        // 6. DAPProtocolCore.isSafeBreakpointCondition
+        for unsafeCond in [
+            #"unlink("/tmp/a")"#,
+            #"remove("x")"#,
+            "[].constructor.constructor('1')()",
+            "x = 1",
+            "() => 1"
+        ] {
+            precondition(!DAPProtocolCore.isSafeBreakpointCondition(unsafeCond), "Expected unsafe breakpoint condition rejected: \(unsafeCond)")
+        }
+        precondition(
+            DAPProtocolCore.buildRemoteDebugInspectCommand(
+                language: "python",
+                relativeFilePath: "app.py",
+                breakpoints: [DAPBreakpoint(relativePath: "app.py", line: 12, condition: #"unlink("/tmp/a")"#)]
+            ) == nil
+        )
+        for safeCond in [
+            "n == 5",
+            "x > 0",
+            "arr.length > 0",
+            "a + b == 10"
+        ] {
+            precondition(DAPProtocolCore.isSafeBreakpointCondition(safeCond), "Expected valid breakpoint condition accepted: \(safeCond)")
+        }
+
+        // 7. AIWorkspaceIndexCore.NextEditPredictorCore + GitProCore.PairRoomStore
+        let pyOld = "def compute_total(price, qty):\n    return price * qty\n"
+        let pyNew = "def compute_total(price, qty, discount):\n    return price * qty - discount\n"
+        let pySuggestions = NextEditPredictorCore.predictFollowUpEdits(
+            oldText: pyOld,
+            newText: pyNew,
+            targetFiles: [(path: "app/billing.py", content: "total = compute_total(100, 2)\n")]
+        )
+        precondition(pySuggestions.count == 1)
+        precondition(pySuggestions[0].suggestedLine == "total = compute_total(100, 2, discount=None)")
+        precondition(!pySuggestions[0].suggestedLine.contains("# discount"))
+        precondition(pySuggestions[0].suggestedLine.hasSuffix(")"))
+
+        let pairHTML = PairRoomStore.buildBrowserPairClientHTML(roomCode: "V970AB", fileName: "main.py")
+        precondition(pairHTML.contains("const sentContent = editor.value;"))
+        precondition(pairHTML.contains("content: sentContent"))
+        precondition(pairHTML.contains("if (editor.value === sentContent)"))
+        precondition(pairHTML.contains("pushTimer = setTimeout(pushUpdate, 120);"))
+        if let pushStart = pairHTML.range(of: "async function pushUpdate()") {
+            let pushSection = pairHTML[pushStart.lowerBound...]
+            let checkRange = pushSection.range(of: "if (editor.value === sentContent)")
+            let dirtyFalseRange = pushSection.range(of: "isDirty = false;")
+            precondition(checkRange != nil && dirtyFalseRange != nil)
+            if let checkRange, let dirtyFalseRange {
+                precondition(checkRange.lowerBound < dirtyFalseRange.lowerBound)
+            }
+        } else {
+            fatalError("Missing pushUpdate() in browser pair HTML")
+        }
     }
 }

@@ -95,6 +95,7 @@ struct AIImageAnnotatorSheet: View {
     @State private var selectedColor: SwatchColor = .red
     @State private var strokes: [Stroke] = []
     @State private var activeStroke: Stroke? = nil
+    @GestureState private var isDragging: Bool = false
     @State private var isSaving: Bool = false
 
     init(
@@ -169,30 +170,35 @@ struct AIImageAnnotatorSheet: View {
                         .contentShape(Rectangle())
                         .gesture(
                             DragGesture(minimumDistance: 0)
+                                .updating($isDragging) { _, state, _ in
+                                    state = true
+                                }
                                 .onChanged { value in
                                     guard !isSaving else { return }
                                     let normalized = Self.normalize(point: value.location, in: imageRect)
-                                    if activeStroke == nil {
+                                    if var current = activeStroke {
+                                        if current.tool == .freehand {
+                                            if let last = current.points.last {
+                                                let dx = normalized.x - last.x
+                                                let dy = normalized.y - last.y
+                                                if (dx * dx + dy * dy) >= 0.000012 {
+                                                    current.points.append(normalized)
+                                                    activeStroke = current
+                                                }
+                                            }
+                                        } else {
+                                            if let start = current.points.first {
+                                                current.points = [start, normalized]
+                                                activeStroke = current
+                                            }
+                                        }
+                                    } else {
                                         activeStroke = Stroke(
                                             tool: selectedTool,
                                             color: selectedColor,
                                             normalizedLineWidth: 0.0085,
                                             points: [normalized]
                                         )
-                                    } else {
-                                        if selectedTool == .freehand {
-                                            if let last = activeStroke?.points.last {
-                                                let dx = normalized.x - last.x
-                                                let dy = normalized.y - last.y
-                                                if (dx * dx + dy * dy) >= 0.000012 {
-                                                    activeStroke?.points.append(normalized)
-                                                }
-                                            }
-                                        } else {
-                                            if let start = activeStroke?.points.first {
-                                                activeStroke?.points = [start, normalized]
-                                            }
-                                        }
                                     }
                                 }
                                 .onEnded { value in
@@ -207,6 +213,11 @@ struct AIImageAnnotatorSheet: View {
                                     activeStroke = nil
                                 }
                         )
+                        .onChange(of: isDragging) { dragging in
+                            if !dragging {
+                                commitActiveStrokeIfNeeded()
+                            }
+                        }
                     }
                 } else {
                     Text(isVietnamese ? "Không thể tải hình ảnh để chú thích." : "Unable to load image for annotation.")
@@ -309,6 +320,7 @@ struct AIImageAnnotatorSheet: View {
                     let isSelected = selectedTool == tool
                     Button {
                         AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        commitActiveStrokeIfNeeded()
                         selectedTool = tool
                     } label: {
                         Image(systemName: tool.iconName)
@@ -337,6 +349,7 @@ struct AIImageAnnotatorSheet: View {
                     let isSelected = selectedColor == swatch
                     Button {
                         AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        commitActiveStrokeIfNeeded()
                         selectedColor = swatch
                     } label: {
                         ZStack {
@@ -376,15 +389,17 @@ struct AIImageAnnotatorSheet: View {
                     }
                 }
 
+                let hasAnyStrokes = !strokes.isEmpty || activeStroke != nil
+
                 StudioIconChipButton(
                     systemImage: "trash",
                     theme: theme,
                     size: 28,
                     iconSize: 12,
-                    tint: strokes.isEmpty ? theme.textSecondary : theme.destructive,
-                    fill: strokes.isEmpty ? theme.elevatedChip : theme.destructive.opacity(0.15),
-                    borderColor: strokes.isEmpty ? theme.border : theme.destructive.opacity(0.32),
-                    isDisabled: strokes.isEmpty || isSaving,
+                    tint: hasAnyStrokes ? theme.destructive : theme.textSecondary,
+                    fill: hasAnyStrokes ? theme.destructive.opacity(0.15) : theme.elevatedChip,
+                    borderColor: hasAnyStrokes ? theme.destructive.opacity(0.32) : theme.border,
+                    isDisabled: !hasAnyStrokes || isSaving,
                     accessibilityLabel: isVietnamese ? "Xoá tất cả nét vẽ" : "Clear All Strokes"
                 ) {
                     AgentBackgroundCoordinator.shared.triggerLightHaptic()
@@ -400,8 +415,17 @@ struct AIImageAnnotatorSheet: View {
 
     // MARK: - Save & Render Pipeline
 
+    private func commitActiveStrokeIfNeeded() {
+        guard let pending = activeStroke else { return }
+        activeStroke = nil
+        if !pending.points.isEmpty {
+            strokes.append(pending)
+        }
+    }
+
     private func saveAnnotatedImage() {
         guard let baseImage, !isSaving else { return }
+        commitActiveStrokeIfNeeded()
         AgentBackgroundCoordinator.shared.triggerLightHaptic()
         if strokes.isEmpty {
             onSave(attachment)
@@ -992,6 +1016,8 @@ struct AIMemoryManagerSheet: View {
     let workspaceRoot: URL?
     let palette: IDEColorPalette
     let isVietnamese: Bool
+    let onBeforeRulesSync: (() -> String?)?
+    let onDidSyncRulesFile: (() -> Void)?
     let onDismiss: () -> Void
 
     @ObservedObject private var memoryService = AIMemoryService.shared
@@ -1011,11 +1037,15 @@ struct AIMemoryManagerSheet: View {
         workspaceRoot: URL?,
         palette: IDEColorPalette,
         isVietnamese: Bool,
+        onBeforeRulesSync: (() -> String?)? = nil,
+        onDidSyncRulesFile: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.workspaceRoot = workspaceRoot
         self.palette = palette
         self.isVietnamese = isVietnamese
+        self.onBeforeRulesSync = onBeforeRulesSync
+        self.onDidSyncRulesFile = onDidSyncRulesFile
         self.onDismiss = onDismiss
         let defaultScope: AIMemoryScope = (workspaceRoot != nil) ? .project : .global
         self._selectedScope = State(initialValue: defaultScope)
@@ -1144,10 +1174,15 @@ struct AIMemoryManagerSheet: View {
             ) {
                 AgentBackgroundCoordinator.shared.triggerLightHaptic()
                 StudioKeyboardDismiss.dismiss()
+                if let preflightError = onBeforeRulesSync?() {
+                    syncBanner = (true, preflightError)
+                    return
+                }
                 let result = memoryService.syncProjectMemoriesWithRulesFile(workspaceRoot: workspaceRoot)
                 if let error = result.error {
                     syncBanner = (true, localizedMemoryError(error))
                 } else {
+                    onDidSyncRulesFile?()
                     let msg = isVietnamese
                         ? "Đã đồng bộ .3012rules: nhập \(result.imported) mục mới, xuất \(result.exported) quy tắc đang bật."
                         : "Synced .3012rules: imported \(result.imported) new, exported \(result.exported) active rules."

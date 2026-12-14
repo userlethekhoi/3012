@@ -80,7 +80,10 @@ public enum CodeFormatterService {
         if let data = code.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
            JSONSerialization.isValidJSONObject(obj),
-           let prettyData = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
+           let prettyData = try? JSONSerialization.data(
+               withJSONObject: obj,
+               options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+           ),
            let pretty = String(data: prettyData, encoding: .utf8) {
             let lines = pretty.components(separatedBy: "\n")
             let baseUnit = lines.compactMap { line -> Int? in
@@ -117,92 +120,189 @@ public enum CodeFormatterService {
         var inScriptOrStyle = false
         var embeddedLines: [String] = []
         var embeddedIsCSS = false
+        var rawBlockTag: String? = nil
         var out: [String] = []
+        let tagRx = try? NSRegularExpression(pattern: #"<\s*(/?)\s*([a-zA-Z0-9!-]+)([^>]*?)(/?)>"#)
+
+        func isBoundaryChar(_ ch: Character) -> Bool {
+            ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == ">" || ch == "/"
+        }
+
+        func findClosingTagRange(in line: String, tag: String) -> Range<String.Index>? {
+            let needle = "</\(tag)"
+            var searchStart = line.startIndex
+            while let range = line.range(of: needle, options: [.caseInsensitive], range: searchStart..<line.endIndex) {
+                if range.upperBound == line.endIndex || isBoundaryChar(line[range.upperBound]) {
+                    return range
+                }
+                searchStart = range.upperBound
+            }
+            return nil
+        }
+
+        func opensUnclosedTag(_ line: String, tag: String) -> (opened: Bool, hadClosingBracket: Bool) {
+            let needle = "<\(tag)"
+            var searchStart = line.startIndex
+            while let openRange = line.range(of: needle, options: [.caseInsensitive], range: searchStart..<line.endIndex) {
+                let afterName = openRange.upperBound
+                guard afterName == line.endIndex || isBoundaryChar(line[afterName]) else {
+                    searchStart = afterName
+                    continue
+                }
+                var scan = afterName
+                var quote: Character? = nil
+                var closeBracket: String.Index? = nil
+                while scan < line.endIndex {
+                    let ch = line[scan]
+                    if let q = quote {
+                        if ch == q { quote = nil }
+                    } else if ch == "\"" || ch == "'" {
+                        quote = ch
+                    } else if ch == ">" {
+                        closeBracket = scan
+                        break
+                    }
+                    scan = line.index(after: scan)
+                }
+                let isSelfClosing: Bool
+                if let gt = closeBracket {
+                    let insideTag = line[afterName..<gt].trimmingCharacters(in: .whitespaces)
+                    isSelfClosing = insideTag.hasSuffix("/")
+                } else {
+                    isSelfClosing = false
+                }
+                if isSelfClosing {
+                    searchStart = closeBracket.map { line.index(after: $0) } ?? line.endIndex
+                    continue
+                }
+                let tailStart = closeBracket.map { line.index(after: $0) } ?? line.endIndex
+                let tail = String(line[tailStart...])
+                if findClosingTagRange(in: tail, tag: tag) == nil {
+                    return (true, closeBracket != nil)
+                }
+                searchStart = tailStart
+            }
+            return (false, false)
+        }
+
+        func tagBalanceDelta(in text: String, skipFirstClosingTag: Bool) -> Int {
+            guard let rx = tagRx else { return 0 }
+            let ns = text as NSString
+            let matches = rx.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            var lineDelta = 0
+            for (mIdx, m) in matches.enumerated() {
+                let isClose = ns.substring(with: m.range(at: 1)) == "/"
+                let tagName = ns.substring(with: m.range(at: 2)).lowercased()
+                let selfClose = ns.substring(with: m.range(at: 4)) == "/"
+                if tagName.hasPrefix("!") || tagName.hasPrefix("?") || voidTags.contains(tagName) || selfClose {
+                    continue
+                }
+                if isClose {
+                    if !(mIdx == 0 && skipFirstClosingTag) {
+                        lineDelta -= 1
+                    }
+                } else {
+                    lineDelta += 1
+                }
+            }
+            return lineDelta
+        }
+
+        func flushEmbeddedScriptOrStyle() {
+            guard !embeddedLines.isEmpty else { return }
+            let joined = embeddedLines.joined(separator: "\n")
+            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let subFormatted = formatBraceLanguage(
+                    joined,
+                    indentUnit: unit,
+                    language: embeddedIsCSS ? .css : .javascript
+                )
+                let basePrefix = String(repeating: unit, count: depth)
+                for subLine in subFormatted.trimmingCharacters(in: .newlines).components(separatedBy: "\n") {
+                    let cleanSub = subLine.trimmingCharacters(in: .newlines)
+                    out.append(cleanSub.isEmpty ? "" : basePrefix + cleanSub)
+                }
+            }
+            embeddedLines.removeAll()
+        }
 
         for rawLine in code.components(separatedBy: "\n") {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                if inScriptOrStyle {
-                    embeddedLines.append("")
-                } else if out.last != "" {
-                    out.append("")
+            if let activeRawTag = rawBlockTag {
+                out.append(rawLine)
+                if let closeRange = findClosingTagRange(in: rawLine, tag: activeRawTag) {
+                    rawBlockTag = nil
+                    depth = max(0, depth - 1)
+                    let tail = String(rawLine[closeRange.lowerBound...])
+                    depth = max(0, depth + tagBalanceDelta(in: tail, skipFirstClosingTag: true))
                 }
                 continue
             }
 
-            let lower = trimmed.lowercased()
-
             if inScriptOrStyle {
-                if lower.hasPrefix("</script") || lower.hasPrefix("</style") {
-                    let subFormatted = formatBraceLanguage(
-                        embeddedLines.joined(separator: "\n"),
-                        indentUnit: unit,
-                        language: embeddedIsCSS ? .css : .javascript
-                    )
-                    let basePrefix = String(repeating: unit, count: depth)
-                    for subLine in subFormatted.components(separatedBy: "\n") {
-                        let cleanSub = subLine.trimmingCharacters(in: .newlines)
-                        out.append(cleanSub.isEmpty ? "" : basePrefix + cleanSub)
+                let closeTagName = embeddedIsCSS ? "style" : "script"
+                if let closeRange = findClosingTagRange(in: rawLine, tag: closeTagName) {
+                    let beforeClose = String(rawLine[..<closeRange.lowerBound])
+                    let closeAndAfter = String(rawLine[closeRange.lowerBound...]).trimmingCharacters(in: .whitespaces)
+                    if !beforeClose.trimmingCharacters(in: .whitespaces).isEmpty {
+                        embeddedLines.append(beforeClose)
                     }
-                    embeddedLines.removeAll()
+                    flushEmbeddedScriptOrStyle()
                     inScriptOrStyle = false
                     depth = max(0, depth - 1)
-                    out.append(String(repeating: unit, count: depth) + trimmed)
+                    out.append(String(repeating: unit, count: depth) + closeAndAfter)
+                    depth = max(0, depth + tagBalanceDelta(in: closeAndAfter, skipFirstClosingTag: true))
                 } else {
                     embeddedLines.append(rawLine)
                 }
                 continue
             }
 
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if out.last != "" {
+                    out.append("")
+                }
+                continue
+            }
+
+            let lower = trimmed.lowercased()
             let startsWithCloseTag = lower.hasPrefix("</")
             if startsWithCloseTag {
                 depth = max(0, depth - 1)
             }
 
             out.append(String(repeating: unit, count: depth) + trimmed)
+            depth = max(0, depth + tagBalanceDelta(in: trimmed, skipFirstClosingTag: startsWithCloseTag))
 
-            if (lower.hasPrefix("<script") && !lower.contains("</script")) ||
-               (lower.hasPrefix("<style") && !lower.contains("</style")) {
-                embeddedIsCSS = lower.hasPrefix("<style")
-                inScriptOrStyle = true
-                depth += 1
+            let preOpen = opensUnclosedTag(trimmed, tag: "pre")
+            if preOpen.opened {
+                rawBlockTag = "pre"
+                if !preOpen.hadClosingBracket { depth += 1 }
                 continue
             }
-
-            // Count net tag balance on this line
-            if let rx = try? NSRegularExpression(pattern: #"<\s*(/?)\s*([a-zA-Z0-9!-]+)([^>]*?)(/?)>"#) {
-                let ns = trimmed as NSString
-                let matches = rx.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
-                var lineDelta = 0
-                for (mIdx, m) in matches.enumerated() {
-                    let isClose = ns.substring(with: m.range(at: 1)) == "/"
-                    let tagName = ns.substring(with: m.range(at: 2)).lowercased()
-                    let selfClose = ns.substring(with: m.range(at: 4)) == "/"
-                    if tagName.hasPrefix("!") || tagName.hasPrefix("?") || voidTags.contains(tagName) || selfClose {
-                        continue
-                    }
-                    if isClose {
-                        if !(mIdx == 0 && startsWithCloseTag) {
-                            lineDelta -= 1
-                        }
-                    } else {
-                        lineDelta += 1
-                    }
-                }
-                depth = max(0, depth + lineDelta)
+            let textareaOpen = opensUnclosedTag(trimmed, tag: "textarea")
+            if textareaOpen.opened {
+                rawBlockTag = "textarea"
+                if !textareaOpen.hadClosingBracket { depth += 1 }
+                continue
+            }
+            let scriptOpen = opensUnclosedTag(trimmed, tag: "script")
+            if scriptOpen.opened {
+                embeddedIsCSS = false
+                inScriptOrStyle = true
+                if !scriptOpen.hadClosingBracket { depth += 1 }
+                continue
+            }
+            let styleOpen = opensUnclosedTag(trimmed, tag: "style")
+            if styleOpen.opened {
+                embeddedIsCSS = true
+                inScriptOrStyle = true
+                if !styleOpen.hadClosingBracket { depth += 1 }
+                continue
             }
         }
-        if inScriptOrStyle && !embeddedLines.isEmpty {
-            let subFormatted = formatBraceLanguage(
-                embeddedLines.joined(separator: "\n"),
-                indentUnit: unit,
-                language: embeddedIsCSS ? .css : .javascript
-            )
-            let basePrefix = String(repeating: unit, count: depth)
-            for subLine in subFormatted.components(separatedBy: "\n") {
-                let cleanSub = subLine.trimmingCharacters(in: .newlines)
-                out.append(cleanSub.isEmpty ? "" : basePrefix + cleanSub)
-            }
+        if inScriptOrStyle {
+            flushEmbeddedScriptOrStyle()
         }
         return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
     }
@@ -256,10 +356,6 @@ public enum CodeFormatterService {
                         continue
                     }
                     quoteChar = nil
-                } else if c == "\\" && i + 1 < chars.count {
-                    out.append(chars[i + 1])
-                    i += 2
-                    continue
                 }
                 i += 1
                 continue
@@ -301,7 +397,82 @@ public enum CodeFormatterService {
             out.append(c)
             i += 1
         }
-        return formatBraceLanguage(out, indentUnit: String(repeating: " ", count: max(tabWidth, 2)), language: .sql)
+
+        // Normalize leading tabs / trailing spaces outside quoted SQL literals without
+        // passing SQL through the C-style brace formatter (preserving multi-line '...' and '--' comments).
+        let tabReplacement = String(repeating: " ", count: max(tabWidth, 2))
+        var formattedLines: [String] = []
+        var blankRun = 0
+        var activeQuote: Character? = nil
+        var activeBlockComment = false
+
+        for rawLine in out.components(separatedBy: "\n") {
+            let startedInString = (activeQuote != nil)
+            let lineChars = Array(rawLine)
+            var idx = 0
+            while idx < lineChars.count {
+                let ch = lineChars[idx]
+                if activeBlockComment {
+                    if ch == "*" && idx + 1 < lineChars.count && lineChars[idx + 1] == "/" {
+                        activeBlockComment = false
+                        idx += 2
+                        continue
+                    }
+                    idx += 1
+                    continue
+                }
+                if let q = activeQuote {
+                    if ch == q {
+                        if idx + 1 < lineChars.count && lineChars[idx + 1] == q {
+                            idx += 2
+                            continue
+                        }
+                        activeQuote = nil
+                    }
+                    idx += 1
+                    continue
+                }
+                if ch == "-" && idx + 1 < lineChars.count && lineChars[idx + 1] == "-" {
+                    break
+                }
+                if ch == "/" && idx + 1 < lineChars.count && lineChars[idx + 1] == "*" {
+                    activeBlockComment = true
+                    idx += 2
+                    continue
+                }
+                if ch == "'" || ch == "\"" || ch == "`" {
+                    activeQuote = ch
+                }
+                idx += 1
+            }
+            let endedInString = (activeQuote != nil)
+
+            if startedInString || endedInString {
+                blankRun = 0
+                formattedLines.append(rawLine)
+                continue
+            }
+
+            let trimmedRight = rawLine.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+            if trimmedRight.isEmpty {
+                blankRun += 1
+                if blankRun <= 1 {
+                    formattedLines.append("")
+                }
+                continue
+            }
+            blankRun = 0
+
+            var leadingEnd = trimmedRight.startIndex
+            while leadingEnd < trimmedRight.endIndex && (trimmedRight[leadingEnd] == " " || trimmedRight[leadingEnd] == "\t") {
+                leadingEnd = trimmedRight.index(after: leadingEnd)
+            }
+            let leading = String(trimmedRight[..<leadingEnd]).replacingOccurrences(of: "\t", with: tabReplacement)
+            let body = String(trimmedRight[leadingEnd...])
+            formattedLines.append(leading + body)
+        }
+
+        return formattedLines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
     }
 
     // MARK: - 4. Significant Indentation Normalizer (Python / YAML / Nim / Elm / Haskell)
@@ -351,6 +522,7 @@ public enum CodeFormatterService {
                     initiallyInTripleQuote: inTripleQuote,
                     initiallyInBacktick: inBacktick
                 )
+                inBlockComment = state.inBlockComment
                 inTripleQuote = state.inTripleQuote
                 inBacktick = state.inBacktick
                 depth = max(0, depth + state.opens - state.closes)
@@ -537,6 +709,11 @@ public enum CodeFormatterService {
                 continue
             }
             if c == "'" {
+                if language == .cpp, i > 0, i + 1 < chars.count,
+                   chars[i - 1].isNumber, chars[i + 1].isNumber {
+                    i += 1
+                    continue
+                }
                 if language == .rust {
                     // Only skip actual char literals ('a' or '\n'); preserve Rust lifetimes ('a, 'static)
                     if i + 2 < chars.count && chars[i + 2] == "'" && chars[i + 1] != "\\" {
@@ -574,8 +751,172 @@ public enum CodeFormatterService {
         var depth = 0
         var out: [String] = []
         var blankRun = 0
+        var activeHeredoc: (delimiter: String, allowLeadingIndent: Bool)? = nil
+
+        let hashCommentLanguages: Set<CodeLanguage> = [.ruby, .crystal, .elixir, .shell, .fish, .powershell, .cmake]
+        let heredocLanguages: Set<CodeLanguage> = [.shell, .fish, .ruby, .crystal]
+
+        func stripLineComment(_ line: String) -> String {
+            let chars = Array(line)
+            var quote: Character? = nil
+            var paramExpansionDepth = 0
+            var i = 0
+            while i < chars.count {
+                let c = chars[i]
+                if let q = quote {
+                    if q != "'" && c == "\\" {
+                        i += 2
+                        continue
+                    }
+                    if c == q {
+                        quote = nil
+                    }
+                    i += 1
+                    continue
+                }
+                if c == "\\" {
+                    i += 2
+                    continue
+                }
+                if c == "'" || c == "\"" {
+                    quote = c
+                    i += 1
+                    continue
+                }
+                if language == .shell || language == .fish {
+                    if c == "$" && i + 1 < chars.count {
+                        if chars[i + 1] == "#" {
+                            i += 2
+                            continue
+                        }
+                        if chars[i + 1] == "{" {
+                            paramExpansionDepth += 1
+                            i += 2
+                            continue
+                        }
+                    }
+                    if paramExpansionDepth > 0 && c == "}" {
+                        paramExpansionDepth -= 1
+                        i += 1
+                        continue
+                    }
+                }
+                if hashCommentLanguages.contains(language), c == "#", paramExpansionDepth == 0 {
+                    let isShellLike = (language == .shell || language == .fish)
+                    let validHashStart = !isShellLike
+                        || i == 0
+                        || chars[i - 1].isWhitespace
+                        || chars[i - 1] == ";"
+                        || chars[i - 1] == "("
+                        || chars[i - 1] == ")"
+                    if validHashStart {
+                        return String(chars[0..<i]).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                if language == .lua, c == "-", i + 1 < chars.count, chars[i + 1] == "-" {
+                    return String(chars[0..<i]).trimmingCharacters(in: .whitespaces)
+                }
+                i += 1
+            }
+            return line.trimmingCharacters(in: .whitespaces)
+        }
+
+        func extractHeredocDelimiter(from codeLine: String) -> (delimiter: String, allowLeadingIndent: Bool)? {
+            guard heredocLanguages.contains(language) else { return nil }
+            let chars = Array(codeLine)
+            var quote: Character? = nil
+            var arithDepth = 0
+            var i = 0
+            while i < chars.count {
+                let c = chars[i]
+                if let q = quote {
+                    if q != "'" && c == "\\" {
+                        i += 2
+                        continue
+                    }
+                    if c == q { quote = nil }
+                    i += 1
+                    continue
+                }
+                if c == "\\" {
+                    i += 2
+                    continue
+                }
+                if c == "'" || c == "\"" {
+                    quote = c
+                    i += 1
+                    continue
+                }
+                if c == "(" && i + 1 < chars.count && chars[i + 1] == "(" {
+                    arithDepth += 1
+                    i += 2
+                    continue
+                }
+                if arithDepth > 0 && c == ")" && i + 1 < chars.count && chars[i + 1] == ")" {
+                    arithDepth -= 1
+                    i += 2
+                    continue
+                }
+                if arithDepth == 0 && c == "<" && i + 1 < chars.count && chars[i + 1] == "<" {
+                    if i + 2 < chars.count && chars[i + 2] == "<" {
+                        while i < chars.count && chars[i] == "<" { i += 1 }
+                        continue
+                    }
+                    var j = i + 2
+                    var allowIndent = false
+                    if j < chars.count && (chars[j] == "-" || ((language == .ruby || language == .crystal) && chars[j] == "~")) {
+                        allowIndent = true
+                        j += 1
+                    }
+                    if language == .shell || language == .fish {
+                        while j < chars.count && (chars[j] == " " || chars[j] == "\t") {
+                            j += 1
+                        }
+                    }
+                    guard j < chars.count else { break }
+                    if chars[j] == "'" || chars[j] == "\"" {
+                        let delimQuote = chars[j]
+                        j += 1
+                        let start = j
+                        while j < chars.count && chars[j] != delimQuote {
+                            j += 1
+                        }
+                        if j < chars.count, j > start {
+                            return (String(chars[start..<j]), allowIndent)
+                        }
+                    } else {
+                        if chars[j] == "\\" {
+                            j += 1
+                        }
+                        let start = j
+                        while j < chars.count && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_" || chars[j] == "-") {
+                            j += 1
+                        }
+                        if j > start {
+                            let delim = String(chars[start..<j])
+                            if let first = delim.first, first.isLetter || first == "_" {
+                                return (delim, allowIndent)
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            return nil
+        }
 
         for rawLine in code.components(separatedBy: "\n") {
+            if let heredoc = activeHeredoc {
+                out.append(rawLine)
+                let closesHeredoc = heredoc.allowLeadingIndent
+                    ? (rawLine.trimmingCharacters(in: .whitespaces) == heredoc.delimiter)
+                    : (rawLine == heredoc.delimiter)
+                if closesHeredoc {
+                    activeHeredoc = nil
+                }
+                continue
+            }
+
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 blankRun += 1
@@ -584,7 +925,7 @@ public enum CodeFormatterService {
             }
             blankRun = 0
 
-            let codeOnly = trimmed.components(separatedBy: "#").first?.components(separatedBy: "--").first?.trimmingCharacters(in: .whitespaces) ?? trimmed
+            let codeOnly = stripLineComment(trimmed)
             let firstWord = codeOnly.split(separator: " ").first.map(String.init)?.lowercased() ?? ""
 
             let isMidBlock = ["else", "elsif", "elseif", "elif", "rescue", "ensure", "when", "catch"].contains(firstWord)
@@ -595,6 +936,10 @@ public enum CodeFormatterService {
             }
             let effectiveDepth = isMidBlock ? max(0, depth - 1) : depth
             out.append(String(repeating: indentUnit, count: effectiveDepth) + trimmed)
+
+            if let startedHeredoc = extractHeredocDelimiter(from: codeOnly) {
+                activeHeredoc = startedHeredoc
+            }
 
             let opensBlock: Bool
             switch language {

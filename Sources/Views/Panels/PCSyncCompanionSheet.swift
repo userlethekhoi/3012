@@ -17,9 +17,15 @@ public struct PCSyncCompanionSheet: View {
     @State private var showManualOverrides: Bool = false
     @State private var showRemoteTerminal: Bool = false
     @State private var showActivityLogs: Bool = false
+    private enum PCSyncReviewSheetRoute: String, Identifiable {
+        case outgoing
+        case incoming
+
+        var id: String { rawValue }
+    }
+
     @State private var cliPlatform: Int = 0 // 0 = Windows PowerShell, 1 = macOS / Linux / Git Bash
-    @State private var showOutgoingReview = false
-    @State private var showIncomingReview = false
+    @State private var activeSheet: PCSyncReviewSheetRoute? = nil
 
     public init(
         pcSync: PCSyncService,
@@ -31,23 +37,133 @@ public struct PCSyncCompanionSheet: View {
         self.preferences = preferences
     }
 
+    private static func containsShellOrControlCharacters(_ value: String) -> Bool {
+        let forbidden: Set<Unicode.Scalar> = [
+            "'", "\"", "`", "$", "\\", ";", "|", "&", "<", ">",
+            "(", ")", "{", "}", "[", "]", "!", "*", "?", "~", "#", "^", "%", "@"
+        ]
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v <= 0x20 || v >= 0x7F || scalar.properties.isWhitespace || forbidden.contains(scalar) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func normalizedRelayOrigin(_ raw: String) -> String {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty, !containsShellOrControlCharacters(candidate) else {
+            return PCSyncService.defaultRelayBaseURL
+        }
+
+        let lower = candidate.lowercased()
+        if lower.hasPrefix("wss://") {
+            candidate = "https://" + candidate.dropFirst("wss://".count)
+        } else if lower.hasPrefix("ws://") {
+            candidate = "http://" + candidate.dropFirst("ws://".count)
+        } else if lower.hasPrefix("https://") {
+            candidate = "https://" + candidate.dropFirst("https://".count)
+        } else if lower.hasPrefix("http://") {
+            candidate = "http://" + candidate.dropFirst("http://".count)
+        } else if !candidate.contains("://") {
+            let firstSegment = candidate.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? candidate
+            if let colonIdx = firstSegment.firstIndex(of: ":") {
+                let portPart = firstSegment[firstSegment.index(after: colonIdx)...]
+                guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else {
+                    return PCSyncService.defaultRelayBaseURL
+                }
+            }
+            candidate = "https://" + candidate
+        } else {
+            return PCSyncService.defaultRelayBaseURL
+        }
+
+        while candidate.hasSuffix("/") {
+            candidate.removeLast()
+        }
+        if candidate.lowercased().hasSuffix("/v1/sync") {
+            candidate.removeLast("/v1/sync".count)
+        }
+        while candidate.hasSuffix("/") {
+            candidate.removeLast()
+        }
+
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              (components.path.isEmpty || components.path == "/") else {
+            return PCSyncService.defaultRelayBaseURL
+        }
+
+        let validHost = host.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D
+                || v == 0x2E
+        }
+        guard validHost else {
+            return PCSyncService.defaultRelayBaseURL
+        }
+        if let port = components.port {
+            guard (1...65535).contains(port) else {
+                return PCSyncService.defaultRelayBaseURL
+            }
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    private static func validatedSyncKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "YOUR_SYNC_KEY" }
+        let isValid = trimmed.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E // .
+                || v == 0x5F // _
+                || v == 0x3A // :
+                || v == 0x2D // -
+        }
+        return isValid ? trimmed : "YOUR_SYNC_KEY"
+    }
+
+    private static func powerShellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+    }
+
+    private static func bashSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private var effectiveSyncBaseAndKey: (base: String, key: String) {
-        let base = pcSync.relayServerURL
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let effectiveBase = base.isEmpty ? PCSyncService.defaultRelayBaseURL : base
-        let safeKey = pcSync.permanentSyncKey.isEmpty ? "YOUR_SYNC_KEY" : pcSync.permanentSyncKey
+        let effectiveBase = Self.normalizedRelayOrigin(pcSync.relayServerURL)
+        let safeKey = Self.validatedSyncKey(pcSync.permanentSyncKey)
         return (effectiveBase, safeKey)
     }
 
     private var windowsPowerShellCLICommand: String {
         let info = effectiveSyncBaseAndKey
-        return "curl.exe -fsSL \(info.base)/sync.mjs -o \"$env:TEMP\\3012-sync.mjs\"; node \"$env:TEMP\\3012-sync.mjs\" --key \(info.key)"
+        let quotedScriptURL = Self.powerShellSingleQuote("\(info.base)/sync.mjs")
+        let quotedKey = Self.powerShellSingleQuote(info.key)
+        return "curl.exe -fsSL \(quotedScriptURL) -o \"$env:TEMP\\3012-sync.mjs\"; node \"$env:TEMP\\3012-sync.mjs\" --key \(quotedKey)"
     }
 
     private var unixBashCLICommand: String {
         let info = effectiveSyncBaseAndKey
-        return "curl -fsSL \(info.base)/sync.mjs -o /tmp/3012-sync.mjs && node /tmp/3012-sync.mjs --key \(info.key)"
+        let quotedScriptURL = Self.bashSingleQuote("\(info.base)/sync.mjs")
+        let quotedKey = Self.bashSingleQuote(info.key)
+        return "curl -fsSL \(quotedScriptURL) -o /tmp/3012-sync.mjs && node /tmp/3012-sync.mjs --key \(quotedKey)"
     }
 
     private var activeCLICommand: String {
@@ -74,8 +190,14 @@ public struct PCSyncCompanionSheet: View {
             .onAppear {
                 pcSync.attachWorkspace(workspace)
             }
-            .sheet(isPresented: $showOutgoingReview) { OutgoingSyncReviewSheet(service: pcSync) }
-            .sheet(isPresented: $showIncomingReview) { SyncReviewSheet(workspace: workspace) }
+            .sheet(item: $activeSheet) { route in
+                switch route {
+                case .outgoing:
+                    OutgoingSyncReviewSheet(service: pcSync)
+                case .incoming:
+                    SyncReviewSheet(workspace: workspace)
+                }
+            }
         }
     }
 
@@ -399,8 +521,8 @@ public struct PCSyncCompanionSheet: View {
 
     private var manualAndOutboxSection: some View {
         Section {
-            Button("Xem trước Outbox (\(pcSync.pendingOutboxCount))") { showOutgoingReview = true }
-            Button("Duyệt thay đổi nhận về (\(workspace.syncReviews.count))") { showIncomingReview = true }
+            Button("Xem trước Outbox (\(pcSync.pendingOutboxCount))") { activeSheet = .outgoing }
+            Button("Duyệt thay đổi nhận về (\(workspace.syncReviews.count))") { activeSheet = .incoming }
             Text("Thay đổi khi lưu được xếp hàng; cần duyệt trước khi gửi/nhận. Cập nhật extension hoặc dùng script mới được tạo trong app.")
                 .font(.footnote).foregroundColor(.secondary)
             pullPushButtonsRow
@@ -430,7 +552,7 @@ public struct PCSyncCompanionSheet: View {
             IDEActionButton(prominence: .secondary, tint: .accentColor, fullWidth: true, compact: true) {
                 Task { () -> Void in
                     await pcSync.pushFullWorkspaceToPC()
-                    showOutgoingReview = true
+                    activeSheet = .outgoing
                 }
             } label: {
                 HStack(spacing: 5) {

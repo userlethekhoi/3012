@@ -13,13 +13,25 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         guard let newURL = request.url,
-              newURL.scheme?.lowercased() == "https" else {
+              newURL.scheme?.lowercased() == "https",
+              newURL.port == nil || newURL.port == 443,
+              newURL.user == nil,
+              newURL.password == nil,
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(newURL.absoluteString) else {
             completionHandler(nil)
             return
         }
         var sanitized = request
-        if newURL.scheme?.lowercased() != "https" || newURL.host?.lowercased() != "api.github.com" {
+        if newURL.host?.lowercased() != "api.github.com" {
+            let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+            if let existing = sanitized.allHTTPHeaderFields {
+                for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
+                    sanitized.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
     }
@@ -38,17 +50,20 @@ private final class GitArchiveSessionBox: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 300
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
         let created = URLSession(configuration: cfg, delegate: GitHubRedirectSanitizerDelegate(), delegateQueue: nil)
         session = created
         return created
     }
 
-    func finishTasksAndInvalidate() {
+    func invalidateAndCancel() {
         lock.lock()
         let existing = session
         session = nil
         lock.unlock()
-        existing?.finishTasksAndInvalidate()
+        existing?.invalidateAndCancel()
     }
 }
 
@@ -287,7 +302,76 @@ public final class GitService: ObservableObject {
     public init() {}
 
     deinit {
-        archiveSessionBox.finishTasksAndInvalidate()
+        archiveSessionBox.invalidateAndCancel()
+    }
+
+    private nonisolated func performBoundedGitHubRequest(
+        _ request: URLRequest,
+        maxBytes: Int = 10 * 1024 * 1024
+    ) async throws -> (Data, URLResponse) {
+        let session = archiveSessionBox.getOrCreate()
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if let finalURL = response.url,
+           !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            throw NSError(domain: "GitService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
+            ])
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw NSError(domain: "GitService", code: -1004, userInfo: [
+                NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+            ])
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw NSError(domain: "GitService", code: -1004, userInfo: [
+                    NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+                ])
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
+    private static func readBoundedRegularWorkspaceFile(
+        relativePath: String,
+        workspaceRoot: URL,
+        maxBytes: Int = 2_000_000
+    ) -> (data: Data?, exceededLimit: Bool) {
+        guard AgentFilePatchEngine.isSafeRelativePath(relativePath),
+              !GitSecretScanHelper.hasSymlinkInRelativeChain(relativePath, under: workspaceRoot) else {
+            return (nil, false)
+        }
+        let fileURL = workspaceRoot.appendingPathComponent(relativePath)
+        var st = Darwin.stat()
+        guard Darwin.lstat(fileURL.path, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            return (nil, false)
+        }
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        guard WorkspaceManager.canonicalPath(fileURL).hasPrefix(rootPrefix) else {
+            return (nil, false)
+        }
+        if st.st_size > Int64(maxBytes) {
+            return (nil, true)
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return (nil, false)
+        }
+        defer { try? handle.close() }
+        guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()) else {
+            return (nil, false)
+        }
+        if data.count > maxBytes {
+            return (nil, true)
+        }
+        return (data, false)
     }
 
     private func workspaceMetaDirectory(for workspaceRoot: URL) -> URL {
@@ -642,11 +726,18 @@ public final class GitService: ObservableObject {
     }
 
     public func discardChanges(for filePath: String, workspaceRoot: URL) async {
-        guard WorkspaceManager.isSafeRelativeSyncPath(filePath) else { return }
+        guard WorkspaceManager.isSafeRelativeSyncPath(filePath),
+              !GitSecretScanHelper.hasSymlinkInRelativeChain(filePath, under: workspaceRoot),
+              let targetURL = try? ProjectFileAccess.target(filePath, root: workspaceRoot) else {
+            return
+        }
         let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        let targetURL = workspaceRoot.appendingPathComponent(filePath)
         guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return }
+        var st = Darwin.stat()
+        if Darwin.lstat(targetURL.path, &st) == 0 {
+            guard (UInt32(st.st_mode) & UInt32(S_IFMT)) != UInt32(S_IFLNK) else { return }
+        }
 
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
@@ -670,10 +761,15 @@ public final class GitService: ObservableObject {
         }()
         let snapshot = commits.first?.snapshotFiles ?? fallbackBaseline
         if let oldContent = snapshot[filePath] ?? deletedGhosts[filePath] {
-            if let current = try? String(contentsOf: targetURL, encoding: .utf8) {
+            if let current = TextFileTransaction.readSnapshot(at: targetURL, maxBytes: 512 * 1024) {
                 FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: current, label: "Before Discard")
             }
+            guard !GitSecretScanHelper.hasSymlinkInRelativeChain(filePath, under: workspaceRoot) else { return }
             try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var checkStat = Darwin.stat()
+            if Darwin.lstat(targetURL.path, &checkStat) == 0 {
+                guard (UInt32(checkStat.st_mode) & UInt32(S_IFMT)) != UInt32(S_IFLNK) else { return }
+            }
             try? oldContent.write(to: targetURL, atomically: true, encoding: .utf8)
             if deletedGhosts.removeValue(forKey: filePath) != nil {
                 try? FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
@@ -686,7 +782,13 @@ public final class GitService: ObservableObject {
                 }
             }
         } else {
-            if let current = try? String(contentsOf: targetURL, encoding: .utf8) {
+            guard !GitSecretScanHelper.hasSymlinkInRelativeChain(filePath, under: workspaceRoot) else { return }
+            var rmStat = Darwin.stat()
+            guard Darwin.lstat(targetURL.path, &rmStat) == 0,
+                  (UInt32(rmStat.st_mode) & UInt32(S_IFMT)) != UInt32(S_IFLNK) else {
+                return
+            }
+            if let current = TextFileTransaction.readSnapshot(at: targetURL, maxBytes: 512 * 1024) {
                 FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: current, label: "Before Discard Untracked")
             }
             try? FileManager.default.removeItem(at: targetURL)
@@ -872,7 +974,7 @@ public final class GitService: ObservableObject {
         do {
             let pat = resolvedGitHubToken
             let metaReq = makeGitHubRequest(url: metaURL, pat: pat)
-            let (metaData, metaResp) = try await URLSession.shared.data(for: metaReq)
+            let (metaData, metaResp) = try await performBoundedGitHubRequest(metaReq)
             let metaStatus = (metaResp as? HTTPURLResponse)?.statusCode ?? 0
             switch metaStatus {
             case 200...299:
@@ -934,7 +1036,9 @@ public final class GitService: ObservableObject {
             let extractTemp = fm.temporaryDirectory.appendingPathComponent("gh_clone_\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: extractTemp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: extractTemp) }
-            try fm.unzipItem(at: tempZipURL, to: extractTemp)
+            try await Task.detached(priority: .userInitiated) {
+                try SafeZipExtractor.extract(from: tempZipURL, to: extractTemp)
+            }.value
 
             let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
@@ -1102,7 +1206,7 @@ public final class GitService: ObservableObject {
                 statusBanner = "Invalid GitHub commit URL."
                 return false
             }
-            let (commitData, commitResp) = try await URLSession.shared.data(for: makeGitHubRequest(url: commitURL, pat: pat))
+            let (commitData, commitResp) = try await performBoundedGitHubRequest(makeGitHubRequest(url: commitURL, pat: pat))
             let commitHTTP = (commitResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(commitHTTP),
                   let commitJSON = try? JSONSerialization.jsonObject(with: commitData) as? [String: Any],
@@ -1120,7 +1224,7 @@ public final class GitService: ObservableObject {
                 statusBanner = "Invalid GitHub tree URL."
                 return false
             }
-            let (remoteTreeData, remoteTreeResp) = try await URLSession.shared.data(for: makeGitHubRequest(url: remoteTreeURL, pat: pat))
+            let (remoteTreeData, remoteTreeResp) = try await performBoundedGitHubRequest(makeGitHubRequest(url: remoteTreeURL, pat: pat))
             let remoteTreeHTTP = (remoteTreeResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(remoteTreeHTTP),
                   let remoteTreeJSON = try? JSONSerialization.jsonObject(with: remoteTreeData) as? [String: Any],
@@ -1147,12 +1251,16 @@ public final class GitService: ObservableObject {
             var skippedLargeCount = 0
 
             for relPath in upsertPaths {
-                let fileURL = workspaceRoot.appendingPathComponent(relPath)
-                guard let fileData = try? Data(contentsOf: fileURL) else { continue }
-                if fileData.count > 2_000_000 {
+                let readRes = Self.readBoundedRegularWorkspaceFile(
+                    relativePath: relPath,
+                    workspaceRoot: workspaceRoot,
+                    maxBytes: 2_000_000
+                )
+                if readRes.exceededLimit {
                     skippedLargeCount += 1
                     continue
                 }
+                guard let fileData = readRes.data else { continue }
                 let localSHA1 = gitBlobSHA1(for: fileData)
                 if remoteBlobSHAs[relPath] == localSHA1 {
                     continue
@@ -1166,7 +1274,7 @@ public final class GitService: ObservableObject {
                 blobReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 blobReq.httpBody = try JSONSerialization.data(withJSONObject: blobPayload)
 
-                let (blobData, blobResp) = try await URLSession.shared.data(for: blobReq)
+                let (blobData, blobResp) = try await performBoundedGitHubRequest(blobReq)
                 let blobHTTP = (blobResp as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200...299).contains(blobHTTP),
                       let blobJSON = try? JSONSerialization.jsonObject(with: blobData) as? [String: Any],
@@ -1234,7 +1342,7 @@ public final class GitService: ObservableObject {
             treeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             treeReq.httpBody = try JSONSerialization.data(withJSONObject: treeBody)
 
-            let (newTreeData, newTreeResp) = try await URLSession.shared.data(for: treeReq)
+            let (newTreeData, newTreeResp) = try await performBoundedGitHubRequest(treeReq)
             let newTreeHTTP = (newTreeResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(newTreeHTTP),
                   let newTreeJSON = try? JSONSerialization.jsonObject(with: newTreeData) as? [String: Any],
@@ -1264,7 +1372,7 @@ public final class GitService: ObservableObject {
             newCommitReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             newCommitReq.httpBody = try JSONSerialization.data(withJSONObject: commitBody)
 
-            let (newCommitData, newCommitResp) = try await URLSession.shared.data(for: newCommitReq)
+            let (newCommitData, newCommitResp) = try await performBoundedGitHubRequest(newCommitReq)
             let newCommitHTTP = (newCommitResp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(newCommitHTTP),
                   let newCommitJSON = try? JSONSerialization.jsonObject(with: newCommitData) as? [String: Any],
@@ -1284,7 +1392,7 @@ public final class GitService: ObservableObject {
             patchReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             patchReq.httpBody = try JSONSerialization.data(withJSONObject: patchBody)
 
-            let (patchData, patchResp) = try await URLSession.shared.data(for: patchReq)
+            let (patchData, patchResp) = try await performBoundedGitHubRequest(patchReq)
             let patchHTTP = (patchResp as? HTTPURLResponse)?.statusCode ?? 0
             if patchHTTP == 422 && !force {
                 lastPushRejectedNonFastForward = true
@@ -1373,7 +1481,7 @@ public final class GitService: ObservableObject {
         guard let refURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "ref", "heads"] + branchSegments) else {
             return nil
         }
-        let (refData, refResp) = try await URLSession.shared.data(for: makeGitHubRequest(url: refURL, pat: pat))
+        let (refData, refResp) = try await performBoundedGitHubRequest(makeGitHubRequest(url: refURL, pat: pat))
         let refHTTP = (refResp as? HTTPURLResponse)?.statusCode ?? 0
         if (200...299).contains(refHTTP),
            let json = try? JSONSerialization.jsonObject(with: refData) as? [String: Any],
@@ -1384,7 +1492,7 @@ public final class GitService: ObservableObject {
 
         // Check if repo has a default branch we can branch from, OR is completely empty
         if let repoURL = githubAPIURL(pathSegments: ["repos", owner, repo]),
-           let (repoData, repoResp) = try? await URLSession.shared.data(for: makeGitHubRequest(url: repoURL, pat: pat)),
+           let (repoData, repoResp) = try? await performBoundedGitHubRequest(makeGitHubRequest(url: repoURL, pat: pat)),
            let repoHTTP = (repoResp as? HTTPURLResponse)?.statusCode,
            (200...299).contains(repoHTTP),
            let repoJSON = try? JSONSerialization.jsonObject(with: repoData) as? [String: Any],
@@ -1392,7 +1500,7 @@ public final class GitService: ObservableObject {
            defaultBranch != branch {
             let defSegs = defaultBranch.split(separator: "/").map(String.init)
             if let defRefURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "ref", "heads"] + defSegs),
-               let (defData, defResp) = try? await URLSession.shared.data(for: makeGitHubRequest(url: defRefURL, pat: pat)),
+               let (defData, defResp) = try? await performBoundedGitHubRequest(makeGitHubRequest(url: defRefURL, pat: pat)),
                let defHTTP = (defResp as? HTTPURLResponse)?.statusCode,
                (200...299).contains(defHTTP),
                let defJSON = try? JSONSerialization.jsonObject(with: defData) as? [String: Any],
@@ -1405,7 +1513,7 @@ public final class GitService: ObservableObject {
                     "ref": "refs/heads/\(branch)",
                     "sha": baseSHA
                 ])
-                let (_, cResp) = try await URLSession.shared.data(for: createReq)
+                let (_, cResp) = try await performBoundedGitHubRequest(createReq)
                 if let cHTTP = (cResp as? HTTPURLResponse)?.statusCode, (200...201).contains(cHTTP) {
                     return (baseSHA, nil)
                 }
@@ -1414,27 +1522,34 @@ public final class GitService: ObservableObject {
 
         // Completely empty repository (HTTP 404/409): bootstrap first file via Contents API so Git Data API unlocks
         if refHTTP == 404 || refHTTP == 409,
-           let firstPath = firstBootstrapFile,
-           let firstData = try? Data(contentsOf: workspaceRoot.appendingPathComponent(firstPath)),
-           let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + firstPath.split(separator: "/").map(String.init)) {
-            let putBody: [String: Any] = [
-                "message": commitMessage.isEmpty ? "Initial commit from 3012 Mobile IDE" : commitMessage,
-                "content": firstData.base64EncodedString(),
-                "branch": branch
-            ]
-            var putReq = makeGitHubRequest(url: contentsURL, method: "PUT", pat: pat)
-            putReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            putReq.httpBody = try JSONSerialization.data(withJSONObject: putBody)
-            let (putData, putResp) = try await URLSession.shared.data(for: putReq)
-            let putHTTP = (putResp as? HTTPURLResponse)?.statusCode ?? 0
-            if (200...201).contains(putHTTP),
-               let putJSON = try? JSONSerialization.jsonObject(with: putData) as? [String: Any],
-               let commitObj = putJSON["commit"] as? [String: Any],
-               let sha = commitObj["sha"] as? String {
-                return (sha, firstPath)
+           let firstPath = firstBootstrapFile {
+            let firstRead = Self.readBoundedRegularWorkspaceFile(
+                relativePath: firstPath,
+                workspaceRoot: workspaceRoot,
+                maxBytes: 2_000_000
+            )
+            if !firstRead.exceededLimit,
+               let firstData = firstRead.data,
+               let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + firstPath.split(separator: "/").map(String.init)) {
+                let putBody: [String: Any] = [
+                    "message": commitMessage.isEmpty ? "Initial commit from 3012 Mobile IDE" : commitMessage,
+                    "content": firstData.base64EncodedString(),
+                    "branch": branch
+                ]
+                var putReq = makeGitHubRequest(url: contentsURL, method: "PUT", pat: pat)
+                putReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                putReq.httpBody = try JSONSerialization.data(withJSONObject: putBody)
+                let (putData, putResp) = try await performBoundedGitHubRequest(putReq)
+                let putHTTP = (putResp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...201).contains(putHTTP),
+                   let putJSON = try? JSONSerialization.jsonObject(with: putData) as? [String: Any],
+                   let commitObj = putJSON["commit"] as? [String: Any],
+                   let sha = commitObj["sha"] as? String {
+                    return (sha, firstPath)
+                }
+                statusBanner = L10n.tr("Không khởi tạo được repo trống: \(githubErrorMessage(from: putData, statusCode: putHTTP))", "Failed bootstrapping empty repo: \(githubErrorMessage(from: putData, statusCode: putHTTP))")
+                return nil
             }
-            statusBanner = L10n.tr("Không khởi tạo được repo trống: \(githubErrorMessage(from: putData, statusCode: putHTTP))", "Failed bootstrapping empty repo: \(githubErrorMessage(from: putData, statusCode: putHTTP))")
-            return nil
         }
 
         statusBanner = L10n.tr("Không đọc được nhánh '\(branch)': \(githubErrorMessage(from: refData, statusCode: refHTTP))", "Failed reading branch '\(branch)': \(githubErrorMessage(from: refData, statusCode: refHTTP))")
@@ -1446,7 +1561,7 @@ public final class GitService: ObservableObject {
         let pat = resolvedGitHubToken
         guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "branches"], queryItems: [URLQueryItem(name: "per_page", value: "50")]) else { return [currentBranch] }
         let req = makeGitHubRequest(url: url, pat: pat)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedGitHubRequest(req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return [currentBranch]
@@ -1461,7 +1576,7 @@ public final class GitService: ObservableObject {
             return nil
         }
         let req = makeGitHubRequest(url: url, pat: pat)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedGitHubRequest(req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1537,7 +1652,9 @@ public final class GitService: ObservableObject {
             let extractTemp = fm.temporaryDirectory.appendingPathComponent("gh_pull_\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: extractTemp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: extractTemp) }
-            try fm.unzipItem(at: tempZipURL, to: extractTemp)
+            try await Task.detached(priority: .userInitiated) {
+                try SafeZipExtractor.extract(from: tempZipURL, to: extractTemp)
+            }.value
             let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
                 var st = Darwin.stat()
@@ -1567,15 +1684,26 @@ public final class GitService: ObservableObject {
                     return false
                 }
             }
-            let (updatedCount, archiveRelPaths) = try copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline, workspace: workspace)
+            let (updatedCount, archiveRelPaths) = try await copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline, workspace: workspace)
 
             // Remove tracked files that were deleted upstream ONLY when they have no local uncommitted edits
+            let workspaceRootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+            let workspaceRootPrefix = workspaceRootCanon == "/" ? "/" : workspaceRootCanon + "/"
             var removedCount = 0
             for (trackedRel, oldText) in previousBaseline where !archiveRelPaths.contains(trackedRel) {
-                guard WorkspaceManager.isSafeRelativeSyncPath(trackedRel) else { continue }
-                let localURL = workspaceRoot.appendingPathComponent(trackedRel)
-                guard fm.fileExists(atPath: localURL.path) else { continue }
-                if let currentLocalText = try? String(contentsOf: localURL, encoding: .utf8), currentLocalText == oldText {
+                guard WorkspaceManager.isSafeRelativeSyncPath(trackedRel),
+                      !GitSecretScanHelper.hasSymlinkInRelativeChain(trackedRel, under: workspaceRoot),
+                      let localURL = try? ProjectFileAccess.target(trackedRel, root: workspaceRoot) else {
+                    continue
+                }
+                var st = Darwin.stat()
+                guard Darwin.lstat(localURL.path, &st) == 0,
+                      (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                      WorkspaceManager.canonicalPath(localURL).hasPrefix(workspaceRootPrefix) else {
+                    continue
+                }
+                if let currentLocalText = TextFileTransaction.readSnapshot(at: localURL, maxBytes: 2 * 1024 * 1024),
+                   currentLocalText == oldText {
                     FileTimelineAndArchiveService.shared.recordSnapshot(for: localURL, content: currentLocalText, label: "Before Git Pull Remove")
                     try fm.removeItem(at: localURL)
                     removedCount += 1
@@ -1623,7 +1751,7 @@ public final class GitService: ObservableObject {
         let rangeExpr = "\(lastSyncedRemoteCommitSHA)...\(currentBranch)"
         guard let url = githubAPIURL(pathSegments: ["repos", owner, repo, "compare", rangeExpr]) else { return }
         let req = makeGitHubRequest(url: url, pat: pat)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await performBoundedGitHubRequest(req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1636,11 +1764,7 @@ public final class GitService: ObservableObject {
     public func createAndCheckoutBranch(name: String, workspaceRoot: URL) async -> Bool {
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty,
-              !clean.contains(" "),
-              !clean.contains(".."),
-              !clean.hasPrefix("/"),
-              !clean.hasSuffix("/") else {
+        guard isValidGitBranchName(clean) else {
             statusBanner = L10n.tr("Tên branch không hợp lệ (không chứa khoảng trắng hoặc '..').", "Invalid branch name.")
             return false
         }
@@ -1655,7 +1779,7 @@ public final class GitService: ObservableObject {
                     "ref": "refs/heads/\(clean)",
                     "sha": baseSHA
                 ])
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                if let (data, resp) = try? await performBoundedGitHubRequest(req),
                    let http = resp as? HTTPURLResponse {
                     if !(200...201).contains(http.statusCode) && http.statusCode != 422 {
                         statusBanner = L10n.tr("Tạo branch trên GitHub thất bại: \(githubErrorMessage(from: data, statusCode: http.statusCode))", "Failed creating remote branch: \(githubErrorMessage(from: data, statusCode: http.statusCode))")
@@ -1704,7 +1828,7 @@ public final class GitService: ObservableObject {
                 "head": sourceHead,
                 "base": targetBase
             ])
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await performBoundedGitHubRequest(req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...201).contains(code),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1760,10 +1884,154 @@ public final class GitService: ObservableObject {
         }
     }
 
-    private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL, baseline: [String: String], workspace: WorkspaceManager?) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
-        guard workspace?.isApplyingAgentCheckpoint != true else {
-            throw ProjectAgentFailure.recovery("Đang áp dụng checkpoint/Files sync. Chờ hoàn tất rồi Pull lại; chưa thay file từ archive.")
+    private struct PullPreflightOutput: Sendable {
+        struct ConflictEntry: Sendable {
+            let operation: EditorSyncReview.Operation
+            let path: String
+            let content: String?
         }
+
+        struct PendingUpdate: Sendable {
+            let source: URL
+            let destination: URL
+            let relativePath: String
+        }
+
+        let archivePaths: Set<String>
+        let conflicts: [ConflictEntry]
+        let updates: [PendingUpdate]
+    }
+
+    private nonisolated static let maxPulledFileBytes: Int64 = 20 * 1024 * 1024
+    private nonisolated static let pullCompareChunkBytes = 64 * 1024
+
+    private nonisolated static func filesAreEqualChunked(urlA: URL, urlB: URL) -> Bool {
+        var stA = Darwin.stat()
+        var stB = Darwin.stat()
+        guard Darwin.lstat(urlA.path, &stA) == 0,
+              Darwin.lstat(urlB.path, &stB) == 0,
+              (UInt32(stA.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              (UInt32(stB.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              stA.st_size == stB.st_size else {
+            return false
+        }
+        if stA.st_size == 0 {
+            return true
+        }
+        guard let handleA = try? FileHandle(forReadingFrom: urlA),
+              let handleB = try? FileHandle(forReadingFrom: urlB) else {
+            return false
+        }
+        defer {
+            try? handleA.close()
+            try? handleB.close()
+        }
+        do {
+            while true {
+                let chunkA = try handleA.read(upToCount: pullCompareChunkBytes) ?? Data()
+                let chunkB = try handleB.read(upToCount: pullCompareChunkBytes) ?? Data()
+                if chunkA.isEmpty && chunkB.isEmpty {
+                    return true
+                }
+                if chunkA != chunkB {
+                    return false
+                }
+            }
+        } catch {
+            return false
+        }
+    }
+
+    private nonisolated static func fileMatchesUTF8TextChunked(at url: URL, expectedText: String) -> Bool {
+        let expectedData = Data(expectedText.utf8)
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size == Int64(expectedData.count) else {
+            return false
+        }
+        if expectedData.isEmpty {
+            return true
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        do {
+            var offset = 0
+            while offset < expectedData.count {
+                let toRead = min(pullCompareChunkBytes, expectedData.count - offset)
+                guard let chunk = try handle.read(upToCount: toRead),
+                      chunk.count == toRead,
+                      expectedData[offset..<(offset + toRead)] == chunk else {
+                    return false
+                }
+                offset += toRead
+            }
+            let trailing = try handle.read(upToCount: 1) ?? Data()
+            return trailing.isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    private nonisolated static func streamCopyAtomicallyBounded(
+        from srcURL: URL,
+        to dstURL: URL,
+        maxBytes: Int64
+    ) throws {
+        let fm = FileManager.default
+        let parentDir = dstURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        let tmpURL = parentDir.appendingPathComponent(".3012_pull_tmp_\(UUID().uuidString)")
+        let inHandle = try FileHandle(forReadingFrom: srcURL)
+        defer { try? inHandle.close() }
+
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            throw ProjectAgentFailure.recovery("Could not open staging file for \(dstURL.lastPathComponent).")
+        }
+        let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var copied: Int64 = 0
+        do {
+            defer { try? outHandle.close() }
+            while true {
+                guard let chunk = try inHandle.read(upToCount: pullCompareChunkBytes), !chunk.isEmpty else {
+                    break
+                }
+                copied += Int64(chunk.count)
+                if copied > maxBytes {
+                    throw ProjectAgentFailure.limit("Pulled file exceeds \(maxBytes / (1024 * 1024)) MiB limit: \(dstURL.lastPathComponent)")
+                }
+                try outHandle.write(contentsOf: chunk)
+            }
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            throw error
+        }
+
+        do {
+            var dstStat = Darwin.stat()
+            if Darwin.lstat(dstURL.path, &dstStat) == 0 {
+                guard (UInt32(dstStat.st_mode) & UInt32(S_IFMT)) != UInt32(S_IFLNK) else {
+                    throw ProjectAgentFailure.invalidPath(dstURL.lastPathComponent)
+                }
+                _ = try fm.replaceItemAt(dstURL, withItemAt: tmpURL)
+            } else {
+                try fm.moveItem(at: tmpURL, to: dstURL)
+            }
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            throw error
+        }
+    }
+
+    private nonisolated static func preflightPulledArchive(
+        from extractedRoot: URL,
+        into workspaceRoot: URL,
+        baseline: [String: String]
+    ) throws -> PullPreflightOutput {
         let fm = FileManager.default
         let rootPath = WorkspaceManager.canonicalPath(extractedRoot)
         let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
@@ -1774,11 +2042,13 @@ public final class GitService: ObservableObject {
         ) else {
             throw ProjectAgentFailure.recovery("Could not enumerate the downloaded archive; no files changed.")
         }
-        var updatedCount = 0
+
         var archivePaths = Set<String>()
-        var updates: [(source: URL, destination: URL)] = []
-        var conflict: Error?
+        var updates: [PullPreflightOutput.PendingUpdate] = []
+        var conflicts: [PullPreflightOutput.ConflictEntry] = []
+
         for case let srcURL as URL in enumerator {
+            try Task.checkCancellation()
             var st = Darwin.stat()
             guard Darwin.lstat(srcURL.path, &st) == 0 else { continue }
             let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
@@ -1795,48 +2065,124 @@ public final class GitService: ObservableObject {
             let srcCanon = WorkspaceManager.canonicalPath(srcURL)
             guard srcCanon.hasPrefix(rootPrefix) else { continue }
             let rel = String(srcCanon.dropFirst(rootPrefix.count))
-            guard WorkspaceManager.isSafeRelativeSyncPath(rel) else { continue }
+            guard AgentFilePatchEngine.isSafeRelativePath(rel) else { continue }
+            if st.st_size > maxPulledFileBytes {
+                throw ProjectAgentFailure.limit("Pulled file exceeds 20 MiB limit: \(rel)")
+            }
             archivePaths.insert(rel)
 
+            guard !GitSecretScanHelper.hasSymlinkInRelativeChain(rel, under: workspaceRoot) else {
+                throw ProjectAgentFailure.invalidPath(rel)
+            }
             let dstURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
 
-            let newData = try Data(contentsOf: srcURL)
-            let existingData = fm.fileExists(atPath: dstURL.path) ? try Data(contentsOf: dstURL) : nil
-            do { try TextFileTransaction.validatePull(existing: existingData, baseline: baseline[rel], incoming: newData, path: rel) }
-            catch {
-                if let text = String(data: newData, encoding: .utf8) {
-                    workspace?.stageSyncReview(operation: .upsert, path: rel, content: text, source: "Git Pull")
+            var dstStat = Darwin.stat()
+            if Darwin.lstat(dstURL.path, &dstStat) == 0 {
+                let dstType = UInt32(dstStat.st_mode) & UInt32(S_IFMT)
+                if dstType == UInt32(S_IFLNK) {
+                    throw ProjectAgentFailure.invalidPath(rel)
                 }
-                conflict = error
+                if filesAreEqualChunked(urlA: srcURL, urlB: dstURL) {
+                    continue
+                }
+                let matchesBaseline = baseline[rel].map {
+                    fileMatchesUTF8TextChunked(at: dstURL, expectedText: $0)
+                } ?? false
+                if matchesBaseline {
+                    updates.append(PullPreflightOutput.PendingUpdate(source: srcURL, destination: dstURL, relativePath: rel))
+                } else {
+                    let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
+                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
+                }
+            } else if baseline[rel] != nil {
+                // Tracked file was deleted locally -> conflict
+                let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
+                conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
+            } else {
+                updates.append(PullPreflightOutput.PendingUpdate(source: srcURL, destination: dstURL, relativePath: rel))
             }
-            updates.append((srcURL, dstURL))
         }
-        // Preflight the entire archive and upstream deletions before changing any file.
+
+        // Preflight upstream deletions before mutating any file
         for (rel, oldText) in baseline where !archivePaths.contains(rel) {
-            let localURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
-            if fm.fileExists(atPath: localURL.path),
-               try Data(contentsOf: localURL) != Data(oldText.utf8) {
-                workspace?.stageSyncReview(operation: .delete, path: rel, source: "Git Pull")
-                conflict = ProjectAgentFailure.conflict(rel)
+            try Task.checkCancellation()
+            guard AgentFilePatchEngine.isSafeRelativePath(rel),
+                  !GitSecretScanHelper.hasSymlinkInRelativeChain(rel, under: workspaceRoot) else {
+                throw ProjectAgentFailure.invalidPath(rel)
             }
-        }
-        if let conflict {
-            workspace?.flushEditorSession()
-            throw conflict
-        }
-        for (srcURL, dstURL) in updates {
-            let newData = try Data(contentsOf: srcURL)
-            if let existingData = try? Data(contentsOf: dstURL) {
-                if existingData == newData { continue }
-                if let existingText = String(data: existingData, encoding: .utf8) {
-                    FileTimelineAndArchiveService.shared.recordSnapshot(for: dstURL, content: existingText, label: "Before Git Pull")
+            let localURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
+            var localStat = Darwin.stat()
+            if Darwin.lstat(localURL.path, &localStat) == 0 {
+                if (UInt32(localStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK) {
+                    throw ProjectAgentFailure.invalidPath(rel)
+                }
+                if !fileMatchesUTF8TextChunked(at: localURL, expectedText: oldText) {
+                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .delete, path: rel, content: nil))
                 }
             }
-            try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try newData.write(to: dstURL, options: .atomic)
-            updatedCount += 1
         }
-        return (updatedCount, archivePaths)
+
+        return PullPreflightOutput(archivePaths: archivePaths, conflicts: conflicts, updates: updates)
+    }
+
+    private func copyAllPulledFiles(
+        from extractedRoot: URL,
+        into workspaceRoot: URL,
+        baseline: [String: String],
+        workspace: WorkspaceManager?
+    ) async throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
+        guard workspace?.isApplyingAgentCheckpoint != true else {
+            throw ProjectAgentFailure.recovery("Đang áp dụng checkpoint/Files sync. Chờ hoàn tất rồi Pull lại; chưa thay file từ archive.")
+        }
+
+        let preflight = try await Task.detached(priority: .userInitiated) {
+            try GitService.preflightPulledArchive(
+                from: extractedRoot,
+                into: workspaceRoot,
+                baseline: baseline
+            )
+        }.value
+
+        if !preflight.conflicts.isEmpty {
+            for item in preflight.conflicts {
+                if item.operation == .upsert {
+                    if let text = item.content {
+                        workspace?.stageSyncReview(operation: .upsert, path: item.path, content: text, source: "Git Pull")
+                    }
+                } else {
+                    workspace?.stageSyncReview(operation: item.operation, path: item.path, content: item.content, source: "Git Pull")
+                }
+            }
+            workspace?.flushEditorSession()
+            throw ProjectAgentFailure.conflict(preflight.conflicts[0].path)
+        }
+
+        // Record bounded local timeline snapshots before overwriting existing files
+        for update in preflight.updates {
+            if let existingText = TextFileTransaction.readSnapshot(at: update.destination, maxBytes: 512 * 1024) {
+                FileTimelineAndArchiveService.shared.recordSnapshot(for: update.destination, content: existingText, label: "Before Git Pull")
+            }
+        }
+
+        let updatesToApply = preflight.updates
+        let updatedCount = try await Task.detached(priority: .userInitiated) {
+            var written = 0
+            for update in updatesToApply {
+                try Task.checkCancellation()
+                guard !GitSecretScanHelper.hasSymlinkInRelativeChain(update.relativePath, under: workspaceRoot) else {
+                    throw ProjectAgentFailure.invalidPath(update.relativePath)
+                }
+                try GitService.streamCopyAtomicallyBounded(
+                    from: update.source,
+                    to: update.destination,
+                    maxBytes: GitService.maxPulledFileBytes
+                )
+                written += 1
+            }
+            return written
+        }.value
+
+        return (updatedCount, preflight.archivePaths)
     }
 
     private func sanitizeExtractedCloneRoot(_ extractedRoot: URL, inside extractTemp: URL) throws {
@@ -2005,7 +2351,7 @@ public final class GitService: ObservableObject {
 
     public func selectBranch(_ branch: String, workspaceRoot: URL) {
         let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard isValidGitBranchName(trimmed) else { return }
         if lastLoadedMetaWorkspacePath != WorkspaceManager.canonicalPath(workspaceRoot) {
             loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         }

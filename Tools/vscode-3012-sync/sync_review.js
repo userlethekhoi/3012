@@ -13,13 +13,14 @@ function syncHasDirtyDocuments(fs, path, documents, targets) {
 }
 function makeSyncReview(fs, path, crypto, root, canWrite = () => true) {
   const base = fs.realpathSync(root);
+  const basePrefix = base.endsWith(path.sep) ? base : base + path.sep;
   const LIMIT = 8 * 1024 * 1024;
   function resolve(rel) {
     if (typeof rel !== "string" || !rel || rel.includes("\\") || rel.includes("\0") ||
         rel.startsWith("/") || rel.split("/").some(x => !x || x === "." || x === ".." ||
           [".git", ".3012", ".3012meta"].includes(x))) throw new Error("Unsafe sync path");
     const target = path.resolve(base, rel);
-    if (!target.startsWith(base + path.sep)) throw new Error("Outside workspace");
+    if (!target.startsWith(basePrefix)) throw new Error("Outside workspace");
     let current = base;
     for (const part of rel.split("/")) {
       current = path.join(current, part);
@@ -74,10 +75,18 @@ function makeSyncReview(fs, path, crypto, root, canWrite = () => true) {
     return paths.map(capture);
   }
   function backup(paths, id) {
+    const assertSafeDir = p => {
+      try {
+        const s = fs.lstatSync(p);
+        if (!s.isDirectory() || s.isSymbolicLink()) throw new Error("Unsafe backup directory");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    };
     const meta = path.join(base, ".3012");
-    if (fs.existsSync(meta) && (!fs.lstatSync(meta).isDirectory() || fs.lstatSync(meta).isSymbolicLink())) throw new Error("Unsafe backup directory");
+    assertSafeDir(meta);
     const parent = path.join(meta, "sync-backups");
-    if (fs.existsSync(parent) && fs.lstatSync(parent).isSymbolicLink()) throw new Error("Unsafe backup directory");
+    assertSafeDir(parent);
     fs.mkdirSync(parent, { recursive: true });
     const folder = path.join(parent, id);
     fs.mkdirSync(folder); // Exclusive backup, never replace previous history.

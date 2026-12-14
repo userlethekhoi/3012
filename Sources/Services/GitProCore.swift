@@ -1230,6 +1230,7 @@ public final class PairRoomStore: @unchecked Sendable {
 
               async function pushUpdate() {
                 if (hasConflict || currentRevision === 0) return;
+                const sentContent = editor.value;
                 const c = getCursorCoords();
                 try {
                   const res = await fetch('/__pair/update?token=' + encodeURIComponent(token), {
@@ -1239,7 +1240,7 @@ public final class PairRoomStore: @unchecked Sendable {
                       peerID: peerID,
                       displayName: nameEl.value.trim() || 'Guest',
                       baseRevision: currentRevision,
-                      content: editor.value,
+                      content: sentContent,
                       cursorLine: c.line,
                       cursorColumn: c.col
                     })
@@ -1249,14 +1250,21 @@ public final class PairRoomStore: @unchecked Sendable {
 
                   if (res.ok && data && data.accepted && data.snapshot) {
                     currentRevision = data.snapshot.revision;
-                    isDirty = false;
                     hasConflict = false;
                     conflictBar.style.display = 'none';
                     clearError();
                     revBadge.textContent = 'rev ' + currentRevision;
                     renderPeers(data.snapshot.peers);
                     statusDot.className = 'dot';
-                    statusText.textContent = 'Saved rev ' + currentRevision;
+                    if (editor.value === sentContent) {
+                      isDirty = false;
+                      statusText.textContent = 'Saved rev ' + currentRevision;
+                    } else {
+                      isDirty = true;
+                      statusText.textContent = 'Syncing newer edits…';
+                      clearTimeout(pushTimer);
+                      pushTimer = setTimeout(pushUpdate, 120);
+                    }
                   } else if (res.status === 409 && data && data.snapshot) {
                     latestServerSnapshot = data.snapshot;
                     hasConflict = true;

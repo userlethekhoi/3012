@@ -4,8 +4,21 @@ struct FileProviderSyncSheet: View {
     @ObservedObject var workspace: WorkspaceManager
     @Environment(\.dismiss) private var dismiss
     @State private var selectedID: UUID?
-    @State private var confirmDirection: FileProviderDirection?
-    @State private var unlinkID: UUID?
+    private enum FileProviderAlert {
+        case applyDirection(FileProviderDirection)
+        case unlink(UUID)
+
+        var title: String {
+            switch self {
+            case .applyDirection:
+                return L10n.tr("Xác nhận chiều đồng bộ", "Confirm Sync Direction")
+            case .unlink:
+                return L10n.tr("Ngắt liên kết?", "Unlink source?")
+            }
+        }
+    }
+
+    @State private var activeAlert: FileProviderAlert?
     private var selected: FileProviderLink? { workspace.fileProviderLinks.first { $0.id == selectedID } ?? workspace.fileProviderLinks.first }
     private var preview: FileProviderPreview? {
         guard let preview = workspace.fileProviderPreview, preview.linkID == selected?.id else { return nil }
@@ -52,24 +65,36 @@ struct FileProviderSyncSheet: View {
             .task(id: selected?.id) {
                 if let link = selected, !link.isFolder { await workspace.previewFileProvider(link.id) }
             }
-            .alert(L10n.tr("Xác nhận chiều đồng bộ", "Confirm Sync Direction"), isPresented: Binding(get: { confirmDirection != nil }, set: { if !$0 { confirmDirection = nil } })) {
-                Button(confirmDirection == .send
-                       ? L10n.tr("Ghi bản local về file gốc", "Write Local Copy to External File")
-                       : L10n.tr("Nhận bản ngoài về local", "Receive External Copy to Local"), role: .destructive) {
-                    if let direction = confirmDirection { Task { await workspace.applyFileProvider(direction) } }
-                    confirmDirection = nil
+            .alert(
+                activeAlert?.title ?? "",
+                isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } }),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .applyDirection(let direction):
+                    Button(direction == .send
+                           ? L10n.tr("Ghi bản local về file gốc", "Write Local Copy to External File")
+                           : L10n.tr("Nhận bản ngoài về local", "Receive External Copy to Local"), role: .destructive) {
+                        Task { await workspace.applyFileProvider(direction) }
+                    }
+                    Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+                case .unlink(let id):
+                    Button(L10n.tr("Ngắt liên kết", "Unlink"), role: .destructive) {
+                        workspace.unlinkFileProvider(id)
+                    }
+                    Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
                 }
-                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { confirmDirection = nil }
-            } message: {
-                Text(L10n.tr(
-                    "Sẽ thay thế toàn bộ file ở phía được chọn; nếu bản nguồn không tồn tại thì xóa file đích. App kiểm tra lại hai phía và lưu bản sao trước thay đổi. iCloud upload do hệ thống thực hiện sau khi ghi file.",
-                    "Replaces the target side with the chosen copy (or deletes if missing) after verifying both sides and saving a backup. iCloud upload is handled asynchronously by iOS."
-                ))
+            } message: { alert in
+                switch alert {
+                case .applyDirection:
+                    Text(L10n.tr(
+                        "Sẽ thay thế toàn bộ file ở phía được chọn; nếu bản nguồn không tồn tại thì xóa file đích. App kiểm tra lại hai phía và lưu bản sao trước thay đổi. iCloud upload do hệ thống thực hiện sau khi ghi file.",
+                        "Replaces the target side with the chosen copy (or deletes if missing) after verifying both sides and saving a backup. iCloud upload is handled asynchronously by iOS."
+                    ))
+                case .unlink:
+                    Text(L10n.tr("Giữ nguyên file hai bên. Với folder, ngắt cả các liên kết con.", "Keeps files on both sides untouched. For folders, child links are also removed."))
+                }
             }
-            .alert(L10n.tr("Ngắt liên kết?", "Unlink source?"), isPresented: Binding(get: { unlinkID != nil }, set: { if !$0 { unlinkID = nil } })) {
-                Button(L10n.tr("Ngắt liên kết", "Unlink"), role: .destructive) { if let id = unlinkID { workspace.unlinkFileProvider(id) }; unlinkID = nil }
-                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { unlinkID = nil }
-            } message: { Text(L10n.tr("Giữ nguyên file hai bên. Với folder, ngắt cả các liên kết con.", "Keeps files on both sides untouched. For folders, child links are also removed.")) }
         }
     }
 
@@ -90,7 +115,7 @@ struct FileProviderSyncSheet: View {
                 Button(L10n.tr("Lấy lại preview hai bên", "Refresh Diff Preview")) { Task { await workspace.previewFileProvider(link.id) } }
             }
             Button(L10n.tr("Chọn lại nguồn / cấp lại quyền…", "Relink Source / Re-authorize…")) { workspace.selectFileProviderSource(for: link.id) }
-            Button(L10n.tr("Ngắt liên kết…", "Unlink…"), role: .destructive) { unlinkID = link.id }
+            Button(L10n.tr("Ngắt liên kết…", "Unlink…"), role: .destructive) { activeAlert = .unlink(link.id) }
         }.disabled(workspace.fileProviderBusy)
     }
 
@@ -123,11 +148,11 @@ struct FileProviderSyncSheet: View {
             }
             Button(preview.external.missing
                    ? L10n.tr("Xóa local theo bản ngoài…", "Delete Local Copy…")
-                   : L10n.tr("Nhận Files/iCloud về local…", "Receive From Files/iCloud…"), role: .destructive) { confirmDirection = .receive }
+                   : L10n.tr("Nhận Files/iCloud về local…", "Receive From Files/iCloud…"), role: .destructive) { activeAlert = .applyDirection(.receive) }
                 .disabled(workspace.fileProviderBusy || preview.identical)
             Button(preview.local.missing
                    ? L10n.tr("Xóa file gốc theo local…", "Delete External File…")
-                   : L10n.tr("Ghi local về file gốc…", "Write Local to Files/iCloud…"), role: .destructive) { confirmDirection = .send }
+                   : L10n.tr("Ghi local về file gốc…", "Write Local to Files/iCloud…"), role: .destructive) { activeAlert = .applyDirection(.send) }
                 .disabled(workspace.fileProviderBusy || preview.identical || preview.hasUnsavedBuffer)
         }
     }

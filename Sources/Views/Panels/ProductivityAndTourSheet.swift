@@ -97,6 +97,61 @@ private enum ProductivityFileSafetyHelper {
         return String(data: data, encoding: .utf8)
     }
 
+    static func readExistingUTF8TextAtomically(
+        at url: URL,
+        relativePath: String,
+        maxBytes: Int = 2 * 1024 * 1024
+    ) throws -> String? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let openErr = errno
+            if openErr == ENOENT {
+                return nil
+            }
+            if openErr == ELOOP || openErr == EISDIR || openErr == ENOTDIR {
+                throw ProjectAgentFailure.invalidPath(relativePath)
+            }
+            let posixDesc = NSError(domain: NSPOSIXErrorDomain, code: Int(openErr)).localizedDescription
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(openErr),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to open \(relativePath): \(posixDesc)"]
+            )
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            let statErr = errno
+            Darwin.close(fd)
+            let posixDesc = NSError(domain: NSPOSIXErrorDomain, code: Int(statErr)).localizedDescription
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(statErr),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to inspect \(relativePath): \(posixDesc)"]
+            )
+        }
+
+        let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+        guard fileType == UInt32(S_IFREG) else {
+            Darwin.close(fd)
+            throw ProjectAgentFailure.invalidPath(relativePath)
+        }
+
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
+            Darwin.close(fd)
+            throw ProjectAgentFailure.limit("Text file exceeds \(maxBytes / (1024 * 1024)) MiB: \(url.lastPathComponent)")
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes, !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw ProjectAgentFailure.limit("Text file exceeds \(maxBytes / (1024 * 1024)) MiB or is binary: \(url.lastPathComponent)")
+        }
+        return text
+    }
+
     static func collectWorkspaceRelativePaths(root: URL, rootCanon: String) -> Set<String> {
         let fm = FileManager.default
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
@@ -295,13 +350,45 @@ private enum DroppedProviderReadOutcome: Sendable {
 private final class OneShotContinuationBox<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Never>?
+    private var resolvedValue: T?
+    private var isFinished = false
+    private let fallback: T
 
-    init(_ continuation: CheckedContinuation<T, Never>) {
+    init(fallback: T) {
+        self.fallback = fallback
+    }
+
+    init(_ continuation: CheckedContinuation<T, Never>, fallback: T) {
         self.continuation = continuation
+        self.fallback = fallback
+    }
+
+    deinit {
+        resumeOnce(returning: fallback)
+    }
+
+    @discardableResult
+    func attach(_ continuation: CheckedContinuation<T, Never>) -> Bool {
+        lock.lock()
+        if isFinished {
+            let value = resolvedValue ?? fallback
+            lock.unlock()
+            continuation.resume(returning: value)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
     }
 
     func resumeOnce(returning value: T) {
         lock.lock()
+        if isFinished {
+            lock.unlock()
+            return
+        }
+        isFinished = true
+        resolvedValue = value
         let pending = continuation
         continuation = nil
         lock.unlock()
@@ -309,8 +396,37 @@ private final class OneShotContinuationBox<T: Sendable>: @unchecked Sendable {
     }
 }
 
+private final class ProgressCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var progress: Progress?
+    private var isCancelled = false
+
+    func store(_ progress: Progress) {
+        lock.lock()
+        let shouldCancelNow = isCancelled
+        if !shouldCancelNow {
+            self.progress = progress
+        }
+        lock.unlock()
+        if shouldCancelNow {
+            progress.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let pending = progress
+        progress = nil
+        lock.unlock()
+        pending?.cancel()
+    }
+}
+
 @MainActor
 public enum WorkspaceFileDropImporter {
+    private static let maxBatchTotalBytes: Int = 15 * 1024 * 1024
+
     public static func importDroppedProviders(
         _ providers: [NSItemProvider],
         into workspace: WorkspaceManager,
@@ -376,23 +492,32 @@ public enum WorkspaceFileDropImporter {
         }
 
         var loadedItems: [(cleanName: String, content: String)] = []
+        var cumulativeUTF8Bytes = 0
         for provider in cappedProviders {
             if Task.isCancelled {
                 return ([], skippedReasons)
             }
             var readOutcome: DroppedProviderReadOutcome
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-               let droppedURL = await loadDroppedFileURL(from: provider) {
-                if Task.isCancelled {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                if let droppedURL = await loadDroppedFileURL(from: provider) {
+                    if Task.isCancelled {
+                        return ([], skippedReasons)
+                    }
+                    readOutcome = await Task.detached(priority: .userInitiated) {
+                        WorkspaceFileDropImporter.readDroppedFileSafely(at: droppedURL, suggestedName: nil)
+                    }.value
+                    if case .permissionDenied = readOutcome,
+                       !Task.isCancelled,
+                       provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                        readOutcome = await loadDroppedViaFileRepresentation(from: provider)
+                    }
+                } else if Task.isCancelled {
                     return ([], skippedReasons)
-                }
-                readOutcome = await Task.detached(priority: .userInitiated) {
-                    WorkspaceFileDropImporter.readDroppedFileSafely(at: droppedURL, suggestedName: nil)
-                }.value
-                if case .permissionDenied = readOutcome,
-                   !Task.isCancelled,
-                   provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
                     readOutcome = await loadDroppedViaFileRepresentation(from: provider)
+                } else {
+                    skippedReasons.append(L10n.tr("Bỏ qua mục không phải tệp tin.", "Skipped non-file drop item."))
+                    continue
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
                 readOutcome = await loadDroppedViaFileRepresentation(from: provider)
@@ -401,8 +526,21 @@ public enum WorkspaceFileDropImporter {
                 continue
             }
 
+            if Task.isCancelled {
+                return ([], skippedReasons)
+            }
+
             switch readOutcome {
             case .loaded(let cleanName, let content):
+                let fileUTF8Bytes = content.utf8.count
+                if cumulativeUTF8Bytes + fileUTF8Bytes > WorkspaceFileDropImporter.maxBatchTotalBytes {
+                    skippedReasons.append(L10n.tr(
+                        "Bỏ qua \(cleanName): vượt ngân sách tổng 15 MiB cho mỗi lượt kéo thả.",
+                        "Skipped \(cleanName): exceeds 15 MiB cumulative batch drop budget."
+                    ))
+                    continue
+                }
+                cumulativeUTF8Bytes += fileUTF8Bytes
                 loadedItems.append((cleanName: cleanName, content: content))
             case .permissionDenied(let cleanName):
                 skippedReasons.append("Could not open file for reading: \(cleanName)")
@@ -529,45 +667,74 @@ public enum WorkspaceFileDropImporter {
     }
 
     private static func loadDroppedFileURL(from provider: NSItemProvider) async -> URL? {
-        await withCheckedContinuation { continuation in
-            let box = OneShotContinuationBox(continuation)
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                var resolved: URL? = nil
-                if let url = item as? URL {
-                    resolved = url
-                } else if let nsurl = item as? NSURL {
-                    resolved = nsurl as URL
-                } else if let data = item as? Data {
-                    if let urlFromData = URL(dataRepresentation: data, relativeTo: nil) {
-                        resolved = urlFromData
-                    } else if let str = String(data: data, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) {
-                        resolved = URL(string: str)
+        let box = OneShotContinuationBox<URL?>(fallback: nil)
+        let progressBox = ProgressCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard box.attach(continuation) else { return }
+                if provider.canLoadObject(ofClass: NSURL.self) {
+                    let progress = provider.loadObject(ofClass: NSURL.self) { item, _ in
+                        if let nsurl = item as? NSURL {
+                            let resolved = nsurl as URL
+                            box.resumeOnce(returning: resolved.isFileURL ? resolved : nil)
+                        } else {
+                            box.resumeOnce(returning: nil)
+                        }
                     }
-                } else if let str = item as? String {
-                    resolved = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                if let resolved, resolved.isFileURL {
-                    box.resumeOnce(returning: resolved)
+                    progressBox.store(progress)
                 } else {
-                    box.resumeOnce(returning: nil)
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        var resolved: URL? = nil
+                        if let url = item as? URL {
+                            resolved = url
+                        } else if let nsurl = item as? NSURL {
+                            resolved = nsurl as URL
+                        } else if let data = item as? Data {
+                            if let urlFromData = URL(dataRepresentation: data, relativeTo: nil) {
+                                resolved = urlFromData
+                            } else if let str = String(data: data, encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) {
+                                resolved = URL(string: str)
+                            }
+                        } else if let str = item as? String {
+                            resolved = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        if let resolved, resolved.isFileURL {
+                            box.resumeOnce(returning: resolved)
+                        } else {
+                            box.resumeOnce(returning: nil)
+                        }
+                    }
                 }
             }
+        } onCancel: {
+            progressBox.cancel()
+            box.resumeOnce(returning: nil)
         }
     }
 
     private static func loadDroppedViaFileRepresentation(from provider: NSItemProvider) async -> DroppedProviderReadOutcome {
         let suggested = provider.suggestedName
-        return await withCheckedContinuation { continuation in
-            let box = OneShotContinuationBox(continuation)
-            _ = provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, error in
-                guard let url, error == nil else {
-                    box.resumeOnce(returning: .skipped("Could not load file representation from dropped item."))
-                    return
+        let box = OneShotContinuationBox<DroppedProviderReadOutcome>(
+            fallback: .skipped("Dropped file provider did not complete.")
+        )
+        let progressBox = ProgressCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard box.attach(continuation) else { return }
+                let progress = provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, error in
+                    guard let url, error == nil else {
+                        box.resumeOnce(returning: .skipped("Could not load file representation from dropped item."))
+                        return
+                    }
+                    let outcome = WorkspaceFileDropImporter.readDroppedFileSafely(at: url, suggestedName: suggested)
+                    box.resumeOnce(returning: outcome)
                 }
-                let outcome = WorkspaceFileDropImporter.readDroppedFileSafely(at: url, suggestedName: suggested)
-                box.resumeOnce(returning: outcome)
+                progressBox.store(progress)
             }
+        } onCancel: {
+            progressBox.cancel()
+            box.resumeOnce(returning: .skipped("Cancelled"))
         }
     }
 
@@ -2497,11 +2664,10 @@ public struct ProductivityAndTourSheet: View {
                         throw ProjectAgentFailure.invalidPath(deckRel)
                     }
                     let safeURL = try ProjectFileAccess.target(deckRel, root: capturedRoot)
-                    if FileManager.default.fileExists(atPath: safeURL.path)
-                        && !ProductivityFileSafetyHelper.isRegularNonSymlinkFile(atPath: safeURL.path) {
-                        throw ProjectAgentFailure.invalidPath(deckRel)
-                    }
-                    return .success(try ProjectFileAccess.text(at: safeURL))
+                    return .success(try ProductivityFileSafetyHelper.readExistingUTF8TextAtomically(
+                        at: safeURL,
+                        relativePath: deckRel
+                    ))
                 } catch {
                     return .failure(error)
                 }
@@ -2950,11 +3116,10 @@ public struct ProductivityAndTourSheet: View {
                             throw ProjectAgentFailure.invalidPath(file.relativePath)
                         }
                         let safeURL = try ProjectFileAccess.target(file.relativePath, root: capturedRoot)
-                        if FileManager.default.fileExists(atPath: safeURL.path)
-                            && !ProductivityFileSafetyHelper.isRegularNonSymlinkFile(atPath: safeURL.path) {
-                            throw ProjectAgentFailure.invalidPath(file.relativePath)
-                        }
-                        let existing = try ProjectFileAccess.text(at: safeURL)
+                        let existing = try ProductivityFileSafetyHelper.readExistingUTF8TextAtomically(
+                            at: safeURL,
+                            relativePath: file.relativePath
+                        )
                         if existing != file.content {
                             changes.append(ProjectFileChange(
                                 path: file.relativePath,

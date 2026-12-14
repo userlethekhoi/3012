@@ -425,15 +425,27 @@ public enum LocalOAuthEndpoints {
     }
 
     public static func trustedVerificationURL(_ raw: String, allowedHosts: Set<String>, requiredPathPrefix: String = "/") -> URL? {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\\"),
+              let url = URL(string: trimmed),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               allowedHosts.contains(host),
               url.user == nil,
               url.password == nil,
               url.fragment == nil,
-              url.port == nil || url.port == 443,
-              url.path.hasPrefix(requiredPathPrefix) else {
+              url.port == nil || url.port == 443 else {
+            return nil
+        }
+        let encodedPath = components.percentEncodedPath
+        let lowerEncodedPath = encodedPath.lowercased()
+        guard !encodedPath.contains(".."),
+              !lowerEncodedPath.contains("%2e"),
+              !encodedPath.contains("\\"),
+              !lowerEncodedPath.contains("%5c"),
+              url.standardized.path.hasPrefix(requiredPathPrefix) else {
             return nil
         }
         return url

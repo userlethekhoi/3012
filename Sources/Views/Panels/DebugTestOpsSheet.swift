@@ -3,6 +3,84 @@ import Foundation
 import SwiftUI
 import UIKit
 
+private enum DebugTestOpsFileHelper {
+    struct ScaffoldBaselines: Sendable {
+        let bruteBefore: String?
+        let genBefore: String?
+    }
+
+    static func readExistingUTF8TextAtomically(
+        at url: URL,
+        relativePath: String,
+        maxBytes: Int = 2 * 1024 * 1024
+    ) throws -> String? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let openErr = errno
+            if openErr == ENOENT {
+                return nil
+            }
+            if openErr == ELOOP || openErr == EISDIR || openErr == ENOTDIR {
+                throw ProjectAgentFailure.invalidPath(relativePath)
+            }
+            let posixDesc = NSError(domain: NSPOSIXErrorDomain, code: Int(openErr)).localizedDescription
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(openErr),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to open \(relativePath): \(posixDesc)"]
+            )
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            let statErr = errno
+            Darwin.close(fd)
+            let posixDesc = NSError(domain: NSPOSIXErrorDomain, code: Int(statErr)).localizedDescription
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(statErr),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to inspect \(relativePath): \(posixDesc)"]
+            )
+        }
+
+        let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+        guard fileType == UInt32(S_IFREG) else {
+            Darwin.close(fd)
+            throw ProjectAgentFailure.invalidPath(relativePath)
+        }
+
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
+            Darwin.close(fd)
+            throw ProjectAgentFailure.limit("Text file exceeds \(maxBytes / (1024 * 1024)) MiB: \(url.lastPathComponent)")
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes, !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw ProjectAgentFailure.limit("Text file exceeds \(maxBytes / (1024 * 1024)) MiB or is binary: \(url.lastPathComponent)")
+        }
+        return text
+    }
+
+    static func utf16Offset(forOneBasedLine targetLine: Int, in text: String) -> Int {
+        guard targetLine > 1 else { return 0 }
+        let ns = text as NSString
+        var currentLine = 1
+        var offset = 0
+        while offset < ns.length && currentLine < targetLine {
+            let range = ns.range(of: "\n", options: [], range: NSRange(location: offset, length: ns.length - offset))
+            if range.location == NSNotFound {
+                return ns.length
+            }
+            offset = range.location + range.length
+            currentLine += 1
+        }
+        return min(offset, ns.length)
+    }
+}
+
 public struct DebugTestOpsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
@@ -84,6 +162,7 @@ public struct DebugTestOpsSheet: View {
     @State private var debugLanguage: String = "python"
     @State private var isRunningDebug: Bool = false
     @State private var debugRunID: UInt64 = 0
+    @State private var debugTask: Task<Void, Never>? = nil
     @State private var debugFrames: [DAPStackFrame] = []
     @State private var debugVariables: [DAPVariable] = []
     @State private var debugRawOutput: String = ""
@@ -97,6 +176,7 @@ public struct DebugTestOpsSheet: View {
     @State private var isRunningTests: Bool = false
     @State private var rerunningTestID: String? = nil
     @State private var testRunID: UInt64 = 0
+    @State private var testTask: Task<Void, Never>? = nil
     @State private var testSummary: TestSuiteSummary? = nil
     @State private var testFilter: TestFilterKind = .all
     @State private var filteredTestCases: [TestCaseResult] = []
@@ -115,6 +195,7 @@ public struct DebugTestOpsSheet: View {
     @State private var logTailRunID: UInt64 = 0
     @State private var isAutoPollingLogs: Bool = false
     @State private var logPollTask: Task<Void, Never>? = nil
+    @State private var logFetchTask: Task<Void, Never>? = nil
     @State private var logOfflinePasteText: String = ""
     @State private var allLogEntries: [StructuredLogEntry] = []
     @State private var filteredLogEntries: [StructuredLogEntry] = []
@@ -132,6 +213,7 @@ public struct DebugTestOpsSheet: View {
     @State private var isScaffoldingCP: Bool = false
     @State private var isRunningStress: Bool = false
     @State private var stressRunID: UInt64 = 0
+    @State private var stressTask: Task<Void, Never>? = nil
     @State private var stressReport: CPStressTestReport? = nil
     @State private var stressRawOutput: String = ""
     @State private var showStressOfflinePaste: Bool = false
@@ -209,7 +291,7 @@ public struct DebugTestOpsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10n.tr("Đóng", "Done")) {
-                        stopLogAutoPolling()
+                        cancelActiveRemoteTasks(clearRemoteOutputs: false)
                         dismiss()
                     }
                 }
@@ -218,7 +300,7 @@ public struct DebugTestOpsSheet: View {
                 bootstrapWorkspaceContext()
             }
             .onDisappear {
-                stopLogAutoPolling()
+                cancelActiveRemoteTasks(clearRemoteOutputs: false)
             }
             .onChange(of: selectedTab) { newTab in
                 if newTab != .logs {
@@ -227,39 +309,17 @@ public struct DebugTestOpsSheet: View {
                 refreshValidationCaches()
             }
             .onChange(of: sshService.connectionEpoch) { _ in
-                stopLogAutoPolling()
+                cancelActiveRemoteTasks(clearRemoteOutputs: true)
                 refreshValidationCaches()
             }
             .onChange(of: sshService.activeMountedRemoteProjectPath) { _ in
                 refreshValidationCaches()
             }
             .onChange(of: workspace.rootURL) { _ in
-                stopLogAutoPolling()
-                debugRunID &+= 1
-                testRunID &+= 1
-                logTailRunID &+= 1
-                stressRunID &+= 1
-                isRunningDebug = false
-                isRunningTests = false
-                rerunningTestID = nil
-                isFetchingLogs = false
-                isRunningStress = false
+                cancelActiveRemoteTasks(clearRemoteOutputs: true)
                 actionNotice = nil
                 errorNotice = nil
                 breakpoints = []
-                debugFrames = []
-                debugVariables = []
-                debugRawOutput = ""
-                testSummary = nil
-                filteredTestCases = []
-                expandedFailedTestIDs = []
-                coverageSummaries = []
-                testRawOutput = ""
-                allLogEntries = []
-                filteredLogEntries = []
-                expandedLogIDs = []
-                stressReport = nil
-                stressRawOutput = ""
                 bootstrapWorkspaceContext()
             }
             .onChange(of: workspace.activeTabID) { _ in
@@ -516,11 +576,61 @@ public struct DebugTestOpsSheet: View {
             return
         }
         let targetLine = max(1, line)
-        onJumpToLocation?(validated.relativePath, targetLine)
         actionNotice = L10n.tr(
             "Đã nhảy tới \(validated.relativePath):\(targetLine)",
             "Jumped to \(validated.relativePath):\(targetLine)"
         )
+        if let onJumpToLocation {
+            onJumpToLocation(validated.relativePath, targetLine)
+            dismiss()
+            return
+        }
+        workspace.openFile(at: validated.url)
+        if let tab = workspace.activeTab,
+           WorkspaceManager.canonicalPath(tab.fileURL).lowercased() == validated.canonicalPath.lowercased() {
+            let offset = DebugTestOpsFileHelper.utf16Offset(forOneBasedLine: targetLine, in: tab.content)
+            workspace.updateSelectionOnly(NSRange(location: offset, length: 0))
+        }
+        dismiss()
+    }
+
+    private func cancelActiveRemoteTasks(clearRemoteOutputs: Bool) {
+        stopLogAutoPolling()
+        debugTask?.cancel()
+        debugTask = nil
+        testTask?.cancel()
+        testTask = nil
+        logFetchTask?.cancel()
+        logFetchTask = nil
+        stressTask?.cancel()
+        stressTask = nil
+
+        debugRunID &+= 1
+        testRunID &+= 1
+        logTailRunID &+= 1
+        stressRunID &+= 1
+
+        isRunningDebug = false
+        isRunningTests = false
+        rerunningTestID = nil
+        isFetchingLogs = false
+        isRunningStress = false
+
+        if clearRemoteOutputs {
+            debugFrames = []
+            debugVariables = []
+            debugRawOutput = ""
+            testSummary = nil
+            filteredTestCases = []
+            expandedFailedTestIDs = []
+            coverageSummaries = []
+            testRawOutput = ""
+            allLogEntries = []
+            filteredLogEntries = []
+            expandedLogIDs = []
+            stressReport = nil
+            stressRawOutput = ""
+        }
     }
 
     // MARK: - Bootstrap & State Caching Helpers
@@ -707,7 +817,10 @@ public struct DebugTestOpsSheet: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            Task { await runRemoteDebugSnapshot() }
+                            debugTask?.cancel()
+                            debugTask = Task { @MainActor in
+                                await runRemoteDebugSnapshot()
+                            }
                         } label: {
                             HStack(spacing: 6) {
                                 if isRunningDebug {
@@ -1083,11 +1196,13 @@ public struct DebugTestOpsSheet: View {
         defer {
             if debugRunID == runID {
                 isRunningDebug = false
+                debugTask = nil
             }
         }
 
         await sshService.flushPendingSFTPWrites()
-        guard debugRunID == runID,
+        guard !Task.isCancelled,
+              debugRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch,
               sshService.isConnected else {
@@ -1097,7 +1212,8 @@ public struct DebugTestOpsSheet: View {
         let wrapped = "cd \(SSHWorkspaceService.shellQuote(remoteDir)) && (\(cmd))"
         let output = await sshService.executeCommandOnVPS(wrapped)
 
-        guard debugRunID == runID,
+        guard !Task.isCancelled,
+              debugRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch else {
             return
@@ -1197,7 +1313,10 @@ public struct DebugTestOpsSheet: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            Task { await runAllTestsOnSSH() }
+                            testTask?.cancel()
+                            testTask = Task { @MainActor in
+                                await runAllTestsOnSSH()
+                            }
                         } label: {
                             HStack(spacing: 6) {
                                 if isRunningTests {
@@ -1463,7 +1582,10 @@ public struct DebugTestOpsSheet: View {
 
                 if testCase.outcome == .failed {
                     Button {
-                        Task { await rerunSingleTestCase(testCase) }
+                        testTask?.cancel()
+                        testTask = Task { @MainActor in
+                            await rerunSingleTestCase(testCase)
+                        }
                     } label: {
                         if rerunningTestID == testCase.id {
                             ProgressView()
@@ -1547,11 +1669,13 @@ public struct DebugTestOpsSheet: View {
         defer {
             if testRunID == runID {
                 isRunningTests = false
+                testTask = nil
             }
         }
 
         await sshService.flushPendingSFTPWrites()
-        guard testRunID == runID,
+        guard !Task.isCancelled,
+              testRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch,
               sshService.isConnected else {
@@ -1561,7 +1685,8 @@ public struct DebugTestOpsSheet: View {
         let wrapped = "cd \(SSHWorkspaceService.shellQuote(remoteDir)) && (\(cmd))"
         let output = await sshService.executeCommandOnVPS(wrapped)
 
-        guard testRunID == runID,
+        guard !Task.isCancelled,
+              testRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch else {
             return
@@ -1581,7 +1706,8 @@ public struct DebugTestOpsSheet: View {
         if collectCov {
             let lcovCmd = "cd \(SSHWorkspaceService.shellQuote(remoteDir)) && W=$(pwd -P) && for f in coverage.lcov coverage/lcov.info lcov.info; do if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ ! -L coverage ]; then D=$(cd \"$(dirname -- \"$f\")\" 2>/dev/null && pwd -P); case \"$D/$(basename -- \"$f\")\" in \"$W\"/*) head -c 2097152 \"$f\"; break ;; esac; fi; done"
             let lcovOut = await sshService.executeCommandOnVPS(lcovCmd)
-            guard testRunID == runID,
+            guard !Task.isCancelled,
+                  testRunID == runID,
                   WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
                   sshService.connectionEpoch == capturedEpoch else {
                 return
@@ -1625,11 +1751,13 @@ public struct DebugTestOpsSheet: View {
         defer {
             if testRunID == runID {
                 rerunningTestID = nil
+                testTask = nil
             }
         }
 
         await sshService.flushPendingSFTPWrites()
-        guard testRunID == runID,
+        guard !Task.isCancelled,
+              testRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch,
               sshService.isConnected else {
@@ -1639,7 +1767,8 @@ public struct DebugTestOpsSheet: View {
         let wrapped = "cd \(SSHWorkspaceService.shellQuote(remoteDir)) && (\(cmd))"
         let output = await sshService.executeCommandOnVPS(wrapped)
 
-        guard testRunID == runID,
+        guard !Task.isCancelled,
+              testRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch else {
             return
@@ -1746,7 +1875,10 @@ public struct DebugTestOpsSheet: View {
 
                             HStack(spacing: 10) {
                                 Button {
-                                    Task { await fetchLogsOnce() }
+                                    logFetchTask?.cancel()
+                                    logFetchTask = Task { @MainActor in
+                                        await fetchLogsOnce()
+                                    }
                                 } label: {
                                     HStack(spacing: 5) {
                                         if isFetchingLogs {
@@ -2108,6 +2240,7 @@ public struct DebugTestOpsSheet: View {
         defer {
             if logTailRunID == runID {
                 isFetchingLogs = false
+                logFetchTask = nil
             }
         }
 
@@ -2215,7 +2348,10 @@ public struct DebugTestOpsSheet: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            Task { await runStressTestOnSSH() }
+                            stressTask?.cancel()
+                            stressTask = Task { @MainActor in
+                                await runStressTestOnSSH()
+                            }
                         } label: {
                             HStack(spacing: 6) {
                                 if isRunningStress {
@@ -2507,9 +2643,12 @@ public struct DebugTestOpsSheet: View {
         }
 
         // Refuse if any matching open tab is read-only large or requires disk review
-        let targetCanons: Set<String> = [bruteTarget.canonicalPath, genTarget.canonicalPath]
+        let targetCanonsLower: Set<String> = [
+            bruteTarget.canonicalPath.lowercased(),
+            genTarget.canonicalPath.lowercased()
+        ]
         if let blockedTab = workspace.openTabs.first(where: {
-            targetCanons.contains(WorkspaceManager.canonicalPath($0.fileURL))
+            targetCanonsLower.contains(WorkspaceManager.canonicalPath($0.fileURL).lowercased())
                 && ($0.isReadOnlyLargeFile || $0.requiresDiskReview)
         }) {
             errorNotice = L10n.tr(
@@ -2533,12 +2672,38 @@ public struct DebugTestOpsSheet: View {
             return
         }
 
+        isScaffoldingCP = true
+        errorNotice = nil
+        defer { isScaffoldingCP = false }
+
+        let bruteURL = recheckedBrute.url
+        let bruteRel = recheckedBrute.relativePath
+        let genURL = recheckedGen.url
+        let genRel = recheckedGen.relativePath
+
+        let readResult: Result<DebugTestOpsFileHelper.ScaffoldBaselines, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let brute = try DebugTestOpsFileHelper.readExistingUTF8TextAtomically(at: bruteURL, relativePath: bruteRel)
+                let gen = try DebugTestOpsFileHelper.readExistingUTF8TextAtomically(at: genURL, relativePath: genRel)
+                return .success(DebugTestOpsFileHelper.ScaffoldBaselines(bruteBefore: brute, genBefore: gen))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
+              !workspace.isApplyingAgentCheckpoint else {
+            errorNotice = L10n.tr("Workspace đã thay đổi; đã hủy tạo mẫu.", "Workspace changed; aborted scaffold.")
+            return
+        }
+
         let bruteBefore: String?
         let genBefore: String?
-        do {
-            bruteBefore = try ProjectFileAccess.text(at: recheckedBrute.url)
-            genBefore = try ProjectFileAccess.text(at: recheckedGen.url)
-        } catch {
+        switch readResult {
+        case .success(let baselines):
+            bruteBefore = baselines.bruteBefore
+            genBefore = baselines.genBefore
+        case .failure(let error):
             errorNotice = error.localizedDescription
             return
         }
@@ -2556,10 +2721,6 @@ public struct DebugTestOpsSheet: View {
                 after: CPStressTestCore.starterGeneratorTemplate(for: lang)
             )
         ]
-
-        isScaffoldingCP = true
-        errorNotice = nil
-        defer { isScaffoldingCP = false }
 
         do {
             try await projectAgent.applyVPSChanges(
@@ -2631,11 +2792,13 @@ public struct DebugTestOpsSheet: View {
         defer {
             if stressRunID == runID {
                 isRunningStress = false
+                stressTask = nil
             }
         }
 
         await sshService.flushPendingSFTPWrites()
-        guard stressRunID == runID,
+        guard !Task.isCancelled,
+              stressRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch,
               sshService.isConnected else {
@@ -2645,7 +2808,8 @@ public struct DebugTestOpsSheet: View {
         let wrapped = "cd \(SSHWorkspaceService.shellQuote(remoteDir)) && (\(cmd))"
         let output = await sshService.executeCommandOnVPS(wrapped)
 
-        guard stressRunID == runID,
+        guard !Task.isCancelled,
+              stressRunID == runID,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               sshService.connectionEpoch == capturedEpoch else {
             return

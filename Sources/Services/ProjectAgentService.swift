@@ -211,10 +211,12 @@ public final class ProjectAgentService: ObservableObject {
                     guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                     let remoteTar = directory + "/.3012-snapshot.tar"
                     try await ssh.uploadDataViaSFTP(data: tarData, remotePath: remoteTar)
+                    guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                     let extracted = try await ssh.executeAgentCommand(SnapshotTarArchive.remoteExtractCommand(tarPath: remoteTar, destDir: directory))
                     if extracted.exitCode == 0 {
                         uploadedViaTar = true
                     } else {
+                        guard ssh.connectionEpoch == connection else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                         _ = try? await ssh.executeAgentCommand("rm -f -- " + AgentTestScript.quote(remoteTar))
                     }
                 }

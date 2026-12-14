@@ -152,6 +152,16 @@ private func securityContainsControlChars(_ value: String) -> Bool {
     return false
 }
 
+private func securityContainsWhitespaceOrControl(_ value: String) -> Bool {
+    for scalar in value.unicodeScalars {
+        let v = scalar.value
+        if v <= 0x20 || (v >= 0x7F && v <= 0x9F) || v == 0x2028 || v == 0x2029 || scalar.properties.isWhitespace {
+            return true
+        }
+    }
+    return false
+}
+
 // MARK: - #32 Pre-Commit Secret Scanner
 
 public enum SecretSeverity: String, CaseIterable, Codable, Equatable, Comparable, Sendable {
@@ -1126,28 +1136,74 @@ public enum DependencyAuditCore {
     }
 
     public static func isSafeHTTPSAdvisoryURL(_ raw: String) -> Bool {
+        guard !securityContainsControlChars(raw) else { return false }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed.count <= 2048,
-              !securityContainsControlChars(trimmed),
-              !trimmed.contains(" "),
-              !trimmed.contains("\t"),
-              let components = URLComponents(string: trimmed),
-              components.scheme?.lowercased() == "https",
-              components.user == nil,
-              components.password == nil,
-              let rawHost = components.host,
-              !rawHost.isEmpty else {
+              !securityContainsWhitespaceOrControl(trimmed),
+              !trimmed.contains("\\") else {
             return false
         }
 
-        // Reject all IPv6 literals (including expanded IPv4-mapped forms like [::ffff:127.0.0.1]).
-        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard let schemeRange = trimmed.range(of: "://") else { return false }
+        let schemePart = String(trimmed[..<schemeRange.lowerBound]).lowercased()
+        guard schemePart == "https" else { return false }
+
+        let afterScheme = trimmed[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = String(afterScheme[..<authorityEnd])
+        guard !authority.isEmpty,
+              !authority.contains("@"),
+              !authority.contains("["),
+              !authority.contains("]") else {
+            return false
+        }
+
+        let authorityHost: String
+        if let colonIdx = authority.firstIndex(of: ":") {
+            let afterColon = authority[authority.index(after: colonIdx)...]
+            guard !afterColon.isEmpty,
+                  !afterColon.contains(":"),
+                  afterColon.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                  let parsedPort = Int(afterColon),
+                  (1...65535).contains(parsedPort) else {
+                return false
+            }
+            authorityHost = String(authority[..<colonIdx])
+        } else {
+            authorityHost = authority
+        }
+
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let parsedHost = components.host,
+              !parsedHost.isEmpty else {
+            return false
+        }
+
+        if let port = components.port, !(1...65535).contains(port) {
+            return false
+        }
+
+        // Validate ASCII authorityHost directly so macOS 15 / iOS 18 IDNA-decoded `components.host`
+        // does not falsely reject valid ASCII Punycode domains (`xn--...`).
+        guard !authorityHost.isEmpty,
+              authorityHost.count <= 253,
+              !securityContainsWhitespaceOrControl(authorityHost),
+              !authorityHost.contains(":"),
+              !authorityHost.contains("["),
+              !authorityHost.contains("]") else {
+            return false
+        }
+
+        let host = authorityHost.lowercased()
         guard !host.isEmpty,
-              !rawHost.contains(":"),
-              !host.contains(":"),
               !host.hasPrefix("."),
               !host.hasSuffix("."),
+              !host.hasPrefix("-"),
+              !host.hasSuffix("-"),
               !host.contains("..") else {
             return false
         }
@@ -1155,14 +1211,16 @@ public enum DependencyAuditCore {
         if host == "localhost"
             || host.hasSuffix(".localhost")
             || host.hasSuffix(".local")
-            || host.hasSuffix(".internal") {
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".home.arpa")
+            || host.hasSuffix(".localdomain") {
             return false
         }
 
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return false }
 
-        // Strict 4-octet decimal IPv4 check (reject leading-zero octal and private/reserved ranges)
+        // Strict 4-octet decimal IPv4 check (blocks leading-zero octal + all RFC 6890 non-public blocks)
         if labels.count == 4 && labels.allSatisfy({ part in
             !part.isEmpty && part.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 })
         }) {
@@ -1176,15 +1234,20 @@ public enum DependencyAuditCore {
                 return false
             }
             if o0 == 0 || o0 == 10 || o0 == 127 { return false }
+            if o0 == 100 && (64...127).contains(o1) { return false }
             if o0 == 169 && o1 == 254 { return false }
             if o0 == 172 && (16...31).contains(o1) { return false }
+            if o0 == 192 && o1 == 0 && o2 == 0 { return false } // 192.0.0.0/24
+            if o0 == 192 && o1 == 0 && o2 == 2 { return false } // 192.0.2.0/24 TEST-NET-1
             if o0 == 192 && o1 == 168 { return false }
-            if o0 == 100 && (64...127).contains(o1) { return false }
+            if o0 == 198 && (18...19).contains(o1) { return false } // 198.18.0.0/15
+            if o0 == 198 && o1 == 51 && o2 == 100 { return false } // 198.51.100.0/24 TEST-NET-2
+            if o0 == 203 && o1 == 0 && o2 == 113 { return false } // 203.0.113.0/24 TEST-NET-3
             if o0 >= 224 { return false }
             return URL(string: trimmed) != nil
         }
 
-        // Strict DNS hostname validation (blocks shorthand/hex/octal IPs like 127.1, 0x7f.0.0.1, 0177.0.0.1)
+        // Strict DNS hostname validation + alphabetic or punycode (`xn--`) TLD
         for label in labels {
             guard !label.isEmpty, label.count <= 63,
                   !label.hasPrefix("-"), !label.hasSuffix("-") else {
@@ -1201,9 +1264,10 @@ public enum DependencyAuditCore {
             }
         }
 
-        guard let tld = labels.last,
-              tld.count >= 2,
-              tld.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) || tld.hasPrefix("xn--") else {
+        guard let tld = labels.last, tld.count >= 2 else { return false }
+        let isAllAlphaTLD = tld.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 })
+        let isPunycodeTLD = tld.hasPrefix("xn--") && tld.count >= 6
+        guard isAllAlphaTLD || isPunycodeTLD else {
             return false
         }
 

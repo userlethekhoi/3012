@@ -26,6 +26,32 @@ public struct PickedDocumentResource: Sendable {
     }
 }
 
+private final class IndexedImageBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(Int, UIImage)] = []
+
+    func append(_ image: UIImage, at index: Int) {
+        lock.lock()
+        entries.append((index, image))
+        lock.unlock()
+    }
+
+    func sortedImages() -> [UIImage] {
+        lock.lock()
+        let snapshot = entries
+        lock.unlock()
+        return snapshot.sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+}
+
+private final class ItemProviderBatchBox: @unchecked Sendable {
+    let providers: [NSItemProvider]
+
+    init(_ providers: [NSItemProvider]) {
+        self.providers = providers
+    }
+}
+
 /// Native UIKit presenter that avoids SwiftUI `.sheet` / `UIMenu` / `CommandPaletteSheet` dismissal collisions
 /// when opening system Files/Folders (`UIDocumentPickerViewController`), Photo Library (`PHPickerViewController`),
 /// or Camera (`UIImagePickerController`), while capturing security-scoped URL access synchronously in the delegate callback.
@@ -33,13 +59,31 @@ public struct PickedDocumentResource: Sendable {
 public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIAdaptivePresentationControllerDelegate {
     public static let shared = NativeDocumentPickerPresenter()
 
-    private var activePickSingle: ((URL) -> Void)?
-    private var activePickMultiple: (([URL]) -> Void)?
-    private var activePickResources: (([PickedDocumentResource]) -> Void)?
-    private var activePickIsCopy: Bool = true
-    private var activePickImages: (([UIImage]) -> Void)?
-    private var activePickCameraImage: ((UIImage) -> Void)?
-    private var activePresentedController: UIViewController?
+    private struct DocumentPickerEntry {
+        let isCopy: Bool
+        let onPickSingle: ((URL) -> Void)?
+        let onPickMultiple: (([URL]) -> Void)?
+        let onPickResources: (([PickedDocumentResource]) -> Void)?
+    }
+
+    private var documentPickerEntries: [ObjectIdentifier: DocumentPickerEntry] = [:]
+    private var photoPickerCallbacks: [ObjectIdentifier: ([UIImage]) -> Void] = [:]
+    private var cameraPickerCallbacks: [ObjectIdentifier: (UIImage) -> Void] = [:]
+    private var isPickerPresentationInFlight: Bool = false
+    private weak var activePresentedController: UIViewController?
+
+    private var hasActiveOrPendingPicker: Bool {
+        if isPickerPresentationInFlight {
+            return true
+        }
+        if let active = activePresentedController {
+            if active.isBeingPresented || (active.presentingViewController != nil && !active.isBeingDismissed) {
+                return true
+            }
+            activePresentedController = nil
+        }
+        return false
+    }
 
     private override init() {
         super.init()
@@ -81,27 +125,38 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             || className.contains("PopoverPresentation")
     }
 
-    private func presentWhenReady(_ viewController: UIViewController, retries: Int = 16) {
+    private func presentWhenReady(
+        _ viewController: UIViewController,
+        retries: Int = 16,
+        onPresented: (() -> Void)? = nil,
+        onAborted: (() -> Void)? = nil
+    ) {
         guard !viewController.isBeingPresented, viewController.presentingViewController == nil else {
             return
         }
-        if let top = topMostPresenter() {
-            if isTransientTransitionController(top) {
-                if retries > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] () -> Void in
-                        self?.presentWhenReady(viewController, retries: retries - 1)
-                    }
-                    return
-                }
+        if let top = topMostPresenter(), !isTransientTransitionController(top) {
+            if let activity = viewController as? UIActivityViewController,
+               let pop = activity.popoverPresentationController {
+                pop.sourceView = top.view
+                pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
             }
+            onPresented?()
             top.present(viewController, animated: true)
             return
         }
 
         if retries > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] () -> Void in
-                self?.presentWhenReady(viewController, retries: retries - 1)
+                self?.presentWhenReady(
+                    viewController,
+                    retries: retries - 1,
+                    onPresented: onPresented,
+                    onAborted: onAborted
+                )
             }
+        } else {
+            onAborted?()
         }
     }
 
@@ -138,17 +193,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     public func presentShareSheet(for url: URL) {
         let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] () -> Void in
-            guard let self, let top = self.topMostPresenter() else { return }
-            if let pop = activity.popoverPresentationController {
-                pop.sourceView = top.view
-                pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
-                pop.permittedArrowDirections = []
-            }
-            if self.isTransientTransitionController(top) {
-                self.presentWhenReady(activity, retries: 20)
-            } else {
-                top.present(activity, animated: true)
-            }
+            self?.presentWhenReady(activity, retries: 20)
         }
     }
 
@@ -200,9 +245,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickURL: @escaping (URL) -> Void
     ) {
-        activePickMultiple = nil
-        activePickResources = nil
-        activePickSingle = onPickURL
+        guard !hasActiveOrPendingPicker else { return }
 
         var resolvedTypes: [UTType] = []
         for rawExt in allowedExtensions {
@@ -225,18 +268,18 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         picker.shouldShowFileExtensions = true
         picker.delegate = self
         picker.presentationController?.delegate = self
-        activePickIsCopy = true
+
+        let pickerID = ObjectIdentifier(picker)
+        documentPickerEntries[pickerID] = DocumentPickerEntry(
+            isCopy: true,
+            onPickSingle: onPickURL,
+            onPickMultiple: nil,
+            onPickResources: nil
+        )
+        isPickerPresentationInFlight = true
         activePresentedController = picker
 
-        if initialDelay > 0 {
-            let delayNs = UInt64(initialDelay * 1_000_000_000)
-            Task { @MainActor [weak self] () -> Void in
-                try? await Task.sleep(nanoseconds: delayNs)
-                self?.presentWhenReady(picker)
-            }
-        } else {
-            presentWhenReady(picker)
-        }
+        schedulePickerPresentation(picker, id: pickerID, initialDelay: initialDelay)
     }
 
     public func presentResourcePicker(
@@ -244,9 +287,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickResources: @escaping ([PickedDocumentResource]) -> Void
     ) {
-        activePickSingle = nil
-        activePickMultiple = nil
-        activePickResources = onPickResources
+        guard !hasActiveOrPendingPicker else { return }
 
         let picker: UIDocumentPickerViewController
         let isCopyMode: Bool
@@ -285,20 +326,48 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             picker.allowsMultipleSelection = false
             isCopyMode = true
         }
-        activePickIsCopy = isCopyMode
         picker.shouldShowFileExtensions = true
         picker.delegate = self
         picker.presentationController?.delegate = self
+
+        let pickerID = ObjectIdentifier(picker)
+        documentPickerEntries[pickerID] = DocumentPickerEntry(
+            isCopy: isCopyMode,
+            onPickSingle: nil,
+            onPickMultiple: nil,
+            onPickResources: onPickResources
+        )
+        isPickerPresentationInFlight = true
         activePresentedController = picker
 
+        schedulePickerPresentation(picker, id: pickerID, initialDelay: initialDelay)
+    }
+
+    private func startPresentingPicker(_ picker: UIViewController, id: ObjectIdentifier) {
+        presentWhenReady(
+            picker,
+            onPresented: { [weak self] in
+                self?.isPickerPresentationInFlight = false
+            },
+            onAborted: { [weak self] in
+                self?.clearCallbacks(for: id, controller: picker)
+            }
+        )
+    }
+
+    private func schedulePickerPresentation(
+        _ picker: UIViewController,
+        id: ObjectIdentifier,
+        initialDelay: TimeInterval
+    ) {
         if initialDelay > 0 {
             let delayNs = UInt64(initialDelay * 1_000_000_000)
             Task { @MainActor [weak self] () -> Void in
                 try? await Task.sleep(nanoseconds: delayNs)
-                self?.presentWhenReady(picker)
+                self?.startPresentingPicker(picker, id: id)
             }
         } else {
-            presentWhenReady(picker)
+            startPresentingPicker(picker, id: id)
         }
     }
 
@@ -309,38 +378,40 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             let acquired = url.startAccessingSecurityScopedResource()
             scopedEntries.append((url, acquired))
         }
+        let controllerID = ObjectIdentifier(controller)
         Task { @MainActor [weak self] () -> Void in
-            guard let self else {
-                for entry in scopedEntries where entry.acquired {
-                    entry.url.stopAccessingSecurityScopedResource()
+            guard let self,
+                  let entry = self.documentPickerEntries.removeValue(forKey: controllerID) else {
+                for item in scopedEntries where item.acquired {
+                    item.url.stopAccessingSecurityScopedResource()
+                }
+                if self?.activePresentedController === controller {
+                    self?.activePresentedController = nil
+                    self?.isPickerPresentationInFlight = false
                 }
                 return
             }
-            let isCopy = self.activePickIsCopy
-            let resourcesCallback = self.activePickResources
-            let single = self.activePickSingle
-            let multi = self.activePickMultiple
-            self.activePickResources = nil
-            self.activePickSingle = nil
-            self.activePickMultiple = nil
-            self.activePresentedController = nil
+            if self.activePresentedController === controller {
+                self.activePresentedController = nil
+                self.isPickerPresentationInFlight = false
+            }
 
-            if isCopy {
+            if entry.isCopy {
                 // In asCopy mode the URLs point to temporary inbox copies; release temporary FileProvider scopes safely.
                 defer {
-                    for entry in scopedEntries where entry.acquired {
-                        entry.url.stopAccessingSecurityScopedResource()
+                    for item in scopedEntries where item.acquired {
+                        item.url.stopAccessingSecurityScopedResource()
                     }
                 }
                 let resources = scopedEntries.map {
                     PickedDocumentResource(url: $0.url, hasSecurityScope: false, isTemporaryCopy: true)
                 }
                 if !resources.isEmpty {
-                    if let resourcesCallback {
+                    if let resourcesCallback = entry.onPickResources {
                         resourcesCallback(resources)
-                    } else if let multi {
+                    } else if let multi = entry.onPickMultiple {
                         multi(resources.map(\.url))
-                    } else if let single {
+                    } else if let single = entry.onPickSingle {
                         for res in resources {
                             single(res.url)
                         }
@@ -352,17 +423,17 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
                     PickedDocumentResource(url: $0.url, hasSecurityScope: $0.acquired, isTemporaryCopy: false)
                 }
                 guard !resources.isEmpty else { return }
-                if let resourcesCallback {
+                if let resourcesCallback = entry.onPickResources {
                     resourcesCallback(resources)
                 } else {
                     defer {
-                        for entry in scopedEntries where entry.acquired {
-                            entry.url.stopAccessingSecurityScopedResource()
+                        for item in scopedEntries where item.acquired {
+                            item.url.stopAccessingSecurityScopedResource()
                         }
                     }
-                    if let multi {
+                    if let multi = entry.onPickMultiple {
                         multi(resources.map(\.url))
-                    } else if let single {
+                    } else if let single = entry.onPickSingle {
                         for res in resources {
                             single(res.url)
                         }
@@ -373,8 +444,9 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     }
 
     public nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        let controllerID = ObjectIdentifier(controller)
         Task { @MainActor [weak self] () -> Void in
-            self?.clearDocumentPickerCallbacks()
+            self?.clearCallbacks(for: controllerID, controller: controller)
         }
     }
 
@@ -421,7 +493,8 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickImages: @escaping ([UIImage]) -> Void
     ) {
-        activePickImages = onPickImages
+        guard !hasActiveOrPendingPicker else { return }
+
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
         config.selectionLimit = maxCount
@@ -429,56 +502,57 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = self
         picker.presentationController?.delegate = self
+
+        let pickerID = ObjectIdentifier(picker)
+        photoPickerCallbacks[pickerID] = onPickImages
+        isPickerPresentationInFlight = true
         activePresentedController = picker
-        if initialDelay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) { [weak self] () -> Void in
-                self?.presentWhenReady(picker)
+
+        schedulePickerPresentation(picker, id: pickerID, initialDelay: initialDelay)
+    }
+
+    private nonisolated static func loadImages(
+        from batch: ItemProviderBatchBox
+    ) async -> [UIImage] {
+        await withCheckedContinuation { continuation in
+            let group = DispatchGroup()
+            let buffer = IndexedImageBuffer()
+
+            for (index, provider) in batch.providers.enumerated() {
+                guard provider.canLoadObject(ofClass: UIImage.self) else { continue }
+                group.enter()
+                provider.loadObject(ofClass: UIImage.self) { object, _ in
+                    if let img = object as? UIImage {
+                        buffer.append(img, at: index)
+                    }
+                    group.leave()
+                }
             }
-        } else {
-            presentWhenReady(picker)
+
+            group.notify(queue: .main) {
+                continuation.resume(returning: buffer.sortedImages())
+            }
         }
     }
 
     public nonisolated func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        let controllerID = ObjectIdentifier(picker)
+        let providerBatch = ItemProviderBatchBox(results.map(\.itemProvider))
         Task { @MainActor [weak self] () -> Void in
+            // Capture and remove callback BEFORE dismissing the picker so dismissal delegates cannot clear it.
+            let callback = self?.photoPickerCallbacks.removeValue(forKey: controllerID)
+            if self?.activePresentedController === picker {
+                self?.activePresentedController = nil
+                self?.isPickerPresentationInFlight = false
+            }
             picker.dismiss(animated: true)
-            self?.activePresentedController = nil
-        }
-        guard !results.isEmpty else {
-            Task { @MainActor [weak self] () -> Void in
-                self?.activePickImages = nil
+
+            guard !providerBatch.providers.isEmpty, let callback else {
+                return
             }
-            return
-        }
-
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var loaded: [(Int, UIImage)] = []
-
-        for (index, result) in results.enumerated() {
-            let provider = result.itemProvider
-            guard provider.canLoadObject(ofClass: UIImage.self) else { continue }
-            group.enter()
-            provider.loadObject(ofClass: UIImage.self) { object, _ in
-                if let img = object as? UIImage {
-                    lock.lock()
-                    loaded.append((index, img))
-                    lock.unlock()
-                }
-                group.leave()
-            }
-        }
-
-        group.notify(queue: .main) { [weak self] () -> Void in
-            let sorted = loaded.sorted { $0.0 < $1.0 }.map { $0.1 }
-            Task { @MainActor [weak self] () -> Void in
-                guard let self else { return }
-                let cb = self.activePickImages
-                self.activePickImages = nil
-                self.activePresentedController = nil
-                if !sorted.isEmpty {
-                    cb?(sorted)
-                }
+            let sorted = await Self.loadImages(from: providerBatch)
+            if !sorted.isEmpty {
+                callback(sorted)
             }
         }
     }
@@ -493,20 +567,20 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             onUnavailable?()
             return
         }
-        activePickCameraImage = onPickImage
+        guard !hasActiveOrPendingPicker else { return }
+
         let picker = UIImagePickerController()
         picker.sourceType = .camera
         picker.allowsEditing = false
         picker.delegate = self
         picker.presentationController?.delegate = self
+
+        let pickerID = ObjectIdentifier(picker)
+        cameraPickerCallbacks[pickerID] = onPickImage
+        isPickerPresentationInFlight = true
         activePresentedController = picker
-        if initialDelay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) { [weak self] () -> Void in
-                self?.presentWhenReady(picker)
-            }
-        } else {
-            presentWhenReady(picker)
-        }
+
+        schedulePickerPresentation(picker, id: pickerID, initialDelay: initialDelay)
     }
 
     public nonisolated func imagePickerController(
@@ -514,12 +588,14 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
     ) {
         let image = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+        let controllerID = ObjectIdentifier(picker)
         Task { @MainActor [weak self] () -> Void in
+            let cb = self?.cameraPickerCallbacks.removeValue(forKey: controllerID)
+            if self?.activePresentedController === picker {
+                self?.activePresentedController = nil
+                self?.isPickerPresentationInFlight = false
+            }
             picker.dismiss(animated: true)
-            guard let self else { return }
-            let cb = self.activePickCameraImage
-            self.activePickCameraImage = nil
-            self.activePresentedController = nil
             if let image {
                 cb?(image)
             }
@@ -527,30 +603,33 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     }
 
     public nonisolated func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        let controllerID = ObjectIdentifier(picker)
         Task { @MainActor [weak self] () -> Void in
+            self?.clearCallbacks(for: controllerID, controller: picker)
             picker.dismiss(animated: true)
-            self?.activePickCameraImage = nil
-            self?.activePresentedController = nil
         }
     }
 
     public nonisolated func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         Task { @MainActor [weak self] () -> Void in
-            self?.clearAllPendingCallbacks()
+            guard let self else { return }
+            let dismissedVC = presentationController.presentedViewController
+            let dismissedID = ObjectIdentifier(dismissedVC)
+            self.clearCallbacks(for: dismissedID, controller: dismissedVC)
         }
     }
 
-    private func clearDocumentPickerCallbacks() {
-        activePickSingle = nil
-        activePickMultiple = nil
-        activePickResources = nil
-        activePresentedController = nil
-    }
-
-    private func clearAllPendingCallbacks() {
-        clearDocumentPickerCallbacks()
-        activePickImages = nil
-        activePickCameraImage = nil
+    private func clearCallbacks(for id: ObjectIdentifier, controller: UIViewController? = nil) {
+        documentPickerEntries.removeValue(forKey: id)
+        photoPickerCallbacks.removeValue(forKey: id)
+        cameraPickerCallbacks.removeValue(forKey: id)
+        if let controller, activePresentedController === controller {
+            activePresentedController = nil
+            isPickerPresentationInFlight = false
+        } else if let active = activePresentedController, ObjectIdentifier(active) == id {
+            activePresentedController = nil
+            isPickerPresentationInFlight = false
+        }
     }
 
     // MARK: - Vision Image Compression Helper

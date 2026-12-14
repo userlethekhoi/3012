@@ -105,6 +105,20 @@ if [ -n "$mf_file" ] && [ -f "$mf_file" ]; then
 fi
 
 auto_control=0
+auto_plist=0
+cleanup() {
+    rm -f /tmp/make.log
+    if [ "${auto_control:-0}" = "1" ]; then
+        rm -f "$project_dir/control"
+    fi
+    if [ "${auto_plist:-0}" = "1" ]; then
+        rm -f "$project_dir/Filter.plist"
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
+
 if [ ! -f control ] && [ ! -f layout/DEBIAN/control ]; then
     tweak_name=""
     if [ -n "$mf_file" ] && [ -f "$mf_file" ]; then
@@ -130,7 +144,6 @@ EOF
     say "Dự án chưa có file control — tự động tạo cấu hình đóng gói mặc định (${safe_display})."
 fi
 
-auto_plist=0
 if [ -n "$mf_file" ] && [ -f "$mf_file" ] && grep -q 'tweak\.mk' "$mf_file" 2>/dev/null; then
     inst_name=$(grep -E '^[[:space:]]*TWEAK_NAME[[:space:]:+?]*=' "$mf_file" 2>/dev/null | head -n 1 | cut -d= -f2- | sed 's/#.*//' | awk '{print $1}' || true)
     if [ ! -f Filter.plist ] && { [ -z "$inst_name" ] || [ ! -f "${inst_name}.plist" ]; }; then
@@ -196,13 +209,7 @@ if [ "$code" -ne 0 ] && grep -qiE "You do not have an SDK|SDK .* does not exist|
     run_make_clean_log "${args[@]}" "TARGET=iphone:clang:latest:${min_ios}" SDKVERSION=latest
 fi
 
-rm -f /tmp/make.log
-if [ "$auto_control" = "1" ]; then
-    rm -f control
-fi
-if [ "$auto_plist" = "1" ]; then
-    rm -f Filter.plist
-fi
+cleanup
 
 if [ "$code" -eq 0 ]; then
     if [ -d packages ]; then

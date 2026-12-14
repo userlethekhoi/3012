@@ -47,6 +47,12 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    internal static func syncCachedCurrentFromDefaults(_ lang: AppLanguage) {
+        lock.lock()
+        _cachedCurrent = lang
+        lock.unlock()
+    }
+
     public var id: String { rawValue }
 
     public var shortBadge: String {

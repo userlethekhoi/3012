@@ -448,9 +448,6 @@ public struct AddEditMCPServerSheet: View {
 
                     if hasStoredToken {
                         Button(role: .destructive) {
-                            if let existingServer {
-                                mcpService.setAuthToken("", for: existingServer.id)
-                            }
                             removedExistingToken = true
                             authTokenInput = ""
                         } label: {
@@ -508,6 +505,8 @@ public struct AddEditMCPServerSheet: View {
             mcpService.updateServer(existing)
             if !cleanToken.isEmpty {
                 mcpService.setAuthToken(cleanToken, for: existing.id)
+            } else if removedExistingToken {
+                mcpService.setAuthToken("", for: existing.id)
             }
             if existing.isEnabled {
                 let targetID = existing.id

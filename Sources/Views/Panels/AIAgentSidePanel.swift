@@ -1265,28 +1265,33 @@ public struct AIAgentSidePanel: View {
                 )
 
             case .codeCanvas(let language, let code):
+                let canInsertInActiveTab = onInsertCodeInEditor != nil
+                    && workspace.activeTab != nil
+                    && workspace.activeTab?.isReadOnlyLargeFile == false
+                let insertInEditorHandler: ((String) -> Void)? = canInsertInActiveTab ? { editedCode in
+                    activeSheet = nil
+                    guard workspace.activeTab != nil,
+                          workspace.activeTab?.isReadOnlyLargeFile == false,
+                          let insert = onInsertCodeInEditor else {
+                        statusNotice = preferences.tr(
+                            "Không có tệp đang mở có thể ghi để chèn code.",
+                            "No writable active tab is open to insert code."
+                        )
+                        return
+                    }
+                    insert(editedCode)
+                    statusNotice = preferences.tr(
+                        "Đã chèn code từ Canvas vào trình soạn thảo.",
+                        "Inserted code from Canvas into editor."
+                    )
+                } : nil
                 AICodeCanvasSheet(
                     language: language,
                     code: code,
                     activeFileName: workspace.activeTab?.title,
                     palette: palette,
                     isVietnamese: isVN,
-                    onInsertInEditor: { editedCode in
-                        activeSheet = nil
-                        if let insert = onInsertCodeInEditor {
-                            insert(editedCode)
-                            statusNotice = preferences.tr(
-                                "Đã chèn code từ Canvas vào trình soạn thảo.",
-                                "Inserted code from Canvas into editor."
-                            )
-                        } else {
-                            UIPasteboard.general.string = editedCode
-                            statusNotice = preferences.tr(
-                                "Đã sao chép code từ Canvas vào bộ nhớ tạm.",
-                                "Copied code from Canvas to clipboard."
-                            )
-                        }
-                    },
+                    onInsertInEditor: insertInEditorHandler,
                     onSmartApply: { targetLanguage, editedCode in
                         pendingPostSheetAction = {
                             handleSmartApplyCode(language: targetLanguage, code: editedCode)
@@ -1309,6 +1314,52 @@ public struct AIAgentSidePanel: View {
                     workspaceRoot: workspace.rootURL,
                     palette: palette,
                     isVietnamese: isVN,
+                    onBeforeRulesSync: {
+                        guard !workspace.isApplyingAgentCheckpoint else {
+                            return preferences.tr(
+                                "Workspace đang bận áp dụng checkpoint — vui lòng thử lại sau.",
+                                "Workspace is currently applying a checkpoint — please try again shortly."
+                            )
+                        }
+                        guard !WorkspaceManager.hasSymlinkInRelativeChain(".3012rules", under: workspace.rootURL) else {
+                            return nil
+                        }
+                        let rulesURL = workspace.rootURL.appendingPathComponent(".3012rules")
+                        let rulesCanonical = WorkspaceManager.canonicalPath(rulesURL)
+                        if let rulesTab = workspace.openTabs.first(where: {
+                            WorkspaceManager.canonicalPath($0.fileURL) == rulesCanonical
+                        }) {
+                            if rulesTab.requiresDiskReview {
+                                return preferences.tr(
+                                    "Tab .3012rules đang có xung đột đĩa chờ duyệt — hãy xử lý trước khi đồng bộ.",
+                                    ".3012rules has a pending disk conflict — resolve it before syncing."
+                                )
+                            }
+                            if rulesTab.isDirty && !rulesTab.isReadOnlyLargeFile {
+                                let didSave: Bool
+                                if workspace.activeTabID == rulesTab.id {
+                                    didSave = workspace.saveActiveTab()
+                                } else {
+                                    let previousActiveID = workspace.activeTabID
+                                    workspace.activeTabID = rulesTab.id
+                                    didSave = workspace.saveActiveTab()
+                                    workspace.activeTabID = previousActiveID
+                                }
+                                if !didSave {
+                                    return preferences.tr(
+                                        "Không thể lưu thay đổi chưa lưu trong tab .3012rules — đã hủy đồng bộ để bảo vệ dữ liệu.",
+                                        "Could not save unsaved edits in .3012rules — sync aborted to prevent data loss."
+                                    )
+                                }
+                            }
+                        }
+                        return nil
+                    },
+                    onDidSyncRulesFile: {
+                        let rulesURL = workspace.rootURL.appendingPathComponent(".3012rules")
+                        workspace.reloadTabFromDisk(at: rulesURL)
+                        workspace.reloadTree()
+                    },
                     onDismiss: {
                         activeSheet = nil
                         refreshContextBudget()
@@ -3497,9 +3548,34 @@ public struct AIAgentSidePanel: View {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if let tab = workspace.activeTab, !tab.isReadOnlyLargeFile {
-            let activeRel = workspace.relativePath(for: tab.fileURL)
-            guard !AgentContextSecretGuard.isSensitivePath(activeRel) else {
+        if let tab = workspace.activeTab {
+            guard !tab.isReadOnlyLargeFile else {
+                statusNotice = preferences.tr(
+                    "Từ chối Smart Apply: tệp \(tab.title) quá lớn và đang ở chế độ chỉ đọc.",
+                    "Refused Smart Apply: \(tab.title) is open in read-only large-file mode."
+                )
+                return
+            }
+
+            guard let activeRel = workspace.relativePathIfInsideRoot(tab.fileURL) else {
+                statusNotice = preferences.tr(
+                    "Smart Apply chỉ hỗ trợ tệp nằm bên trong thư mục dự án hiện tại.",
+                    "Smart Apply only supports files inside the active workspace."
+                )
+                return
+            }
+
+            guard !WorkspaceManager.hasSymlinkInRelativeChain(activeRel, under: workspace.rootURL) else {
+                statusNotice = preferences.tr(
+                    "Từ chối Smart Apply qua liên kết tượng trưng (symlink): \(activeRel).",
+                    "Refused Smart Apply through symbolic link path (\(activeRel))."
+                )
+                return
+            }
+
+            let canonicalTarget = WorkspaceManager.canonicalPath(tab.fileURL)
+            guard !AgentContextSecretGuard.isSensitivePath(activeRel),
+                  !AgentContextSecretGuard.isSensitivePath(canonicalTarget) else {
                 statusNotice = preferences.tr(
                     "Từ chối áp dụng tự động vào file nhạy cảm (\(activeRel)).",
                     "Refused Smart Apply on protected sensitive file (\(activeRel))."

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import UIKit
 import Network
@@ -368,7 +369,8 @@ public final class LocalDaemonService: ObservableObject {
         let fileCanon = WorkspaceManager.canonicalPath(fileURL)
         let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        let relPath = fileCanon.hasPrefix(rootPrefix)
+        let isInsideRoot = fileCanon.hasPrefix(rootPrefix)
+        let relPath = isInsideRoot
             ? String(fileCanon.dropFirst(rootPrefix.count))
             : fileURL.lastPathComponent
         let job = LocalDaemonJob(
@@ -382,12 +384,14 @@ public final class LocalDaemonService: ObservableObject {
         )
         jobs.insert(job, at: 0)
 
-        guard let rawContent = try? String(contentsOf: fileURL, encoding: .utf8) else {
+        guard isInsideRoot,
+              let safeTarget = try? ProjectFileAccess.target(relPath, root: workspaceRoot),
+              let rawContent = TextFileTransaction.readSnapshot(at: safeTarget, maxBytes: 1_048_576) else {
             if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
-            appendLog(pid: pid, line: "[Runtime Error] Script could not be read; job was not started.")
+            appendLog(pid: pid, line: "[Runtime Error] Script could not be read (outside workspace, symlink, binary, or >1 MiB); job was not started.")
             return jobs.first(where: { $0.pid == pid }) ?? job
         }
-        let ext = fileURL.pathExtension.lowercased()
+        let ext = safeTarget.pathExtension.lowercased()
         guard ["js", "cjs"].contains(ext) else {
             if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
             appendLog(pid: pid, line: "[Runtime Error] On-device daemon supports JavaScript/CommonJS only. Python and other runtimes require a VPS Agent task; source was not executed or translated.")
@@ -395,9 +399,9 @@ public final class LocalDaemonService: ObservableObject {
         }
         let runnableJS = rawContent
 
-        let handle = JobRuntimeHandle(pid: pid, fileURL: fileURL, inlineCode: nil, workspaceRoot: workspaceRoot)
+        let handle = JobRuntimeHandle(pid: pid, fileURL: safeTarget, inlineCode: nil, workspaceRoot: workspaceRoot)
         runtimes[pid] = handle
-        jobSources[pid] = (fileURL: fileURL, inlineCode: nil)
+        jobSources[pid] = (fileURL: safeTarget, inlineCode: nil)
         statusSnapshot.setStartedAt(pid: pid, date: job.startedAt)
         syncKeepAliveState()
 
@@ -490,6 +494,32 @@ public final class LocalDaemonService: ObservableObject {
             appendLog(pid: pid, line: "[Runtime Error] A real VPS runtime is required for this language; restart was not performed.")
             return
         }
+
+        let resolvedSource: String
+        let resolvedFileURL: URL?
+        if let inlineCode {
+            resolvedSource = inlineCode
+            resolvedFileURL = nil
+        } else {
+            let fileCanon = WorkspaceManager.canonicalPath(fileURL)
+            let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+            let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+            let relPath = fileCanon.hasPrefix(rootPrefix)
+                ? String(fileCanon.dropFirst(rootPrefix.count))
+                : existing.scriptPath
+            guard fileCanon.hasPrefix(rootPrefix),
+                  let safeTarget = try? ProjectFileAccess.target(relPath, root: workspaceRoot),
+                  let snapshotText = TextFileTransaction.readSnapshot(at: safeTarget, maxBytes: 1_048_576) else {
+                if let index = jobs.firstIndex(where: { $0.pid == pid }) { jobs[index].isRunning = false }
+                statusSnapshot.removePID(pid)
+                syncKeepAliveState()
+                appendLog(pid: pid, line: "[Runtime Error] Script could not be read on restart (outside workspace, symlink, binary, or >1 MiB).")
+                return
+            }
+            resolvedSource = snapshotText
+            resolvedFileURL = safeTarget
+        }
+
         let startedNow = Date()
         if let idx = jobs.firstIndex(where: { $0.pid == pid }) {
             jobs[idx].isRunning = true
@@ -500,21 +530,16 @@ public final class LocalDaemonService: ObservableObject {
 
         let newHandle = JobRuntimeHandle(
             pid: pid,
-            fileURL: inlineCode == nil ? fileURL : nil,
+            fileURL: resolvedFileURL,
             inlineCode: inlineCode,
             workspaceRoot: workspaceRoot
         )
         runtimes[pid] = newHandle
-        jobSources[pid] = (fileURL: inlineCode == nil ? fileURL : nil, inlineCode: inlineCode)
+        jobSources[pid] = (fileURL: resolvedFileURL, inlineCode: inlineCode)
         syncKeepAliveState()
 
         appendLog(pid: pid, line: "[PID \(pid)] Restarting on-device daemon...")
-        if let inlineCode {
-            launchJSRuntime(handle: newHandle, source: inlineCode)
-        } else {
-            let raw = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
-            launchJSRuntime(handle: newHandle, source: raw)
-        }
+        launchJSRuntime(handle: newHandle, source: resolvedSource)
     }
 
     public func clearLogs(pid: Int) {
@@ -726,8 +751,9 @@ public final class LocalDaemonService: ObservableObject {
             stopJob(pid: pid)
             return
         }
-        let prefix = root.standardizedFileURL.path + "/"
-        let full = handle.fileURL?.standardizedFileURL.path ?? ""
+        let rootCanon = WorkspaceManager.canonicalPath(root)
+        let prefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let full = handle.fileURL.map { WorkspaceManager.canonicalPath($0) } ?? ""
         let entry = full.hasPrefix(prefix) ? String(full.dropFirst(prefix.count)) : "inline.js"
         runtime.evaluate(InterruptibleJavaScriptRuntime.bootstrap)
         runtime.evaluate(bindings)
@@ -751,6 +777,57 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     private final class DaemonHTTPRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let initialWasLocalhost: Bool
+        let allowedLiveServerPort: Int?
+        let originalScheme: String
+        let originalHost: String
+        let originalPort: Int?
+
+        private let stateLock = NSLock()
+        private var _didBlockUnsafeRedirect = false
+        private var _didConnectToNonPublicIP = false
+
+        var didBlockUnsafeRedirect: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _didBlockUnsafeRedirect
+        }
+
+        var didConnectToNonPublicIP: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _didConnectToNonPublicIP
+        }
+
+        private func markBlockedRedirect() {
+            stateLock.lock()
+            _didBlockUnsafeRedirect = true
+            stateLock.unlock()
+        }
+
+        private func markUnsafeRemoteIP() {
+            stateLock.lock()
+            _didConnectToNonPublicIP = true
+            stateLock.unlock()
+        }
+
+        private static func effectivePort(for url: URL) -> Int? {
+            if let port = url.port { return port }
+            switch url.scheme?.lowercased() {
+            case "https": return 443
+            case "http": return 80
+            default: return nil
+            }
+        }
+
+        init(initialWasLocalhost: Bool, allowedLiveServerPort: Int?, originalURL: URL) {
+            self.initialWasLocalhost = initialWasLocalhost
+            self.allowedLiveServerPort = allowedLiveServerPort
+            self.originalScheme = originalURL.scheme?.lowercased() ?? ""
+            self.originalHost = originalURL.host?.lowercased() ?? ""
+            self.originalPort = Self.effectivePort(for: originalURL)
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -758,44 +835,203 @@ public final class LocalDaemonService: ObservableObject {
             newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            if let nextURL = request.url?.absoluteString,
-               LocalDaemonService.isAllowedDaemonHTTPURL(nextURL) {
-                completionHandler(request)
-            } else {
+            guard let targetURL = request.url else {
+                markBlockedRedirect()
                 completionHandler(nil)
+                return
+            }
+            let targetAbsolute = targetURL.absoluteString
+            let targetScheme = targetURL.scheme?.lowercased() ?? ""
+            if originalScheme == "https" && targetScheme != "https" {
+                markBlockedRedirect()
+                completionHandler(nil)
+                return
+            }
+
+            let effectiveLivePort = initialWasLocalhost ? allowedLiveServerPort : nil
+            guard LocalDaemonService.isAllowedDaemonHTTPURL(targetAbsolute, allowedLiveServerPort: effectiveLivePort),
+                  let targetHost = targetURL.host?.lowercased(),
+                  !targetHost.isEmpty else {
+                markBlockedRedirect()
+                completionHandler(nil)
+                return
+            }
+
+            let isLoopbackLive = (targetScheme == "http")
+                && (targetHost == "127.0.0.1" || targetHost == "localhost")
+                && (effectiveLivePort != nil && targetURL.port == effectiveLivePort)
+
+            if !isLoopbackLive {
+                guard targetScheme == "https",
+                      LocalDaemonService.resolveAndValidatePublicHost(targetHost) else {
+                    markBlockedRedirect()
+                    completionHandler(nil)
+                    return
+                }
+            }
+
+            let targetPort = Self.effectivePort(for: targetURL)
+            var sanitized = request
+            if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
+                let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+                if let existing = sanitized.allHTTPHeaderFields {
+                    for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
+                        sanitized.setValue(nil, forHTTPHeaderField: key)
+                    }
+                }
+                sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+                sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+                sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            }
+            completionHandler(sanitized)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didFinishCollecting metrics: URLSessionTaskMetrics
+        ) {
+            guard !initialWasLocalhost else { return }
+            for tx in metrics.transactionMetrics {
+                if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
+                    if !LocalDaemonService.isPublicRemoteIPAddress(remoteIP) {
+                        markUnsafeRemoteIP()
+                        task.cancel()
+                        return
+                    }
+                }
             }
         }
     }
 
-    nonisolated private static func isAllowedDaemonHTTPURL(_ rawURL: String) -> Bool {
+    nonisolated private static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+        if clean.contains(":") {
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+        }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+    }
+
+    nonisolated private static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
+    nonisolated private static func isAllowedDaemonHTTPURL(
+        _ rawURL: String,
+        allowedLiveServerPort: Int? = nil
+    ) -> Bool {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil) {
-            return true
-        }
-        guard let comps = URLComponents(string: trimmed),
-              let scheme = comps.scheme?.lowercased(),
-              scheme == "http",
-              let host = comps.host?.lowercased() else {
-            return false
-        }
-        if (host == "127.0.0.1" || host == "localhost"),
-           let port = comps.port,
-           (1024...65535).contains(port) {
-            return AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: port)
-        }
-        guard trimmed.lowercased().hasPrefix("http://") else { return false }
-        let upgradedForHostCheck = "https://" + String(trimmed.dropFirst("http://".count))
-        return AgentToolkitV3Core.isAllowedAgentHTTPURL(upgradedForHostCheck, allowedLiveServerPort: nil)
+        return AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: allowedLiveServerPort)
     }
 
     nonisolated private static func streamBoundedHTTPData(
         for request: URLRequest,
+        allowedLiveServerPort: Int? = nil,
+        skipInitialDNSValidation: Bool = false,
         maxBytes: Int = 1_048_576
     ) async throws -> (Data, URLResponse) {
-        let redirectGuard = DaemonHTTPRedirectGuard()
-        let (asyncBytes, response) = try await URLSession.shared.bytes(for: request, delegate: redirectGuard)
-        if let finalURL = response.url?.absoluteString, !isAllowedDaemonHTTPURL(finalURL) {
+        guard let initialURL = request.url,
+              isAllowedDaemonHTTPURL(initialURL.absoluteString, allowedLiveServerPort: allowedLiveServerPort),
+              let initialHost = initialURL.host?.lowercased(),
+              !initialHost.isEmpty else {
+            throw DaemonHTTPError.blockedURL
+        }
+        let initialScheme = initialURL.scheme?.lowercased() ?? ""
+        let initialWasLocalhost = (initialScheme == "http")
+            && (initialHost == "127.0.0.1" || initialHost == "localhost")
+            && (allowedLiveServerPort != nil && initialURL.port == allowedLiveServerPort)
+
+        if !initialWasLocalhost && !skipInitialDNSValidation {
+            let dnsOK = await Task.detached(priority: .userInitiated) {
+                LocalDaemonService.resolveAndValidatePublicHost(initialHost)
+            }.value
+            guard dnsOK else {
+                throw DaemonHTTPError.blockedURL
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = max(10, request.timeoutInterval)
+        cfg.timeoutIntervalForResource = max(30, request.timeoutInterval + 15)
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+
+        let redirectGuard = DaemonHTTPRedirectGuard(
+            initialWasLocalhost: initialWasLocalhost,
+            allowedLiveServerPort: allowedLiveServerPort,
+            originalURL: initialURL
+        )
+        let session = URLSession(configuration: cfg, delegate: redirectGuard, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        if redirectGuard.didBlockUnsafeRedirect || redirectGuard.didConnectToNonPublicIP {
+            throw DaemonHTTPError.blockedURL
+        }
+        let effectiveLivePort = initialWasLocalhost ? allowedLiveServerPort : nil
+        if let finalURL = response.url?.absoluteString,
+           !isAllowedDaemonHTTPURL(finalURL, allowedLiveServerPort: effectiveLivePort) {
             throw DaemonHTTPError.blockedURL
         }
         if response.expectedContentLength > Int64(maxBytes) {
@@ -812,6 +1048,9 @@ public final class LocalDaemonService: ObservableObject {
             }
             data.append(byte)
         }
+        if redirectGuard.didBlockUnsafeRedirect || redirectGuard.didConnectToNonPublicIP {
+            throw DaemonHTTPError.blockedURL
+        }
         return (data, response)
     }
 
@@ -819,8 +1058,9 @@ public final class LocalDaemonService: ObservableObject {
         guard let id = args[0] as? Int else { return }
         guard let rawURL = args[1] as? String,
               let url = URL(string: rawURL),
-              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-              Self.isAllowedDaemonHTTPURL(rawURL) else {
+              Self.isAllowedDaemonHTTPURL(rawURL, allowedLiveServerPort: nil),
+              let initialHost = url.host?.lowercased(),
+              !initialHost.isEmpty else {
             handle.context?.evaluate("__rejectFetch(\(id), 'Invalid or blocked HTTP URL');")
             return
         }
@@ -828,16 +1068,63 @@ public final class LocalDaemonService: ObservableObject {
             handle.context?.evaluate("__rejectFetch(\(id), 'Too many fetch requests (16)');")
             return
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = (args[2] as? String ?? "GET").uppercased()
-        request.timeoutInterval = 35
-        if let raw = args[3] as? String, let headers = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
-            for (key, value) in headers where !(value is NSNull) { request.setValue("\(value)", forHTTPHeaderField: key) }
+        let rawMethod = (args[2] as? String ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+        guard allowedMethods.contains(rawMethod) else {
+            handle.context?.evaluate("__rejectFetch(\(id), 'Unsupported HTTP method');")
+            return
         }
-        if let body = args[4] as? String, !["GET", "HEAD"].contains(request.httpMethod ?? "GET") { request.httpBody = Data(body.utf8) }
+        var request = URLRequest(url: url)
+        request.httpMethod = rawMethod
+        request.timeoutInterval = 35
+        let reservedHeaders: Set<String> = [
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "proxy-authorization"
+        ]
+        if let raw = args[3] as? String, let headers = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
+            for (key, value) in headers where !(value is NSNull) {
+                let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                let valueStr = "\(value)"
+                guard !cleanKey.isEmpty,
+                      !cleanKey.contains("\r"),
+                      !cleanKey.contains("\n"),
+                      !cleanKey.contains("\0"),
+                      !valueStr.contains("\r"),
+                      !valueStr.contains("\n"),
+                      !valueStr.contains("\0"),
+                      !reservedHeaders.contains(cleanKey.lowercased()) else {
+                    handle.context?.evaluate("__rejectFetch(\(id), 'Forbidden or malformed HTTP header');")
+                    return
+                }
+                request.setValue(valueStr, forHTTPHeaderField: cleanKey)
+            }
+        }
+        if let body = args[4] as? String, !["GET", "HEAD"].contains(rawMethod) {
+            let bodyData = Data(body.utf8)
+            guard bodyData.count <= 1_048_576 else {
+                handle.context?.evaluate("__rejectFetch(\(id), 'Request body exceeds 1 MiB limit');")
+                return
+            }
+            request.httpBody = bodyData
+        }
+        let immutableRequest = request
         handle.fetchTasks[id] = Task { @MainActor [weak self, weak handle] in
             do {
-                let (data, response) = try await Self.streamBoundedHTTPData(for: request, maxBytes: 1_048_576)
+                let dnsOK = await Task.detached(priority: .userInitiated) {
+                    LocalDaemonService.resolveAndValidatePublicHost(initialHost)
+                }.value
+                guard dnsOK else {
+                    throw DaemonHTTPError.blockedURL
+                }
+                let (data, response) = try await Self.streamBoundedHTTPData(
+                    for: immutableRequest,
+                    allowedLiveServerPort: nil,
+                    skipInitialDNSValidation: true,
+                    maxBytes: 1_048_576
+                )
                 guard let self, let handle, !handle.cancelled, self.runtimes[handle.pid] === handle else { return }
                 defer { handle.fetchTasks.removeValue(forKey: id) }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 200
@@ -856,19 +1143,37 @@ public final class LocalDaemonService: ObservableObject {
         return env["TELEGRAM_BOT_TOKEN"] ?? env["BOT_TOKEN"] ?? ""
     }
 
-    public func performHTTPGet(urlString: String) async -> String {
+    public func performHTTPGet(urlString: String, allowedLiveServerPort: Int? = nil) async -> String {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return "curl: unsupported or invalid URL '\(urlString)'"
         }
-        guard Self.isAllowedDaemonHTTPURL(trimmed) else {
+        guard Self.isAllowedDaemonHTTPURL(trimmed, allowedLiveServerPort: allowedLiveServerPort),
+              let initialHost = url.host?.lowercased(),
+              !initialHost.isEmpty else {
             return "curl: blocked private, metadata, or non-public URL '\(urlString)'"
+        }
+        let isLocalLive = (url.scheme?.lowercased() == "http")
+            && (initialHost == "127.0.0.1" || initialHost == "localhost")
+            && (allowedLiveServerPort != nil && url.port == allowedLiveServerPort)
+        if !isLocalLive {
+            let dnsOK = await Task.detached(priority: .userInitiated) {
+                LocalDaemonService.resolveAndValidatePublicHost(initialHost)
+            }.value
+            guard dnsOK else {
+                return "curl: blocked private, metadata, or non-public URL '\(urlString)'"
+            }
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
         do {
-            let (data, resp) = try await Self.streamBoundedHTTPData(for: req, maxBytes: 1_048_576)
+            let (data, resp) = try await Self.streamBoundedHTTPData(
+                for: req,
+                allowedLiveServerPort: allowedLiveServerPort,
+                skipInitialDNSValidation: true,
+                maxBytes: 1_048_576
+            )
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
             let body = String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
             return "[HTTP \(code)]\n\(body)"

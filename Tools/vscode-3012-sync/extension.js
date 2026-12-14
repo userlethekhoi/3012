@@ -14,6 +14,12 @@ const { makeSyncReview, syncHasDirtyDocuments } = require("./sync_review");
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SECRET_STORAGE_KEY = "3012sync.permanentKey";
 const MAX_WS_MESSAGE = 16 * 1024 * 1024;
+const MAX_WS_HEADER_BYTES = 16384;
+const MAX_LAN_CLIENTS = 8;
+const MAX_PIN_FAILURES = 5;
+const IP_AUTH_WINDOW_MS = 60000;
+const IP_AUTH_MAX_FAILS = 5;
+const IP_AUTH_BLOCK_MS = 60000;
 const IGNORED_NAMES = new Set([
   ".git",
   "node_modules",
@@ -68,6 +74,32 @@ function randomPermanentKey() {
 
 function randomPin6() {
   return String(crypto.randomInt(100000, 1000000));
+}
+
+function constantTimeTokenMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const ha = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hb = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function decodeCappedUtf8(chunks, truncated) {
+  let buf = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+  if (truncated && buf.length > 0) {
+    let trim = 0;
+    const maxBack = Math.min(3, buf.length);
+    for (let k = 1; k <= maxBack; k++) {
+      const b = buf[buf.length - k];
+      if ((b & 0x80) === 0) break;
+      if ((b & 0xC0) === 0xC0) {
+        const expected = (b & 0xE0) === 0xC0 ? 2 : (b & 0xF0) === 0xE0 ? 3 : (b & 0xF8) === 0xF0 ? 4 : 0;
+        if (expected > 0 && k < expected) trim = k;
+        break;
+      }
+    }
+    if (trim > 0) buf = buf.subarray(0, buf.length - trim);
+  }
+  return buf.toString("utf8");
 }
 
 function getLanIP() {
@@ -195,6 +227,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
       }
     }
   });
+  socket.on("end", () => { try { socket.destroy(); } catch {} });
   socket.on("close", fireClose);
   socket.on("error", fireClose);
 }
@@ -215,6 +248,8 @@ class SyncController {
     this.lanServer = null;
     this.lanPort = 30120;
     this.lanClients = new Set();
+    this.pinFailedAttempts = 0;
+    this.lanAuthFailures = new Map();
     this.relayWorkers = [];
     this.suppressed = new Map();
     this.changeTimers = new Map();
@@ -532,26 +567,121 @@ class SyncController {
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
         return;
       }
-      let stdout = "";
-      let stderr = "";
+      const outChunks = [];
+      const errChunks = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let outCapped = false;
+      let errCapped = false;
       let replied = false;
       const MAX_OUT = 1024 * 1024;
+      const appendCapped = (chunks, chunk, curBytes) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        const remaining = MAX_OUT - curBytes;
+        if (remaining <= 0) return { bytes: curBytes, capped: true };
+        if (buf.length <= remaining) {
+          chunks.push(buf);
+          return { bytes: curBytes + buf.length, capped: false };
+        }
+        chunks.push(Buffer.from(buf.subarray(0, remaining)));
+        return { bytes: MAX_OUT, capped: true };
+      };
       const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
       const finish = (exitCode, extraErr = "") => {
         if (replied) return;
         replied = true;
         clearTimeout(timer);
+        const stdout = decodeCappedUtf8(outChunks, outCapped);
+        const stderr = decodeCappedUtf8(errChunks, errCapped);
         const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
       };
-      if (child.stdout) child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
-      if (child.stderr) child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
+      if (child.stdout) {
+        child.stdout.on("data", (d) => {
+          if (outBytes < MAX_OUT) {
+            const r = appendCapped(outChunks, d, outBytes);
+            outBytes = r.bytes;
+            if (r.capped) outCapped = true;
+          } else {
+            outCapped = true;
+          }
+        });
+      }
+      if (child.stderr) {
+        child.stderr.on("data", (d) => {
+          if (errBytes < MAX_OUT) {
+            const r = appendCapped(errChunks, d, errBytes);
+            errBytes = r.bytes;
+            if (r.capped) errCapped = true;
+          } else {
+            errCapped = true;
+          }
+        });
+      }
       child.on("error", (err) => {
         finish(-1, String(err && err.message ? err.message : err));
       });
       child.on("close", (code) => {
         finish(code ?? 0);
       });
+    }
+  }
+
+  invalidateQuickPin(reason = "") {
+    this.quickPin = "";
+    this.pinFailedAttempts = 0;
+    if (this.pinExpiryTimer) {
+      clearTimeout(this.pinExpiryTimer);
+      this.pinExpiryTimer = null;
+    }
+    for (const w of this.relayWorkers) {
+      if (w.isPinRoom) {
+        w.closed = true;
+        w.ready = false;
+        w.peerOnline = false;
+        try { w.sock && w.sock.destroy(); } catch {}
+      }
+    }
+    this.relayReady = this.relayWorkers.some((w) => w.ready);
+    this.refreshPeerOnline();
+    this.updateStatusBar();
+    if (reason) this.output.appendLine(reason);
+  }
+
+  isIpAuthThrottled(ip) {
+    const now = Date.now();
+    const rec = this.lanAuthFailures.get(ip);
+    if (!rec) return false;
+    if (rec.blockedUntil > now) return true;
+    if (now - rec.firstAt > IP_AUTH_WINDOW_MS) {
+      this.lanAuthFailures.delete(ip);
+    }
+    return false;
+  }
+
+  recordLanAuthFailure(ip) {
+    const now = Date.now();
+    let rec = this.lanAuthFailures.get(ip);
+    if (!rec || now - rec.firstAt > IP_AUTH_WINDOW_MS) {
+      rec = { count: 0, firstAt: now, blockedUntil: 0 };
+    }
+    rec.count += 1;
+    if (rec.count >= IP_AUTH_MAX_FAILS) {
+      rec.blockedUntil = now + IP_AUTH_BLOCK_MS;
+    }
+    this.lanAuthFailures.set(ip, rec);
+    if (this.lanAuthFailures.size > 256) {
+      for (const [k, v] of this.lanAuthFailures) {
+        if (v.blockedUntil <= now && now - v.firstAt > IP_AUTH_WINDOW_MS) {
+          this.lanAuthFailures.delete(k);
+        }
+      }
+    }
+    if (this.quickPin) {
+      this.pinFailedAttempts += 1;
+      if (this.pinFailedAttempts >= MAX_PIN_FAILURES) {
+        this.invalidateQuickPin("[3012 Sync] Đã vô hiệu hóa mã PIN 6 số sau 5 lần xác thực thất bại.");
+      }
     }
   }
 
@@ -563,6 +693,17 @@ class SyncController {
       res.end("3012 VS Code Sync LAN Endpoint\n");
     });
     server.on("upgrade", (req, socket) => {
+      const remoteIp = String(socket.remoteAddress || "unknown");
+      if (this.lanClients.size >= MAX_LAN_CLIENTS) {
+        try { socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"); } catch {}
+        socket.destroy();
+        return;
+      }
+      if (this.isIpAuthThrottled(remoteIp)) {
+        try { socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n"); } catch {}
+        socket.destroy();
+        return;
+      }
       const key = req.headers["sec-websocket-key"];
       if (!key) {
         socket.destroy();
@@ -591,29 +732,23 @@ class SyncController {
           return;
         }
         if (!client.authenticated) {
-          const usedQuickPin = Boolean(this.quickPin && msg.token === this.quickPin);
-          if (msg.type === "hello" && (msg.token === this.permanentKey || usedQuickPin)) {
+          if (this.isIpAuthThrottled(remoteIp)) {
+            replyFn({ type: "error", message: "Qua nhieu lan thu sai, vui long doi" });
+            socket.end();
+            return;
+          }
+          const matchedPerm = constantTimeTokenMatch(msg.token, this.permanentKey);
+          const matchedPin = Boolean(this.quickPin) && constantTimeTokenMatch(msg.token, this.quickPin);
+          const usedQuickPin = !matchedPerm && matchedPin;
+          if (msg.type === "hello" && (matchedPerm || usedQuickPin)) {
             client.authenticated = true;
+            this.lanAuthFailures.delete(remoteIp);
             await this.handleProtocolMessage(msg, replyFn, socket, usedQuickPin);
             if (usedQuickPin) {
-              this.quickPin = "";
-              if (this.pinExpiryTimer) {
-                clearTimeout(this.pinExpiryTimer);
-                this.pinExpiryTimer = null;
-              }
-              for (const w of this.relayWorkers) {
-                if (w.isPinRoom) {
-                  w.closed = true;
-                  w.ready = false;
-                  w.peerOnline = false;
-                  try { w.sock && w.sock.destroy(); } catch {}
-                }
-              }
-              this.relayReady = this.relayWorkers.some((w) => w.ready);
-              this.refreshPeerOnline();
-              this.updateStatusBar();
+              this.invalidateQuickPin();
             }
           } else {
+            this.recordLanAuthFailure(remoteIp);
             replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
             socket.end();
           }
@@ -688,6 +823,7 @@ class SyncController {
       this.refreshPeerOnline();
 
       const wsKey = crypto.randomBytes(16).toString("base64");
+      const expectedAccept = crypto.createHash("sha1").update(wsKey + WS_GUID).digest("base64");
       let upgraded = false;
       let headerBuf = Buffer.alloc(0);
 
@@ -727,11 +863,28 @@ class SyncController {
         if (upgraded) return;
         headerBuf = Buffer.concat([headerBuf, chunk]);
         const idx = headerBuf.indexOf("\r\n\r\n");
-        if (idx < 0) return;
+        if (idx < 0) {
+          if (headerBuf.length > MAX_WS_HEADER_BYTES) {
+            sock.removeListener("data", onData);
+            sock.destroy();
+          }
+          return;
+        }
+        if (idx > MAX_WS_HEADER_BYTES) {
+          sock.removeListener("data", onData);
+          sock.destroy();
+          return;
+        }
         const head = headerBuf.subarray(0, idx).toString("latin1");
         const leftover = headerBuf.subarray(idx + 4);
         sock.removeListener("data", onData);
         if (!/^HTTP\/1\.[01]\s+101\b/i.test(head)) {
+          sock.destroy();
+          return;
+        }
+        const acceptLines = head.split("\r\n").slice(1).filter((l) => /^sec-websocket-accept\s*:/i.test(l));
+        const receivedAccept = acceptLines.length === 1 ? acceptLines[0].slice(acceptLines[0].indexOf(":") + 1).trim() : "";
+        if (receivedAccept !== expectedAccept) {
           sock.destroy();
           return;
         }
@@ -912,6 +1065,7 @@ class SyncController {
       await this.context.secrets.store(SECRET_STORAGE_KEY, this.permanentKey);
     }
     this.quickPin = options.withPin ? randomPin6() : "";
+    this.pinFailedAttempts = 0;
     this.active = true;
     if (this.pinExpiryTimer) {
       clearTimeout(this.pinExpiryTimer);
@@ -951,6 +1105,8 @@ class SyncController {
   stop() {
     this.active = false;
     this.quickPin = "";
+    this.pinFailedAttempts = 0;
+    this.lanAuthFailures.clear();
     if (this.pinExpiryTimer) {
       clearTimeout(this.pinExpiryTimer);
       this.pinExpiryTimer = null;

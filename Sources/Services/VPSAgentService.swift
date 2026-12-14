@@ -125,6 +125,7 @@ final class VPSAgentService: ObservableObject {
                     guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                     let remoteTar = path + "/source.tar"
                     try await ssh.uploadDataViaSFTP(data: tarData, remotePath: remoteTar)
+                    guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
                     let extract = try await ssh.executeAgentCommand(SnapshotTarArchive.remoteExtractCommand(tarPath: remoteTar, destDir: path + "/source"))
                     if extract.exitCode == 0 {
                         uploadedViaTar = true
@@ -146,17 +147,20 @@ final class VPSAgentService: ObservableObject {
                     }
                 }
             }
+            guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
             try await ssh.uploadDataViaSFTP(data: Data(contentsOf: workerURL), remotePath: path + "/agent_worker.py")
             let config: [String: Any] = ["endpoint": endpoint.absoluteString, "apiKey": key, "model": profile.resolvedModelID,
                                           "goal": goal, "testCommand": testCommand, "maxSteps": min(24, max(4, steps))]
             let value = VPSAgentJob(id: UUID(), projectPath: WorkspaceManager.canonicalPath(project), hostID: host.id,
                                     host: host.host, username: host.username, port: host.port, directory: path, goal: String(goal.prefix(1000)), created: Date())
             let queued = VPSAgentStatus(state: "queued", detail: "Waiting for worker launch", events: [], tests: [], updated: Date().timeIntervalSince1970)
+            guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
             try await ssh.uploadDataViaSFTP(data: JSONEncoder().encode(queued), remotePath: path + "/status.json")
             // Persist before sending credentials or launching: recovery always knows their remote owner.
             try persist(value, project: project)
             job = value
             launched = true // preserve this journal even if upload/launch acknowledgement is lost
+            guard ssh.connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
             try await ssh.uploadDataViaSFTP(data: JSONSerialization.data(withJSONObject: config), remotePath: path + "/config.json")
             _ = try await checked("chmod 600 -- " + AgentTestScript.quote(path + "/config.json"), ssh: ssh, epoch: epoch)
             _ = try await checked("nohup python3 " + AgentTestScript.quote(path + "/agent_worker.py") + " " + AgentTestScript.quote(path) + " </dev/null >/dev/null 2>&1 &", ssh: ssh, epoch: epoch)

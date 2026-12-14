@@ -25,10 +25,15 @@ private final class CloudAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate,
             return
         }
         let originalHost = task.originalRequest?.url?.host?.lowercased() ?? allowedHost
+        let originalPort = task.originalRequest?.url?.port ?? 443
         let newHost = request.url?.host?.lowercased()
+        let newPort = request.url?.port ?? 443
         var sanitized = request
-        if newHost != originalHost || newHost != allowedHost {
+        if newHost != originalHost || newHost != allowedHost || newPort != originalPort {
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
         }
         completionHandler(sanitized)
     }
@@ -53,52 +58,71 @@ private final class TCPProbeController: @unchecked Sendable {
 
     func probe(host: String, port: UInt16, timeoutSeconds: Double = 4.0) async -> TCPProbeOutcome {
         let start = Date()
-        return await withCheckedContinuation { cont in
-            guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-                cont.resume(returning: .failed(reason: "Invalid port", latencyMs: 0))
-                return
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                self.beginProbe(
+                    host: host,
+                    port: port,
+                    timeoutSeconds: timeoutSeconds,
+                    start: start,
+                    continuation: cont
+                )
             }
-            let nwHost = NWEndpoint.Host(host)
-            let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
-
-            let timeoutItem = DispatchWorkItem { [weak self] in
-                self?.finish(.timedOut)
-            }
-
-            // Attach state handler BEFORE exposing `conn` under lock so `cancel()` cannot race handler installation.
-            conn.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000.0))
-                switch state {
-                case .ready:
-                    self.finish(.reachable(latencyMs: elapsedMs))
-                case .waiting(let error):
-                    self.finish(.failed(reason: error.localizedDescription, latencyMs: elapsedMs))
-                case .failed(let error):
-                    self.finish(.failed(reason: error.localizedDescription, latencyMs: elapsedMs))
-                case .cancelled:
-                    self.finish(.cancelled)
-                default:
-                    break
-                }
-            }
-
-            lock.lock()
-            if finished {
-                lock.unlock()
-                conn.stateUpdateHandler = nil
-                conn.cancel()
-                cont.resume(returning: .cancelled)
-                return
-            }
-            self.connection = conn
-            self.timeoutWorkItem = timeoutItem
-            self.continuation = cont
-            lock.unlock()
-
-            conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+        } onCancel: {
+            self.cancel()
         }
+    }
+
+    private func beginProbe(
+        host: String,
+        port: UInt16,
+        timeoutSeconds: Double,
+        start: Date,
+        continuation cont: CheckedContinuation<TCPProbeOutcome, Never>
+    ) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            cont.resume(returning: .failed(reason: "Invalid port", latencyMs: 0))
+            return
+        }
+        let nwHost = NWEndpoint.Host(host)
+        let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
+
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.finish(.timedOut)
+        }
+
+        // Attach state handler BEFORE exposing `conn` under lock so `cancel()` cannot race handler installation.
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000.0))
+            switch state {
+            case .ready:
+                self.finish(.reachable(latencyMs: elapsedMs))
+            case .waiting(let error):
+                self.finish(.failed(reason: error.localizedDescription, latencyMs: elapsedMs))
+            case .failed(let error):
+                self.finish(.failed(reason: error.localizedDescription, latencyMs: elapsedMs))
+            case .cancelled:
+                self.finish(.cancelled)
+            default:
+                break
+            }
+        }
+
+        lock.lock()
+        if finished {
+            lock.unlock()
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            cont.resume(returning: .cancelled)
+            return
+        }
+        self.connection = conn
+        self.timeoutWorkItem = timeoutItem
+        self.continuation = cont
+        conn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+        lock.unlock()
     }
 
     func cancel() {
@@ -323,6 +347,7 @@ public struct DevOpsCloudStudioSheet: View {
     @State private var cloudDeployments: [CloudDeploymentRecord] = []
     @State private var isRunningCloud: Bool = false
     @State private var cloudRunID: UInt64 = 0
+    @State private var cloudTask: Task<Void, Never>? = nil
 
     // Tab 4 — SFTP & ProxyJump (#29)
     @State private var localWorkspaceFiles: [String] = []
@@ -356,6 +381,7 @@ public struct DevOpsCloudStudioSheet: View {
     @State private var tcpProbeIsReachable: Bool? = nil
     @State private var tcpProbeRunID: UInt64 = 0
     @State private var activeTCPProbeController: TCPProbeController? = nil
+    @State private var tcpProbeTask: Task<Void, Never>? = nil
 
     @State private var jwtInput: String = ""
     @State private var jwtDecoded: JWTDecodedParts? = nil
@@ -448,13 +474,13 @@ public struct DevOpsCloudStudioSheet: View {
                 vpsSnapshot = nil
                 sftpEntries = []
                 dbResult = nil
-                syncRemotePathsFromSSH()
+                syncRemotePathsFromSSH(forceReset: true)
             }
             .onChange(of: workspace.rootURL) { _ in
                 invalidateAllRuns()
                 clearStaleConfirmationAndRemoteOutputs()
                 refreshLocalWorkspaceFiles()
-                syncRemotePathsFromSSH()
+                syncRemotePathsFromSSH(forceReset: true)
             }
             .onChange(of: workspace.fileTree.count) { _ in
                 refreshLocalWorkspaceFiles()
@@ -468,6 +494,10 @@ public struct DevOpsCloudStudioSheet: View {
                 dbQueryIsMutating = MultiDBQueryCore.isMutatingQuery(newQuery, engine: dbEngine)
             }
             .onChange(of: cloudProvider) { newProvider in
+                cloudRunID &+= 1
+                cloudTask?.cancel()
+                cloudTask = nil
+                isRunningCloud = false
                 cloudDeployments = []
                 loadCloudSecretsFromKeychain(for: newProvider)
             }
@@ -634,6 +664,7 @@ public struct DevOpsCloudStudioSheet: View {
         pendingConfirmation = nil
         showConfirmationAlert = false
         chmodTargetPath = ""
+        dockerLogTarget = ""
         dockerLogsOutput = ""
         dockerComposeOutput = ""
         vpsServiceOutput = ""
@@ -695,10 +726,10 @@ public struct DevOpsCloudStudioSheet: View {
         runCryptoTransform()
     }
 
-    private func syncRemotePathsFromSSH() {
+    private func syncRemotePathsFromSSH(forceReset: Bool = false) {
         let bound = sshService.remoteDirectoryBound(to: workspace.rootURL)
         let preferredDir = bound ?? sshService.currentRemoteDirectory
-        if dockerComposeDir.isEmpty || !SFTPDualPaneCore.isValidRemotePath(dockerComposeDir) {
+        if forceReset || dockerComposeDir.isEmpty || !SFTPDualPaneCore.isValidRemotePath(dockerComposeDir) {
             dockerComposeDir = SFTPDualPaneCore.isValidRemotePath(preferredDir) ? preferredDir : "/"
         }
         if SFTPDualPaneCore.isValidRemotePath(preferredDir) {
@@ -746,6 +777,8 @@ public struct DevOpsCloudStudioSheet: View {
     private func invalidateAllRuns() {
         invalidateSSHRuns()
         cloudRunID &+= 1
+        cloudTask?.cancel()
+        cloudTask = nil
         isRunningCloud = false
         cancelTCPProbe()
     }
@@ -756,6 +789,8 @@ public struct DevOpsCloudStudioSheet: View {
 
     private func cancelTCPProbe() {
         tcpProbeRunID &+= 1
+        tcpProbeTask?.cancel()
+        tcpProbeTask = nil
         activeTCPProbeController?.cancel()
         activeTCPProbeController = nil
         isProbingTCP = false
@@ -2191,12 +2226,25 @@ public struct DevOpsCloudStudioSheet: View {
     }
 
     private func performCloudAPIRequest(_ spec: CloudAPIRequestSpec, expectedHost: String) async throws -> (Int, Data) {
+        let maxResponseBytes = 2 * 1024 * 1024
         let delegate = CloudAPIRedirectSanitizer(allowedHost: expectedHost)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 25
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
 
         var request = URLRequest(url: spec.url)
         request.httpMethod = spec.method
@@ -2205,15 +2253,31 @@ public struct DevOpsCloudStudioSheet: View {
             request.setValue(headerVal, forHTTPHeaderField: headerKey)
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (asyncBytes, response) = try await session.bytes(for: request)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if data.count > 2 * 1024 * 1024 {
+        if response.expectedContentLength > Int64(maxResponseBytes) {
             throw NSError(
                 domain: "DevOpsCloudStudioSheet",
                 code: 413,
                 userInfo: [NSLocalizedDescriptionKey: "Response exceeds 2 MiB limit"]
             )
         }
+
+        var data = Data()
+        data.reserveCapacity(min(maxResponseBytes, 65_536))
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxResponseBytes {
+                throw NSError(
+                    domain: "DevOpsCloudStudioSheet",
+                    code: 413,
+                    userInfo: [NSLocalizedDescriptionKey: "Response exceeds 2 MiB limit"]
+                )
+            }
+            data.append(byte)
+        }
+
+        completedNormally = true
         return (statusCode, data)
     }
 
@@ -2236,16 +2300,19 @@ public struct DevOpsCloudStudioSheet: View {
             return
         }
 
+        cloudTask?.cancel()
+        cloudTask = nil
         cloudRunID &+= 1
         let runID = cloudRunID
         let capturedRoot = workspace.rootURL.standardizedFileURL
         isRunningCloud = true
         errorNotice = nil
 
-        Task {
+        cloudTask = Task {
             do {
                 let (status, data) = try await performCloudAPIRequest(spec, expectedHost: provider.allowedAPIHost)
-                guard runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                guard !Task.isCancelled, runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                cloudTask = nil
                 isRunningCloud = false
                 guard (200...299).contains(status) else {
                     errorNotice = "HTTP \(status) — \(provider.displayName)"
@@ -2258,7 +2325,8 @@ public struct DevOpsCloudStudioSheet: View {
                     "Loaded \(records.count) deployment(s) from \(provider.displayName)."
                 )
             } catch {
-                guard runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                guard !Task.isCancelled, runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                cloudTask = nil
                 isRunningCloud = false
                 errorNotice = error.localizedDescription
             }
@@ -2270,16 +2338,19 @@ public struct DevOpsCloudStudioSheet: View {
         spec: CloudAPIRequestSpec,
         expectedHost: String
     ) {
+        cloudTask?.cancel()
+        cloudTask = nil
         cloudRunID &+= 1
         let runID = cloudRunID
         let capturedRoot = workspace.rootURL.standardizedFileURL
         isRunningCloud = true
         errorNotice = nil
 
-        Task {
+        cloudTask = Task {
             do {
                 let (status, _) = try await performCloudAPIRequest(spec, expectedHost: expectedHost)
-                guard runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                guard !Task.isCancelled, runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                cloudTask = nil
                 isRunningCloud = false
                 if (200...299).contains(status) {
                     actionNotice = L10n.tr(
@@ -2290,7 +2361,8 @@ public struct DevOpsCloudStudioSheet: View {
                     errorNotice = "Deploy trigger failed: HTTP \(status)"
                 }
             } catch {
-                guard runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                guard !Task.isCancelled, runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
+                cloudTask = nil
                 isRunningCloud = false
                 errorNotice = error.localizedDescription
             }
@@ -3046,11 +3118,12 @@ public struct DevOpsCloudStudioSheet: View {
         tcpProbeIsReachable = nil
         tcpProbeResultText = ""
 
-        Task {
+        tcpProbeTask = Task {
             let outcome = await controller.probe(host: host, port: portU16, timeoutSeconds: 4.0)
-            guard runID == tcpProbeRunID, capturedRoot == workspace.rootURL.standardizedFileURL else {
+            guard !Task.isCancelled, runID == tcpProbeRunID, capturedRoot == workspace.rootURL.standardizedFileURL else {
                 return
             }
+            tcpProbeTask = nil
             activeTCPProbeController = nil
             isProbingTCP = false
             switch outcome {

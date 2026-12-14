@@ -71,13 +71,16 @@ struct SyncReviewSheet: View {
             .task { backups = workspace.syncBackupSummaries() }
             .sheet(isPresented: $showFilesSync, onDismiss: { backups = workspace.syncBackupSummaries() }) { FileProviderSyncSheet(workspace: workspace) }
             .onChange(of: workspace.syncReviews.count) { _ in backups = workspace.syncBackupSummaries() }
-            .alert(L10n.tr("Áp dụng bản nhận về?", "Apply incoming change?"), isPresented: Binding(get: { confirmID != nil }, set: { if !$0 { confirmID = nil } })) {
+            .alert(
+                L10n.tr("Áp dụng bản nhận về?", "Apply incoming change?"),
+                isPresented: Binding(get: { confirmID != nil }, set: { if !$0 { confirmID = nil } }),
+                presenting: confirmID
+            ) { id in
                 Button(L10n.tr("Áp dụng", "Apply"), role: .destructive) {
-                    if let id = confirmID { Task { await workspace.applySyncReview(id) } }
-                    confirmID = nil
+                    Task { await workspace.applySyncReview(id) }
                 }
-                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) { confirmID = nil }
-            } message: {
+                Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+            } message: { _ in
                 Text(L10n.tr(
                     "Thay đổi file/bản nháp theo nội dung đã xem. App lưu bản sao trước khi áp dụng. Với Git Pull, xử lý xung đột xong cần Pull lại để hoàn tất metadata Git.",
                     "Applies the previewed change after creating a backup. For Git Pull conflicts, pull again once resolved to finalize Git metadata."

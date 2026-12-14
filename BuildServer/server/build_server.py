@@ -177,6 +177,25 @@ class CASStore:
     def __init__(self):
         self.lock = threading.Lock()
         self.last_used = {}
+        self.pinned_counts = defaultdict(int)
+
+    def pin(self, hashes) -> None:
+        if not hashes:
+            return
+        with self.lock:
+            for sha in hashes:
+                if sha and sha != EMPTY_SHA256:
+                    self.pinned_counts[sha] += 1
+
+    def unpin(self, hashes) -> None:
+        if not hashes:
+            return
+        with self.lock:
+            for sha in hashes:
+                if sha in self.pinned_counts:
+                    self.pinned_counts[sha] -= 1
+                    if self.pinned_counts[sha] <= 0:
+                        del self.pinned_counts[sha]
 
     def root(self) -> str:
         return os.path.join(CFG["data_dir"], "cas")
@@ -230,7 +249,7 @@ class CASStore:
         with self.lock:
             self.last_used[sha] = time.time()
 
-    def prune(self, protected_hashes=None, target_bytes=None) -> int:
+    def prune(self, protected_hashes=None, target_bytes=None, is_protected=None) -> int:
         cas_root = self.root()
         if not os.path.isdir(cas_root):
             return 0
@@ -264,20 +283,22 @@ class CASStore:
         for _seen, size, sha, fpath in entries:
             if total <= limit:
                 break
-            if sha in protected:
-                continue
-            try:
-                os.chmod(fpath, 0o644)
-            except OSError:
-                pass
-            try:
-                os.unlink(fpath)
-                total -= size
-                removed += 1
-                with self.lock:
+            with self.lock:
+                if sha in protected or self.pinned_counts.get(sha, 0) > 0:
+                    continue
+                if is_protected is not None and is_protected(sha):
+                    continue
+                try:
+                    os.chmod(fpath, 0o644)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(fpath)
+                    total -= size
+                    removed += 1
                     self.last_used.pop(sha, None)
-            except OSError:
-                pass
+                except OSError:
+                    pass
         return removed
 
 
@@ -371,6 +392,7 @@ class BuildQueue:
         self.running = set()
         self.active_ws_keys = set()
         self.ws_locks = {}
+        self.pinned_blobs = {}
         self.cond = threading.Condition()
         self.rate = defaultdict(deque)
 
@@ -387,7 +409,7 @@ class BuildQueue:
         window.append(now)
         return True, 0
 
-    def _check_rate_limits(self, device: str, ip: str):
+    def _check_rate_limits(self, device: str, ip: str, consume: bool = True):
         now = time.time()
         checks = [
             (
@@ -426,9 +448,20 @@ class BuildQueue:
                 wait_sec = max(1, int(win_sec - (now - window[0])) + 1)
                 return msg_fn(wait_sec)
             active_windows.append(window)
-        for window in active_windows:
-            window.append(now)
+        if consume:
+            for window in active_windows:
+                window.append(now)
         return None
+
+    def can_accept(self, device: str, ip: str):
+        with self.cond:
+            replaced_count = sum(1 for j in self.pending if j.device == device)
+            if len(self.pending) - replaced_count >= CFG["max_queue"]:
+                return ("queue_full", "Máy chủ đang quá tải. Vui lòng thử lại sau hoặc dùng phương thức build khác.")
+            rate_msg = self._check_rate_limits(device, ip, consume=False)
+            if rate_msg:
+                return ("rate_limited", rate_msg)
+            return None
 
     def allow_upload_batch(self, ip: str) -> bool:
         with self.cond:
@@ -541,6 +574,31 @@ class BuildQueue:
         with self.cond:
             return len(self.running)
 
+    def pin_blobs(self, blobs) -> str:
+        pin_id = uuid.uuid4().hex
+        if not blobs:
+            return pin_id
+        blob_set = set(blobs)
+        with self.cond:
+            self.pinned_blobs[pin_id] = blob_set
+        return pin_id
+
+    def unpin_blobs(self, pin_id: str) -> None:
+        with self.cond:
+            self.pinned_blobs.pop(pin_id, None)
+
+    def is_blob_protected(self, sha: str) -> bool:
+        with self.cond:
+            for pinned in self.pinned_blobs.values():
+                if sha in pinned:
+                    return True
+            for j in list(self.pending) + [self.jobs[jid] for jid in self.running if jid in self.jobs]:
+                if j.manifest:
+                    for f in j.manifest.get("files", ()):
+                        if sha in f.get("chunks", ()):
+                            return True
+            return False
+
     def protected_state(self):
         with self.cond:
             active_ws = set(self.active_ws_keys)
@@ -548,6 +606,8 @@ class BuildQueue:
                 if j.manifest is not None:
                     active_ws.add(j.workspace_key)
             protected_blobs = set()
+            for pinned in self.pinned_blobs.values():
+                protected_blobs.update(pinned)
             for j in list(self.pending) + [self.jobs[jid] for jid in self.running if jid in self.jobs]:
                 if j.manifest:
                     for f in j.manifest.get("files", ()):
@@ -626,8 +686,10 @@ class BuildQueue:
 QUEUE = BuildQueue()
 
 
-def prune_storage(force: bool = False) -> None:
+def prune_storage(force: bool = False, extra_protected_blobs: set[str] | None = None) -> None:
     active_ws, protected_blobs = QUEUE.protected_state()
+    if extra_protected_blobs:
+        protected_blobs = protected_blobs | set(extra_protected_blobs)
     ws_root_base = os.path.join(CFG["data_dir"], "workspaces")
     now = time.time()
     if os.path.isdir(ws_root_base):
@@ -657,7 +719,11 @@ def prune_storage(force: bool = False) -> None:
             total_ws = max(0, total_ws - sz)
 
     cas_target = CFG["cas_max_bytes"] // 2 if force else CFG["cas_max_bytes"]
-    CAS_STORE.prune(protected_hashes=protected_blobs, target_bytes=cas_target)
+    CAS_STORE.prune(
+        protected_hashes=protected_blobs,
+        target_bytes=cas_target,
+        is_protected=QUEUE.is_blob_protected,
+    )
     QUEUE.prune_workspace_locks()
 
 
@@ -673,6 +739,7 @@ class SyncClient:
         self.room = room
         self.write_lock = threading.Lock()
         self.closed = False
+        self.slot_counted = False
         self.last_seen = time.time()
 
 
@@ -681,26 +748,47 @@ class SyncRelayHub:
         self.lock = threading.Lock()
         self.rooms = defaultdict(list)  # room -> [SyncClient]
         self.by_ip = defaultdict(int)
+        self.total_connections = 0
+
+    def _release_slot_locked(self, ip: str) -> None:
+        self.total_connections = max(0, self.total_connections - 1)
+        if ip in self.by_ip:
+            self.by_ip[ip] = max(0, self.by_ip[ip] - 1)
+            if self.by_ip[ip] == 0:
+                del self.by_ip[ip]
 
     def can_accept_ip(self, ip: str) -> bool:
         with self.lock:
-            total = sum(len(peers) for peers in self.rooms.values())
-            if total >= CFG["max_sync_total"]:
+            if self.total_connections >= CFG["max_sync_total"]:
                 return False
             if self.by_ip[ip] >= CFG["max_sync_per_ip"]:
                 return False
             return True
 
-    def join(self, client: SyncClient):
+    def reserve_connection(self, ip: str) -> bool:
+        with self.lock:
+            if self.total_connections >= CFG["max_sync_total"]:
+                return False
+            if self.by_ip[ip] >= CFG["max_sync_per_ip"]:
+                return False
+            self.total_connections += 1
+            self.by_ip[ip] += 1
+            return True
+
+    def release_connection(self, ip: str) -> None:
+        with self.lock:
+            self._release_slot_locked(ip)
+
+    def join(self, client: SyncClient, reserved: bool = False):
         superseded = []
         with self.lock:
             peers = self.rooms[client.room]
             same = [p for p in peers if p.client_id == client.client_id]
             for old in same:
                 peers.remove(old)
-                self.by_ip[old.ip] = max(0, self.by_ip[old.ip] - 1)
-                if self.by_ip[old.ip] == 0:
-                    del self.by_ip[old.ip]
+                if old.slot_counted:
+                    self._release_slot_locked(old.ip)
+                    old.slot_counted = False
                 old.closed = True
                 superseded.append(old)
             if len(peers) >= CFG["max_sync_per_room"]:
@@ -710,7 +798,10 @@ class SyncRelayHub:
             else:
                 existing = list(peers)
                 peers.append(client)
-                self.by_ip[client.ip] += 1
+                if not reserved:
+                    self.total_connections += 1
+                    self.by_ip[client.ip] += 1
+                client.slot_counted = True
         for old in superseded:
             conn = getattr(getattr(old, "handler", None), "connection", None)
             if conn is not None:
@@ -731,15 +822,21 @@ class SyncRelayHub:
             peers = self.rooms.get(client.room)
             if peers and client in peers:
                 peers.remove(client)
-                self.by_ip[client.ip] = max(0, self.by_ip[client.ip] - 1)
-                if self.by_ip[client.ip] == 0:
-                    del self.by_ip[client.ip]
+                if client.slot_counted:
+                    self._release_slot_locked(client.ip)
+                    client.slot_counted = False
                 remaining = list(peers)
                 superseded = any(p.client_id == client.client_id for p in remaining)
                 if not peers:
                     del self.rooms[client.room]
             elif peers:
                 superseded = any(p.client_id == client.client_id for p in peers)
+                if client.slot_counted:
+                    self._release_slot_locked(client.ip)
+                    client.slot_counted = False
+            elif client.slot_counted:
+                self._release_slot_locked(client.ip)
+                client.slot_counted = False
             client.closed = True
         return [] if superseded else remaining
 
@@ -1376,14 +1473,13 @@ def run_job(job: Job) -> None:
             except OSError:
                 pass
 
-        threads = [
-            threading.Thread(target=pump_log, daemon=True),
-            threading.Thread(target=pump_out, daemon=True),
-        ]
-        if not is_cas:
-            threads.append(threading.Thread(target=feed, daemon=True))
-        for t in threads:
-            t.start()
+        t_log = threading.Thread(target=pump_log, daemon=True)
+        t_out = threading.Thread(target=pump_out, daemon=True)
+        t_feed = threading.Thread(target=feed, daemon=True) if not is_cas else None
+        t_log.start()
+        t_out.start()
+        if t_feed is not None:
+            t_feed.start()
 
         timed_out = False
         try:
@@ -1402,8 +1498,24 @@ def run_job(job: Job) -> None:
                     proc.wait(timeout=10)
                 except (OSError, subprocess.SubprocessError):
                     pass
-        for t in threads:
-            t.join(timeout=10)
+        t_out.join(timeout=60)
+        if t_out.is_alive():
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            t_out.join(timeout=10)
+        t_log.join(timeout=10)
+        if t_log.is_alive():
+            try:
+                if proc.stderr:
+                    proc.stderr.close()
+            except OSError:
+                pass
+            t_log.join(timeout=5)
+        if t_feed is not None:
+            t_feed.join(timeout=10)
 
         remove_queue_file(job.id)
         job.exit_code = proc.returncode
@@ -1493,13 +1605,14 @@ import { spawn } from "node:child_process";
 
 function makeSyncReview(fsMod, pathMod, cryptoMod, root, canWrite = () => true) {
   const base = fsMod.realpathSync(root);
+  const basePrefix = base.endsWith(pathMod.sep) ? base : base + pathMod.sep;
   const LIMIT = 8 * 1024 * 1024;
   function resolve(rel) {
     if (typeof rel !== "string" || !rel || rel.includes("\\") || rel.includes("\0") ||
         rel.startsWith("/") || rel.split("/").some(x => !x || x === "." || x === ".." ||
           [".git", ".3012", ".3012meta"].includes(x))) throw new Error("Unsafe sync path");
     const target = pathMod.resolve(base, rel);
-    if (!target.startsWith(base + pathMod.sep)) throw new Error("Outside workspace");
+    if (!target.startsWith(basePrefix)) throw new Error("Outside workspace");
     let current = base;
     for (const part of rel.split("/")) {
       current = pathMod.join(current, part);
@@ -1554,10 +1667,18 @@ function makeSyncReview(fsMod, pathMod, cryptoMod, root, canWrite = () => true) 
     return paths.map(capture);
   }
   function backup(paths, id) {
+    const assertSafeDir = p => {
+      try {
+        const s = fsMod.lstatSync(p);
+        if (!s.isDirectory() || s.isSymbolicLink()) throw new Error("Unsafe backup directory");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    };
     const meta = pathMod.join(base, ".3012");
-    if (fsMod.existsSync(meta) && (!fsMod.lstatSync(meta).isDirectory() || fsMod.lstatSync(meta).isSymbolicLink())) throw new Error("Unsafe backup directory");
+    assertSafeDir(meta);
     const parent = pathMod.join(meta, "sync-backups");
-    if (fsMod.existsSync(parent) && fsMod.lstatSync(parent).isSymbolicLink()) throw new Error("Unsafe backup directory");
+    assertSafeDir(parent);
     fsMod.mkdirSync(parent, { recursive: true });
     const folder = pathMod.join(parent, id);
     fsMod.mkdirSync(folder);
@@ -1624,6 +1745,39 @@ const CONFIG_FILE = path.join(os.homedir(), ".3012-sync.json");
 const CLIENT_ID = "pc-" + crypto.randomBytes(6).toString("hex");
 const IGNORED = new Set([".git", "node_modules", ".next", "dist", "build", ".DS_Store", "__pycache__", ".venv", ".build"]);
 const MAX_WS_MESSAGE = 16 * 1024 * 1024;
+const MAX_WS_HEADER_BYTES = 16384;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_LAN_CLIENTS = 8;
+const MAX_PIN_FAILURES = 5;
+const IP_AUTH_WINDOW_MS = 60000;
+const IP_AUTH_MAX_FAILS = 5;
+const IP_AUTH_BLOCK_MS = 60000;
+
+function constantTimeTokenMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const ha = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hb = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function decodeCappedUtf8(chunks, truncated) {
+  let buf = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+  if (truncated && buf.length > 0) {
+    let trim = 0;
+    const maxBack = Math.min(3, buf.length);
+    for (let k = 1; k <= maxBack; k++) {
+      const b = buf[buf.length - k];
+      if ((b & 0x80) === 0) break;
+      if ((b & 0xC0) === 0xC0) {
+        const expected = (b & 0xE0) === 0xC0 ? 2 : (b & 0xF0) === 0xE0 ? 3 : (b & 0xF8) === 0xF0 ? 4 : 0;
+        if (expected > 0 && k < expected) trim = k;
+        break;
+      }
+    }
+    if (trim > 0) buf = buf.subarray(0, buf.length - trim);
+  }
+  return buf.toString("utf8");
+}
 
 function loadStoredKey() {
   try {
@@ -1844,12 +1998,57 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
       }
     }
   });
+  socket.on("end", () => { try { socket.destroy(); } catch {} });
   socket.on("close", onClose);
   socket.on("error", onClose);
 }
 
 const lanClients = new Set();
+let pinFailedAttempts = 0;
+const lanAuthFailures = new Map();
 let relayConns = [];
+
+function invalidateQuickPin(reason = "") {
+  QUICK_PIN = "";
+  pinFailedAttempts = 0;
+  for (const rc of relayConns) {
+    if (rc.isPinRoom) rc.close();
+  }
+  if (reason) console.warn(reason);
+}
+
+function isIpAuthThrottled(ip) {
+  const now = Date.now();
+  const rec = lanAuthFailures.get(ip);
+  if (!rec) return false;
+  if (rec.blockedUntil > now) return true;
+  if (now - rec.firstAt > IP_AUTH_WINDOW_MS) lanAuthFailures.delete(ip);
+  return false;
+}
+
+function recordLanAuthFailure(ip) {
+  const now = Date.now();
+  let rec = lanAuthFailures.get(ip);
+  if (!rec || now - rec.firstAt > IP_AUTH_WINDOW_MS) {
+    rec = { count: 0, firstAt: now, blockedUntil: 0 };
+  }
+  rec.count += 1;
+  if (rec.count >= IP_AUTH_MAX_FAILS) {
+    rec.blockedUntil = now + IP_AUTH_BLOCK_MS;
+  }
+  lanAuthFailures.set(ip, rec);
+  if (lanAuthFailures.size > 256) {
+    for (const [k, v] of lanAuthFailures) {
+      if (v.blockedUntil <= now && now - v.firstAt > IP_AUTH_WINDOW_MS) lanAuthFailures.delete(k);
+    }
+  }
+  if (QUICK_PIN) {
+    pinFailedAttempts += 1;
+    if (pinFailedAttempts >= MAX_PIN_FAILURES) {
+      invalidateQuickPin("[3012] Da vo hieu hoa ma PIN 6 so sau 5 lan xac thuc that bai.");
+    }
+  }
+}
 
 function handleProtocolMessage(msg, replyFn, broadcastFn) {
   if (!msg || typeof msg !== "object") return;
@@ -1942,19 +2141,57 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
       replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
       return;
     }
-    let stdout = "", stderr = "";
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let outCapped = false;
+    let errCapped = false;
     let replied = false;
     const MAX_OUT = 1024 * 1024;
+    const appendCapped = (chunks, chunk, curBytes) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const remaining = MAX_OUT - curBytes;
+      if (remaining <= 0) return { bytes: curBytes, capped: true };
+      if (buf.length <= remaining) {
+        chunks.push(buf);
+        return { bytes: curBytes + buf.length, capped: false };
+      }
+      chunks.push(Buffer.from(buf.subarray(0, remaining)));
+      return { bytes: MAX_OUT, capped: true };
+    };
     const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
     const finish = (exitCode, extraErr = "") => {
       if (replied) return;
       replied = true;
       clearTimeout(timer);
+      const stdout = decodeCappedUtf8(outChunks, outCapped);
+      const stderr = decodeCappedUtf8(errChunks, errCapped);
       const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
       replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
     };
-    if (child.stdout) child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
-    if (child.stderr) child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
+    if (child.stdout) {
+      child.stdout.on("data", (d) => {
+        if (outBytes < MAX_OUT) {
+          const r = appendCapped(outChunks, d, outBytes);
+          outBytes = r.bytes;
+          if (r.capped) outCapped = true;
+        } else {
+          outCapped = true;
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (d) => {
+        if (errBytes < MAX_OUT) {
+          const r = appendCapped(errChunks, d, errBytes);
+          errBytes = r.bytes;
+          if (r.capped) errCapped = true;
+        } else {
+          errCapped = true;
+        }
+      });
+    }
     child.on("error", (err) => {
       finish(-1, String(err && err.message ? err.message : err));
     });
@@ -1985,9 +2222,20 @@ const lanServer = http.createServer((_req, res) => {
 });
 
 lanServer.on("upgrade", (req, socket) => {
+  const remoteIp = String(socket.remoteAddress || "unknown");
+  if (lanClients.size >= MAX_LAN_CLIENTS) {
+    try { socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"); } catch {}
+    socket.destroy();
+    return;
+  }
+  if (isIpAuthThrottled(remoteIp)) {
+    try { socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n"); } catch {}
+    socket.destroy();
+    return;
+  }
   const key = req.headers["sec-websocket-key"];
   if (!key) { socket.destroy(); return; }
-  const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
   socket.write([
     "HTTP/1.1 101 Switching Protocols",
     "Upgrade: websocket",
@@ -2006,9 +2254,17 @@ lanServer.on("upgrade", (req, socket) => {
     let msg;
     try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
     if (!client.authenticated) {
-      const matchedPin = Boolean(QUICK_PIN && msg.token === QUICK_PIN);
-      if (msg.type === "hello" && (msg.token === PERMANENT_KEY || matchedPin)) {
+      if (isIpAuthThrottled(remoteIp)) {
+        replyFn({ type: "error", message: "Qua nhieu lan thu sai, vui long doi" });
+        socket.end();
+        return;
+      }
+      const matchedPerm = constantTimeTokenMatch(msg.token, PERMANENT_KEY);
+      const matchedPinRaw = Boolean(QUICK_PIN) && constantTimeTokenMatch(msg.token, QUICK_PIN);
+      const matchedPin = !matchedPerm && matchedPinRaw;
+      if (msg.type === "hello" && (matchedPerm || matchedPin)) {
         client.authenticated = true;
+        lanAuthFailures.delete(remoteIp);
         replyFn({
           type: "welcome",
           reviewProtocol: 1,
@@ -2019,8 +2275,9 @@ lanServer.on("upgrade", (req, socket) => {
           lanToken: PERMANENT_KEY,
           issuedPermanentKey: matchedPin ? PERMANENT_KEY : undefined
         });
-        if (matchedPin) QUICK_PIN = "";
+        if (matchedPin) invalidateQuickPin();
       } else {
+        recordLanAuthFailure(remoteIp);
         replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
         socket.end();
       }
@@ -2039,7 +2296,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
   const pathWithQuery = (u.pathname || "/v1/sync") + (u.search || "");
   const room = deriveRoomID(secret);
   const aesKey = deriveAESKey(secret);
-  const rc = { socket: null, ready: false, closed: false, sendApp: () => {}, close: () => { rc.closed = true; rc.ready = false; try { rc.socket && rc.socket.destroy(); } catch {} } };
+  const rc = { socket: null, ready: false, closed: false, isPinRoom: Boolean(isPinRoom), sendApp: () => {}, close: () => { rc.closed = true; rc.ready = false; try { rc.socket && rc.socket.destroy(); } catch {} } };
 
   function connectOnce() {
     if (rc.closed) return;
@@ -2050,6 +2307,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
     rc.ready = false;
 
     const wsKey = crypto.randomBytes(16).toString("base64");
+    const expectedAccept = crypto.createHash("sha1").update(wsKey + WS_GUID).digest("base64");
     let upgraded = false;
     let headerBuf = Buffer.alloc(0);
 
@@ -2085,11 +2343,28 @@ function connectRelayRoom(secret, isPinRoom = false) {
       if (upgraded) return;
       headerBuf = Buffer.concat([headerBuf, chunk]);
       const idx = headerBuf.indexOf("\r\n\r\n");
-      if (idx < 0) return;
+      if (idx < 0) {
+        if (headerBuf.length > MAX_WS_HEADER_BYTES) {
+          sock.removeListener("data", onRelayData);
+          sock.destroy();
+        }
+        return;
+      }
+      if (idx > MAX_WS_HEADER_BYTES) {
+        sock.removeListener("data", onRelayData);
+        sock.destroy();
+        return;
+      }
       const head = headerBuf.subarray(0, idx).toString("latin1");
       const leftover = headerBuf.subarray(idx + 4);
       sock.removeListener("data", onRelayData);
       if (!/^HTTP\/1\.[01]\s+101\b/i.test(head)) {
+        sock.destroy();
+        return;
+      }
+      const acceptLines = head.split("\r\n").slice(1).filter((l) => /^sec-websocket-accept\s*:/i.test(l));
+      const receivedAccept = acceptLines.length === 1 ? acceptLines[0].slice(acceptLines[0].indexOf(":") + 1).trim() : "";
+      if (receivedAccept !== expectedAccept) {
         sock.destroy();
         return;
       }
@@ -2272,22 +2547,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(426, "upgrade_required", "Yêu cầu nâng cấp WebSocket cho /v1/sync.")
 
         ip = self.client_ip()
-        if not SYNC_HUB.can_accept_ip(ip):
+        if not SYNC_HUB.reserve_connection(ip):
             self.close_connection = True
             return self.error(429, "too_many_connections", "Quá nhiều kết nối đồng bộ đang hoạt động.")
 
-        accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("utf-8")).digest()).decode("ascii")
-        self.close_connection = True
-        self.send_response(101, "Switching Protocols")
-        self.send_header("Upgrade", "websocket")
-        self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept)
-        self.end_headers()
-        self.wfile.flush()
-
         # Perform blocking WebSocket relay loop inside this handler thread until closed.
         client = None
+        slot_owned_by_handler = True
         try:
+            accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("utf-8")).digest()).decode("ascii")
+            self.close_connection = True
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+
             self.connection.settimeout(12.0)
             tmp_client = SyncClient(self, ip, "pending", "unknown", "")
             first = _ws_read_message(self, tmp_client)
@@ -2322,12 +2598,14 @@ class Handler(BaseHTTPRequestHandler):
             if not CLIENT_ID_RE.match(cid):
                 cid = uuid.uuid4().hex[:12]
 
-            client = SyncClient(self, ip, cid, role, room)
-            existing = SYNC_HUB.join(client)
+            candidate = SyncClient(self, ip, cid, role, room)
+            existing = SYNC_HUB.join(candidate, reserved=True)
             if existing is None:
                 _ws_send_json(tmp_client, {"type": "relay_error", "message": "Sync room full"})
                 _ws_send_frame(tmp_client, 0x8, struct.pack("!H", 1013))
                 return
+            client = candidate
+            slot_owned_by_handler = False
 
             self.connection.settimeout(75.0)
             _ws_send_json(
@@ -2369,6 +2647,8 @@ class Handler(BaseHTTPRequestHandler):
                 remaining = SYNC_HUB.leave(client)
                 for peer in remaining:
                     _ws_send_json(peer, {"type": "relay_peer_left", "clientId": client.client_id, "role": client.role})
+            elif slot_owned_by_handler:
+                SYNC_HUB.release_connection(ip)
 
     def do_GET(self):
         url = urlparse(self.path)
@@ -2681,7 +2961,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "bad_stream", "Dữ liệu thừa cuối luồng CAS.")
 
         _, protected_blobs = QUEUE.protected_state()
-        CAS_STORE.prune(protected_hashes=protected_blobs)
+        CAS_STORE.prune(protected_hashes=protected_blobs, is_protected=QUEUE.is_blob_protected)
         return self.send_json(200, {"ok": True, "stored": count, "bytes": total_bytes})
 
     def handle_cas_build(self, device: str):
@@ -2767,55 +3047,62 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
 
-        missing = CAS_STORE.missing_hashes(referenced_hashes)
-        if missing:
-            return self.send_json(
-                409,
-                {
-                    "error": "missing_blobs",
-                    "missing": missing,
-                    "message": f"Thiếu {len(missing)} khối dữ liệu trên máy chủ, cần tải lên bổ sung.",
-                },
-            )
+        ref_blob_set = set(referenced_hashes)
+        CAS_STORE.pin(ref_blob_set)
+        pin_id = QUEUE.pin_blobs(ref_blob_set)
+        try:
+            missing = CAS_STORE.missing_hashes(referenced_hashes)
+            if missing:
+                return self.send_json(
+                    409,
+                    {
+                        "error": "missing_blobs",
+                        "missing": missing,
+                        "message": f"Thiếu {len(missing)} khối dữ liệu trên máy chủ, cần tải lên bổ sung.",
+                    },
+                )
 
-        # Verify assembled blob sizes match declared file sizes
-        for entry in normalized_files:
-            if entry["size"] > 0:
-                actual = 0
-                for sha in entry["chunks"]:
-                    if sha == EMPTY_SHA256:
-                        continue
-                    try:
-                        actual += os.path.getsize(CAS_STORE.blob_path(sha))
-                    except OSError:
-                        return self.send_json(
-                            409,
-                            {"error": "missing_blobs", "missing": [sha], "message": "Khối dữ liệu vừa bị dọn, hãy tải lại."},
-                        )
-                if actual != entry["size"]:
-                    return self.error(400, "size_mismatch", f"Kích thước thực tế của {entry['path']} không khớp manifest.")
+            # Verify assembled blob sizes match declared file sizes
+            for entry in normalized_files:
+                if entry["size"] > 0:
+                    actual = 0
+                    for sha in entry["chunks"]:
+                        if sha == EMPTY_SHA256:
+                            continue
+                        try:
+                            actual += os.path.getsize(CAS_STORE.blob_path(sha))
+                        except OSError:
+                            return self.send_json(
+                                409,
+                                {"error": "missing_blobs", "missing": [sha], "message": "Khối dữ liệu vừa bị dọn, hãy tải lại."},
+                            )
+                    if actual != entry["size"]:
+                        return self.error(400, "size_mismatch", f"Kích thước thực tế của {entry['path']} không khớp manifest.")
 
-        if disk_usage_percent() >= CFG["disk_max_percent"]:
-            prune_storage(force=True)
             if disk_usage_percent() >= CFG["disk_max_percent"]:
-                self.close_connection = True
-                return self.error(503, "disk_full", "Máy chủ tạm ngừng nhận build (ổ đĩa gần đầy).")
+                prune_storage(force=True, extra_protected_blobs=ref_blob_set)
+                if disk_usage_percent() >= CFG["disk_max_percent"]:
+                    self.close_connection = True
+                    return self.error(503, "disk_full", "Máy chủ tạm ngừng nhận build (ổ đĩa gần đầy).")
 
-        job_id = uuid.uuid4().hex
-        manifest_obj = {"projectName": project_slug, "files": normalized_files}
-        job, err = QUEUE.submit(
-            job_id,
-            device,
-            self.client_ip(),
-            scheme,
-            payload_path="",
-            manifest=manifest_obj,
-            clean_build=clean_build,
-            project_slug=project_slug,
-        )
-        if err:
-            code, message = err
-            return self.error(503 if code == "queue_full" else 429, code, message)
+            job_id = uuid.uuid4().hex
+            manifest_obj = {"projectName": project_slug, "files": normalized_files}
+            job, err = QUEUE.submit(
+                job_id,
+                device,
+                self.client_ip(),
+                scheme,
+                payload_path="",
+                manifest=manifest_obj,
+                clean_build=clean_build,
+                project_slug=project_slug,
+            )
+            if err:
+                code, message = err
+                return self.error(503 if code == "queue_full" else 429, code, message)
+        finally:
+            QUEUE.unpin_blobs(pin_id)
+            CAS_STORE.unpin(ref_blob_set)
         log(f"job={job.id[:8]} device={short_hash(device)} queued_cas files={len(normalized_files)} size={total_size}")
         return self.send_json(202, self.job_view(job, 0))
 
@@ -2851,6 +3138,11 @@ class Handler(BaseHTTPRequestHandler):
         if length > CFG["max_upload"]:
             self.close_connection = True
             return self.error(413, "too_large", f"Project vượt quá {CFG['max_upload'] // (1024 * 1024)} MB.")
+        pre_err = QUEUE.can_accept(device, self.client_ip())
+        if pre_err:
+            self.close_connection = True
+            code, message = pre_err
+            return self.error(503 if code == "queue_full" else 429, code, message)
         if disk_usage_percent() >= CFG["disk_max_percent"]:
             prune_storage(force=True)
             if disk_usage_percent() >= CFG["disk_max_percent"]:

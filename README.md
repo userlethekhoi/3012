@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.6.0-2563eb?style=flat-square" alt="Version v9.6.0" />
+    <img src="https://img.shields.io/badge/Version-v9.7.0-2563eb?style=flat-square" alt="Version v9.7.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.6.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.7.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.6.0 — Full-Codebase Security, Stability & Reliability Hardening
+### Điểm mới nổi bật trên v9.7.0 — Pass 2 Full-Codebase Security, Stability, BuildServer & UI Hardening
+- **Siết chặt Symlink nội bộ, OAuth & Chống SSRF (RFC 6890):** Chặn cả symlink nội bộ lẫn symlink đứt gãy trên `ProjectFileAccess`, `SnapshotTarArchive`, `TextFileTransaction`, lưu trữ dự án, giải nén `.vsix`/`.zip` và **PC Sync**; chặn tấn công duyệt đường dẫn (`..`, `%2e`, `\`) ở URL xác thực OAuth Device Flow (`LocalAIAuthCore`) và loại bỏ địa chỉ IPv4 dành riêng theo **RFC 6890**, `.home.arpa`, cổng `:0` cùng ký tự `\` trên bộ kiểm duyệt HTTPS công khai.
+- **Bảo vệ Truy vấn DB, Điều kiện Breakpoint DAP & Công cụ MCP Mức 3:** Mở rộng nhận diện truy vấn ghi/nguy hiểm trong `MultiDBQueryCore` (`INTO OUTFILE`, `INTO DUMPFILE`, lệnh client `\!` kể cả sau chú thích hoặc nhiều câu lệnh), thay bộ lọc điều kiện breakpoint DAP bằng trình kiểm tra biểu thức đóng chặt (`DAPProtocolCore`), và yêu cầu xác nhận rõ ràng ở **Level 3 Auto** đối với công cụ **Remote MCP** có tính phá hủy hoặc chưa xác minh chỉ đọc.
+- **Ổn định Hạn mức AI (`AIQuotaAndUsageCore`), Next-Edit & Live Pair Coding:** Khắc phục tràn/số phi hữu hạn (`inf`/`nan`/`1e25`) khi phân tích header rate-limit và bộ đếm lùi reset, giữ nguyên snapshot hạn mức tuần **7 ngày** qua ngưỡng dọn 24 giờ, phản ánh chính xác trạng thái chạm trần **HTTP 429 (`Retry-After` / `remaining == 0`)**, sửa mẫu gọi hàm Python (`param=None`) trong **Next-Edit Predictor** và bảo toàn ký tự đang gõ song song trên trình duyệt **LAN Live Pair**.
+- **Gia cố BuildServer & Độ ổn định Dịch vụ / Giao diện:** Bổ sung khóa ghim blob CAS chống tranh chấp dọn dẹp, kiểm tra trước giới hạn tần suất và đặt chỗ kết nối WebSocket Relay trên **BuildServer** kèm tự dọn tệp tạm qua `trap` trong `entrypoint.sh`; đồng bộ trạng thái **Biometric Vault**, **Performance Watchdog**, lưu tệp `.env` an toàn có kiểm tra `lstat`, trình chọn tệp hệ thống (`NativeDocumentPickerPresenter`) và phần mở rộng **VS Code Sync**.
+
+### Điểm nổi bật từ v9.6.0
 - **Gia cố Sandbox & Chống thoát Symlink toàn diện:** Chặn `SQLite ATTACH` (`SQLITE_LIMIT_ATTACHED = 0` + authorizer chặn `PRAGMA writable_schema`), áp dụng `SecretGuard` và kiểm tra symlink cho `QuickJS require()`, đồng thời siết chặt bảo vệ symlink cho **Live Server**, **Git**, **Skill Hub** và tệp **`.env`**.
 - **Bảo mật BuildServer (`/sync.mjs`) & WebSocket RFC 6455:** Khắc phục nguy cơ chèn mã JavaScript trên endpoint `/sync.mjs` của BuildServer và chuẩn hóa khung **RFC 6455 Pong** giúp giữ kết nối WebSocket ổn định.
 - **Ổn định AI Agent, Auto-Compaction & Dữ liệu phiên:** Bảo toàn nội dung đang streaming khi chạy **Auto-Compaction**, che `[redacted]` cho truy vấn web thuần bí mật, cách ly vòng lặp biến `.http` khỏi `secretResolver`, chống phục hồi bộ nhớ đã xóa trong khối quản lý `.3012rules` và tự cô lập checkpoint JSON hỏng không làm gián đoạn khởi chạy.

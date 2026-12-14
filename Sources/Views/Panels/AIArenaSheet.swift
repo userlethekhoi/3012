@@ -319,11 +319,16 @@ public struct AIArenaSheet: View {
         rightMeta = ""
 
         var fullUserPrompt = cleanPrompt
-        if includeActiveFile, let active = workspace.activeTab {
-            let rel = workspace.relativePath(for: active.fileURL)
-            if !AgentContextSecretGuard.isSensitivePath(rel) {
-                fullUserPrompt += "\n\nActive File (\(rel)):\n```\n\(String(active.content.prefix(5000)))\n```"
-            }
+        if includeActiveFile,
+           let active = workspace.activeTab,
+           !active.isReadOnlyLargeFile,
+           let rel = workspace.relativePathIfInsideRoot(active.fileURL),
+           !WorkspaceManager.hasSymlinkInRelativeChain(rel, under: workspace.rootURL),
+           !AgentContextSecretGuard.isSensitivePath(rel),
+           !AgentContextSecretGuard.isSensitivePath(WorkspaceManager.canonicalPath(active.fileURL)) {
+            let snippet = String(active.content.prefix(5000))
+            let sanitizedSnippet = Self.redactInlineSecrets(in: snippet, relativePath: rel)
+            fullUserPrompt += "\n\nActive File (\(rel)):\n```\n\(sanitizedSnippet)\n```"
         }
         let sysPrompt = "You are a senior software engineer competing in a live coding benchmark. Give a concise, accurate, directly usable answer."
         let history = [AIChatTurn(role: .user, text: fullUserPrompt)]
@@ -404,5 +409,99 @@ public struct AIArenaSheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - Inline Secret Redaction
+
+    private static let pemBlockRegex = try? NSRegularExpression(
+        pattern: #"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?PRIVATE KEY-----|$)"#,
+        options: []
+    )
+
+    private static let directSecretTokenRegexes: [(regex: NSRegularExpression?, template: String)] = [
+        (try? NSRegularExpression(pattern: #"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|gh[ousr]_[A-Za-z0-9]{36,})(?![A-Za-z0-9_])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])(?:sk-proj-[A-Za-z0-9_\-]{20,}|sk-[A-Za-z0-9]{20,}T3BlbkFJ[A-Za-z0-9]{20,}|sk-(?!ant-|or-v1-|live_|test_)[A-Za-z0-9]{32,})(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])sk-ant-(?:api\d{2}-)?[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])sk-or-v1-[A-Za-z0-9]{24,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])(?:sk|rk)_live_[0-9A-Za-z]{16,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])xox[baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{16,22}/[A-Za-z0-9_\-]{40,}"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![0-9A-Za-z_\-:])\d{8,11}:AA[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-\.])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])pypi-(?:AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{20,}|[A-Za-z0-9_\-]{32,})(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])hf_[A-Za-z0-9]{24,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_\-])glpat-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_\-])"#, options: []), "[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}"#, options: []), "$1[REDACTED]")
+    ]
+
+    private static let flaggedLineSecretRegexes: [(regex: NSRegularExpression?, template: String)] = [
+        (try? NSRegularExpression(pattern: #"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?)://([^/\s:@"'`]+):([^\s/"'`]{3,})@"#, options: []), "$1://$2:[REDACTED]@"),
+        (try? NSRegularExpression(pattern: #"(?i)(\b(?:aws_secret_access_key|aws_secret_key|awssecretaccesskey)\b["']?\s*[:=]\s*["']?)([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"#, options: []), "$1[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?i)(\b[A-Z0-9_]{0,32}(?:API_?KEY|SECRET_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|CLIENT_?SECRET|PRIVATE_?KEY|DB_?PASS(?:WORD)?|PASSWORD|PASSWD|WEBHOOK_?SECRET|SIGNING_?SECRET)[A-Z0-9_]{0,32}\b["']?\s*[:=]\s*["'])([^"'\r\n]{12,160})(["'])"#, options: []), "$1[REDACTED]$3")
+    ]
+
+    private static func redactInlineSecrets(in raw: String, relativePath: String) -> String {
+        guard !raw.isEmpty else { return raw }
+
+        var sanitized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        if let pemRegex = pemBlockRegex {
+            let fullRange = NSRange(sanitized.startIndex..<sanitized.endIndex, in: sanitized)
+            sanitized = pemRegex.stringByReplacingMatches(in: sanitized, options: [], range: fullRange, withTemplate: "[REDACTED]")
+        }
+
+        for entry in directSecretTokenRegexes {
+            guard let regex = entry.regex else { continue }
+            let fullRange = NSRange(sanitized.startIndex..<sanitized.endIndex, in: sanitized)
+            sanitized = regex.stringByReplacingMatches(in: sanitized, options: [], range: fullRange, withTemplate: entry.template)
+        }
+
+        let scannerFindings = PreCommitSecretScanner.scanFile(
+            relativePath: relativePath,
+            content: sanitized,
+            maxFindings: 200
+        )
+        let flaggedLines = Set(scannerFindings.compactMap { $0.lineNumber > 0 ? $0.lineNumber : nil })
+        if !flaggedLines.isEmpty {
+            var lines = sanitized.components(separatedBy: "\n")
+            for lineNo in flaggedLines {
+                let idx = lineNo - 1
+                guard lines.indices.contains(idx) else { continue }
+                var line = lines[idx]
+                for entry in flaggedLineSecretRegexes {
+                    guard let regex = entry.regex else { continue }
+                    let lineRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                    line = regex.stringByReplacingMatches(in: line, options: [], range: lineRange, withTemplate: entry.template)
+                }
+                lines[idx] = line
+            }
+            sanitized = lines.joined(separator: "\n")
+        }
+
+        let remainingFindings = PreCommitSecretScanner.scanFile(
+            relativePath: relativePath,
+            content: sanitized,
+            maxFindings: 200
+        )
+        let remainingLines = Set(remainingFindings.compactMap { $0.lineNumber > 0 ? $0.lineNumber : nil })
+        if !remainingLines.isEmpty {
+            var lines = sanitized.components(separatedBy: "\n")
+            for lineNo in remainingLines {
+                let idx = lineNo - 1
+                guard lines.indices.contains(idx) else { continue }
+                lines[idx] = "[REDACTED]"
+            }
+            sanitized = lines.joined(separator: "\n")
+        }
+
+        return sanitized
     }
 }

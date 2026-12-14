@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -180,12 +181,26 @@ public struct GitProStudioSheet: View {
         let subject: String
         let action: GitCommitMutationAction
         let workspaceRootCanon: String
+        let expectedSSHEpoch: UInt64
     }
 
     private struct PendingStashDrop: Identifiable {
         let id = UUID()
         let entry: GitStashEntry
         let workspaceRootCanon: String
+        let expectedSSHEpoch: UInt64
+    }
+
+    private enum GitProConfirmAlert: Identifiable {
+        case commitMutation(PendingCommitMutation)
+        case dropStash(PendingStashDrop)
+
+        var id: UUID {
+            switch self {
+            case .commitMutation(let pending): return pending.id
+            case .dropStash(let pending): return pending.id
+            }
+        }
     }
 
     private struct TimelineVersionChoice: Identifiable, Hashable {
@@ -198,14 +213,15 @@ public struct GitProStudioSheet: View {
     @State private var actionNotice: String? = nil
     @State private var errorNotice: String? = nil
     @State private var showMergeConflictSheet: Bool = false
+    @State private var activeAlert: GitProConfirmAlert? = nil
+    @State private var needsGraphReloadOnTabVisit: Bool = false
+    @State private var needsGistReloadOnTabVisit: Bool = false
 
     // Tab 0 — Graph (#16)
     @State private var selectedCommit: GitGraphCommit? = nil
     @State private var selectedCommitDiff: String = ""
     @State private var isLoadingCommitDiff: Bool = false
     @State private var diffLoadRunID: UInt64 = 0
-    @State private var pendingCommitMutation: PendingCommitMutation? = nil
-    @State private var showCommitMutationAlert: Bool = false
 
     // Tab 1 — Blame & Timeline Compare (#17)
     @State private var blameSubMode: Int = 0 // 0 = Blame, 1 = Timeline Compare
@@ -221,8 +237,6 @@ public struct GitProStudioSheet: View {
     @State private var newStashMessage: String = ""
     @State private var lastStashOutput: String = ""
     @State private var isRunningStashAction: Bool = false
-    @State private var pendingDropStash: PendingStashDrop? = nil
-    @State private var showDropStashAlert: Bool = false
     @State private var ignoreSearchQuery: String = ""
     @State private var selectedIgnoreCategory: String = "ALL"
     @State private var selectedIgnorePresetIDs: Set<String> = []
@@ -403,10 +417,14 @@ public struct GitProStudioSheet: View {
                 handleTabSelectionChange(newTab)
             }
             .onChange(of: workspace.rootURL) { _ in
+                activeAlert = nil
+                diffLoadRunID &+= 1
+                isLoadingCommitDiff = false
                 selectedCommit = nil
                 selectedCommitDiff = ""
-                pendingCommitMutation = nil
-                pendingDropStash = nil
+                selectedBlameLine = nil
+                lastStashOutput = ""
+                needsGraphReloadOnTabVisit = true
                 refreshExistingGitIgnore()
                 recomputeGitIgnorePreviewCache()
                 if let activeURL = workspace.activeTab?.fileURL {
@@ -416,6 +434,50 @@ public struct GitProStudioSheet: View {
                 recomputeTimelineDiffCache()
                 seedGistInputsFromActiveTab(force: true)
                 refreshPairQRCodeCache()
+            }
+            .onChange(of: sshService.connectionEpoch) { _ in
+                activeAlert = nil
+                diffLoadRunID &+= 1
+                isLoadingCommitDiff = false
+                selectedCommit = nil
+                selectedCommitDiff = ""
+                selectedBlameLine = nil
+                lastStashOutput = ""
+                needsGraphReloadOnTabVisit = true
+                if selectedTab == .graph {
+                    needsGraphReloadOnTabVisit = false
+                    Task {
+                        await collabService.loadCommitGraph(
+                            workspace: workspace,
+                            sshService: sshService,
+                            timelineService: timelineService
+                        )
+                    }
+                }
+                if selectedTab == .stashIgnore || !sshService.isConnected {
+                    Task {
+                        await collabService.loadStashes(workspace: workspace, sshService: sshService)
+                    }
+                }
+            }
+            .onChange(of: githubAuth.activeAccountID) { _ in
+                activeAlert = nil
+                lastPublishedGist = nil
+                inspectedGist = nil
+                needsGistReloadOnTabVisit = true
+                if githubAuth.isSignedIn {
+                    if selectedTab == .gists {
+                        needsGistReloadOnTabVisit = false
+                        Task {
+                            await collabService.fetchMyGists()
+                        }
+                    }
+                } else {
+                    Task {
+                        await collabService.fetchMyGists()
+                        collabService.errorMessage = nil
+                    }
+                }
             }
             .onChange(of: workspace.activeTabID) { _ in
                 selectedBlameLine = nil
@@ -451,45 +513,45 @@ public struct GitProStudioSheet: View {
                 refreshPairQRCodeCache()
             }
             .alert(
-                preferences.tr("Xác nhận thao tác Git", "Confirm Git Operation"),
-                isPresented: $showCommitMutationAlert
-            ) {
-                Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
-                    pendingCommitMutation = nil
-                }
-                Button(
-                    pendingCommitMutation?.action == .revert
-                        ? preferences.tr("Chạy Revert", "Run Revert")
-                        : preferences.tr("Chạy Cherry-Pick", "Run Cherry-Pick"),
-                    role: .destructive
-                ) {
-                    if let pending = pendingCommitMutation {
-                        pendingCommitMutation = nil
+                activeAlertTitle,
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            activeAlert = nil
+                        }
+                    }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .commitMutation(let pending):
+                    Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
+                        activeAlert = nil
+                    }
+                    Button(
+                        pending.action == .revert
+                            ? preferences.tr("Chạy Revert", "Run Revert")
+                            : preferences.tr("Chạy Cherry-Pick", "Run Cherry-Pick"),
+                        role: .destructive
+                    ) {
+                        activeAlert = nil
                         Task {
                             await executeCommitMutation(pending)
                         }
                     }
-                }
-            } message: {
-                if let pending = pendingCommitMutation {
-                    Text(preferences.tr(
-                        "Thực thi `git \(pending.action.rawValue) \(pending.shortSHA)` trên VPS SSH?\n\(pending.subject)",
-                        "Run `git \(pending.action.rawValue) \(pending.shortSHA)` on mounted SSH VPS?\n\(pending.subject)"
-                    ))
-                }
-            }
-            .alert(
-                preferences.tr("Xóa Stash vĩnh viễn?", "Drop Stash Permanently?"),
-                isPresented: $showDropStashAlert
-            ) {
-                Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
-                    pendingDropStash = nil
-                }
-                Button(preferences.tr("Xóa Drop", "Drop Stash"), role: .destructive) {
-                    if let pending = pendingDropStash {
-                        pendingDropStash = nil
-                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon else {
-                            errorNotice = preferences.tr("Workspace đã thay đổi; đã hủy xóa Stash.", "Workspace changed; aborted Drop Stash.")
+                case .dropStash(let pending):
+                    Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
+                        activeAlert = nil
+                    }
+                    Button(preferences.tr("Xóa Drop", "Drop Stash"), role: .destructive) {
+                        activeAlert = nil
+                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon,
+                              sshService.connectionEpoch == pending.expectedSSHEpoch else {
+                            errorNotice = preferences.tr(
+                                "Workspace hoặc phiên SSH đã thay đổi; đã hủy xóa Stash.",
+                                "Workspace or SSH session changed; aborted Drop Stash."
+                            )
                             return
                         }
                         Task {
@@ -497,8 +559,14 @@ public struct GitProStudioSheet: View {
                         }
                     }
                 }
-            } message: {
-                if let pending = pendingDropStash {
+            } message: { alert in
+                switch alert {
+                case .commitMutation(let pending):
+                    Text(preferences.tr(
+                        "Thực thi `git \(pending.action.rawValue) \(pending.shortSHA)` trên VPS SSH?\n\(pending.subject)",
+                        "Run `git \(pending.action.rawValue) \(pending.shortSHA)` on mounted SSH VPS?\n\(pending.subject)"
+                    ))
+                case .dropStash(let pending):
                     Text(preferences.tr(
                         "Xóa \(pending.entry.ref) (\(pending.entry.message))? Thao tác này không thể hoàn tác.",
                         "Permanently drop \(pending.entry.ref) (\(pending.entry.message))? This cannot be undone."
@@ -523,10 +591,28 @@ public struct GitProStudioSheet: View {
         handleTabSelectionChange(selectedTab)
     }
 
+    private var activeAlertTitle: String {
+        switch activeAlert {
+        case .commitMutation:
+            return preferences.tr("Xác nhận thao tác Git", "Confirm Git Operation")
+        case .dropStash:
+            return preferences.tr("Xóa Stash vĩnh viễn?", "Drop Stash Permanently?")
+        case nil:
+            return ""
+        }
+    }
+
+    private static func isDirectoryViaLstat(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
+
     private func handleTabSelectionChange(_ tab: StudioTab) {
         switch tab {
         case .graph:
-            if collabService.graphCommits.isEmpty {
+            if collabService.graphCommits.isEmpty || needsGraphReloadOnTabVisit {
+                needsGraphReloadOnTabVisit = false
                 Task {
                     await collabService.loadCommitGraph(
                         workspace: workspace,
@@ -554,7 +640,8 @@ public struct GitProStudioSheet: View {
             refreshPairQRCodeCache()
         case .gists:
             seedGistInputsFromActiveTab(force: gistSourceMode == 0)
-            if collabService.myGists.isEmpty && githubAuth.isSignedIn {
+            if (collabService.myGists.isEmpty || needsGistReloadOnTabVisit) && githubAuth.isSignedIn {
+                needsGistReloadOnTabVisit = false
                 Task {
                     await collabService.fetchMyGists()
                 }
@@ -630,10 +717,38 @@ public struct GitProStudioSheet: View {
             return
         }
 
+        guard !GitHubGistAndCollabService.isLeafSymbolicLink(tab.fileURL) else {
+            errorNotice = preferences.tr(
+                "Từ chối ghi đè liên kết tượng trưng (symlink): \(tab.title)",
+                "Refused to apply merge resolution to symbolic link: \(tab.title)"
+            )
+            return
+        }
+
         let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
-        if let validated = GitHubGistAndCollabService.validatedWorkspaceFile(tab.fileURL, in: workspace),
-           workspace.saveAllTabs(),
-           let diskBefore = try? ProjectFileAccess.text(at: tab.fileURL) {
+        if let validated = GitHubGistAndCollabService.validatedWorkspaceFile(tab.fileURL, in: workspace) {
+            guard workspace.saveAllTabs() else {
+                errorNotice = preferences.tr(
+                    "Không thể lưu các tab đang mở trước khi tạo Checkpoint giải quyết xung đột.",
+                    "Could not save open tabs before creating a merge conflict checkpoint."
+                )
+                return
+            }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon,
+                  !GitHubGistAndCollabService.isLeafSymbolicLink(tab.fileURL) else {
+                errorNotice = preferences.tr(
+                    "Workspace hoặc tệp đã thay đổi; đã hủy áp dụng kết quả gộp.",
+                    "Workspace or target file changed; aborted applying merge resolution."
+                )
+                return
+            }
+            let diskBefore: String?
+            do {
+                diskBefore = try ProjectFileAccess.text(at: tab.fileURL)
+            } catch {
+                errorNotice = error.localizedDescription
+                return
+            }
             do {
                 let change = ProjectFileChange(
                     path: validated.relativePath,
@@ -655,6 +770,23 @@ public struct GitProStudioSheet: View {
                 return
             } catch {
                 errorNotice = error.localizedDescription
+                return
+            }
+        }
+
+        if let insideRel = workspace.relativePathIfInsideRoot(tab.fileURL) {
+            guard (try? ProjectFileAccess.target(insideRel, root: workspace.rootURL)) != nil else {
+                errorNotice = preferences.tr(
+                    "Từ chối ghi qua đường dẫn không an toàn hoặc chứa symlink: \(tab.title)",
+                    "Refused to write through an unsafe path or symlink chain: \(tab.title)"
+                )
+                return
+            }
+            guard workspace.saveAllTabs() else {
+                errorNotice = preferences.tr(
+                    "Không thể lưu các tab đang mở trước khi áp dụng kết quả giải quyết xung đột.",
+                    "Could not save open tabs before applying merge resolution."
+                )
                 return
             }
         }
@@ -947,6 +1079,7 @@ public struct GitProStudioSheet: View {
                 Button {
                     let targetSHA = commit.sha
                     let capturedRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+                    let capturedEpoch = sshService.connectionEpoch
                     diffLoadRunID &+= 1
                     let runID = diffLoadRunID
                     Task {
@@ -963,7 +1096,8 @@ public struct GitProStudioSheet: View {
                         )
                         guard diffLoadRunID == runID,
                               selectedCommit?.sha == targetSHA,
-                              WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot else {
+                              WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
+                              sshService.connectionEpoch == capturedEpoch else {
                             return
                         }
                         selectedCommitDiff = loadedDiff
@@ -977,14 +1111,14 @@ public struct GitProStudioSheet: View {
                 .disabled(!canMutateRemote || isLoadingCommitDiff)
 
                 Button {
-                    pendingCommitMutation = PendingCommitMutation(
+                    activeAlert = .commitMutation(PendingCommitMutation(
                         sha: commit.sha,
                         shortSHA: commit.shortSHA,
                         subject: commit.subject,
                         action: .cherryPick,
-                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL)
-                    )
-                    showCommitMutationAlert = true
+                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL),
+                        expectedSSHEpoch: sshService.connectionEpoch
+                    ))
                 } label: {
                     Label("Cherry-Pick", systemImage: "arrow.triangle.branch")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -994,14 +1128,14 @@ public struct GitProStudioSheet: View {
                 .disabled(!canMutateRemote)
 
                 Button {
-                    pendingCommitMutation = PendingCommitMutation(
+                    activeAlert = .commitMutation(PendingCommitMutation(
                         sha: commit.sha,
                         shortSHA: commit.shortSHA,
                         subject: commit.subject,
                         action: .revert,
-                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL)
-                    )
-                    showCommitMutationAlert = true
+                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL),
+                        expectedSSHEpoch: sshService.connectionEpoch
+                    ))
                 } label: {
                     Label("Revert", systemImage: "arrow.uturn.backward")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -1028,8 +1162,12 @@ public struct GitProStudioSheet: View {
     }
 
     private func executeCommitMutation(_ pending: PendingCommitMutation) async {
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon else {
-            errorNotice = preferences.tr("Workspace đã thay đổi; đã hủy thao tác Git.", "Workspace changed; aborted Git operation.")
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon,
+              sshService.connectionEpoch == pending.expectedSSHEpoch else {
+            errorNotice = preferences.tr(
+                "Workspace hoặc phiên SSH đã thay đổi; đã hủy thao tác Git.",
+                "Workspace or SSH session changed; aborted Git operation."
+            )
             return
         }
         let output = await collabService.cherryPickOrRevert(
@@ -1038,7 +1176,10 @@ public struct GitProStudioSheet: View {
             workspace: workspace,
             sshService: sshService
         )
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon else { return }
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon,
+              sshService.connectionEpoch == pending.expectedSSHEpoch else {
+            return
+        }
         if !output.isEmpty {
             selectedCommitDiff = output
         }
@@ -1528,11 +1669,11 @@ public struct GitProStudioSheet: View {
                                 Spacer()
 
                                 Button {
-                                    pendingDropStash = PendingStashDrop(
+                                    activeAlert = .dropStash(PendingStashDrop(
                                         entry: entry,
-                                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL)
-                                    )
-                                    showDropStashAlert = true
+                                        workspaceRootCanon: WorkspaceManager.canonicalPath(workspace.rootURL),
+                                        expectedSSHEpoch: sshService.connectionEpoch
+                                    ))
                                 } label: {
                                     Label("Drop", systemImage: "trash")
                                         .font(.system(size: 11.5, weight: .semibold))
@@ -1781,6 +1922,7 @@ public struct GitProStudioSheet: View {
     private func refreshExistingGitIgnore() {
         guard let url = try? ProjectFileAccess.target(".gitignore", root: workspace.rootURL),
               !GitHubGistAndCollabService.isLeafSymbolicLink(url),
+              !Self.isDirectoryViaLstat(url.path),
               let text = try? ProjectFileAccess.text(at: url) else {
             existingGitIgnoreContent = ""
             return
@@ -1808,6 +1950,10 @@ public struct GitProStudioSheet: View {
             errorNotice = preferences.tr("Từ chối ghi đè liên kết tượng trưng (symlink): .gitignore", "Refused to overwrite symbolic link: .gitignore")
             return
         }
+        if Self.isDirectoryViaLstat(targetURL.path) {
+            errorNotice = preferences.tr("Từ chối ghi đè vì .gitignore đang là thư mục.", "Refused to overwrite because .gitignore is a directory.")
+            return
+        }
         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
         guard targetCanon.hasPrefix(rootPrefix) else {
             errorNotice = preferences.tr("Đường dẫn .gitignore vượt ngoài workspace gốc.", ".gitignore path escapes canonical workspace root.")
@@ -1819,12 +1965,32 @@ public struct GitProStudioSheet: View {
             return
         }
 
+        let targetCanonLower = targetCanon.lowercased()
         if let conflictingTab = workspace.openTabs.first(where: {
-            WorkspaceManager.canonicalPath($0.fileURL) == targetCanon && ($0.isReadOnlyLargeFile || $0.requiresDiskReview)
+            WorkspaceManager.canonicalPath($0.fileURL).lowercased() == targetCanonLower
+                && ($0.isReadOnlyLargeFile || $0.requiresDiskReview)
         }) {
             errorNotice = preferences.tr(
                 "Tệp \(conflictingTab.title) đang chỉ đọc hoặc chờ duyệt khôi phục.",
                 "Open tab \(conflictingTab.title) is read-only or requires disk review."
+            )
+            return
+        }
+
+        guard workspace.saveAllTabs() else {
+            errorNotice = preferences.tr(
+                "Không thể lưu các tab đang mở trước khi tạo Checkpoint.",
+                "Could not save open tabs before creating atomic checkpoint."
+            )
+            return
+        }
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon,
+              !GitHubGistAndCollabService.isLeafSymbolicLink(targetURL),
+              !Self.isDirectoryViaLstat(targetURL.path) else {
+            errorNotice = preferences.tr(
+                "Workspace hoặc .gitignore đã thay đổi; đã hủy ghi.",
+                "Workspace or .gitignore changed; aborted write."
             )
             return
         }
@@ -2317,7 +2483,9 @@ public struct GitProStudioSheet: View {
                             .controlSize(.mini)
 
                             if let url = URL(string: created.htmlURL),
-                               url.scheme?.lowercased() == "https" {
+                               url.scheme?.lowercased() == "https",
+                               let host = url.host?.lowercased(),
+                               host == "gist.github.com" || host == "github.com" {
                                 Button {
                                     UIApplication.shared.open(url)
                                 } label: {
@@ -2540,6 +2708,21 @@ public struct GitProStudioSheet: View {
             )
             return
         }
+        let maxGistImportBytes = 2 * 1024 * 1024
+        guard file.content.utf8.count <= maxGistImportBytes else {
+            errorNotice = preferences.tr(
+                "Nội dung tệp Gist vượt quá giới hạn 2 MiB.",
+                "Gist file content exceeds the 2 MiB text import limit."
+            )
+            return
+        }
+        guard !file.content.utf8.contains(0) else {
+            errorNotice = preferences.tr(
+                "Từ chối nhập tệp Gist chứa ký tự NUL (nội dung nhị phân).",
+                "Rejected Gist file containing NUL bytes (binary content)."
+            )
+            return
+        }
         guard let safeName = GitHubGistCore.sanitizeGistFileName(file.filename),
               AgentFilePatchEngine.isSafeRelativePath(safeName),
               !AgentContextSecretGuard.isSensitivePath(safeName) else {
@@ -2564,6 +2747,10 @@ public struct GitProStudioSheet: View {
             errorNotice = preferences.tr("Từ chối ghi đè liên kết tượng trưng (symlink): \(safeName)", "Refused to overwrite symbolic link: \(safeName)")
             return
         }
+        if Self.isDirectoryViaLstat(targetURL.path) {
+            errorNotice = preferences.tr("Từ chối ghi đè vì \(safeName) đang là thư mục.", "Refused to overwrite because \(safeName) is a directory.")
+            return
+        }
         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
         guard targetCanon.hasPrefix(rootPrefix) else {
             errorNotice = preferences.tr("Đường dẫn nhập Gist vượt ngoài thư mục gốc workspace.", "Gist import path escapes canonical workspace root.")
@@ -2576,12 +2763,32 @@ public struct GitProStudioSheet: View {
             return
         }
 
+        let targetCanonLower = targetCanon.lowercased()
         if let conflictingTab = workspace.openTabs.first(where: {
-            WorkspaceManager.canonicalPath($0.fileURL) == targetCanon && ($0.isReadOnlyLargeFile || $0.requiresDiskReview)
+            WorkspaceManager.canonicalPath($0.fileURL).lowercased() == targetCanonLower
+                && ($0.isReadOnlyLargeFile || $0.requiresDiskReview)
         }) {
             errorNotice = preferences.tr(
                 "Tệp \(conflictingTab.title) đang chỉ đọc hoặc chờ duyệt khôi phục.",
                 "Open tab \(conflictingTab.title) is read-only or requires disk review."
+            )
+            return
+        }
+
+        guard workspace.saveAllTabs() else {
+            errorNotice = preferences.tr(
+                "Không thể lưu các tab đang mở trước khi tạo Checkpoint.",
+                "Could not save open tabs before creating atomic checkpoint."
+            )
+            return
+        }
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon,
+              !GitHubGistAndCollabService.isLeafSymbolicLink(targetURL),
+              !Self.isDirectoryViaLstat(targetURL.path) else {
+            errorNotice = preferences.tr(
+                "Workspace hoặc tệp đích đã thay đổi; đã hủy nhập Gist.",
+                "Workspace or target file changed; aborted Gist import."
             )
             return
         }
@@ -2605,7 +2812,9 @@ public struct GitProStudioSheet: View {
                 workspace: workspace
             )
             guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else { return }
-            let alreadyOpen = workspace.openTabs.contains { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }
+            let alreadyOpen = workspace.openTabs.contains {
+                WorkspaceManager.canonicalPath($0.fileURL).lowercased() == targetCanonLower
+            }
             if !alreadyOpen {
                 workspace.openFile(at: targetURL)
             }

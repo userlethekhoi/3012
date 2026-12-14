@@ -956,20 +956,28 @@ struct AIProviderProfileEditor: View {
     @ObservedObject var aiService: AIAgentService
     let profileID: UUID
 
+    private enum ProfileEditorSheet: String, Identifiable {
+        case curlImport
+        case customPostInspector
+
+        var id: String { rawValue }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var draftProfile: AIProviderProfile? = nil
     @State private var apiKeyInput: String = ""
     @State private var hasLoadedKey: Bool = false
     @State private var keySaveTask: Task<Void, Never>? = nil
+    @State private var keySaveGeneration: UInt64 = 0
     @State private var profileSaveTask: Task<Void, Never>? = nil
+    @State private var profileSaveGeneration: UInt64 = 0
     @State private var revealKey: Bool = false
     @State private var modelSearch: String = ""
     @State private var showAllModels: Bool = false
-    @State private var showCurlImportSheet: Bool = false
+    @State private var activeSheet: ProfileEditorSheet? = nil
     @State private var curlImportText: String = ""
     @State private var curlImportAutoPlaceholders: Bool = true
     @State private var curlImportError: String? = nil
-    @State private var showCustomPostInspector: Bool = false
     @State private var templateNotice: String? = nil
 
     private let templateTokens: [String] = [
@@ -1065,8 +1073,8 @@ struct AIProviderProfileEditor: View {
             current.selectionMode = newMode
             draftProfile = current
         }
-        .onChange(of: showCurlImportSheet) { isPresented in
-            if !isPresented {
+        .onChange(of: activeSheet) { newSheet in
+            if newSheet != .curlImport {
                 curlImportText = ""
                 curlImportError = nil
             }
@@ -1076,21 +1084,23 @@ struct AIProviderProfileEditor: View {
                   shouldAutoRefreshModels(profile) else { return }
             await aiService.refreshModels(for: profileID, announceChanges: false)
         }
-        .sheet(isPresented: $showCurlImportSheet) {
-            curlImportModal
-        }
-        .sheet(isPresented: $showCustomPostInspector) {
-            if let rawProfile = aiService.profile(id: profileID) {
-                let hydrated = aiService.hydratedProfile(rawProfile)
-                let cfg = hydrated.customPostConfig ?? AICustomPostConfig(endpointURL: hydrated.baseURL)
-                AICustomPostInspectorSheet(
-                    config: cfg,
-                    apiKey: apiKeyInput,
-                    model: hydrated.resolvedModelID,
-                    temperature: hydrated.useCustomTemperature ? hydrated.temperature : nil,
-                    maxOutputTokens: hydrated.maxOutputTokens,
-                    autoRunOnAppear: true
-                )
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .curlImport:
+                curlImportModal
+            case .customPostInspector:
+                if let rawProfile = aiService.profile(id: profileID) {
+                    let hydrated = aiService.hydratedProfile(rawProfile)
+                    let cfg = hydrated.customPostConfig ?? AICustomPostConfig(endpointURL: hydrated.baseURL)
+                    AICustomPostInspectorSheet(
+                        config: cfg,
+                        apiKey: apiKeyInput,
+                        model: hydrated.resolvedModelID,
+                        temperature: hydrated.useCustomTemperature ? hydrated.temperature : nil,
+                        maxOutputTokens: hydrated.maxOutputTokens,
+                        autoRunOnAppear: true
+                    )
+                }
             }
         }
     }
@@ -1128,22 +1138,35 @@ struct AIProviderProfileEditor: View {
 
     private func scheduleKeySave(_ value: String) {
         keySaveTask?.cancel()
+        keySaveGeneration &+= 1
+        let generation = keySaveGeneration
         keySaveTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+            guard !Task.isCancelled, self.keySaveGeneration == generation else { return }
             aiService.setAPIKey(value, for: profileID)
+            if self.keySaveGeneration == generation {
+                self.keySaveTask = nil
+            }
         }
     }
 
     private func scheduleProfileSave(_ updated: AIProviderProfile) {
         draftProfile = updated
         profileSaveTask?.cancel()
+        profileSaveGeneration &+= 1
+        let generation = profileSaveGeneration
         profileSaveTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            guard !Task.isCancelled, self.profileSaveGeneration == generation else { return }
             aiService.updateProfile(updated)
+            if self.profileSaveGeneration == generation {
+                self.profileSaveTask = nil
+            }
         }
     }
 
     private func commitProfileImmediately(_ updated: AIProviderProfile) {
+        profileSaveGeneration &+= 1
         profileSaveTask?.cancel()
         profileSaveTask = nil
         draftProfile = updated
@@ -1152,6 +1175,7 @@ struct AIProviderProfileEditor: View {
 
     private func flushPendingSaves() {
         if keySaveTask != nil {
+            keySaveGeneration &+= 1
             keySaveTask?.cancel()
             keySaveTask = nil
             if hasLoadedKey {
@@ -1159,6 +1183,7 @@ struct AIProviderProfileEditor: View {
             }
         }
         if profileSaveTask != nil {
+            profileSaveGeneration &+= 1
             profileSaveTask?.cancel()
             profileSaveTask = nil
             if let draft = draftProfile {
@@ -1193,8 +1218,12 @@ struct AIProviderProfileEditor: View {
             .padding(.vertical, 2)
 
             IDEActionButton(prominence: .destructive, tint: .red, fullWidth: true, compact: true) {
+                keySaveGeneration &+= 1
+                profileSaveGeneration &+= 1
                 keySaveTask?.cancel()
+                keySaveTask = nil
                 profileSaveTask?.cancel()
+                profileSaveTask = nil
                 aiService.deleteProfile(id: profileID)
                 dismiss()
             } label: {
@@ -1459,7 +1488,7 @@ struct AIProviderProfileEditor: View {
             HStack(spacing: 8) {
                 IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
                     curlImportError = nil
-                    showCurlImportSheet = true
+                    activeSheet = .curlImport
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.down.doc")
@@ -1469,7 +1498,7 @@ struct AIProviderProfileEditor: View {
 
                 IDEActionButton(prominence: .prominent, tint: .green, fullWidth: true, compact: true) {
                     flushPendingSaves()
-                    showCustomPostInspector = true
+                    activeSheet = .customPostInspector
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "play.fill")
@@ -1720,8 +1749,6 @@ struct AIProviderProfileEditor: View {
             }
             ForEach(models.prefix(200)) { model in
                 Button {
-                    profileSaveTask?.cancel()
-                    profileSaveTask = nil
                     var updated = p.wrappedValue
                     updated.selectionMode = .fixed
                     updated.fixedModelID = model.id
@@ -1853,7 +1880,7 @@ struct AIProviderProfileEditor: View {
                     Button("Huỷ") {
                         curlImportText = ""
                         curlImportError = nil
-                        showCurlImportSheet = false
+                        activeSheet = nil
                     }
                 }
             }
@@ -1867,7 +1894,7 @@ struct AIProviderProfileEditor: View {
         }
         guard var current = draftProfile ?? aiService.profile(id: profileID) else {
             curlImportText = ""
-            showCurlImportSheet = false
+            activeSheet = nil
             return
         }
         current.format = .customPost
@@ -1881,7 +1908,7 @@ struct AIProviderProfileEditor: View {
         curlImportText = ""
         curlImportError = nil
         templateNotice = "Đã import request từ \(parsed.config.endpointURL)"
-        showCurlImportSheet = false
+        activeSheet = nil
     }
 
     private func manualModelBinding(_ p: Binding<AIProviderProfile>) -> Binding<String> {

@@ -49,6 +49,8 @@ final class CompilerProtocol: URLProtocol {
 @main enum ForegroundRunTests {
     @MainActor static func main() async throws {
         _ = URLProtocol.registerClass(CompilerProtocol.self)
+        CodeRunnerService.setTestURLProtocolClasses([CompilerProtocol.self])
+        defer { CodeRunnerService.setTestURLProtocolClasses([]) }
         let runner = CodeRunnerService()
         runner.vpsEndpointURL = ""
         for language in [CodeLanguage.python, .cpp, .rust, .shell] {

@@ -149,7 +149,7 @@ public final class AIQuotaTrackerService: ObservableObject {
     }
 
     public func status(for account: LocalAIAccountRecord) -> AIAccountQuotaStatus {
-        let wsID = account.selectedWorkspaceID
+        let wsID = account.selectedWorkspaceID ?? account.activeWorkspace?.id
         let key = AIQuotaAndUsageCore.accountKey(
             profileID: account.id,
             presetID: account.kind.rawValue,

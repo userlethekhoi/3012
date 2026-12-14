@@ -285,6 +285,7 @@ private final class WatchdogDiskStore: @unchecked Sendable {
     private let directoryURL: URL
     private let maxStoredEvents: Int
     private var state: PersistedWatchdogState
+    private var clearGeneration: UInt64 = 0
 
     init(fileURL: URL, maxStoredEvents: Int, appVersion: String) {
         self.fileURL = fileURL
@@ -352,7 +353,7 @@ private final class WatchdogDiskStore: @unchecked Sendable {
         state.lastAppVersion = appVersion
     }
 
-    func recordOrUpdateEvent(_ event: WatchdogDiagnosticEvent, replaceID: UUID? = nil) -> [WatchdogDiagnosticEvent] {
+    func recordOrUpdateEvent(_ event: WatchdogDiagnosticEvent, replaceID: UUID? = nil) -> (events: [WatchdogDiagnosticEvent], clearGeneration: UInt64) {
         if let replaceID, let idx = state.events.firstIndex(where: { $0.id == replaceID }) {
             let existing = state.events[idx]
             let updated = WatchdogDiagnosticEvent(
@@ -375,10 +376,11 @@ private final class WatchdogDiskStore: @unchecked Sendable {
         state.lastResidentMemoryMB = event.residentMemoryMB
         state.lastAppVersion = event.appVersion
         saveToDisk()
-        return state.events
+        return (state.events, clearGeneration)
     }
 
-    func clearAll(isAppActive: Bool, screenTag: String, footprintMB: Double, appVersion: String) -> [WatchdogDiagnosticEvent] {
+    func clearAll(isAppActive: Bool, screenTag: String, footprintMB: Double, appVersion: String) -> (events: [WatchdogDiagnosticEvent], clearGeneration: UInt64) {
+        clearGeneration &+= 1
         state = PersistedWatchdogState(
             schemaVersion: 1,
             didTerminateCleanly: !isAppActive,
@@ -389,7 +391,7 @@ private final class WatchdogDiskStore: @unchecked Sendable {
             events: []
         )
         saveToDisk()
-        return []
+        return ([], clearGeneration)
     }
 
     private func prependEvent(_ event: WatchdogDiagnosticEvent) {
@@ -455,6 +457,7 @@ public final class PerformanceWatchdogService: ObservableObject {
     private let probeBox: WatchdogProbeBox
     private let diskStore: WatchdogDiskStore
     private let appVersion: String
+    private var appliedClearGeneration: UInt64 = 0
 
     public init(
         storageURL: URL? = nil,
@@ -543,9 +546,13 @@ public final class PerformanceWatchdogService: ObservableObject {
                     appVersion: version,
                     note: "Main thread unresponsive for >=\(durationMs)ms while app was active."
                 )
-                let updatedEvents = store.recordOrUpdateEvent(freezeEvent, replaceID: nil)
+                let snapshot = store.recordOrUpdateEvent(freezeEvent, replaceID: nil)
                 Task { @MainActor [weak self] in
-                    self?.applyWatchdogUpdate(events: updatedEvents, footprintMB: footprintMB)
+                    self?.applyWatchdogUpdate(
+                        events: snapshot.events,
+                        footprintMB: footprintMB,
+                        clearGeneration: snapshot.clearGeneration
+                    )
                 }
 
             case .dispatchPing(let generation):
@@ -570,12 +577,16 @@ public final class PerformanceWatchdogService: ObservableObject {
                             note: "Main thread stalled for \(durationMs)ms and recovered."
                         )
                         queue.async { [weak self] in
-                            let updatedEvents = store.recordOrUpdateEvent(
+                            let snapshot = store.recordOrUpdateEvent(
                                 recoveredEvent,
                                 replaceID: outcome.existingEventID
                             )
                             Task { @MainActor [weak self] in
-                                self?.applyWatchdogUpdate(events: updatedEvents, footprintMB: footprintMB)
+                                self?.applyWatchdogUpdate(
+                                    events: snapshot.events,
+                                    footprintMB: footprintMB,
+                                    clearGeneration: snapshot.clearGeneration
+                                )
                             }
                         }
                     } else {
@@ -645,7 +656,8 @@ public final class PerformanceWatchdogService: ObservableObject {
                 appVersion: version
             )
         }
-        events = cleared
+        appliedClearGeneration = cleared.clearGeneration
+        events = cleared.events
         didDetectUncleanExitOnLaunch = false
         lastKnownFootprintMB = footprintMB
     }
@@ -752,8 +764,14 @@ public final class PerformanceWatchdogService: ObservableObject {
 
     // MARK: - UIApplication Lifecycle Wiring
 
-    private func applyWatchdogUpdate(events updatedEvents: [WatchdogDiagnosticEvent], footprintMB: Double) {
+    private func applyWatchdogUpdate(
+        events updatedEvents: [WatchdogDiagnosticEvent],
+        footprintMB: Double,
+        clearGeneration: UInt64
+    ) {
         self.lastKnownFootprintMB = footprintMB
+        guard clearGeneration >= self.appliedClearGeneration else { return }
+        self.appliedClearGeneration = clearGeneration
         self.events = updatedEvents
     }
 
@@ -897,9 +915,13 @@ public final class PerformanceWatchdogService: ObservableObject {
         )
 
         watchdogQueue.async { [weak self] in
-            let updated = store.recordOrUpdateEvent(warningEvent, replaceID: nil)
+            let snapshot = store.recordOrUpdateEvent(warningEvent, replaceID: nil)
             Task { @MainActor [weak self] in
-                self?.applyWatchdogUpdate(events: updated, footprintMB: footprintMB)
+                self?.applyWatchdogUpdate(
+                    events: snapshot.events,
+                    footprintMB: footprintMB,
+                    clearGeneration: snapshot.clearGeneration
+                )
             }
         }
     }

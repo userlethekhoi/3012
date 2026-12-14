@@ -54,6 +54,78 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
     private let originalPort: Int
     private let authHeaderName: String
 
+    private let stateLock = NSLock()
+    private var _didFinishMetrics = false
+    private var _didConnectToNonPublicIP = false
+    private var _blockedPeerIP: String?
+    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+
+    var didConnectToNonPublicIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToNonPublicIP
+    }
+
+    var blockedPeerIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedPeerIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return false
+        }
+        _metricsWaiter = continuation
+        stateLock.unlock()
+        return true
+    }
+
+    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+        stateLock.lock()
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        return waiter
+    }
+
+    private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
+        stateLock.lock()
+        if let nonPublicIP {
+            _didConnectToNonPublicIP = true
+            if _blockedPeerIP == nil {
+                _blockedPeerIP = nonPublicIP
+            }
+        }
+        _didFinishMetrics = true
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        waiter?.resume()
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
+        if hasFinishedMetrics() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !installMetricsWaiter(continuation) {
+                continuation.resume()
+                return
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.takeMetricsWaiter()?.resume()
+            }
+        }
+    }
+
     init(originalHost: String, originalPort: Int?, authHeaderName: String) {
         self.originalHost = originalHost.lowercased()
         self.originalPort = originalPort ?? 443
@@ -101,6 +173,25 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         }
         completionHandler(sanitized)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blockedIP: String? = nil
+        for transaction in metrics.transactionMetrics {
+            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !MCPClientService.isPublicIPAddressString(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+        }
+        recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
+    }
 }
 
 /// Manages remote HTTPS MCP (Model Context Protocol) servers, Keychain-backed auth tokens,
@@ -131,14 +222,50 @@ public final class MCPClientService: ObservableObject {
     private var sessionIDsByServer: [UUID: String] = [:]
     private var nextRequestID: Int = 1
 
+    private func enabledServerSlugCounts() -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for server in servers where server.isEnabled {
+            counts[server.slug, default: 0] += 1
+        }
+        return counts
+    }
+
+    private func effectiveSlug(for server: MCPServerConfig, enabledSlugCounts: [String: Int]) -> String {
+        let base = server.slug
+        guard (enabledSlugCounts[base] ?? 0) > 1 else {
+            return base
+        }
+        let shortID = String(server.id.uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(6))
+        let maxBaseLen = max(1, 24 - 1 - shortID.count)
+        let clippedBase = MCPClientCore.sanitizeSlug(base, maxLength: maxBaseLen)
+        return MCPClientCore.sanitizeSlug("\(clippedBase)_\(shortID)", maxLength: 24)
+    }
+
     public var allEnabledTools: [MCPToolDescriptor] {
+        let slugCounts = enabledServerSlugCounts()
         var result: [MCPToolDescriptor] = []
         var seenQualified: Set<String> = []
         for server in servers where server.isEnabled {
             guard let list = toolsByServer[server.id] else { continue }
+            let resolvedSlug = effectiveSlug(for: server, enabledSlugCounts: slugCounts)
             for tool in list {
-                if seenQualified.insert(tool.qualifiedName).inserted {
-                    result.append(tool)
+                let effectiveTool: MCPToolDescriptor
+                if tool.serverSlug == resolvedSlug {
+                    effectiveTool = tool
+                } else {
+                    effectiveTool = MCPToolDescriptor(
+                        serverID: tool.serverID,
+                        serverSlug: resolvedSlug,
+                        serverName: tool.serverName,
+                        name: tool.name,
+                        description: tool.description,
+                        inputSchemaJSON: tool.inputSchemaJSON,
+                        readOnlyHint: tool.readOnlyHint,
+                        destructiveHint: tool.destructiveHint
+                    )
+                }
+                if seenQualified.insert(effectiveTool.qualifiedName).inserted {
+                    result.append(effectiveTool)
                 }
             }
         }
@@ -312,15 +439,24 @@ public final class MCPClientService: ObservableObject {
         let actualToolName: String
 
         if let exactDescriptor = descriptor(forQualifiedName: qualifiedName),
-           let matchedServer = servers.first(where: { $0.id == exactDescriptor.serverID }) {
+           let matchedServer = servers.first(where: { $0.id == exactDescriptor.serverID && $0.isEnabled }) {
             server = matchedServer
             actualToolName = exactDescriptor.name
         } else if let parsed = MCPClientCore.parseQualifiedToolName(qualifiedName) {
-            guard let matchedServer = servers.first(where: { $0.slug == parsed.serverSlug }) else {
+            let slugCounts = enabledServerSlugCounts()
+            if let exactEffectiveMatch = servers.first(where: {
+                $0.isEnabled && effectiveSlug(for: $0, enabledSlugCounts: slugCounts) == parsed.serverSlug
+            }) {
+                server = exactEffectiveMatch
+                actualToolName = parsed.toolName
+            } else if let matchedServer = servers.first(where: { $0.isEnabled && $0.slug == parsed.serverSlug }) {
+                server = matchedServer
+                actualToolName = parsed.toolName
+            } else if let disabledServer = servers.first(where: { !$0.isEnabled && $0.slug == parsed.serverSlug }) {
+                throw MCPServiceError.serverDisabled(disabledServer.name)
+            } else {
                 throw MCPServiceError.serverNotFound(parsed.serverSlug)
             }
-            server = matchedServer
-            actualToolName = parsed.toolName
         } else {
             throw MCPServiceError.invalidToolName(qualifiedName)
         }
@@ -512,7 +648,7 @@ public final class MCPClientService: ObservableObject {
             authHeaderName: headerName
         )
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -553,8 +689,13 @@ public final class MCPClientService: ObservableObject {
             try Task.checkCancellation()
             data.append(byte)
             if data.count >= Self.maxResponseBytes {
+                bytes.task.cancel()
                 break
             }
+        }
+        await delegate.waitForMetricsIfNeeded()
+        if delegate.didConnectToNonPublicIP {
+            throw MCPServiceError.dnsBlocked(delegate.blockedPeerIP ?? host)
         }
 
         var contentType: String? = nil
@@ -569,6 +710,39 @@ public final class MCPClientService: ObservableObject {
             }
         }
         return (data, contentType, sessionID)
+    }
+
+    fileprivate nonisolated static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+        var cleaned = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        if let pct = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<pct])
+        }
+        guard !cleaned.isEmpty else { return false }
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, cleaned, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            let ip = String(cString: buffer)
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/")
+        }
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, cleaned, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            let ip = String(cString: buffer)
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/")
+        }
+
+        return false
     }
 
     fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {

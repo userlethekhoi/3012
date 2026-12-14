@@ -56,8 +56,8 @@ private struct WorkspaceManifestDiscoveryOutcome: Sendable {
 
 private enum SecurityVaultScannerHelper {
     static let ignoredDirectoryNames: Set<String> = [
-        ".git", "node_modules", ".build", "DerivedData", "Pods",
-        ".3012", ".3012meta", ".ExternalMirror", ".DS_Store", "__MACOSX",
+        ".git", "node_modules", ".build", "deriveddata", "pods",
+        ".3012", ".3012meta", ".externalmirror", ".ds_store", "__macosx",
         ".venv", "venv", "target", ".next", ".nuxt", ".cache", ".gradle", ".theos"
     ]
 
@@ -100,10 +100,20 @@ private enum SecurityVaultScannerHelper {
     }
 
     static func readBoundedUTF8File(at url: URL, maxBytes: Int) -> String? {
-        guard isRegularNonSymlinkFile(atPath: url.path, maxBytes: Int64(maxBytes)),
-              let handle = try? FileHandle(forReadingFrom: url) else {
+        guard maxBytes > 0 && maxBytes < Int.max else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            Darwin.close(fd)
             return nil
         }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()),
               data.count <= maxBytes else {
@@ -123,19 +133,23 @@ private enum SecurityVaultScannerHelper {
             return WorkspaceSecretScanOutcome(scannedFileCount: 0, findings: [])
         }
 
+        let maxVisitedEntries = 5_000
         let maxFiles = 500
         let maxFileBytes = 512 * 1024
+        var visited = 0
         var collected: [(relativePath: String, content: String)] = []
 
         for case let url as URL in enumerator {
             if Task.isCancelled || collected.count >= maxFiles { break }
+            visited += 1
+            if visited > maxVisitedEntries { break }
             guard let fileType = lstatFileType(url.path) else { continue }
             if fileType == UInt32(S_IFLNK) {
                 continue
             }
             let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            if ignoredDirectoryNames.contains(name) {
+            if ignoredDirectoryNames.contains(name.lowercased()) {
                 if isRealDir { enumerator.skipDescendants() }
                 continue
             }
@@ -196,7 +210,7 @@ private enum SecurityVaultScannerHelper {
             }
             let isRealDir = fileType == UInt32(S_IFDIR)
             let name = url.lastPathComponent
-            if ignoredDirectoryNames.contains(name) {
+            if ignoredDirectoryNames.contains(name.lowercased()) {
                 if isRealDir { enumerator.skipDescendants() }
                 continue
             }
@@ -231,12 +245,14 @@ private enum SecurityVaultScannerHelper {
         expectedLength: Int64,
         maxBytes: Int
     ) async throws -> Data {
+        try Task.checkCancellation()
         if expectedLength > Int64(maxBytes) {
             throw OSVBoundedFetchError.responseTooLarge(maxBytes)
         }
         var buffer = Data()
         buffer.reserveCapacity(min(maxBytes, 65_536))
         for try await byte in asyncBytes {
+            try Task.checkCancellation()
             if buffer.count >= maxBytes {
                 throw OSVBoundedFetchError.responseTooLarge(maxBytes)
             }
@@ -256,9 +272,20 @@ private enum SecurityVaultScannerHelper {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 45
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
         let delegate = OSVRedirectSanitizerDelegate()
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -342,6 +369,9 @@ private enum SecurityVaultScannerHelper {
             return lhs.advisoryID < rhs.advisoryID
         }
 
+        if !Task.isCancelled {
+            completedNormally = true
+        }
         return .success(enriched)
     }
 
