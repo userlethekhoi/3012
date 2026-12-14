@@ -95,18 +95,19 @@ public enum KeychainVault {
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: key
         ]
-        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
-
-        var insert = baseQuery
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        var status = SecItemAdd(insert as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            let updateAttrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            ]
-            status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        var status = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecParam {
+            status = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
+        if status == errSecItemNotFound {
+            var insert = baseQuery
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(insert as CFDictionary, nil)
         }
 
         let fallbackURL = fallbackFileURL(forKey: key)
@@ -117,17 +118,17 @@ public enum KeychainVault {
                 try? FileManager.default.removeItem(at: legacyURL)
             }
         } else {
-            if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
-                SecItemDelete(baseQuery as CFDictionary)
-            }
-            // Never seal with an unsaved ephemeral key and never fall back to plaintext on disk.
+            // Never seal with an unsaved ephemeral key, never fall back to plaintext on disk,
+            // and never delete an existing Keychain item before a replacement write succeeds.
             if let keyObj = fallbackSymmetricKey(createIfMissing: true),
                let sealed = try? AES.GCM.seal(data, using: keyObj).combined {
                 var payload = encryptedMagic
                 payload.append(sealed)
-                if writeProtectedData(payload, to: fallbackURL),
-                   let legacyURL, legacyURL != fallbackURL {
-                    try? FileManager.default.removeItem(at: legacyURL)
+                if writeProtectedData(payload, to: fallbackURL) {
+                    if let legacyURL, legacyURL != fallbackURL {
+                        try? FileManager.default.removeItem(at: legacyURL)
+                    }
+                    SecItemDelete(baseQuery as CFDictionary)
                 }
             }
         }

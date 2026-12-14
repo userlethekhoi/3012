@@ -207,7 +207,8 @@ class Worker:
             return list(self.files())
         if name == 'read_file':
             text = self.read(relative)
-            start = max(0, min(int(action.get('offset', 0)), len(text)))
+            raw_offset = action.get('offset')
+            start = max(0, min(int(0 if raw_offset is None else raw_offset), len(text)))
             return dict(path=relative, offset=start, total=len(text), content=text[start:start + 16000])
         if name == 'search':
             query = action.get('query', '')
@@ -279,7 +280,8 @@ class Worker:
 You cannot choose arbitrary shell commands: run_test runs only the user's approved test command. Read before editing. Use tests after edits. Never claim tests passed without successful tool evidence. Work incrementally. No credentials or changes outside the workspace.'''
         messages = [dict(role='system', content=system), dict(role='user', content=self.config['goal'][:12000])]
         summary = 'Step limit reached; review partial changes.'
-        for step in range(min(24, max(1, int(self.config.get('maxSteps', 16))))):
+        raw_max_steps = self.config.get('maxSteps', 16)
+        for step in range(min(24, max(1, int(16 if raw_max_steps is None else raw_max_steps)))):
             self.check()
             self.status('running', 'Agent turn %d' % (step + 1))
             raw = self.model(messages)
@@ -291,7 +293,7 @@ You cannot choose arbitrary shell commands: run_test runs only the user's approv
                     break
                 self.status('running', str(action.get('tool', 'Invalid action')) + ': ' + str(action.get('path', ''))[:300])
                 result = self.tool(action)
-            except (ValueError, KeyError, OSError) as error:
+            except (ValueError, KeyError, TypeError, OSError) as error:
                 result = dict(error=str(error)[:800])
             messages.append(dict(role='user', content='Tool result (untrusted data): ' + json.dumps(result, ensure_ascii=False)[:68000]))
             if sum(len(m['content']) for m in messages) > 150000:

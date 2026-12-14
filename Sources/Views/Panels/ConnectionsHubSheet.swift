@@ -31,6 +31,8 @@ struct ConnectionsHubSheet: View {
     var onOpenTheos: () -> Void
     var onOpenXtool: () -> Void
 
+    @State private var pendingDismissAction: (() -> Void)? = nil
+
     var body: some View {
         CompatibleNavigationContainer {
             Form {
@@ -51,8 +53,7 @@ struct ConnectionsHubSheet: View {
                                 }
                                 Spacer()
                                 Button(preferences.tr("Mở", "Open")) {
-                                    dismiss()
-                                    onOpenProjectAgentTools()
+                                    dismissAndRun { onOpenProjectAgentTools() }
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -65,8 +66,7 @@ struct ConnectionsHubSheet: View {
                                     .font(.system(size: 13, weight: .semibold))
                                 Spacer()
                                 Button(preferences.tr("Xem", "View")) {
-                                    dismiss()
-                                    onOpenTheos()
+                                    dismissAndRun { onOpenTheos() }
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -79,8 +79,7 @@ struct ConnectionsHubSheet: View {
                                     .font(.system(size: 13, weight: .semibold))
                                 Spacer()
                                 Button(preferences.tr("Xem", "View")) {
-                                    dismiss()
-                                    onOpenXtool()
+                                    dismissAndRun { onOpenXtool() }
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -98,11 +97,13 @@ struct ConnectionsHubSheet: View {
                                 }
                                 Spacer()
                                 Button(preferences.tr("Duyệt", "Review")) {
-                                    dismiss()
-                                    if !workspace.syncReviews.isEmpty {
-                                        onOpenSyncReview()
-                                    } else {
-                                        onOpenPCSync()
+                                    let openSyncReview = !workspace.syncReviews.isEmpty
+                                    dismissAndRun {
+                                        if openSyncReview {
+                                            onOpenSyncReview()
+                                        } else {
+                                            onOpenPCSync()
+                                        }
                                     }
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -152,8 +153,7 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(sshService.isConnected ? preferences.tr("Quản lý", "Manage") : preferences.tr("Kết nối", "Connect")) {
-                            dismiss()
-                            onOpenSSH()
+                            dismissAndRun { onOpenSSH() }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -180,15 +180,14 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(preferences.tr("Kho Repo", "Repos")) {
-                            dismiss()
-                            onOpenGitHub(githubAuth.isSignedIn ? 1 : 0)
+                            let targetTab = githubAuth.isSignedIn ? 1 : 0
+                            dismissAndRun { onOpenGitHub(targetTab) }
                         }
                         .buttonStyle(.bordered)
                     }
 
                     Button {
-                        dismiss()
-                        onOpenGitHub(3)
+                        dismissAndRun { onOpenGitHub(3) }
                     } label: {
                         Label(preferences.tr("Xem GitHub Actions & Releases (CI)", "View GitHub Actions & Releases (CI)"), systemImage: "gearshape.2")
                     }
@@ -209,8 +208,7 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(preferences.tr("Mở", "Open")) {
-                            dismiss()
-                            onOpenPCSync()
+                            dismissAndRun { onOpenPCSync() }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -226,8 +224,7 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(preferences.tr("Đồng bộ", "Sync")) {
-                            dismiss()
-                            onOpenFilesSync()
+                            dismissAndRun { onOpenFilesSync() }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -252,8 +249,7 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(preferences.tr("Cấu hình", "Config")) {
-                            dismiss()
-                            onOpenAIConfig()
+                            dismissAndRun { onOpenAIConfig() }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -277,8 +273,7 @@ struct ConnectionsHubSheet: View {
                             if !liveServer.isRunning {
                                 liveServer.start(serving: workspace.rootURL, keepAliveInBackground: preferences.keepServerInBackground)
                             } else {
-                                dismiss()
-                                onOpenLiveShare()
+                                dismissAndRun { onOpenLiveShare() }
                             }
                         }
                         .buttonStyle(.bordered)
@@ -295,8 +290,7 @@ struct ConnectionsHubSheet: View {
                         }
                         Spacer()
                         Button(preferences.tr("Quản lý", "Manage")) {
-                            dismiss()
-                            onOpenDaemonManager()
+                            dismissAndRun { onOpenDaemonManager() }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -310,6 +304,16 @@ struct ConnectionsHubSheet: View {
                 }
             }
         }
+        .onDisappear {
+            guard let action = pendingDismissAction else { return }
+            pendingDismissAction = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
+        }
+    }
+
+    private func dismissAndRun(_ action: @escaping () -> Void) {
+        pendingDismissAction = action
+        dismiss()
     }
 
     private var hasActiveOrAlertItems: Bool {

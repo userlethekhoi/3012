@@ -13,6 +13,7 @@ public enum AIProviderError: LocalizedError {
     case http(Int, String)
     case unavailable(String)
     case emptyResponse
+    case invalidResponse
 
     public var statusCode: Int? {
         if case .http(let code, _) = self { return code }
@@ -25,6 +26,7 @@ public enum AIProviderError: LocalizedError {
         case .http(let code, let message): return code > 0 ? "HTTP \(code): \(message)" : message
         case .unavailable(let reason): return reason
         case .emptyResponse: return "Model không trả về nội dung."
+        case .invalidResponse: return "Phản hồi từ máy chủ AI không hợp lệ hoặc vượt giới hạn dung lượng."
         }
     }
 }
@@ -345,6 +347,34 @@ public enum AIProviderClient {
         AIURLBuilder.normalize(raw).url
     }
 
+    private static func hostMatches(_ rawBase: String, domain: String) -> Bool {
+        let trimmed = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, !normalizedDomain.isEmpty else { return false }
+        let parsedURL = URL(string: trimmed)
+            ?? (trimmed.contains("://") ? nil : URL(string: "https://\(trimmed)"))
+        guard let rawHost = parsedURL?.host?.lowercased(), !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+        return host == normalizedDomain || host.hasSuffix("." + normalizedDomain)
+    }
+
+    private static func mergeCommaSeparatedTokens(existing: String, incoming: String) -> String {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for raw in [existing, incoming] {
+            for part in raw.split(separator: ",") {
+                let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !token.isEmpty else { continue }
+                if seen.insert(token.lowercased()).inserted {
+                    ordered.append(token)
+                }
+            }
+        }
+        return ordered.joined(separator: ",")
+    }
+
     private static func applyExtraHeaders(_ extraHeaders: [String: String], to req: inout URLRequest) {
         let internalKeys: Set<String> = ["x-anthropic-auth-mode", "x-google-auth-mode"]
         for (k, v) in extraHeaders {
@@ -355,6 +385,14 @@ public enum AIProviderClient {
                 if trimmedVal.isEmpty || trimmedVal.caseInsensitiveCompare("Bearer") == .orderedSame {
                     continue
                 }
+            }
+            if trimmedKey.caseInsensitiveCompare("anthropic-beta") == .orderedSame {
+                let existing = req.value(forHTTPHeaderField: "anthropic-beta") ?? ""
+                let merged = mergeCommaSeparatedTokens(existing: existing, incoming: v)
+                if !merged.isEmpty {
+                    req.setValue(merged, forHTTPHeaderField: "anthropic-beta")
+                }
+                continue
             }
             req.setValue(v, forHTTPHeaderField: trimmedKey)
         }
@@ -523,7 +561,7 @@ public enum AIProviderClient {
             let name = (item["name"] as? String) ?? (item["display_name"] as? String) ?? id
             parsed.append(AIModelInfo(id: id, displayName: name, createdAt: created, contextWindow: ctx))
         }
-        if base.lowercased().contains("ai-gateway.kilo.ai"),
+        if hostMatches(base, domain: "ai-gateway.kilo.ai"),
            !seen.contains(FreeLLMDirectoryCore.kiloDefaultModel) {
             parsed.insert(
                 AIModelInfo(id: FreeLLMDirectoryCore.kiloDefaultModel, displayName: FreeLLMDirectoryCore.kiloDefaultModel),
@@ -868,7 +906,6 @@ public enum AIProviderClient {
     }
 
     private static func supportsOpenAIStreamOptionsUsage(base: String) -> Bool {
-        let low = base.lowercased()
         let hosts = [
             "api.openai.com",
             "openrouter.ai",
@@ -877,7 +914,7 @@ public enum AIProviderClient {
             "api.x.ai",
             "api.cerebras.ai"
         ]
-        return hosts.contains(where: { low.contains($0) })
+        return hosts.contains(where: { hostMatches(base, domain: $0) })
     }
 
     private static func streamGitHubCopilotEvents(
@@ -979,7 +1016,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
-        if base.contains("openrouter.ai") {
+        if hostMatches(base, domain: "openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
@@ -1283,7 +1320,7 @@ public enum AIProviderClient {
         }
         applyStandardHeaders(to: &req)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        if !isChatGPTLocal && base.contains("openrouter.ai") {
+        if !isChatGPTLocal && hostMatches(base, domain: "openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
@@ -1602,7 +1639,10 @@ public enum AIProviderClient {
         }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         if !betaFlags.isEmpty {
-            req.setValue(betaFlags.joined(separator: ","), forHTTPHeaderField: "anthropic-beta")
+            let deduped = mergeCommaSeparatedTokens(existing: "", incoming: betaFlags.joined(separator: ","))
+            if !deduped.isEmpty {
+                req.setValue(deduped, forHTTPHeaderField: "anthropic-beta")
+            }
         }
         applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -2152,10 +2192,9 @@ public enum AIProviderClient {
         model: String,
         effort: AIReasoningEffort
     ) -> Bool {
-        let lowBase = base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isOpenAIHost = lowBase.contains("api.openai.com") || lowBase.contains("chatgpt.com")
-        let isOpenRouterHost = lowBase.contains("openrouter.ai")
-        let isCopilotHost = lowBase.contains("api.githubcopilot.com")
+        let isOpenAIHost = hostMatches(base, domain: "api.openai.com") || hostMatches(base, domain: "chatgpt.com")
+        let isOpenRouterHost = hostMatches(base, domain: "openrouter.ai")
+        let isCopilotHost = hostMatches(base, domain: "api.githubcopilot.com")
         guard isOpenAIHost || isOpenRouterHost || isCopilotHost else {
             return false
         }
@@ -2425,7 +2464,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
-        if base.contains("openrouter.ai") {
+        if hostMatches(base, domain: "openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
@@ -2518,7 +2557,7 @@ public enum AIProviderClient {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         applyStandardHeaders(to: &req)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
-        if base.contains("openrouter.ai") {
+        if hostMatches(base, domain: "openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
@@ -2679,7 +2718,10 @@ public enum AIProviderClient {
         }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         if !betaFlags.isEmpty {
-            req.setValue(betaFlags.joined(separator: ","), forHTTPHeaderField: "anthropic-beta")
+            let deduped = mergeCommaSeparatedTokens(existing: "", incoming: betaFlags.joined(separator: ","))
+            if !deduped.isEmpty {
+                req.setValue(deduped, forHTTPHeaderField: "anthropic-beta")
+            }
         }
         applyExtraHeaders(extraHeaders, to: &req)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -3500,6 +3542,8 @@ public enum AIProviderClient {
             }
         }
 
+        let maxSSELineBytes = 4 * 1024 * 1024
+        let maxSSELeftoverBytes = 1 * 1024 * 1024
         var lineBytes: [UInt8] = []
         var eventDataLines: [String] = []
         var leftoverBytes: [UInt8] = []
@@ -3560,6 +3604,9 @@ public enum AIProviderClient {
                 }
                 try onEvent(obj)
             } else {
+                if leftoverBytes.count + slice.count + 1 > maxSSELeftoverBytes {
+                    throw AIProviderError.invalidResponse
+                }
                 leftoverBytes.append(contentsOf: slice)
                 leftoverBytes.append(0x0A)
             }
@@ -3581,6 +3628,9 @@ public enum AIProviderClient {
                 }
                 lineBytes.removeAll(keepingCapacity: true)
             } else {
+                if lineBytes.count >= maxSSELineBytes {
+                    throw AIProviderError.invalidResponse
+                }
                 lineBytes.append(byte)
             }
         }

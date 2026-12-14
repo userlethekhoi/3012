@@ -501,7 +501,7 @@ public struct InlineColorLiteral: Identifiable, Equatable, Sendable {
         rawText: String,
         utf16Range: NSRange
     ) {
-        self.id = id ?? "\(lineNumber)-\(utf16Range.location)-\(hexString)"
+        self.id = id ?? "\(lineNumber)-\(utf16Range.location)"
         self.lineNumber = lineNumber
         self.hexString = hexString
         self.rawText = rawText

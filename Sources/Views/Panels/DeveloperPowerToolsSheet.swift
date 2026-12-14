@@ -106,6 +106,7 @@ public struct DeveloperPowerToolsSheet: View {
     @State private var newEnvKey: String = ""
     @State private var newEnvValue: String = ""
     @State private var envSaveNotice: String? = nil
+    @State private var envSaveIsError: Bool = false
     @State private var envHasUnsavedEdits: Bool = false
 
     // 4. Color Picker & Clipboard History State
@@ -1574,9 +1575,16 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func sendHTTPRequest() async {
-        guard let url = URL(string: requestURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let url = URL(string: requestURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
             responseStatusBadge = "INVALID URL"
-            responseBody = "Kiểm tra lại định dạng URL (http:// hoặc https://)."
+            responseBody = preferences.tr(
+                "Chỉ hỗ trợ URL http:// hoặc https:// (chặn file:// và giao thức khác).",
+                "Only http:// and https:// URLs are allowed (file:// and other schemes are blocked)."
+            )
             return
         }
         isSendingHTTP = true
@@ -1777,7 +1785,7 @@ public struct DeveloperPowerToolsSheet: View {
                 if let envSaveNotice {
                     Text(envSaveNotice)
                         .font(.caption)
-                        .foregroundColor(.green)
+                        .foregroundColor(envSaveIsError ? .red : .green)
                 }
             }
         }
@@ -1813,7 +1821,33 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func loadEnvPairs() {
-        let envURL = workspace.rootURL.appendingPathComponent(".env")
+        let rootURL = workspace.rootURL
+        let rootCanon = WorkspaceManager.canonicalPath(rootURL)
+        let envURL = rootURL.appendingPathComponent(".env")
+        guard !isSymbolicLinkPath(envURL.path),
+              isCanonicalPathInsideRoot(envURL, rootCanon: rootCanon) else {
+            envPairs = []
+            envHasUnsavedEdits = false
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối đọc .env: tệp là symlink hoặc nằm ngoài workspace.",
+                "Blocked reading .env: file is a symbolic link or resolves outside the workspace."
+            )
+            return
+        }
+        var st = Darwin.stat()
+        if Darwin.lstat(envURL.path, &st) == 0 {
+            guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                envPairs = []
+                envHasUnsavedEdits = false
+                envSaveIsError = true
+                envSaveNotice = preferences.tr(
+                    "Từ chối đọc .env: đường dẫn không phải tệp thường.",
+                    "Blocked reading .env: path is not a regular file."
+                )
+                return
+            }
+        }
         guard let text = try? String(contentsOf: envURL, encoding: .utf8) else {
             envPairs = []
             return
@@ -1843,7 +1877,31 @@ public struct DeveloperPowerToolsSheet: View {
     }
 
     private func saveEnvPairs() {
-        let envURL = workspace.rootURL.appendingPathComponent(".env")
+        let rootURL = workspace.rootURL
+        let rootCanon = WorkspaceManager.canonicalPath(rootURL)
+        let envURL = rootURL.appendingPathComponent(".env")
+        guard !isSymbolicLinkPath(envURL.path),
+              isCanonicalPathInsideRoot(envURL, rootCanon: rootCanon) else {
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Từ chối lưu .env: tệp là symlink hoặc nằm ngoài workspace.",
+                "Blocked saving .env: file is a symbolic link or resolves outside the workspace."
+            )
+            return
+        }
+        var existingStat = Darwin.stat()
+        if Darwin.lstat(envURL.path, &existingStat) == 0 {
+            guard (UInt32(existingStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                envHasUnsavedEdits = true
+                envSaveIsError = true
+                envSaveNotice = preferences.tr(
+                    "Từ chối lưu .env: đường dẫn không phải tệp thường.",
+                    "Blocked saving .env: path is not a regular file."
+                )
+                return
+            }
+        }
         let sanitizedPairs = envPairs.compactMap { item -> (key: String, value: String)? in
             let k = sanitizeEnvField(item.key).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !k.isEmpty else { return nil }
@@ -1880,9 +1938,19 @@ public struct DeveloperPowerToolsSheet: View {
         }
 
         let text = outputLines.isEmpty ? "" : outputLines.joined(separator: "\n") + "\n"
-        workspace.applyAgentFileEdit(relativePath: ".env", newContent: text)
-        envHasUnsavedEdits = false
-        envSaveNotice = preferences.tr("Đã lưu .env (\(sanitizedPairs.count) biến).", "Saved .env (\(sanitizedPairs.count) keys).")
+        let saved = workspace.applyAgentFileEdit(relativePath: ".env", newContent: text)
+        if saved {
+            envHasUnsavedEdits = false
+            envSaveIsError = false
+            envSaveNotice = preferences.tr("Đã lưu .env (\(sanitizedPairs.count) biến).", "Saved .env (\(sanitizedPairs.count) keys).")
+        } else {
+            envHasUnsavedEdits = true
+            envSaveIsError = true
+            envSaveNotice = preferences.tr(
+                "Không thể lưu .env (bị Secret Guard hoặc kiểm tra an toàn từ chối).",
+                "Failed to save .env (blocked by Secret Guard or workspace safety checks)."
+            )
+        }
     }
 
     // MARK: - 4. Color Picker & Clipboard Snippet History

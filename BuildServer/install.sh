@@ -252,16 +252,21 @@ chmod 700 "$DATA_DIR"
 if [ "$NEEDS_IMAGE_BUILD" = "1" ]; then
     say "4/6 Build Docker image Theos (lần đầu khoảng 5-10 phút)..."
     docker build --pull -t "$IMAGE" "$INSTALL_DIR/src/BuildServer/image"
+    docker tag "$IMAGE" "${IMAGE}-base"
     docker image prune -f >/dev/null 2>&1 || true
 else
     say "4/6 Docker image $IMAGE đã có sẵn — cập nhật nhanh entrypoint.sh (<2 giây)..."
+    if ! docker image inspect "${IMAGE}-base" >/dev/null 2>&1; then
+        docker tag "$IMAGE" "${IMAGE}-base"
+    fi
     docker build -q -t "$IMAGE" -f - "$INSTALL_DIR/src/BuildServer/image" <<EOF >/dev/null
-FROM $IMAGE
+FROM ${IMAGE}-base
 USER root
 COPY entrypoint.sh /usr/local/bin/3012-build
 RUN chmod 755 /usr/local/bin/3012-build
 USER 1000:1000
 EOF
+    docker image prune -f >/dev/null 2>&1 || true
 fi
 
 say "5/6 Cấu hình và khởi động lại dịch vụ systemd..."
@@ -272,7 +277,7 @@ else
         -e 's/^BUILD_RATE_PER_DEVICE_HOUR=(20|60)[[:space:]]*$/BUILD_RATE_PER_DEVICE_HOUR=0/' \
         -e 's/^BUILD_RATE_PER_IP_HOUR=(40|120)[[:space:]]*$/BUILD_RATE_PER_IP_HOUR=0/' \
         "$ENV_FILE"
-    while IFS='=' read -r k v; do
+    while IFS='=' read -r k v || [ -n "$k" ]; do
         [[ "$k" =~ ^[A-Z0-9_]+$ ]] || continue
         if ! grep -qE "^${k}=" "$ENV_FILE" 2>/dev/null; then
             printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"

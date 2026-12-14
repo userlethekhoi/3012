@@ -398,6 +398,8 @@ public struct BottomConsolePreviewPanel: View {
                                         serving: workspace.rootURL,
                                         keepAliveInBackground: preferences.keepServerInBackground
                                     )
+                                } else if preferences.keepServerInBackground {
+                                    liveServer.updateBackgroundKeepAlive(enabled: true)
                                 }
                                 liveServer.refreshLANAddress()
                                 onOpenShareSheet()
@@ -629,6 +631,9 @@ public struct BottomConsolePreviewPanel: View {
             if let port = selectedPreviewPort, !tunnels.contains(where: { $0.localPort == port }) {
                 selectedPreviewPort = nil
             }
+            if tunnels.isEmpty {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+            }
             syncLivePreviewTelemetry()
         }
         .onChange(of: liveServer.isRunning) { _ in
@@ -685,7 +690,8 @@ public struct BottomConsolePreviewPanel: View {
     private func openCurrentPreviewInSafari() {
         if let tunnelPort = selectedPreviewPort,
            let url = URL(string: "http://localhost:\(tunnelPort)") {
-            liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
+            let tunnelActive = sshService.isConnected && sshService.activeTunnels.contains(where: { $0.localPort == tunnelPort })
+            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(preferences.keepServerInBackground && tunnelActive)
             UIApplication.shared.open(url)
             return
         }
@@ -694,6 +700,8 @@ public struct BottomConsolePreviewPanel: View {
                 serving: workspace.rootURL,
                 keepAliveInBackground: preferences.keepServerInBackground
             )
+        } else if preferences.keepServerInBackground {
+            liveServer.updateBackgroundKeepAlive(enabled: true)
         }
         liveServer.openInSafari(relativePath: activeHTMLRelativePath())
     }

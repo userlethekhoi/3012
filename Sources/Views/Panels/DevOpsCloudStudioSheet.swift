@@ -424,6 +424,7 @@ public struct DevOpsCloudStudioSheet: View {
                     netCryptoBeltTabView
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: AppLanguage.current == .vietnamese)
             .navigationTitle(L10n.tr("DevOps, Cloud & Tiện ích Mạng", "DevOps, Cloud & Net Belt"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

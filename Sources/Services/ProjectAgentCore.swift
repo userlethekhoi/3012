@@ -260,11 +260,24 @@ actor ProjectAgentRepository {
 
     func checkpoints() throws -> [ProjectCheckpointSummary] {
         let folder = directory.appendingPathComponent("checkpoints")
-        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }.map { url in
-                let value = try JSONDecoder().decode(ProjectCheckpoint.self, from: Data(contentsOf: url))
-                return ProjectCheckpointSummary(id: value.id, date: value.date, label: value.label, count: value.changes.count, state: value.state)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: folder.path) else { return [] }
+        let decoder = JSONDecoder()
+        return try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+            .compactMap { url -> ProjectCheckpointSummary? in
+                do {
+                    let data = try Data(contentsOf: url)
+                    let value = try decoder.decode(ProjectCheckpoint.self, from: data)
+                    return ProjectCheckpointSummary(id: value.id, date: value.date, label: value.label, count: value.changes.count, state: value.state)
+                } catch {
+                    let corruptURL = url.appendingPathExtension("corrupt")
+                    if fm.fileExists(atPath: corruptURL.path) {
+                        try? fm.removeItem(at: corruptURL)
+                    }
+                    try? fm.moveItem(at: url, to: corruptURL)
+                    return nil
+                }
             }.sorted { $0.date > $1.date }
     }
 

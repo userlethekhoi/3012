@@ -77,19 +77,32 @@ enum PCSyncCompanionScript {
           const dec = Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]);
           return JSON.parse(dec.toString("utf8"));
         }
+        const BLOCKED_SEGMENTS = new Set([".git", ".3012", ".3012meta"]);
         function safeResolve(rel) {
-          const clean = String(rel || "").replace(/\\\\/g, "/").replace(/^\\/+/, "");
-          if (!clean || clean === "." || clean.split("/").some((s) => s === ".." || s === "")) return null;
-          const resolved = path.resolve(ROOT, clean);
-          if (resolved !== ROOT && !resolved.startsWith(ROOT + path.sep)) return null;
+          const raw = String(rel || "");
+          if (!raw || raw.includes("\\0")) return null;
+          const clean = raw.replace(/\\\\/g, "/").replace(/^\\/+/, "");
+          if (!clean) return null;
+          const segments = clean.split("/");
+          if (segments.some((s) => !s || s === "." || s === ".." || BLOCKED_SEGMENTS.has(s))) return null;
+          const resolved = path.resolve(ROOT, ...segments);
+          if (resolved === ROOT || !resolved.startsWith(ROOT + path.sep)) return null;
           try {
-            let probe = resolved;
-            while (probe !== ROOT && !fs.existsSync(probe)) {
-              probe = path.dirname(probe);
-            }
-            const realProbe = fs.realpathSync(probe);
             const realRoot = fs.realpathSync(ROOT);
-            if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) return null;
+            let cursor = ROOT;
+            for (const seg of segments) {
+              cursor = path.join(cursor, seg);
+              let st;
+              try {
+                st = fs.lstatSync(cursor);
+              } catch (e) {
+                if (e && e.code === "ENOENT") break;
+                return null;
+              }
+              if (st.isSymbolicLink()) return null;
+              const realCursor = fs.realpathSync(cursor);
+              if (realCursor !== realRoot && !realCursor.startsWith(realRoot + path.sep)) return null;
+            }
           } catch {
             return null;
           }
@@ -212,30 +225,80 @@ enum PCSyncCompanionScript {
             } catch (error) {
               replyFn({ type: msg.type === "review_read" ? "review_state" : "review_result", id: msg.id, success: false, error: String(error.message || error) });
             }
-          } else if (msg.type === "push_snapshot" && msg.files) {
+          } else if (msg.type === "push_snapshot" && msg.files && typeof msg.files === "object") {
             for (const [rel, body] of Object.entries(msg.files)) {
               const abs = safeResolve(rel);
-              if (abs && typeof body === "string") { suppress(rel); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, body, "utf8"); }
+              if (abs && typeof body === "string") {
+                try { suppress(rel); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, body, "utf8"); } catch {}
+              }
             }
           } else if (msg.type === "upsert" && msg.path && typeof msg.content === "string") {
             const abs = safeResolve(msg.path);
-            if (abs) { suppress(msg.path); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, msg.content, "utf8"); broadcastAll(msg, exceptSock); }
+            if (abs) {
+              try { suppress(msg.path); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, msg.content, "utf8"); broadcastAll(msg, exceptSock); }
+              catch (e) { replyFn({ type: "error", message: String((e && e.message) || e) }); }
+            }
           } else if (msg.type === "delete" && msg.path) {
             const abs = safeResolve(msg.path);
-            if (abs && fs.existsSync(abs)) { suppress(msg.path); fs.rmSync(abs, { recursive: true, force: true }); broadcastAll(msg, exceptSock); }
+            if (abs && fs.existsSync(abs)) {
+              try { suppress(msg.path); fs.rmSync(abs, { recursive: true, force: true }); broadcastAll(msg, exceptSock); }
+              catch (e) { replyFn({ type: "error", message: String((e && e.message) || e) }); }
+            }
           } else if (msg.type === "rename" && msg.oldPath && msg.path) {
             const s = safeResolve(msg.oldPath), d = safeResolve(msg.path);
-            if (s && d && fs.existsSync(s)) { suppress(msg.oldPath); suppress(msg.path); fs.mkdirSync(path.dirname(d), { recursive: true }); fs.renameSync(s, d); broadcastAll(msg, exceptSock); }
+            if (s && d && fs.existsSync(s)) {
+              try { suppress(msg.oldPath); suppress(msg.path); fs.mkdirSync(path.dirname(d), { recursive: true }); fs.renameSync(s, d); broadcastAll(msg, exceptSock); }
+              catch (e) { replyFn({ type: "error", message: String((e && e.message) || e) }); }
+            }
           } else if (msg.type === "mkdir" && msg.path) {
             const abs = safeResolve(msg.path);
-            if (abs) { fs.mkdirSync(abs, { recursive: true }); broadcastAll(msg, exceptSock); }
+            if (abs) {
+              try { fs.mkdirSync(abs, { recursive: true }); broadcastAll(msg, exceptSock); }
+              catch (e) { replyFn({ type: "error", message: String((e && e.message) || e) }); }
+            }
           } else if (msg.type === "exec_cmd" && msg.command) {
-            const ch = spawn(msg.command, { cwd: ROOT, shell: true });
-            let out = "", err = "";
-            const t = setTimeout(() => { try { ch.kill("SIGTERM"); } catch {} }, 30000);
-            ch.stdout.on("data", (d) => out += d.toString("utf8"));
-            ch.stderr.on("data", (d) => err += d.toString("utf8"));
-            ch.on("close", (code) => { clearTimeout(t); replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code ?? 0, stdout: out, stderr: err }); });
+            const MAX_CMD_BYTES = 512 * 1024;
+            let settled = false;
+            let t = null;
+            const finish = (code, stdoutStr, stderrStr) => {
+              if (settled) return;
+              settled = true;
+              if (t) clearTimeout(t);
+              replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code, stdout: stdoutStr, stderr: stderrStr });
+            };
+            let ch;
+            try {
+              ch = spawn(msg.command, { cwd: ROOT, shell: true });
+            } catch (e) {
+              finish(-1, "", String((e && e.message) || e));
+              return;
+            }
+            const outChunks = [], errChunks = [];
+            let outBytes = 0, errBytes = 0, outTrunc = false, errTrunc = false;
+            t = setTimeout(() => { try { ch.kill("SIGTERM"); } catch {} }, 30000);
+            const appendBounded = (chunks, chunk, curBytes, isTrunc) => {
+              const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+              if (curBytes >= MAX_CMD_BYTES) return { bytes: curBytes, trunc: true };
+              const remaining = MAX_CMD_BYTES - curBytes;
+              if (b.length <= remaining) {
+                chunks.push(b);
+                return { bytes: curBytes + b.length, trunc: isTrunc };
+              }
+              chunks.push(b.subarray(0, remaining));
+              return { bytes: MAX_CMD_BYTES, trunc: true };
+            };
+            if (ch.stdout) ch.stdout.on("data", (d) => { const r = appendBounded(outChunks, d, outBytes, outTrunc); outBytes = r.bytes; outTrunc = r.trunc; });
+            if (ch.stderr) ch.stderr.on("data", (d) => { const r = appendBounded(errChunks, d, errBytes, errTrunc); errBytes = r.bytes; errTrunc = r.trunc; });
+            ch.on("error", (e) => {
+              const outStr = Buffer.concat(outChunks).toString("utf8") + (outTrunc ? "\\n[truncated at 512 KiB]" : "");
+              const errStr = Buffer.concat(errChunks).toString("utf8") + (errChunks.length ? "\\n" : "") + String((e && e.message) || e);
+              finish(-1, outStr, errStr);
+            });
+            ch.on("close", (code) => {
+              const outStr = Buffer.concat(outChunks).toString("utf8") + (outTrunc ? "\\n[truncated at 512 KiB]" : "");
+              const errStr = Buffer.concat(errChunks).toString("utf8") + (errTrunc ? "\\n[truncated at 512 KiB]" : "");
+              finish(code ?? 0, outStr, errStr);
+            });
           }
         }
         const server = http.createServer((_, res) => { res.writeHead(200); res.end("3012 PC Sync Ready\\n"); });

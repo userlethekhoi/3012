@@ -12,11 +12,43 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        guard let newURL = request.url,
+              newURL.scheme?.lowercased() == "https" else {
+            completionHandler(nil)
+            return
+        }
         var sanitized = request
-        if sanitized.url?.host?.lowercased() != "api.github.com" {
+        if newURL.scheme?.lowercased() != "https" || newURL.host?.lowercased() != "api.github.com" {
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(sanitized)
+    }
+}
+
+private final class GitArchiveSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+
+    func getOrCreate() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = session {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 300
+        let created = URLSession(configuration: cfg, delegate: GitHubRedirectSanitizerDelegate(), delegateQueue: nil)
+        session = created
+        return created
+    }
+
+    func finishTasksAndInvalidate() {
+        lock.lock()
+        let existing = session
+        session = nil
+        lock.unlock()
+        existing?.finishTasksAndInvalidate()
     }
 }
 
@@ -59,7 +91,10 @@ private enum GitSecretScanHelper {
         maxFiles: Int,
         selectedPaths: Set<String>?
     ) -> [SecretFinding] {
-        let limit = max(1, min(maxFiles, 1000))
+        let hasExplicitSelection = (selectedPaths?.isEmpty == false)
+        let limit = hasExplicitSelection
+            ? max(max(1, maxFiles), selectedPaths?.count ?? 0)
+            : max(1, min(maxFiles, 1000))
         let maxFileBytes = 512 * 1024
         let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
@@ -78,7 +113,7 @@ private enum GitSecretScanHelper {
 
         var collected: [(relativePath: String, content: String)] = []
         for rel in candidatePaths {
-            if Task.isCancelled || collected.count >= limit { break }
+            if Task.isCancelled || (!hasExplicitSelection && collected.count >= limit) { break }
             guard AgentFilePatchEngine.isSafeRelativePath(rel),
                   !hasSymlinkInRelativeChain(rel, under: workspaceRoot) else {
                 continue
@@ -224,12 +259,10 @@ public final class GitService: ObservableObject {
     private var pendingPushDeletePaths: [String] = []
     private var lastLoadedMetaWorkspacePath: String = ""
 
-    private lazy var archiveDownloadSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 300
-        return URLSession(configuration: cfg, delegate: GitHubRedirectSanitizerDelegate(), delegateQueue: nil)
-    }()
+    private let archiveSessionBox = GitArchiveSessionBox()
+    private var archiveDownloadSession: URLSession {
+        archiveSessionBox.getOrCreate()
+    }
 
     public var githubToken: String {
         get { KeychainVault.loadString(forKey: "git.github.pat") ?? "" }
@@ -253,6 +286,10 @@ public final class GitService: ObservableObject {
 
     public init() {}
 
+    deinit {
+        archiveSessionBox.finishTasksAndInvalidate()
+    }
+
     private func workspaceMetaDirectory(for workspaceRoot: URL) -> URL {
         WorkspaceManager.metaDirectory(for: workspaceRoot)
     }
@@ -271,13 +308,43 @@ public final class GitService: ObservableObject {
         return req
     }
 
+    private func isValidGitBranchName(_ branch: String) -> Bool {
+        let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0"),
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasSuffix("/"),
+              !trimmed.contains("//"),
+              !trimmed.contains(where: { $0.isWhitespace }) else {
+            return false
+        }
+        let segments = trimmed.split(separator: "/").map(String.init)
+        return !segments.isEmpty && segments.allSatisfy { $0 != "." && $0 != ".." }
+    }
+
     private func githubAPIURL(pathSegments: [String], queryItems: [URLQueryItem] = []) -> URL? {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "api.github.com"
-        let cleaned = pathSegments
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
-            .filter { !$0.isEmpty }
+        var cleaned: [String] = []
+        for rawSegment in pathSegments {
+            let trimmed = rawSegment.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !trimmed.isEmpty,
+                  !trimmed.contains("\\"),
+                  !trimmed.contains("\0") else {
+                return nil
+            }
+            let subParts = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            for part in subParts {
+                guard !part.isEmpty, part != ".", part != ".." else {
+                    return nil
+                }
+                cleaned.append(part)
+            }
+        }
+        guard !cleaned.isEmpty else { return nil }
         components.path = "/" + cleaned.joined(separator: "/")
         components.queryItems = queryItems.isEmpty ? nil : queryItems
         return components.url
@@ -544,7 +611,7 @@ public final class GitService: ObservableObject {
             }
             snapshot = partial
         } else {
-            let currentPendingDeletes = Set(changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath))
+            let currentPendingDeletes = Set(previousSnapshot.keys).subtracting(currentDisk.keys)
             mergedDeletes.formUnion(currentPendingDeletes)
             mergedDeletes.subtract(currentDisk.keys)
             snapshot = currentDisk
@@ -632,6 +699,13 @@ public final class GitService: ObservableObject {
     }
 
     public func diffLines(for filePath: String, workspaceRoot: URL) -> [UnifiedDiffLine] {
+        guard WorkspaceManager.isSafeRelativeSyncPath(filePath) else { return [] }
+        guard !GitSecretScanHelper.hasSymlinkInRelativeChain(filePath, under: workspaceRoot) else { return [] }
+        let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        let targetURL = workspaceRoot.appendingPathComponent(filePath)
+        guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return [] }
+
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
         let fallbackBaseline: [String: String] = {
@@ -643,8 +717,19 @@ public final class GitService: ObservableObject {
             return [:]
         }()
         let oldText = commits.first?.snapshotFiles[filePath] ?? fallbackBaseline[filePath] ?? ""
-        let targetURL = workspaceRoot.appendingPathComponent(filePath)
-        let newText = (try? String(contentsOf: targetURL, encoding: .utf8)) ?? ""
+        var st = Darwin.stat()
+        let newText: String
+        if Darwin.lstat(targetURL.path, &st) == 0 {
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            guard fileType != UInt32(S_IFLNK) else { return [] }
+            if fileType == UInt32(S_IFREG) {
+                newText = (try? String(contentsOf: targetURL, encoding: .utf8)) ?? ""
+            } else {
+                newText = ""
+            }
+        } else {
+            newText = ""
+        }
         return computeOrderedUnifiedDiff(oldText: oldText, newText: newText)
     }
 
@@ -815,7 +900,15 @@ public final class GitService: ObservableObject {
             }
 
             let cleanOverride = branchOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let cleanOverride, !cleanOverride.isEmpty, !isValidGitBranchName(cleanOverride) {
+                statusBanner = L10n.tr("Nhánh không hợp lệ.", "Invalid branch name.")
+                return nil
+            }
             let targetBranch = (cleanOverride?.isEmpty == false) ? cleanOverride! : defaultBranch
+            guard isValidGitBranchName(targetBranch) else {
+                statusBanner = L10n.tr("Nhánh không hợp lệ.", "Invalid branch name.")
+                return nil
+            }
             let branchSegments = targetBranch.split(separator: "/").map(String.init)
             guard let zipEndpoint = githubAPIURL(pathSegments: ["repos", owner, repo, "zipball"] + branchSegments) else {
                 statusBanner = L10n.tr("Nhánh không hợp lệ.", "Invalid branch name.")
@@ -843,12 +936,17 @@ public final class GitService: ObservableObject {
             defer { try? fm.removeItem(at: extractTemp) }
             try fm.unzipItem(at: tempZipURL, to: extractTemp)
 
-            let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
-                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                return isDir && item.lastPathComponent != "__MACOSX"
-            }) ?? innerItems.first ?? extractTemp
+                var st = Darwin.stat()
+                guard Darwin.lstat(item.path, &st) == 0 else { return false }
+                let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+                return fileType == UInt32(S_IFDIR) && item.lastPathComponent != "__MACOSX"
+            }) ?? extractTemp
+            try sanitizeExtractedCloneRoot(extractedRoot, inside: extractTemp)
 
+            let parentCanon = WorkspaceManager.canonicalPath(parentDocumentsURL)
+            let parentPrefix = parentCanon == "/" ? "/" : parentCanon + "/"
             var destination = parentDocumentsURL.appendingPathComponent(repo, isDirectory: true)
             if fm.fileExists(atPath: destination.path) {
                 let existing = (try? fm.contentsOfDirectory(atPath: destination.path)) ?? []
@@ -861,6 +959,10 @@ public final class GitService: ObservableObject {
                     }
                     destination = parentDocumentsURL.appendingPathComponent("\(repo)-\(suffix)", isDirectory: true)
                 }
+            }
+            guard WorkspaceManager.canonicalPath(destination).hasPrefix(parentPrefix) else {
+                statusBanner = L10n.tr("Tên repository không hợp lệ.", "Invalid repository name.")
+                return nil
             }
             try fm.moveItem(at: extractedRoot, to: destination)
 
@@ -1390,7 +1492,15 @@ public final class GitService: ObservableObject {
             return false
         }
         let cleanOverride = branchOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cleanOverride, !cleanOverride.isEmpty, !isValidGitBranchName(cleanOverride) {
+            statusBanner = L10n.tr("Nhánh không hợp lệ.", "Invalid branch name.")
+            return false
+        }
         let targetBranch = (cleanOverride?.isEmpty == false) ? cleanOverride! : currentBranch
+        guard isValidGitBranchName(targetBranch) else {
+            statusBanner = L10n.tr("Nhánh không hợp lệ.", "Invalid branch name.")
+            return false
+        }
 
         isBusy = true
         statusBanner = L10n.tr("Đang Pull nhánh '\(targetBranch)' từ \(owner)/\(repo)...", "Pulling branch '\(targetBranch)' from \(owner)/\(repo)...")
@@ -1428,11 +1538,23 @@ public final class GitService: ObservableObject {
             try fm.createDirectory(at: extractTemp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: extractTemp) }
             try fm.unzipItem(at: tempZipURL, to: extractTemp)
-            let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+            let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
-                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                return isDir && item.lastPathComponent != "__MACOSX"
-            }) ?? innerItems.first ?? extractTemp
+                var st = Darwin.stat()
+                guard Darwin.lstat(item.path, &st) == 0 else { return false }
+                let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+                return fileType == UInt32(S_IFDIR) && item.lastPathComponent != "__MACOSX"
+            }) ?? extractTemp
+            let extractTempCanon = WorkspaceManager.canonicalPath(extractTemp)
+            let extractTempPrefix = extractTempCanon == "/" ? "/" : extractTempCanon + "/"
+            var rootStat = Darwin.stat()
+            let extractedRootCanon = WorkspaceManager.canonicalPath(extractedRoot)
+            guard Darwin.lstat(extractedRoot.path, &rootStat) == 0,
+                  (UInt32(rootStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR),
+                  (extractedRootCanon == extractTempCanon || extractedRootCanon.hasPrefix(extractTempPrefix)) else {
+                statusBanner = L10n.tr("Archive tải về không hợp lệ hoặc chứa symlink thoát sandbox.", "Downloaded archive root is invalid or escapes sandbox.")
+                return false
+            }
 
             guard originalRemote == remoteOriginURL, originalCommit == commits.first?.id else {
                 statusBanner = L10n.tr("Repository đã đổi trong lúc tải; hủy Pull.", "Repository changed during download; pull cancelled.")
@@ -1551,6 +1673,7 @@ public final class GitService: ObservableObject {
     }
 
     public func createPullRequest(title: String, body: String, head: String? = nil, base: String = "main") async -> String? {
+        guard !isBusy else { return nil }
         let pat = resolvedGitHubToken
         guard !pat.isEmpty else {
             statusBanner = L10n.tr("Cần kết nối Tài khoản GitHub để tạo Pull Request.", "Connect your GitHub Account to create a Pull Request.")
@@ -1716,6 +1839,68 @@ public final class GitService: ObservableObject {
         return (updatedCount, archivePaths)
     }
 
+    private func sanitizeExtractedCloneRoot(_ extractedRoot: URL, inside extractTemp: URL) throws {
+        let fm = FileManager.default
+        var rootStat = Darwin.stat()
+        guard Darwin.lstat(extractedRoot.path, &rootStat) == 0 else {
+            throw ProjectAgentFailure.invalidPath(extractedRoot.lastPathComponent)
+        }
+        let rootType = UInt32(rootStat.st_mode) & UInt32(S_IFMT)
+        guard rootType == UInt32(S_IFDIR) else {
+            throw ProjectAgentFailure.invalidPath(extractedRoot.lastPathComponent)
+        }
+        let tempCanon = WorkspaceManager.canonicalPath(extractTemp)
+        let tempPrefix = tempCanon == "/" ? "/" : tempCanon + "/"
+        let rootCanon = WorkspaceManager.canonicalPath(extractedRoot)
+        guard rootCanon == tempCanon || rootCanon.hasPrefix(tempPrefix) else {
+            throw ProjectAgentFailure.invalidPath(extractedRoot.lastPathComponent)
+        }
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        guard let enumerator = fm.enumerator(
+            at: extractedRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            throw ProjectAgentFailure.invalidPath(extractedRoot.lastPathComponent)
+        }
+        var symlinksToRemove: [URL] = []
+        for case let itemURL as URL in enumerator {
+            var st = Darwin.stat()
+            guard Darwin.lstat(itemURL.path, &st) == 0 else {
+                throw ProjectAgentFailure.invalidPath(itemURL.lastPathComponent)
+            }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) {
+                symlinksToRemove.append(itemURL)
+                continue
+            }
+            guard fileType == UInt32(S_IFREG) || fileType == UInt32(S_IFDIR) else {
+                throw ProjectAgentFailure.invalidPath(itemURL.lastPathComponent)
+            }
+            let itemCanon = WorkspaceManager.canonicalPath(itemURL)
+            guard itemCanon.hasPrefix(rootPrefix) else {
+                throw ProjectAgentFailure.invalidPath(itemURL.lastPathComponent)
+            }
+        }
+        for symlinkURL in symlinksToRemove {
+            try fm.removeItem(at: symlinkURL)
+        }
+    }
+
+    private static func isValidGitHubIdentifier(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 100, value != ".", value != ".." else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)
+                || (scalar.value >= 65 && scalar.value <= 90)
+                || (scalar.value >= 97 && scalar.value <= 122)
+                || scalar.value == 95
+                || scalar.value == 46
+                || scalar.value == 45
+        }
+    }
+
     private func parseGitHubOwnerRepo(_ raw: String) -> (String, String)? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasSuffix(".git") {
@@ -1726,9 +1911,21 @@ public final class GitService: ObservableObject {
         } else if let colonRange = cleaned.range(of: "github.com:") {
             cleaned = String(cleaned[colonRange.upperBound...])
         }
+        if let qIdx = cleaned.firstIndex(of: "?") {
+            cleaned = String(cleaned[..<qIdx])
+        }
+        if let hIdx = cleaned.firstIndex(of: "#") {
+            cleaned = String(cleaned[..<hIdx])
+        }
         let comps = cleaned.split(separator: "/").map(String.init)
         guard comps.count >= 2 else { return nil }
-        return (comps[0], comps[1])
+        let owner = comps[0]
+        let repo = comps[1]
+        guard Self.isValidGitHubIdentifier(owner),
+              Self.isValidGitHubIdentifier(repo) else {
+            return nil
+        }
+        return (owner, repo)
     }
 
     private static let ignoredWorkspaceEntries: Set<String> = [
@@ -1861,6 +2058,7 @@ public final class GitService: ObservableObject {
             self.aheadCount = decoded.localAheadCount ?? 0
             self.pendingPushDeletePaths = decoded.pendingPushDeletePaths ?? []
             if isWorkspaceSwitch {
+                self.changedFiles = []
                 self.behindCount = 0
                 self.lastPushRejectedNonFastForward = false
             }
@@ -1872,6 +2070,7 @@ public final class GitService: ObservableObject {
             self.aheadCount = 0
             self.pendingPushDeletePaths = []
             if isWorkspaceSwitch {
+                self.changedFiles = []
                 self.behindCount = 0
                 self.lastPushRejectedNonFastForward = false
             }

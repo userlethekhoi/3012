@@ -518,7 +518,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             tabBtn.heightAnchor.constraint(equalToConstant: 29)
         ])
         tabBtn.addAction(UIAction { [weak self] _ in
-            guard let self, let tv = self.targetTextView else { return }
+            guard let self, let tv = self.targetTextView, tv.isEditable else { return }
             self.feedback.impactOccurred()
             if self.hasActiveGhostSuggestion, let acceptGhost = self.onAcceptGhostSuggestion {
                 acceptGhost()
@@ -675,7 +675,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     }
 
     private func performVimDeleteLine() {
-        guard let tv = targetTextView else { return }
+        guard let tv = targetTextView, tv.isEditable else { return }
         let ns = tv.text as NSString
         if ns.length > 0 {
             let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
@@ -696,7 +696,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     }
 
     private func performVimPut() {
-        guard let tv = targetTextView else { return }
+        guard let tv = targetTextView, tv.isEditable else { return }
         guard let clip = UIPasteboard.general.string, !clip.isEmpty else { return }
         let ns = tv.text as NSString
         let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
@@ -730,6 +730,9 @@ public final class ProCodingAccessoryBar: UIInputView {
 
     private func triggerQuick(_ kind: EditorQuickActionKind, haptic: Bool = true) {
         guard let tv = targetTextView else { return }
+        if kind.isMutating {
+            guard tv.isEditable else { return }
+        }
         if haptic {
             feedback.impactOccurred()
         }
@@ -776,6 +779,9 @@ public final class ProCodingAccessoryBar: UIInputView {
         selectionAnchor: inout Int?,
         language: CodeLanguage
     ) -> Bool {
+        if kind.isMutating {
+            guard tv.isEditable else { return false }
+        }
         switch kind {
         case .undo:
             tv.undoManager?.undo()
@@ -901,6 +907,7 @@ public final class ProCodingAccessoryBar: UIInputView {
 
     @MainActor
     public static func performToggleComment(in tv: TextView, language: CodeLanguage) -> Bool {
+        guard tv.isEditable else { return false }
         let ns = tv.text as NSString
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
 
@@ -1009,6 +1016,7 @@ public final class ProCodingAccessoryBar: UIInputView {
 
     @MainActor
     public static func performMoveLine(in tv: TextView, down: Bool) -> Bool {
+        guard tv.isEditable else { return false }
         let ns = tv.text as NSString
         guard ns.length > 0 else { return false }
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
@@ -1402,7 +1410,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         ])
 
         container.addAction(UIAction { [weak self] _ in
-            guard let self, let tv = self.targetTextView else { return }
+            guard let self, let tv = self.targetTextView, tv.isEditable else { return }
             self.feedback.impactOccurred()
             if autoPairPrimary, let closing = Self.closingPair(for: primary) {
                 let ns = tv.text as NSString
@@ -1428,7 +1436,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         }, for: .touchUpInside)
 
         container.addGestureRecognizer(VerticalFlickGesture { [weak self] in
-            guard let self, let tv = self.targetTextView else { return }
+            guard let self, let tv = self.targetTextView, tv.isEditable else { return }
             self.feedback.impactOccurred()
             if secondary == "//" {
                 let prefix = self.commentPrefixProvider?() ?? "// "

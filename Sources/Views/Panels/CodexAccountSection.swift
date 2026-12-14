@@ -212,8 +212,10 @@ struct CodexAccountSection: View {
                 Button(L10n.tr("Sao chép mã", "Copy Code")) {
                     UIPasteboard.general.string = challenge.userCode
                 }
+                .buttonStyle(.borderless)
                 if let url = challenge.trustedURL {
                     Link(L10n.tr("Mở trang đăng nhập OpenAI", "Open OpenAI Sign-In"), destination: url)
+                        .buttonStyle(.borderless)
                 }
                 Text(L10n.tr(
                     "Nhập mã trên trang OpenAI rồi quay lại 3012. Nếu bị chặn, kiểm tra quyền Device Code Login trong ChatGPT Security hoặc hỏi quản trị workspace.",
@@ -224,6 +226,7 @@ struct CodexAccountSection: View {
                 Button(L10n.tr("Hủy đăng nhập", "Cancel Sign-In"), role: .cancel) {
                     Task { await service.cancelLogin() }
                 }
+                .buttonStyle(.borderless)
                 .disabled(!hasSSHConnection)
             }
             .padding(.vertical, 4)

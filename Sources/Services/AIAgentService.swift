@@ -1109,12 +1109,14 @@ public final class AIAgentService: ObservableObject {
         guard !result.summary.isEmpty else { return nil }
 
         let keepStartConvIdx = conversationalIndices[conversationalIndices.count - safeKeep]
+        let activeStreaming = messages.filter { $0.isStreaming }
         var compactedMessages: [AIChatMessage] = []
         compactedMessages.append(AIChatMessage(
             role: .system,
             text: result.summary
         ))
         compactedMessages.append(contentsOf: nonStreaming[keepStartConvIdx...])
+        compactedMessages.append(contentsOf: activeStreaming)
 
         lastCompactionSummary = result.summary
         setMessagesWithoutSync(compactedMessages)
@@ -2860,7 +2862,13 @@ public final class AIAgentService: ObservableObject {
         let activeTabInfo: (relPath: String?, contentAppend: String) = {
             guard let tab = workspace.activeTab else { return (nil, "") }
             let rel = workspace.relativePath(for: tab.fileURL)
-            if AgentContextSecretGuard.isSensitivePath(rel) || tab.isReadOnlyLargeFile {
+            let logicalRel = Self.logicalRelativePath(of: tab.fileURL, under: workspace.rootURL)
+            let tabCanon = WorkspaceManager.canonicalPath(tab.fileURL)
+            if AgentContextSecretGuard.isSensitivePath(rel)
+                || (logicalRel.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false)
+                || AgentContextSecretGuard.isSensitivePath(tabCanon)
+                || (logicalRel.map { WorkspaceManager.hasSymlinkInRelativeChain($0, under: workspace.rootURL) } ?? false)
+                || tab.isReadOnlyLargeFile {
                 return (rel, "")
             }
             return (rel, "\n--- ACTIVE TAB ---\n\(String(tab.content.prefix(12_000)))")
@@ -2887,6 +2895,10 @@ public final class AIAgentService: ObservableObject {
         let generationID = UUID()
         activeGenerationID = generationID
         isThinking = true
+        AgentBackgroundCoordinator.shared.beginJob(id: generationID, label: "Terminal CLI Agent")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: generationID)
+        }
 
         let cliTask = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -2923,9 +2935,14 @@ public final class AIAgentService: ObservableObject {
                 let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
                     let resolvedRel = self.resolveWorkspaceRelativePath(rel, cwd: cwd, workspace: workspace)
                     guard WorkspaceManager.isSafeRelativeSyncPath(resolvedRel),
+                          !WorkspaceManager.hasSymlinkInRelativeChain(resolvedRel, under: workspace.rootURL),
                           !AgentContextSecretGuard.isSensitivePath(resolvedRel) else { return nil }
                     let targetURL = workspace.rootURL.appendingPathComponent(resolvedRel)
-                    guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return nil }
+                    let targetCanon = WorkspaceManager.canonicalPath(targetURL)
+                    guard targetCanon.hasPrefix(rootPrefix) else { return nil }
+                    let canonicalRel = String(targetCanon.dropFirst(rootPrefix.count))
+                    guard !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+                          !AgentContextSecretGuard.isSensitivePath(targetCanon) else { return nil }
                     return TextFileTransaction.readSnapshot(at: targetURL, maxBytes: 256 * 1024)
                 }
 
@@ -2935,10 +2952,15 @@ public final class AIAgentService: ObservableObject {
                     for idx in finalEdits.indices {
                         let finalRel = self.resolveWorkspaceRelativePath(finalEdits[idx].relativePath, cwd: cwd, workspace: workspace)
                         let safeTargetURL = try? ProjectFileAccess.target(finalRel, root: workspace.rootURL)
+                        let targetCanon = safeTargetURL.map { WorkspaceManager.canonicalPath($0) }
+                        let canonicalRel = targetCanon.flatMap { $0.hasPrefix(rootPrefix) ? String($0.dropFirst(rootPrefix.count)) : nil }
                         guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
+                              !WorkspaceManager.hasSymlinkInRelativeChain(finalRel, under: workspace.rootURL),
                               !AgentContextSecretGuard.isSensitivePath(finalRel),
-                              let targetURL = safeTargetURL,
-                              WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else {
+                              let targetCanon,
+                              let canonicalRel,
+                              !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+                              !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
                             finalEdits[idx].state = .rejected
                             onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe or sensitive path rejected: \(finalEdits[idx].relativePath)\n")
                             continue
@@ -2989,17 +3011,39 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    private static func logicalRelativePath(of url: URL, under root: URL) -> String? {
+        func normalizePrivatePrefix(_ raw: String) -> String {
+            var p = raw
+            if p.hasPrefix("/private/var/") || p.hasPrefix("/private/tmp/") {
+                p = String(p.dropFirst("/private".count))
+            }
+            while p.count > 1 && p.hasSuffix("/") {
+                p.removeLast()
+            }
+            return p
+        }
+        let rootPath = normalizePrivatePrefix(root.standardizedFileURL.path)
+        let targetPath = normalizePrivatePrefix(url.standardizedFileURL.path)
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard targetPath.hasPrefix(prefix) else { return nil }
+        let rel = String(targetPath.dropFirst(prefix.count))
+        return rel.isEmpty ? nil : rel
+    }
+
     private func collectDirectoryContext(cwd: URL, workspace: WorkspaceManager) -> (tree: String, contents: String) {
         let tree = workspace.workspaceSummaryTree()
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         var urls: [URL] = []
         if let items = try? FileManager.default.contentsOfDirectory(
             at: cwd,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) {
             for u in items {
-                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                if !isDir { urls.append(u) }
+                let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if vals?.isSymbolicLink == true { continue }
+                if vals?.isDirectory != true { urls.append(u) }
             }
         }
         if urls.count < 8 {
@@ -3010,14 +3054,24 @@ public final class AIAgentService: ObservableObject {
         var budget = 22_000
         var blocks: [String] = []
         for url in urls.prefix(12) {
-            let rel = workspace.relativePath(for: url)
-            if AgentContextSecretGuard.isSensitivePath(rel) { continue }
+            guard let logicalRel = Self.logicalRelativePath(of: url, under: workspace.rootURL),
+                  !WorkspaceManager.hasSymlinkInRelativeChain(logicalRel, under: workspace.rootURL) else {
+                continue
+            }
+            let targetCanon = WorkspaceManager.canonicalPath(url)
+            guard targetCanon.hasPrefix(rootPrefix) else { continue }
+            let canonicalRel = String(targetCanon.dropFirst(rootPrefix.count))
+            if AgentContextSecretGuard.isSensitivePath(logicalRel)
+                || AgentContextSecretGuard.isSensitivePath(canonicalRel)
+                || AgentContextSecretGuard.isSensitivePath(targetCanon) {
+                continue
+            }
             guard budget > 0,
                   let text = TextFileTransaction.readSnapshot(at: url, maxBytes: 64 * 1024),
                   !text.isEmpty else { continue }
             let clipped = String(text.prefix(min(budget, 4_000)))
             budget -= clipped.count
-            blocks.append("=== FILE: \(rel) ===\n\(clipped)")
+            blocks.append("=== FILE: \(canonicalRel) ===\n\(clipped)")
         }
         return (tree, blocks.joined(separator: "\n\n"))
     }
@@ -3077,6 +3131,26 @@ public final class AIAgentService: ObservableObject {
                 }
             }()
             let finalRel = resolveWorkspaceRelativePath(fileName, cwd: cwd, workspace: workspace)
+            let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+            let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+            let targetURL = workspace.rootURL.appendingPathComponent(finalRel)
+            let targetCanon = WorkspaceManager.canonicalPath(targetURL)
+            let canonicalRel = targetCanon.hasPrefix(rootPrefix) ? String(targetCanon.dropFirst(rootPrefix.count)) : nil
+            guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
+                  !WorkspaceManager.hasSymlinkInRelativeChain(finalRel, under: workspace.rootURL),
+                  !AgentContextSecretGuard.isSensitivePath(finalRel),
+                  let canonicalRel,
+                  !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+                  !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
+                onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe or sensitive path rejected: \(finalRel)\n")
+                onPrint("\u{001B}[36m[TIP]\u{001B}[0m Run '\(cliName) auth <YOUR_API_KEY>' or configure Agent Settings to enable full LLM coding streaming.\n")
+                return
+            }
+            guard !FileManager.default.fileExists(atPath: targetURL.path) else {
+                onPrint("\u{001B}[33m[\(cliName.uppercased()) LOCAL]\u{001B}[0m Refused to overwrite existing file '\(finalRel)' in offline mode. Configure an AI provider to edit existing files safely.\n")
+                onPrint("\u{001B}[36m[TIP]\u{001B}[0m Run '\(cliName) auth <YOUR_API_KEY>' or configure Agent Settings to enable full LLM coding streaming.\n")
+                return
+            }
             guard workspace.applyAgentFileEdit(relativePath: finalRel, newContent: codeBody) else {
                 onPrint("[3012] Could not save \(finalRel).\n")
                 return
@@ -3519,6 +3593,10 @@ public final class AIAgentService: ObservableObject {
         isThinking = true
         let generationID = UUID()
         activeGenerationID = generationID
+        AgentBackgroundCoordinator.shared.beginJob(id: generationID, label: "Resume Codex")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: generationID)
+        }
         updateMessage(messageID) {
             $0.isStreaming = true
         }

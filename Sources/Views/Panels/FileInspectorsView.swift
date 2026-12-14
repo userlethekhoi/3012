@@ -363,6 +363,7 @@ public struct DualFileSplitEditorSheet: View {
                     }
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle(preferences.tr("Chia đôi Editor (2 File)", "Dual-File Split Editor"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -809,8 +810,8 @@ public struct JupyterNotebookSheet: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            ForEach(Array(document.cells.enumerated()), id: \.element.id) { index, cell in
-                                notebookCellCard(index: index, cell: cell, palette: palette)
+                            ForEach(document.cells) { cell in
+                                notebookCellCard(cell: cell, palette: palette)
                             }
 
                             HStack(spacing: 8) {
@@ -842,6 +843,7 @@ public struct JupyterNotebookSheet: View {
                     }
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle("Jupyter Notebook (.ipynb)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -994,17 +996,19 @@ public struct JupyterNotebookSheet: View {
     }
 
     @ViewBuilder
-    private func notebookCellCard(index: Int, cell: NotebookCell, palette: IDEColorPalette) -> some View {
-        let isRunningThis = (runningCellID == cell.id)
-        let isMarkdownPreview = (cell.kind == .markdown && !editingMarkdownCellIDs.contains(cell.id))
+    private func notebookCellCard(cell: NotebookCell, palette: IDEColorPalette) -> some View {
+        let cellID = cell.id
+        let currentIndex = document.cells.firstIndex(where: { $0.id == cellID })
+        let isRunningThis = (runningCellID == cellID)
+        let isMarkdownPreview = (cell.kind == .markdown && !editingMarkdownCellIDs.contains(cellID))
         let sourceBinding = Binding<String>(
             get: {
-                guard document.cells.indices.contains(index) else { return "" }
-                return document.cells[index].source
+                guard let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) else { return "" }
+                return document.cells[resolvedIdx].source
             },
             set: { newValue in
-                guard document.cells.indices.contains(index) else { return }
-                document.cells[index].source = newValue
+                guard let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) else { return }
+                document.cells[resolvedIdx].source = newValue
                 hasUnsavedChanges = true
             }
         )
@@ -1062,25 +1066,31 @@ public struct JupyterNotebookSheet: View {
                 }
 
                 Button {
-                    moveCell(from: index, offset: -1)
+                    if let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) {
+                        moveCell(from: resolvedIdx, offset: -1)
+                    }
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 11))
                 }
-                .disabled(index == 0 || isExecutingNotebook)
+                .disabled((currentIndex ?? 0) == 0 || isExecutingNotebook)
                 .buttonStyle(.borderless)
 
                 Button {
-                    moveCell(from: index, offset: 1)
+                    if let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) {
+                        moveCell(from: resolvedIdx, offset: 1)
+                    }
                 } label: {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 11))
                 }
-                .disabled(index >= document.cells.count - 1 || isExecutingNotebook)
+                .disabled((currentIndex ?? document.cells.count) >= document.cells.count - 1 || isExecutingNotebook)
                 .buttonStyle(.borderless)
 
                 Button(role: .destructive) {
-                    deleteCell(at: index)
+                    if let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) {
+                        deleteCell(at: resolvedIdx)
+                    }
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 11.5))
@@ -1133,8 +1143,8 @@ public struct JupyterNotebookSheet: View {
                         .buttonStyle(.borderless)
 
                         Button {
-                            if document.cells.indices.contains(index) {
-                                document.cells[index].outputs = []
+                            if let resolvedIdx = document.cells.firstIndex(where: { $0.id == cellID }) {
+                                document.cells[resolvedIdx].outputs = []
                                 hasUnsavedChanges = true
                             }
                         } label: {
@@ -1566,6 +1576,8 @@ public struct HexAndAssetStudioSheet: View {
     @State private var selectedRelativePath: String = ""
     @State private var loadedData: Data = Data()
     @State private var totalFileBytes: Int = 0
+    @State private var cachedMagicSignature: String = "Empty"
+    @State private var cachedPrintablePercent: Int = 0
     @State private var hexRows: [HexDumpRow] = []
     @State private var hexTruncated: Bool = false
     @State private var hexQuery: String = ""
@@ -1949,16 +1961,12 @@ public struct HexAndAssetStudioSheet: View {
 
     @ViewBuilder
     private func hexDumpInspector(palette: IDEColorPalette) -> some View {
-        let signature = InspectorFileSecurity.detectMagicSignature(in: loadedData)
-        let printableCount = loadedData.filter { $0 >= 0x20 && $0 <= 0x7E }.count
-        let printablePct = loadedData.isEmpty ? 0 : Int(round(Double(printableCount) * 100.0 / Double(loadedData.count)))
-
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     statBadge(title: preferences.tr("Kích thước", "Size"), value: InspectorFileSecurity.humanReadableByteCount(totalFileBytes))
-                    statBadge(title: "Magic", value: signature)
-                    statBadge(title: "ASCII", value: "\(printablePct)%")
+                    statBadge(title: "Magic", value: cachedMagicSignature)
+                    statBadge(title: "ASCII", value: "\(cachedPrintablePercent)%")
                 }
 
                 HStack(spacing: 8) {
@@ -2088,6 +2096,15 @@ public struct HexAndAssetStudioSheet: View {
         imageZoom = 1.0
         baseImageZoom = 1.0
         errorBanner = nil
+
+        let previewData = read.data.count > 16384 ? Data(read.data.prefix(16384)) : read.data
+        cachedMagicSignature = InspectorFileSecurity.detectMagicSignature(in: previewData)
+        let printableCount = previewData.reduce(0) { count, byte in
+            (byte >= 0x20 && byte <= 0x7E) ? (count + 1) : count
+        }
+        cachedPrintablePercent = previewData.isEmpty
+            ? 0
+            : Int(round(Double(printableCount) * 100.0 / Double(previewData.count)))
 
         let formatted = HexDumpCore.format(data: read.data, maxBytes: 16384)
         hexRows = formatted.rows

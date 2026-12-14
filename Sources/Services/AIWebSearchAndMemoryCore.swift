@@ -317,7 +317,8 @@ public enum AIWebSearchCore {
 
     public static func formatSearchResultsForAgent(query: String, results: [AIWebSearchResult]) -> String {
         let cleanQuery = sanitizeQuery(query)
-        let headerQuery = cleanQuery.isEmpty ? query.trimmingCharacters(in: .whitespacesAndNewlines) : cleanQuery
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerQuery = cleanQuery.isEmpty ? (trimmedQuery.isEmpty ? "" : "[redacted]") : cleanQuery
         guard !results.isEmpty else {
             return "Web search for \"\(headerQuery)\": no results found."
         }

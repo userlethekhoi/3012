@@ -544,8 +544,13 @@ def serve(root):
 def upgrade_daemon(root):
     """Stop only this installation's old Python daemon/owned Codex child, preserving auth."""
     receipt = root / 'bridge-revision.json'
-    if receipt.exists() and json.loads(receipt.read_text()).get('revision') == BRIDGE_REVISION:
-        return
+    if receipt.exists():
+        try:
+            parsed_receipt = json.loads(receipt.read_text())
+            if isinstance(parsed_receipt, dict) and parsed_receipt.get('revision') == BRIDGE_REVISION:
+                return
+        except (OSError, ValueError):
+            pass
     def matches(entry):
         if entry.stat().st_uid != os.getuid():
             return False
@@ -565,7 +570,11 @@ def upgrade_daemon(root):
             continue
     if daemons:
         for path in (root / 'jobs').glob('*.json'):
-            if json.loads(path.read_text()).get('state') in ('queued', 'running'):
+            try:
+                job_data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(job_data, dict) and job_data.get('state') in ('queued', 'running'):
                 raise ValueError('Finish/stop the previous Codex chat before updating the bridge')
     terminated_pids = []
     for entry in daemons:
@@ -630,6 +639,8 @@ def client(root, request_file):
                 stream.connect(str(root / 's'))
                 stream.sendall(data + b'\n')
                 reply = stream.makefile('rb').readline(196 * 1024 + 1)
+                if not reply:
+                    raise ValueError('Codex bridge closed connection without a response')
                 if len(reply) > 196 * 1024:
                     raise ValueError('Bridge response exceeds budget')
                 return json.loads(reply)

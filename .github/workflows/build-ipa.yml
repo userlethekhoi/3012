@@ -11,11 +11,12 @@ on:
     branches: [ main, master ]
     paths-ignore:
       - 'BuildServer/**'
+      - '.github/workflows/build-server.yml'
       - '**.md'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -62,6 +63,8 @@ jobs:
     name: Build Unsigned iOS IPA (3012)
     needs: runtime-linux
     runs-on: macos-15-intel
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Repository

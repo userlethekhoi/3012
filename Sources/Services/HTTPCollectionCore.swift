@@ -585,19 +585,23 @@ public enum HTTPCollectionCore {
                     }
                 }
             } else if !trimmedToken.isEmpty {
-                if let fileValue = fileVariables[trimmedToken], !visitedVars.contains(trimmedToken) {
-                    visitedVars.insert(trimmedToken)
-                    let resolvedVar = interpolateRecursive(
-                        fileValue,
-                        fileVariables: fileVariables,
-                        secretResolver: secretResolver,
-                        visitedVars: &visitedVars,
-                        depth: depth + 1,
-                        missingKeys: &missingKeys,
-                        seenMissing: &seenMissing
-                    )
-                    visitedVars.remove(trimmedToken)
-                    output += resolvedVar
+                if let fileValue = fileVariables[trimmedToken] {
+                    if visitedVars.contains(trimmedToken) {
+                        output += originalPlaceholder
+                    } else {
+                        visitedVars.insert(trimmedToken)
+                        let resolvedVar = interpolateRecursive(
+                            fileValue,
+                            fileVariables: fileVariables,
+                            secretResolver: secretResolver,
+                            visitedVars: &visitedVars,
+                            depth: depth + 1,
+                            missingKeys: &missingKeys,
+                            seenMissing: &seenMissing
+                        )
+                        visitedVars.remove(trimmedToken)
+                        output += resolvedVar
+                    }
                 } else if let secretFallback = secretResolver(trimmedToken) {
                     output += secretFallback
                 } else {

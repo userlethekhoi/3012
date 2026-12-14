@@ -85,6 +85,7 @@ SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 ROOM_RE = re.compile(r"^[a-f0-9]{64}$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
+PUBLIC_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
 ALLOWED_EXT = (".deb", ".dylib")
 SCHEMES = {"rootless", "rootful", "roothide"}
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -319,6 +320,7 @@ class Job:
         self.started = None
         self.finished = None
         self.cancel_requested = False
+        self.proc = None
         self.lock = threading.Lock()
 
     @property
@@ -555,6 +557,7 @@ class BuildQueue:
 
     def cancel(self, job: Job) -> None:
         should_kill = False
+        proc = None
         with self.cond:
             job.cancel_requested = True
             if job in self.pending:
@@ -565,15 +568,45 @@ class BuildQueue:
                 return
             if job.state == "running":
                 should_kill = True
+                proc = job.proc
         if should_kill:
+            killed_container = False
             try:
-                subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+                res = subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+                killed_container = getattr(res, "returncode", 1) == 0
             except (OSError, subprocess.SubprocessError):
                 pass
+            if not killed_container and proc is not None and hasattr(proc, "terminate"):
+                try:
+                    proc.terminate()
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
     def stats(self):
         with self.cond:
             return {"queued": len(self.pending), "running": len(self.running), "capacity": CFG["concurrency"]}
+
+    def prune_workspace_locks(self, keys=None) -> int:
+        with self.cond:
+            protected = set(self.active_ws_keys)
+            for j in self.pending:
+                if j.manifest is not None:
+                    protected.add(j.workspace_key)
+            for jid in self.running:
+                j = self.jobs.get(jid)
+                if j is not None and j.manifest is not None:
+                    protected.add(j.workspace_key)
+            candidates = list(self.ws_locks.keys()) if keys is None else list(keys)
+            removed = 0
+            for ws_key in candidates:
+                if ws_key in protected:
+                    continue
+                lk = self.ws_locks.get(ws_key)
+                if lk is None or lk.locked():
+                    continue
+                del self.ws_locks[ws_key]
+                removed += 1
+            return removed
 
     def cleanup(self) -> None:
         now = time.time()
@@ -584,6 +617,7 @@ class BuildQueue:
                 del self.jobs[job.id]
             for key in [k for k, w in self.rate.items() if not w or now - w[-1] > 3600]:
                 del self.rate[key]
+        self.prune_workspace_locks()
         for job in expired:
             shutil.rmtree(artifact_dir(job.id), ignore_errors=True)
             remove_queue_file(job.id)
@@ -624,6 +658,7 @@ def prune_storage(force: bool = False) -> None:
 
     cas_target = CFG["cas_max_bytes"] // 2 if force else CFG["cas_max_bytes"]
     CAS_STORE.prune(protected_hashes=protected_blobs, target_bytes=cas_target)
+    QUEUE.prune_workspace_locks()
 
 
 # --------------------------------------------------------------------------- Zero-Knowledge WebSocket Sync Relay
@@ -657,6 +692,7 @@ class SyncRelayHub:
             return True
 
     def join(self, client: SyncClient):
+        superseded = []
         with self.lock:
             peers = self.rooms[client.room]
             same = [p for p in peers if p.client_id == client.client_id]
@@ -666,12 +702,27 @@ class SyncRelayHub:
                 if self.by_ip[old.ip] == 0:
                     del self.by_ip[old.ip]
                 old.closed = True
+                superseded.append(old)
             if len(peers) >= CFG["max_sync_per_room"]:
-                return None
-            existing = list(peers)
-            peers.append(client)
-            self.by_ip[client.ip] += 1
-            return existing
+                if not peers:
+                    del self.rooms[client.room]
+                existing = None
+            else:
+                existing = list(peers)
+                peers.append(client)
+                self.by_ip[client.ip] += 1
+        for old in superseded:
+            conn = getattr(getattr(old, "handler", None), "connection", None)
+            if conn is not None:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        return existing
 
     def leave(self, client: SyncClient):
         remaining = []
@@ -1188,10 +1239,12 @@ def extract_artifacts_stream(job: Job, stream):
 
 
 def run_job(job: Job) -> None:
-    job.state = "running"
-    job.started = time.time()
+    with QUEUE.cond:
+        job.state = "running"
+        job.started = time.time()
+        cancelled_early = job.cancel_requested
 
-    if job.cancel_requested:
+    if cancelled_early:
         job.state = "cancelled"
         job.finished = time.time()
         remove_queue_file(job.id)
@@ -1225,11 +1278,12 @@ def run_job(job: Job) -> None:
             )
             dcmd = docker_command(job, make_jobs=make_jobs)
 
-        if job.cancel_requested:
-            job.state = "cancelled"
-            remove_queue_file(job.id)
-            job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
-            return
+        with QUEUE.cond:
+            if job.cancel_requested:
+                job.state = "cancelled"
+                remove_queue_file(job.id)
+                job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
+                return
 
         proc = subprocess.Popen(
             dcmd,
@@ -1237,6 +1291,51 @@ def run_job(job: Job) -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+
+        with QUEUE.cond:
+            job.proc = proc
+            cancelled_during_launch = job.cancel_requested
+
+        if cancelled_during_launch:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                if hasattr(proc, "terminate"):
+                    proc.terminate()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    if hasattr(proc, "kill"):
+                        proc.kill()
+                    subprocess.run(["docker", "kill", job.container_name], capture_output=True, timeout=20)
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+            remove_queue_file(job.id)
+            job.exit_code = getattr(proc, "returncode", None)
+            job.state = "cancelled"
+            job.files = []
+            shutil.rmtree(artifact_dir(job.id), ignore_errors=True)
+            job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
+            return
 
         def feed():
             try:
@@ -1334,6 +1433,8 @@ def run_job(job: Job) -> None:
                 job.append_log(f"\n[3012] Build bị dừng do vượt giới hạn RAM ({CFG['memory']}).\n".encode())
             job.append_log(f"\n[3012] Build thất bại (exit code {proc.returncode}).\n".encode())
     finally:
+        with QUEUE.cond:
+            job.proc = None
         if ws_lock is not None:
             ws_lock.release()
         if stg_root:
@@ -1564,9 +1665,6 @@ if (!PERMANENT_KEY && !QUICK_PIN) {
   saveStoredKey(PERMANENT_KEY);
 }
 
-const ACTIVE_PAIRING_SECRET = QUICK_PIN || PERMANENT_KEY;
-let issuedKeyOnPair = Boolean(QUICK_PIN);
-
 function deriveRoomID(secret) {
   return crypto.createHash("sha256").update("3012-room-v1:" + String(secret || "").trim(), "utf8").digest("hex");
 }
@@ -1607,20 +1705,30 @@ function getLanIP() {
 }
 
 function safeResolve(relPath) {
-  const clean = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!clean || clean === "." || clean.split("/").some((s) => s === ".." || s === "")) return null;
-  const abs = path.resolve(ROOT, clean);
-  if (abs !== ROOT && !abs.startsWith(ROOT + path.sep)) return null;
+  if (typeof relPath !== "string" || relPath.includes("\0")) return null;
+  const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!clean) return null;
+  const parts = clean.split("/");
+  if (parts.some((s) => !s || s === "." || s === ".." || s === ".git" || s === ".3012" || s === ".3012meta")) {
+    return null;
+  }
+  let realRoot;
   try {
-    let probe = abs;
-    while (probe !== ROOT && !fs.existsSync(probe)) {
-      probe = path.dirname(probe);
-    }
-    const realProbe = fs.realpathSync(probe);
-    const realRoot = fs.realpathSync(ROOT);
-    if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) return null;
+    realRoot = fs.realpathSync(ROOT);
   } catch {
     return null;
+  }
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const abs = path.resolve(realRoot, ...parts);
+  if (!abs.startsWith(rootPrefix)) return null;
+  let current = realRoot;
+  for (const part of parts) {
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return null;
+    } catch (err) {
+      if (err && err.code !== "ENOENT") return null;
+    }
   }
   return abs;
 }
@@ -1684,7 +1792,7 @@ function encodeWsFrame(opcode, payloadBuf, masked) {
   return Buffer.concat([header, mask, body]);
 }
 
-function attachWsDecoder(socket, onMessage, onClose) {
+function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
   let buf = Buffer.alloc(0);
   let collecting = false;
   let frags = [];
@@ -1719,7 +1827,7 @@ function attachWsDecoder(socket, onMessage, onClose) {
       }
       if (opcode === 0x8) { socket.end(); return; }
       if (opcode === 0x9) {
-        try { socket.write(encodeWsFrame(0xA, payload.subarray(0, 125), false)); } catch {}
+        try { socket.write(encodeWsFrame(0x0a, payload.subarray(0, 125), isClient)); } catch {}
         continue;
       }
       if (opcode === 0xA) continue;
@@ -1766,52 +1874,92 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
       const abs = safeResolve(rel);
       if (!abs || typeof body !== "string") continue;
       suppressEcho(rel);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, body, "utf8");
+      try {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, body, "utf8");
+      } catch (err) {
+        console.warn("[3012] push_snapshot write failed:", rel, err && err.message ? err.message : err);
+      }
     }
   } else if (msg.type === "upsert" && typeof msg.path === "string" && typeof msg.content === "string") {
     const abs = safeResolve(msg.path);
     if (abs) {
       suppressEcho(msg.path);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, msg.content, "utf8");
-      broadcastFn(msg);
-      console.log("[<- Mobile]", msg.path);
+      try {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, msg.content, "utf8");
+        broadcastFn(msg);
+        console.log("[<- Mobile]", msg.path);
+      } catch (err) {
+        console.warn("[3012] upsert failed:", msg.path, err && err.message ? err.message : err);
+      }
     }
   } else if (msg.type === "delete" && typeof msg.path === "string") {
     const abs = safeResolve(msg.path);
-    if (abs && fs.existsSync(abs)) {
-      suppressEcho(msg.path);
-      fs.rmSync(abs, { recursive: true, force: true });
-      broadcastFn(msg);
-      console.log("[<- Mobile DELETE]", msg.path);
+    if (abs) {
+      try {
+        if (fs.existsSync(abs)) {
+          suppressEcho(msg.path);
+          fs.rmSync(abs, { recursive: true, force: true });
+          broadcastFn(msg);
+          console.log("[<- Mobile DELETE]", msg.path);
+        }
+      } catch (err) {
+        console.warn("[3012] delete failed:", msg.path, err && err.message ? err.message : err);
+      }
     }
   } else if (msg.type === "rename" && msg.oldPath && msg.path) {
     const src = safeResolve(msg.oldPath);
     const dst = safeResolve(msg.path);
-    if (src && dst && fs.existsSync(src)) {
-      suppressEcho(msg.oldPath);
-      suppressEcho(msg.path);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.renameSync(src, dst);
-      broadcastFn(msg);
+    if (src && dst) {
+      try {
+        if (fs.existsSync(src)) {
+          suppressEcho(msg.oldPath);
+          suppressEcho(msg.path);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.renameSync(src, dst);
+          broadcastFn(msg);
+        }
+      } catch (err) {
+        console.warn("[3012] rename failed:", msg.oldPath, "->", msg.path, err && err.message ? err.message : err);
+      }
     }
   } else if (msg.type === "mkdir" && msg.path) {
     const abs = safeResolve(msg.path);
     if (abs) {
-      fs.mkdirSync(abs, { recursive: true });
-      broadcastFn(msg);
+      try {
+        fs.mkdirSync(abs, { recursive: true });
+        broadcastFn(msg);
+      } catch (err) {
+        console.warn("[3012] mkdir failed:", msg.path, err && err.message ? err.message : err);
+      }
     }
   } else if (msg.type === "exec_cmd" && msg.command) {
-    const child = spawn(msg.command, { cwd: ROOT, shell: true });
+    let child;
+    try {
+      child = spawn(msg.command, { cwd: ROOT, shell: true });
+    } catch (err) {
+      replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
+      return;
+    }
     let stdout = "", stderr = "";
+    let replied = false;
     const MAX_OUT = 1024 * 1024;
     const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
-    child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
-    child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
-    child.on("close", (code) => {
+    const finish = (exitCode, extraErr = "") => {
+      if (replied) return;
+      replied = true;
       clearTimeout(timer);
-      replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code ?? 0, stdout, stderr });
+      const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
+      replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
+    };
+    if (child.stdout) child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
+    if (child.stderr) child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
+    child.on("error", (err) => {
+      finish(-1, String(err && err.message ? err.message : err));
+    });
+    child.on("close", (code) => {
+      finish(code ?? 0);
     });
   }
 }
@@ -1858,7 +2006,8 @@ lanServer.on("upgrade", (req, socket) => {
     let msg;
     try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
     if (!client.authenticated) {
-      if (msg.type === "hello" && (msg.token === PERMANENT_KEY || msg.token === ACTIVE_PAIRING_SECRET)) {
+      const matchedPin = Boolean(QUICK_PIN && msg.token === QUICK_PIN);
+      if (msg.type === "hello" && (msg.token === PERMANENT_KEY || matchedPin)) {
         client.authenticated = true;
         replyFn({
           type: "welcome",
@@ -1868,8 +2017,9 @@ lanServer.on("upgrade", (req, socket) => {
           rootDir: syncReview.root,
           lanUrl: `ws://${getLanIP()}:${PORT}`,
           lanToken: PERMANENT_KEY,
-          issuedPermanentKey: issuedKeyOnPair ? PERMANENT_KEY : undefined
+          issuedPermanentKey: matchedPin ? PERMANENT_KEY : undefined
         });
+        if (matchedPin) QUICK_PIN = "";
       } else {
         replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
         socket.end();
@@ -1877,7 +2027,7 @@ lanServer.on("upgrade", (req, socket) => {
       return;
     }
     handleProtocolMessage(msg, replyFn, (o) => broadcastEverywhere(o, client));
-  }, () => lanClients.delete(client));
+  }, () => lanClients.delete(client), false);
 });
 
 // Outbound Relay Connector (Zero-Knowledge AES-256-GCM via build.kaydus.xyz)
@@ -1963,10 +2113,13 @@ function connectRelayRoom(secret, isPinRoom = false) {
               rootDir: syncReview.root,
               lanUrl: `ws://${getLanIP()}:${PORT}`,
               lanToken: PERMANENT_KEY,
-              issuedPermanentKey: issuedKeyOnPair ? PERMANENT_KEY : undefined
+              issuedPermanentKey: isPinRoom ? PERMANENT_KEY : undefined
             });
             console.log("[3012 Relay] Dien thoai da ghep noi E2EE thanh cong!");
-            if (isPinRoom) setTimeout(() => rc.close(), 1500);
+            if (isPinRoom) {
+              QUICK_PIN = "";
+              setTimeout(() => rc.close(), 1500);
+            }
             return;
           }
           handleProtocolMessage(msg, rc.sendApp, (o) => broadcastEverywhere(o));
@@ -1976,7 +2129,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
       }, () => {
         clearInterval(pingInterval);
         rc.ready = false;
-      });
+      }, true);
       if (leftover.length > 0) sock.emit("data", leftover);
     }
 
@@ -2037,7 +2190,7 @@ lanServer.listen(PORT, "0.0.0.0", () => {
     const rPin = connectRelayRoom(QUICK_PIN, true);
     if (rPin) {
       relayConns.push(rPin);
-      setTimeout(() => rPin.close(), 180000);
+      setTimeout(() => { QUICK_PIN = ""; rPin.close(); }, 180000);
     }
   }
 });
@@ -2223,12 +2376,27 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["v1", "sync"]:
             return self.handle_sync_websocket()
         if parts == ["sync.mjs"]:
-            host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
-            if host and not host.startswith(("127.0.0.1", "localhost", "[::1]")):
-                relay_default = f"wss://{host}/v1/sync"
+            env_host = os.environ.get("BUILD_PUBLIC_HOST", "").strip()
+            if env_host:
+                host = env_host
             else:
-                relay_default = "wss://build.kaydus.xyz/v1/sync"
-            script = SYNC_MJS_TEMPLATE.replace("__DEFAULT_RELAY__", relay_default)
+                host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
+            valid_host = False
+            if host and PUBLIC_HOST_RE.match(host):
+                host_only, _, port_str = host.partition(":")
+                host_only_lower = host_only.lower()
+                port_ok = (not port_str) or (1 <= int(port_str) <= 65535)
+                if (
+                    port_ok
+                    and host_only_lower not in ("localhost", "127.0.0.1")
+                    and not host_only_lower.startswith("127.")
+                    and not host_only.startswith((".", "-"))
+                    and not host_only.endswith((".", "-"))
+                    and ".." not in host_only
+                ):
+                    valid_host = True
+            relay_default = f"wss://{host}/v1/sync" if valid_host else "wss://build.kaydus.xyz/v1/sync"
+            script = SYNC_MJS_TEMPLATE.replace('"__DEFAULT_RELAY__"', json.dumps(relay_default))
             return self.send_text(200, script, "text/javascript; charset=utf-8")
 
         sync_stats = SYNC_HUB.stats()

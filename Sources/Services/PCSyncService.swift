@@ -70,6 +70,79 @@ public struct SyncOutboxItem: Codable, Identifiable, Equatable {
     }
 }
 
+private final class PCSyncContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var commandContinuations: [String: CheckedContinuation<(Int, String), Never>] = [:]
+    private var reviewContinuations: [String: CheckedContinuation<PCReviewReply, Error>] = [:]
+    private var activeSession: URLSession?
+
+    func setActiveSession(_ session: URLSession?) {
+        lock.lock()
+        activeSession = session
+        lock.unlock()
+    }
+
+    func setCommand(_ id: String, _ continuation: CheckedContinuation<(Int, String), Never>) {
+        lock.lock()
+        let displaced = commandContinuations.updateValue(continuation, forKey: id)
+        lock.unlock()
+        if let displaced {
+            let result: (Int, String) = (-1, "Superseded PC Sync command")
+            displaced.resume(returning: result)
+        }
+    }
+
+    func takeCommand(_ id: String) -> CheckedContinuation<(Int, String), Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return commandContinuations.removeValue(forKey: id)
+    }
+
+    func setReview(_ id: String, _ continuation: CheckedContinuation<PCReviewReply, Error>) {
+        lock.lock()
+        let displaced = reviewContinuations.updateValue(continuation, forKey: id)
+        lock.unlock()
+        displaced?.resume(throwing: EditorContinuityFailure.stale)
+    }
+
+    func takeReview(_ id: String) -> CheckedContinuation<PCReviewReply, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reviewContinuations.removeValue(forKey: id)
+    }
+
+    func drainAll(commandMessage: String, reviewError: Error, invalidateSession: Bool = false) {
+        lock.lock()
+        let cmds = commandContinuations
+        let reviews = reviewContinuations
+        let session = invalidateSession ? activeSession : nil
+        commandContinuations.removeAll()
+        reviewContinuations.removeAll()
+        if invalidateSession {
+            activeSession = nil
+        }
+        lock.unlock()
+        session?.invalidateAndCancel()
+        for cont in cmds.values {
+            let result: (Int, String) = (-1, commandMessage)
+            cont.resume(returning: result)
+        }
+        for cont in reviews.values {
+            cont.resume(throwing: reviewError)
+        }
+    }
+
+    func drainReviews(throwing error: Error) {
+        lock.lock()
+        let reviews = reviewContinuations
+        reviewContinuations.removeAll()
+        lock.unlock()
+        for cont in reviews.values {
+            cont.resume(throwing: error)
+        }
+    }
+}
+
 @MainActor
 public final class PCSyncService: NSObject, ObservableObject {
     nonisolated public static let defaultRelayBaseURL = "https://build.kaydus.xyz"
@@ -162,8 +235,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var remoteWorkspaceIdentity: String?
     private var reviewOrigin: String?
     private var remoteReviewPeerID: String?
-    private var pendingReviewContinuations: [String: CheckedContinuation<PCReviewReply, Error>] = [:]
-    private var pendingCommandContinuations: [String: CheckedContinuation<(Int, String), Never>] = [:]
+    private let continuationBox = PCSyncContinuationBox()
     private var shouldStayConnected: Bool = false
 
     private var connectionGeneration: UInt64 = 0
@@ -202,6 +274,11 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     deinit {
         pathMonitor.cancel()
+        continuationBox.drainAll(
+            commandMessage: "Disconnected from PC Sync",
+            reviewError: EditorContinuityFailure.invalid("PC Sync disconnected"),
+            invalidateSession: true
+        )
     }
 
     public func attachWorkspace(_ manager: WorkspaceManager) {
@@ -496,9 +573,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         workspaceManager?.incomingSyncOrigin = nil
         outboxPreview = []
         previewOutboxID = nil
-        let reviews = pendingReviewContinuations
-        pendingReviewContinuations.removeAll()
-        for continuation in reviews.values { continuation.resume(throwing: EditorContinuityFailure.invalid("PC Sync disconnected")) }
+        continuationBox.drainReviews(throwing: EditorContinuityFailure.invalid("PC Sync disconnected"))
         statusMessage = "Không thể kết nối PC Sync. Thay đổi vẫn được lưu trong Outbox (\(outbox.count))."
         scheduleReconnectIfNeeded()
     }
@@ -519,6 +594,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         webSocketTask = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
+        continuationBox.setActiveSession(nil)
         isSessionRelay = false
         activeRelayAESKey = nil
         activeRelayRoomSecret = ""
@@ -528,18 +604,21 @@ public final class PCSyncService: NSObject, ObservableObject {
         isPeerOnlineInRelay = false
         isEndToEndEncrypted = false
         isFlushingOutbox = false
+        reviewProtocolAvailable = false
+        reviewOrigin = nil
+        workspaceManager?.incomingSyncOrigin = nil
+        outboxPreview = []
+        previewOutboxID = nil
 
         if !keepDesired {
             shouldStayConnected = false
         }
         transportMode = .disconnected
 
-        let pending = pendingCommandContinuations
-        pendingCommandContinuations.removeAll()
-        for (_, cont) in pending {
-            let result: (Int, String) = (-1, "Disconnected from PC Sync")
-            cont.resume(returning: result)
-        }
+        continuationBox.drainAll(
+            commandMessage: "Disconnected from PC Sync",
+            reviewError: EditorContinuityFailure.invalid("PC Sync disconnected")
+        )
     }
 
     // MARK: - Zero-Knowledge Relay Connection (wss://build.kaydus.xyz/v1/sync)
@@ -556,14 +635,31 @@ public final class PCSyncService: NSObject, ObservableObject {
         connectionGeneration &+= 1
         let gen = connectionGeneration
 
+        self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
+        self.urlSession?.invalidateAndCancel()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = timeoutSeconds
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config)
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 16 * 1024 * 1024
+        var retainedSession = false
+        defer {
+            if !retainedSession {
+                task.cancel()
+                session.finishTasksAndInvalidate()
+                if self.webSocketTask === task {
+                    self.webSocketTask = nil
+                }
+                if self.urlSession === session {
+                    self.urlSession = nil
+                    self.continuationBox.setActiveSession(nil)
+                }
+            }
+        }
 
         self.urlSession = session
+        self.continuationBox.setActiveSession(session)
         self.webSocketTask = task
         self.isSessionRelay = true
         self.activeRelayRoomSecret = cleanSecret
@@ -596,18 +692,21 @@ public final class PCSyncService: NSObject, ObservableObject {
             guard self.connectionGeneration == gen, self.webSocketTask === task else { return false }
             self.handleIncomingWebSocketMessage(firstMsg, generation: gen)
             guard self.connectionGeneration == gen, self.webSocketTask === task, self.isRelayRoomActive else {
+                if self.connectionGeneration == gen {
+                    self.isSessionRelay = false
+                    self.activeRelayAESKey = nil
+                    self.isRelayRoomActive = false
+                    self.isEndToEndEncrypted = false
+                }
                 return false
             }
+            retainedSession = true
             startReceiveLoop(for: task, generation: gen)
             startPingLoop(generation: gen)
             return true
         } catch {
             appendLog("ERR", "Relay lỗi kết nối: \(error.localizedDescription)")
             if self.connectionGeneration == gen {
-                task.cancel()
-                session.invalidateAndCancel()
-                self.webSocketTask = nil
-                self.urlSession = nil
                 self.isSessionRelay = false
                 self.activeRelayAESKey = nil
                 self.isRelayRoomActive = false
@@ -635,14 +734,31 @@ public final class PCSyncService: NSObject, ObservableObject {
         connectionGeneration &+= 1
         let gen = connectionGeneration
 
+        self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
+        self.urlSession?.invalidateAndCancel()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = timeoutSeconds
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config)
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 16 * 1024 * 1024
+        var retainedSession = false
+        defer {
+            if !retainedSession {
+                task.cancel()
+                session.finishTasksAndInvalidate()
+                if self.webSocketTask === task {
+                    self.webSocketTask = nil
+                }
+                if self.urlSession === session {
+                    self.urlSession = nil
+                    self.continuationBox.setActiveSession(nil)
+                }
+            }
+        }
 
         self.urlSession = session
+        self.continuationBox.setActiveSession(session)
         self.webSocketTask = task
         self.isSessionRelay = false
         self.activeRelayAESKey = nil
@@ -662,12 +778,6 @@ public final class PCSyncService: NSObject, ObservableObject {
             "version": "5.1.0"
         ]
         guard await sendRawJSON(hello, on: task) else {
-            if self.connectionGeneration == gen {
-                task.cancel()
-                session.invalidateAndCancel()
-                self.webSocketTask = nil
-                self.urlSession = nil
-            }
             return false
         }
 
@@ -676,23 +786,14 @@ public final class PCSyncService: NSObject, ObservableObject {
             guard self.connectionGeneration == gen, self.webSocketTask === task else { return false }
             self.handleIncomingWebSocketMessage(firstMsg, generation: gen, directMode: mode)
             guard self.connectionGeneration == gen, self.webSocketTask === task, self.activeHandshakeCompleted else {
-                task.cancel()
-                session.invalidateAndCancel()
-                self.webSocketTask = nil
-                self.urlSession = nil
                 return false
             }
+            retainedSession = true
             startReceiveLoop(for: task, generation: gen)
             startPingLoop(generation: gen)
             return true
         } catch {
             appendLog("ERR", "Kết nối \(mode.badgeLabel) thất bại: \(error.localizedDescription)")
-            if self.connectionGeneration == gen {
-                task.cancel()
-                session.invalidateAndCancel()
-                self.webSocketTask = nil
-                self.urlSession = nil
-            }
             return false
         }
     }
@@ -736,6 +837,13 @@ public final class PCSyncService: NSObject, ObservableObject {
             let lanSession = URLSession(configuration: cfg)
             let lanTask = lanSession.webSocketTask(with: url)
             lanTask.maximumMessageSize = 16 * 1024 * 1024
+            var promotedToActive = false
+            defer {
+                if !promotedToActive {
+                    lanTask.cancel()
+                    lanSession.finishTasksAndInvalidate()
+                }
+            }
             lanTask.resume()
 
             let hello: [String: Any] = [
@@ -745,16 +853,12 @@ public final class PCSyncService: NSObject, ObservableObject {
                 "version": "5.1.0"
             ]
             guard await self.sendRawJSON(hello, on: lanTask) else {
-                lanTask.cancel()
-                lanSession.invalidateAndCancel()
                 return
             }
 
             do {
                 let msg = try await self.receiveMessageWithTimeout(task: lanTask, timeoutSeconds: 1.5)
                 guard self.connectionGeneration == currentGen, self.shouldStayConnected else {
-                    lanTask.cancel()
-                    lanSession.invalidateAndCancel()
                     return
                 }
                 let rawData: Data
@@ -762,14 +866,10 @@ public final class PCSyncService: NSObject, ObservableObject {
                 case .string(let s): rawData = Data(s.utf8)
                 case .data(let d): rawData = d
                 @unknown default:
-                    lanTask.cancel()
-                    lanSession.invalidateAndCancel()
                     return
                 }
                 guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
                       (obj["type"] as? String) == "welcome" else {
-                    lanTask.cancel()
-                    lanSession.invalidateAndCancel()
                     return
                 }
 
@@ -782,7 +882,9 @@ public final class PCSyncService: NSObject, ObservableObject {
                 self.connectionGeneration &+= 1
                 let lanGen = self.connectionGeneration
                 self.urlSession = lanSession
+                self.continuationBox.setActiveSession(lanSession)
                 self.webSocketTask = lanTask
+                promotedToActive = true
                 self.isSessionRelay = false
                 self.activeRelayAESKey = nil
                 self.isRelayRoomActive = false
@@ -797,8 +899,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 self.reviewProtocolAvailable = false
                 _ = await self.sendProtocolJSON(["type": "hello"], on: lanTask)
             } catch {
-                lanTask.cancel()
-                lanSession.invalidateAndCancel()
+                // Handled by defer when not promoted.
             }
         }
     }
@@ -1069,14 +1170,14 @@ public final class PCSyncService: NSObject, ObservableObject {
 
         case "cmd_result":
             if let id = obj["id"] as? String,
-               let cont = pendingCommandContinuations.removeValue(forKey: id) {
+               let cont = continuationBox.takeCommand(id) {
                 let code = obj["exitCode"] as? Int ?? 0
                 let out = (obj["stdout"] as? String ?? "") + (obj["stderr"] as? String ?? "")
                 let result: (Int, String) = (code, out)
                 cont.resume(returning: result)
             }
         case "review_state", "review_result":
-            if let id = obj["id"] as? String, let continuation = pendingReviewContinuations.removeValue(forKey: id) {
+            if let id = obj["id"] as? String, let continuation = continuationBox.takeReview(id) {
                 do {
                     let data = try JSONSerialization.data(withJSONObject: obj)
                     let reply = try JSONDecoder().decode(PCReviewReply.self, from: data)
@@ -1188,19 +1289,19 @@ public final class PCSyncService: NSObject, ObservableObject {
         let reqID = UUID().uuidString
         let raw: (Int, String) = await withCheckedContinuation { continuation in
             // Register continuation BEFORE sending to avoid early cmd_result race [PCSYNC-1]
-            pendingCommandContinuations[reqID] = continuation
+            continuationBox.setCommand(reqID, continuation)
             Task { @MainActor [weak self] () -> Void in
                 guard let self else { return }
                 let sent = await self.sendProtocolJSON(["type": "exec_cmd", "id": reqID, "command": command], on: task)
                 if !sent {
-                    if let pending = self.pendingCommandContinuations.removeValue(forKey: reqID) {
+                    if let pending = self.continuationBox.takeCommand(reqID) {
                         let res: (Int, String) = (-1, "Không gửi được lệnh tới PC.")
                         pending.resume(returning: res)
                     }
                     return
                 }
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                if let pending = self.pendingCommandContinuations.removeValue(forKey: reqID) {
+                if let pending = self.continuationBox.takeCommand(reqID) {
                     let res: (Int, String) = (-1, "Hết thời gian chờ phản hồi từ PC (\(Int(timeoutSeconds))s).")
                     pending.resume(returning: res)
                 }
@@ -1293,15 +1394,15 @@ public final class PCSyncService: NSObject, ObservableObject {
         request["id"] = id
         request["peerID"] = peer
         return try await withCheckedThrowingContinuation { continuation in
-            pendingReviewContinuations[id] = continuation
+            continuationBox.setReview(id, continuation)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if !(await self.sendProtocolJSON(request, on: socket)) {
-                    self.pendingReviewContinuations.removeValue(forKey: id)?.resume(throwing: EditorContinuityFailure.invalid("Cannot send PC review request"))
+                    self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("Cannot send PC review request"))
                     return
                 }
                 do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
-                self.pendingReviewContinuations.removeValue(forKey: id)?.resume(throwing: EditorContinuityFailure.invalid("PC chưa xác nhận. Outbox được giữ lại; kiểm tra lại trạng thái trước khi thử tiếp."))
+                self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("PC chưa xác nhận. Outbox được giữ lại; kiểm tra lại trạng thái trước khi thử tiếp."))
             }
         }
     }

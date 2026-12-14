@@ -15,11 +15,13 @@ public final class VoiceDictationService: ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
     private var didPauseKeepAlive: Bool = false
+    private var isStarting: Bool = false
+    private var activeSessionID: UUID? = nil
 
     public init() {}
 
     public func toggle(localeIdentifier: String, onTranscript: @escaping @MainActor (String) -> Void) {
-        if isRecording {
+        if isRecording || isStarting {
             stop()
         } else {
             Task { @MainActor in
@@ -29,11 +31,22 @@ public final class VoiceDictationService: ObservableObject {
     }
 
     public func start(localeIdentifier: String, onTranscript: @escaping @MainActor (String) -> Void) async {
-        guard !isRecording else { return }
+        guard !isRecording && !isStarting else { return }
+        let sessionID = UUID()
+        isStarting = true
+        activeSessionID = sessionID
         errorMessage = nil
+        defer {
+            if activeSessionID == sessionID {
+                isStarting = false
+            }
+        }
 
         let speechAllowed = await requestSpeechAuthorization()
+        guard activeSessionID == sessionID else { return }
         guard speechAllowed else {
+            isStarting = false
+            activeSessionID = nil
             errorMessage = L10n.tr(
                 "Chưa được cấp quyền nhận diện giọng nói trong Cài đặt iOS.",
                 "Speech recognition permission was denied in iOS Settings."
@@ -42,7 +55,10 @@ public final class VoiceDictationService: ObservableObject {
         }
 
         let micAllowed = await requestMicrophonePermission()
+        guard activeSessionID == sessionID else { return }
         guard micAllowed else {
+            isStarting = false
+            activeSessionID = nil
             errorMessage = L10n.tr(
                 "Chưa được cấp quyền Micro trong Cài đặt iOS.",
                 "Microphone permission was denied in iOS Settings."
@@ -53,6 +69,8 @@ public final class VoiceDictationService: ObservableObject {
         let locale = Locale(identifier: localeIdentifier)
         let rec = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
         guard let rec, rec.isAvailable else {
+            isStarting = false
+            activeSessionID = nil
             errorMessage = L10n.tr(
                 "Bộ nhận diện giọng nói hiện không khả dụng trên thiết bị.",
                 "Speech recognizer is currently unavailable on this device."
@@ -94,7 +112,7 @@ public final class VoiceDictationService: ObservableObject {
                 let isFinal = result?.isFinal ?? false
                 let errDesc = error?.localizedDescription
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeSessionID == sessionID else { return }
                     if let transcript, !transcript.isEmpty {
                         onTranscript(transcript)
                     }
@@ -113,6 +131,8 @@ public final class VoiceDictationService: ObservableObject {
     }
 
     public func stop() {
+        activeSessionID = nil
+        isStarting = false
         audioEngine?.stop()
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine = nil

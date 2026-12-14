@@ -669,7 +669,6 @@ struct GoogleGeminiLocalAuthSheet: View {
 
     @State private var apiKeyInput: String = ""
     @State private var oauthClientIDInput: String = ""
-    @State private var clipboardHint: String? = nil
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -692,14 +691,14 @@ struct GoogleGeminiLocalAuthSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
 
-                    if let hint = clipboardHint {
-                        Button {
-                            apiKeyInput = hint
-                            clipboardHint = nil
-                        } label: {
-                            Label(L10n.tr("Dán tự động key Google từ Clipboard", "Auto-Paste Google Key from Clipboard"), systemImage: "doc.on.clipboard")
-                                .font(.caption)
+                    Button {
+                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !clip.isEmpty {
+                            apiKeyInput = clip
                         }
+                    } label: {
+                        Label(L10n.tr("Dán key Google từ Clipboard", "Paste Google Key from Clipboard"), systemImage: "doc.on.clipboard")
+                            .font(.caption)
                     }
 
                     IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
@@ -754,10 +753,6 @@ struct GoogleGeminiLocalAuthSheet: View {
             }
             .onAppear {
                 oauthClientIDInput = localAuth.googleCustomClientID
-                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   clip.hasPrefix("AIza"), clip.count >= 25 {
-                    clipboardHint = clip
-                }
             }
         }
     }
@@ -770,7 +765,6 @@ struct AnthropicLocalAuthSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var apiKeyInput: String = ""
-    @State private var clipboardHint: String? = nil
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -793,14 +787,14 @@ struct AnthropicLocalAuthSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
 
-                    if let hint = clipboardHint {
-                        Button {
-                            apiKeyInput = hint
-                            clipboardHint = nil
-                        } label: {
-                            Label(L10n.tr("Dán tự động Anthropic Key từ Clipboard", "Auto-Paste Anthropic Key from Clipboard"), systemImage: "doc.on.clipboard")
-                                .font(.caption)
+                    Button {
+                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !clip.isEmpty {
+                            apiKeyInput = clip
                         }
+                    } label: {
+                        Label(L10n.tr("Dán Anthropic Key từ Clipboard", "Paste Anthropic Key from Clipboard"), systemImage: "doc.on.clipboard")
+                            .font(.caption)
                     }
 
                     IDEActionButton(prominence: .prominent, tint: .purple, fullWidth: true) {
@@ -846,12 +840,6 @@ struct AnthropicLocalAuthSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.tr("Đóng", "Close")) { dismiss() }
-                }
-            }
-            .onAppear {
-                if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   clip.hasPrefix("sk-ant-"), clip.count >= 25 {
-                    clipboardHint = clip
                 }
             }
         }

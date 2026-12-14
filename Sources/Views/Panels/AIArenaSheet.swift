@@ -24,6 +24,7 @@ public struct AIArenaSheet: View {
 
     @State private var leftTask: Task<Void, Never>? = nil
     @State private var rightTask: Task<Void, Never>? = nil
+    @State private var battleGeneration: UInt64 = 0
 
     public init(
         aiService: AIAgentService,
@@ -36,7 +37,13 @@ public struct AIArenaSheet: View {
     }
 
     private var eligibleProfiles: [AIProviderProfile] {
-        aiService.profiles.filter { $0.format != .codexAccount }
+        aiService.profiles.filter {
+            $0.format != .codexAccount && !aiService.isProfileBusinessIsolated($0)
+        }
+    }
+
+    private var isActiveProfileBusinessIsolated: Bool {
+        aiService.activeProfile.map(aiService.isProfileBusinessIsolated) == true
     }
 
     private var isAnyRunning: Bool { leftRunning || rightRunning }
@@ -46,7 +53,28 @@ public struct AIArenaSheet: View {
 
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                if eligibleProfiles.isEmpty {
+                if isActiveProfileBusinessIsolated {
+                    VStack(spacing: 12) {
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 34))
+                            .foregroundColor(.orange)
+                        Text(preferences.tr(
+                            "Đã chặn Arena bởi Cách ly Business/Edu",
+                            "Arena Blocked by Business/Edu Isolation"
+                        ))
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                        Text(preferences.tr(
+                            "Bạn đang ở Workspace Business/Edu (\(aiService.activeProfile?.localWorkspaceName ?? aiService.activeProfile?.name ?? "Business")). Để bảo mật dữ liệu tổ chức, chế độ cách ly chặn chạy so sánh song song nhiều model bên ngoài. Hãy chuyển sang profile cá nhân để dùng AI Model Arena.",
+                            "You are currently on a Business/Edu-isolated workspace (\(aiService.activeProfile?.localWorkspaceName ?? aiService.activeProfile?.name ?? "Business")). To protect organization data, workspace isolation blocks simultaneous cross-model Arena runs. Switch to a personal profile to use AI Model Arena."
+                        ))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if eligibleProfiles.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "square.split.2x1")
                             .font(.system(size: 34))
@@ -151,10 +179,15 @@ public struct AIArenaSheet: View {
                 }
             }
             .onAppear {
-                if leftProfileID == nil {
-                    leftProfileID = aiService.activeProfile?.id ?? eligibleProfiles.first?.id
+                if leftProfileID == nil || !eligibleProfiles.contains(where: { $0.id == leftProfileID }) {
+                    if let activeID = aiService.activeProfile?.id,
+                       eligibleProfiles.contains(where: { $0.id == activeID }) {
+                        leftProfileID = activeID
+                    } else {
+                        leftProfileID = eligibleProfiles.first?.id
+                    }
                 }
-                if rightProfileID == nil {
+                if rightProfileID == nil || !eligibleProfiles.contains(where: { $0.id == rightProfileID }) {
                     rightProfileID = eligibleProfiles.first(where: { $0.id != leftProfileID })?.id ?? eligibleProfiles.first?.id
                 }
             }
@@ -256,6 +289,7 @@ public struct AIArenaSheet: View {
     }
 
     private func stopBattle() {
+        battleGeneration &+= 1
         leftTask?.cancel()
         rightTask?.cancel()
         leftTask = nil
@@ -265,9 +299,19 @@ public struct AIArenaSheet: View {
     }
 
     private func startArenaBattle() {
+        guard !isActiveProfileBusinessIsolated else {
+            stopBattle()
+            noticeBanner = preferences.tr(
+                "Đã chặn bởi Cách ly Business/Edu.",
+                "Blocked by Business/Edu Isolation."
+            )
+            return
+        }
         let cleanPrompt = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPrompt.isEmpty else { return }
         stopBattle()
+        battleGeneration &+= 1
+        let currentGen = battleGeneration
         noticeBanner = nil
         leftText = ""
         rightText = ""
@@ -284,57 +328,78 @@ public struct AIArenaSheet: View {
         let sysPrompt = "You are a senior software engineer competing in a live coding benchmark. Give a concise, accurate, directly usable answer."
         let history = [AIChatTurn(role: .user, text: fullUserPrompt)]
 
-        if let lid = leftProfileID {
+        let resolvedLeftID = leftProfileID.flatMap { id in
+            eligibleProfiles.contains(where: { $0.id == id }) ? id : nil
+        }
+        let resolvedRightID = rightProfileID.flatMap { id in
+            eligibleProfiles.contains(where: { $0.id == id }) ? id : nil
+        }
+
+        if let lid = resolvedLeftID {
             leftRunning = true
             leftTask = Task { @MainActor in
-                defer { leftRunning = false }
+                defer {
+                    if battleGeneration == currentGen {
+                        leftRunning = false
+                    }
+                }
                 let t0 = Date()
                 let prepared = await aiService.streamDirectTurn(profileID: lid, systemPrompt: sysPrompt, history: history)
+                guard battleGeneration == currentGen, !Task.isCancelled else { return }
                 switch prepared {
                 case .failure(let err):
+                    guard battleGeneration == currentGen else { return }
                     leftMeta = "Error"
                     leftText = err.localizedDescription
                 case .success(let req):
+                    guard battleGeneration == currentGen else { return }
                     leftMeta = req.modelLabel
                     do {
                         for try await chunk in req.stream {
-                            if Task.isCancelled { break }
+                            guard battleGeneration == currentGen, !Task.isCancelled else { return }
                             leftText += chunk
                         }
+                        guard battleGeneration == currentGen, !Task.isCancelled else { return }
                         let ms = Int(Date().timeIntervalSince(t0) * 1000)
                         leftMeta = "\(req.modelLabel) • \(ms)ms • \(leftText.count) ch"
                     } catch {
-                        if !Task.isCancelled {
-                            leftText += "\n\n[Error] \(error.localizedDescription)"
-                        }
+                        guard battleGeneration == currentGen, !Task.isCancelled else { return }
+                        leftText += "\n\n[Error] \(error.localizedDescription)"
                     }
                 }
             }
         }
 
-        if let rid = rightProfileID {
+        if let rid = resolvedRightID {
             rightRunning = true
             rightTask = Task { @MainActor in
-                defer { rightRunning = false }
+                defer {
+                    if battleGeneration == currentGen {
+                        rightRunning = false
+                    }
+                }
                 let t0 = Date()
                 let prepared = await aiService.streamDirectTurn(profileID: rid, systemPrompt: sysPrompt, history: history)
+                guard battleGeneration == currentGen, !Task.isCancelled else { return }
                 switch prepared {
                 case .failure(let err):
+                    guard battleGeneration == currentGen else { return }
                     rightMeta = "Error"
                     rightText = err.localizedDescription
                 case .success(let req):
+                    guard battleGeneration == currentGen else { return }
                     rightMeta = req.modelLabel
                     do {
                         for try await chunk in req.stream {
-                            if Task.isCancelled { break }
+                            guard battleGeneration == currentGen, !Task.isCancelled else { return }
                             rightText += chunk
                         }
+                        guard battleGeneration == currentGen, !Task.isCancelled else { return }
                         let ms = Int(Date().timeIntervalSince(t0) * 1000)
                         rightMeta = "\(req.modelLabel) • \(ms)ms • \(rightText.count) ch"
                     } catch {
-                        if !Task.isCancelled {
-                            rightText += "\n\n[Error] \(error.localizedDescription)"
-                        }
+                        guard battleGeneration == currentGen, !Task.isCancelled else { return }
+                        rightText += "\n\n[Error] \(error.localizedDescription)"
                     }
                 }
             }

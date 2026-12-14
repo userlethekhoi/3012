@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import Network
 import UIKit
@@ -56,7 +57,31 @@ public final class LiveServerService: ObservableObject {
     private var pairHostObserver: AnyCancellable? = nil
     private static let qrCIContext = CIContext()
 
-    private var listener: NWListener?
+    private final class LockedListenerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _listener: NWListener?
+
+        var listener: NWListener? {
+            get { lock.lock(); defer { lock.unlock() }; return _listener }
+            set { lock.lock(); defer { lock.unlock() }; _listener = newValue }
+        }
+
+        func cancelAndClear() {
+            lock.lock()
+            let active = _listener
+            _listener = nil
+            lock.unlock()
+            active?.stateUpdateHandler = nil
+            active?.newConnectionHandler = nil
+            active?.cancel()
+        }
+    }
+
+    private let listenerBox = LockedListenerBox()
+    private var listener: NWListener? {
+        get { listenerBox.listener }
+        set { listenerBox.listener = newValue }
+    }
     private let serverQueue = DispatchQueue(label: "com.dev.app3012.liveserver", qos: .userInitiated)
     private var rootDirectory: URL?
     private var recentRemoteViewers: [String: Date] = [:]
@@ -86,6 +111,7 @@ public final class LiveServerService: ObservableObject {
         private var _sessionToken: String = LockedShareBox.makeSessionToken()
         private var _failedAttempts: [String: (count: Int, blockedUntil: Date?)] = [:]
         private var _nonLoopbackConns: [ObjectIdentifier: NWConnection] = [:]
+        private var _activeConns: [ObjectIdentifier: NWConnection] = [:]
 
         private static func makeSessionToken() -> String {
             UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -132,15 +158,39 @@ public final class LiveServerService: ObservableObject {
             lock.lock(); defer { lock.unlock() }
             _failedAttempts.removeValue(forKey: host)
         }
+        func registerActive(_ conn: NWConnection) {
+            lock.lock(); _activeConns[ObjectIdentifier(conn)] = conn; lock.unlock()
+        }
         func registerNonLoopback(_ conn: NWConnection) {
-            lock.lock(); _nonLoopbackConns[ObjectIdentifier(conn)] = conn; lock.unlock()
+            lock.lock()
+            let key = ObjectIdentifier(conn)
+            _nonLoopbackConns[key] = conn
+            _activeConns[key] = conn
+            lock.unlock()
         }
         func unregister(_ conn: NWConnection) {
-            lock.lock(); _nonLoopbackConns.removeValue(forKey: ObjectIdentifier(conn)); lock.unlock()
+            lock.lock()
+            let key = ObjectIdentifier(conn)
+            _nonLoopbackConns.removeValue(forKey: key)
+            _activeConns.removeValue(forKey: key)
+            lock.unlock()
         }
         func closeAllNonLoopback() {
             lock.lock()
             let conns = Array(_nonLoopbackConns.values)
+            for c in conns {
+                _activeConns.removeValue(forKey: ObjectIdentifier(c))
+            }
+            _nonLoopbackConns.removeAll()
+            lock.unlock()
+            for c in conns {
+                c.cancel()
+            }
+        }
+        func closeAllConnections() {
+            lock.lock()
+            let conns = Array(_activeConns.values)
+            _activeConns.removeAll()
             _nonLoopbackConns.removeAll()
             lock.unlock()
             for c in conns {
@@ -229,6 +279,14 @@ public final class LiveServerService: ObservableObject {
 
     public init() {
         refreshLANAddress()
+    }
+
+    deinit {
+        listenerBox.cancelAndClear()
+        shareBox.closeAllConnections()
+        Task { @MainActor in
+            AudioKeepAliveCoordinator.shared.setLiveServerKeepAlive(false)
+        }
     }
 
     public func refreshLANAddress() {
@@ -330,10 +388,9 @@ public final class LiveServerService: ObservableObject {
 
     public func stop() {
         stopPairCodingRoom()
-        closeNonLoopbackConnections()
+        shareBox.closeAllConnections()
         isShareLinkEnabled = false
-        listener?.cancel()
-        listener = nil
+        listenerBox.cancelAndClear()
         isRunning = false
         updateBackgroundKeepAlive(enabled: false)
     }
@@ -465,6 +522,8 @@ public final class LiveServerService: ObservableObject {
                 return
             }
             shareBox.registerNonLoopback(connection)
+        } else {
+            shareBox.registerActive(connection)
         }
 
         let timeoutWorkItem = DispatchWorkItem { [weak self, weak connection] () -> Void in
@@ -945,14 +1004,23 @@ public final class LiveServerService: ObservableObject {
 
             let relative = decodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
-            // Prevent path traversal outside workspace root (resolving /var vs /private/var symlinks)
+            // Prevent path traversal, workspace symlink escapes, post-symlink dotfiles, and secret leaks.
             let resolvedRoot = rootDir.resolvingSymlinksInPath().standardizedFileURL
+            if Self.containsWorkspaceSymlink(relativePath: relative, under: resolvedRoot) {
+                let forbidden = Data("403 Forbidden".utf8)
+                let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
+                connection.send(content: resp, completion: .contentProcessed { _ in
+                    self.shareBox.unregister(connection)
+                    connection.cancel()
+                })
+                return
+            }
+
             let targetURL = (relative.isEmpty ? resolvedRoot : resolvedRoot.appendingPathComponent(relative))
                 .resolvingSymlinksInPath()
                 .standardizedFileURL
             let rootPath = resolvedRoot.path
-            let isWithinRoot = (targetURL.path == rootPath) || targetURL.path.hasPrefix(rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
-            guard isWithinRoot else {
+            guard Self.isCanonicalPathPermitted(targetURL, rootPath: rootPath) else {
                 let forbidden = Data("403 Forbidden".utf8)
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
                 connection.send(content: resp, completion: .contentProcessed { _ in
@@ -985,10 +1053,17 @@ public final class LiveServerService: ObservableObject {
             }
 
             if directoryToList == nil {
+                if Self.isSymlinkPath(resolvedURL.path) {
+                    let forbidden = Data("403 Forbidden".utf8)
+                    let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
+                    connection.send(content: resp, completion: .contentProcessed { _ in
+                        self.shareBox.unregister(connection)
+                        connection.cancel()
+                    })
+                    return
+                }
                 resolvedURL = resolvedURL.resolvingSymlinksInPath().standardizedFileURL
-                let canonicalAllowed = (resolvedURL.path == rootPath)
-                    || resolvedURL.path.hasPrefix(rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
-                guard canonicalAllowed else {
+                guard Self.isCanonicalPathPermitted(resolvedURL, rootPath: rootPath) else {
                     let forbidden = Data("403 Forbidden".utf8)
                     let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
                     connection.send(content: resp, completion: .contentProcessed { _ in
@@ -1067,26 +1142,54 @@ public final class LiveServerService: ObservableObject {
                                 parsedRange = start...cappedEnd
                             }
                         }
-                        if let r = parsedRange, let handle = try? FileHandle(forReadingFrom: resolvedURL) {
-                            defer { try? handle.close() }
-                            try? handle.seek(toOffset: UInt64(r.lowerBound))
-                            let slice = (try? handle.read(upToCount: r.count)) ?? Data()
-                            let actualEnd = r.lowerBound + max(0, slice.count - 1)
-                            let resp = Self.buildHTTPResponse(
-                                status: "206 Partial Content",
-                                contentType: mime,
-                                body: slice,
-                                allowCORS: isLocalOwner,
-                                extraHeaders: [
-                                    "Accept-Ranges: bytes",
-                                    "Content-Range: bytes \(r.lowerBound)-\(actualEnd)/\(totalFileBytes)"
-                                ]
-                            )
-                            connection.send(content: resp, completion: .contentProcessed { _ in
-                                self.shareBox.unregister(connection)
-                                connection.cancel()
-                            })
-                            return
+                        if let r = parsedRange {
+                            do {
+                                let handle = try FileHandle(forReadingFrom: resolvedURL)
+                                defer { try? handle.close() }
+                                try handle.seek(toOffset: UInt64(r.lowerBound))
+                                guard let slice = try handle.read(upToCount: r.count), !slice.isEmpty else {
+                                    let resp = Self.buildHTTPResponse(
+                                        status: "416 Range Not Satisfiable",
+                                        contentType: "text/plain",
+                                        body: Data(),
+                                        allowCORS: isLocalOwner,
+                                        extraHeaders: ["Content-Range: bytes */\(totalFileBytes)", "Accept-Ranges: bytes"]
+                                    )
+                                    connection.send(content: resp, completion: .contentProcessed { _ in
+                                        self.shareBox.unregister(connection)
+                                        connection.cancel()
+                                    })
+                                    return
+                                }
+                                let actualEnd = r.lowerBound + slice.count - 1
+                                let resp = Self.buildHTTPResponse(
+                                    status: "206 Partial Content",
+                                    contentType: mime,
+                                    body: slice,
+                                    allowCORS: isLocalOwner,
+                                    extraHeaders: [
+                                        "Accept-Ranges: bytes",
+                                        "Content-Range: bytes \(r.lowerBound)-\(actualEnd)/\(totalFileBytes)"
+                                    ]
+                                )
+                                connection.send(content: resp, completion: .contentProcessed { _ in
+                                    self.shareBox.unregister(connection)
+                                    connection.cancel()
+                                })
+                                return
+                            } catch {
+                                let resp = Self.buildHTTPResponse(
+                                    status: "500 Internal Server Error",
+                                    contentType: "text/plain",
+                                    body: Data("Could not read requested byte range".utf8),
+                                    allowCORS: isLocalOwner
+                                )
+                                connection.send(content: resp, completion: .contentProcessed { _ in
+                                    self.shareBox.unregister(connection)
+                                    connection.cancel()
+                                })
+                                return
+                            }
                         } else {
                             let resp = Self.buildHTTPResponse(
                                 status: "416 Range Not Satisfiable",
@@ -1324,6 +1427,49 @@ public final class LiveServerService: ObservableObject {
         </body>
         </html>
         """
+    }
+
+    nonisolated private static func isSymlinkPath(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    nonisolated private static func containsWorkspaceSymlink(relativePath: String, under resolvedRoot: URL) -> Bool {
+        guard !relativePath.isEmpty else { return false }
+        var current = resolvedRoot
+        for segment in relativePath.split(separator: "/", omittingEmptySubsequences: true) {
+            current = current.appendingPathComponent(String(segment))
+            if isSymlinkPath(current.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func isCanonicalPathPermitted(_ canonicalURL: URL, rootPath: String) -> Bool {
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let canonicalRelPath: String
+        if canonicalURL.path == rootPath {
+            canonicalRelPath = ""
+        } else if canonicalURL.path.hasPrefix(rootPrefix) {
+            canonicalRelPath = String(canonicalURL.path.dropFirst(rootPrefix.count))
+        } else {
+            return false
+        }
+        if canonicalRelPath.isEmpty {
+            return true
+        }
+        let hasForbiddenDotfile = canonicalRelPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .contains { $0.hasPrefix(".") && $0 != ".well-known" }
+        if hasForbiddenDotfile {
+            return false
+        }
+        if AgentContextSecretGuard.isSensitivePath(canonicalRelPath) {
+            return false
+        }
+        return true
     }
 
     nonisolated private static func buildHTTPResponse(

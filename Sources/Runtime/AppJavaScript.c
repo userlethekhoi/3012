@@ -68,7 +68,7 @@ static JSValue host_call(JSContext *context, JSValueConst this_value, int argc, 
     if (interrupt(engine->runtime, engine)) { free(reply); return JS_ThrowInternalError(context, "interrupted"); }
     if (!reply) return JS_ThrowInternalError(context, "native bridge unavailable or payload limit exceeded");
     size_t length = strlen(reply);
-    JSValue result = length <= 1048576 ? JS_NewStringLen(context, reply, length) : JS_ThrowRangeError(context, "native reply exceeds 1 MiB");
+    JSValue result = length <= 4194304 ? JS_NewStringLen(context, reply, length) : JS_ThrowRangeError(context, "native reply exceeds 4 MiB");
     free(reply);
     return result;
 }

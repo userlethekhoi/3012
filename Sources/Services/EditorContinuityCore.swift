@@ -108,10 +108,16 @@ struct EditorDiskSnapshot: Codable, Equatable, Sendable {
             guard let iterator = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], errorHandler: { _, error in enumerationError = error; return false }) else {
                 throw EditorContinuityFailure.invalid("Không đọc được thư mục / Cannot enumerate folder")
             }
-            let prefix = url.standardizedFileURL.path + "/"
+            let basePath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let prefix = basePath == "/" ? "/" : basePath + "/"
             for case let child as URL in iterator {
-                guard child.standardizedFileURL.path.hasPrefix(prefix) else { throw EditorContinuityFailure.stale }
-                try append(child, path: String(child.standardizedFileURL.path.dropFirst(prefix.count)))
+                let childAttributes = try fm.attributesOfItem(atPath: child.path)
+                guard (childAttributes[.type] as? FileAttributeType) != .typeSymbolicLink else {
+                    throw EditorContinuityFailure.invalid("Symlink cần xử lý thủ công / Review symlinks manually")
+                }
+                let childPath = child.resolvingSymlinksInPath().standardizedFileURL.path
+                guard childPath.hasPrefix(prefix) else { throw EditorContinuityFailure.stale }
+                try append(child, path: String(childPath.dropFirst(prefix.count)))
             }
             if let enumerationError { throw enumerationError }
         }

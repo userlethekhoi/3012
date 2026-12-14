@@ -34,19 +34,22 @@ public struct ClosedTabRecord: Equatable {
     public let languageOverride: CodeLanguage?
     public let isPinned: Bool
     public let selectedRangeLocation: Int
+    public let isReadOnlyLargeFile: Bool
 
     public init(
         fileURL: URL,
         content: String,
         languageOverride: CodeLanguage? = nil,
         isPinned: Bool = false,
-        selectedRangeLocation: Int = 0
+        selectedRangeLocation: Int = 0,
+        isReadOnlyLargeFile: Bool = false
     ) {
         self.fileURL = fileURL
         self.content = content
         self.languageOverride = languageOverride
         self.isPinned = isPinned
         self.selectedRangeLocation = selectedRangeLocation
+        self.isReadOnlyLargeFile = isReadOnlyLargeFile
     }
 }
 
@@ -87,17 +90,17 @@ public final class WorkspaceManager: ObservableObject {
 
     nonisolated public static let maxEditableFileBytes: Int = 2 * 1024 * 1024
 
-    private static func lstatFileType(atPath path: String) -> UInt32? {
+    nonisolated private static func lstatFileType(atPath path: String) -> UInt32? {
         var st = Darwin.stat()
         guard Darwin.lstat(path, &st) == 0 else { return nil }
         return UInt32(st.st_mode) & UInt32(S_IFMT)
     }
 
-    private static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
+    nonisolated private static func isSymbolicLinkViaLstat(_ path: String) -> Bool {
         lstatFileType(atPath: path) == UInt32(S_IFLNK)
     }
 
-    private static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
+    nonisolated public static func hasSymlinkInRelativeChain(_ relativePath: String, under root: URL) -> Bool {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
         var current = root
         for part in components {
@@ -656,7 +659,13 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func selectedSnippetInActiveTab() -> String? {
-        guard let tab = activeTab, tab.selectedRangeLength > 0 else { return nil }
+        guard let tab = activeTab,
+              !tab.isReadOnlyLargeFile,
+              tab.selectedRangeLength > 0 else { return nil }
+        let rel = relativePath(for: tab.fileURL)
+        let canon = canonicalPath(tab.fileURL)
+        guard !AgentContextSecretGuard.isSensitivePath(rel),
+              !AgentContextSecretGuard.isSensitivePath(canon) else { return nil }
         let ns = tab.content as NSString
         let safeLoc = max(0, min(tab.selectedRangeLocation, ns.length))
         let safeLen = max(0, min(tab.selectedRangeLength, ns.length - safeLoc))
@@ -722,10 +731,11 @@ public final class WorkspaceManager: ObservableObject {
         recentlyClosedTabs.insert(
             ClosedTabRecord(
                 fileURL: tab.fileURL,
-                content: tab.content,
+                content: tab.isReadOnlyLargeFile ? "" : tab.content,
                 languageOverride: tab.languageOverride,
                 isPinned: tab.isPinned,
-                selectedRangeLocation: tab.selectedRangeLocation
+                selectedRangeLocation: tab.selectedRangeLocation,
+                isReadOnlyLargeFile: tab.isReadOnlyLargeFile
             ),
             at: 0
         )
@@ -793,35 +803,30 @@ public final class WorkspaceManager: ObservableObject {
         guard !recentlyClosedTabs.isEmpty else { return }
         let record = recentlyClosedTabs.removeFirst()
         let fm = FileManager.default
-        if !fm.fileExists(atPath: record.fileURL.path),
-           !isArchiveOrBinaryExtension(record.fileURL.pathExtension.lowercased()) {
+        if !fm.fileExists(atPath: record.fileURL.path) {
+            guard !record.isReadOnlyLargeFile,
+                  !isArchiveOrBinaryExtension(record.fileURL.pathExtension.lowercased()) else {
+                return
+            }
             let parent = record.fileURL.deletingLastPathComponent()
             try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
             try? record.content.write(to: record.fileURL, atomically: true, encoding: .utf8)
             try? syncFileChangeBackToExternalMirror(localFileURL: record.fileURL, content: record.content)
             reloadTree()
         }
-        if let existingIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == record.fileURL.standardizedFileURL }) {
-            openTabs[existingIdx].languageOverride = record.languageOverride
-            openTabs[existingIdx].selectedRangeLocation = record.selectedRangeLocation
-            activeTabID = openTabs[existingIdx].id
-            return
+        openFile(at: record.fileURL)
+        let targetCanon = Self.canonicalPath(record.fileURL)
+        if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
+            openTabs[idx].languageOverride = record.languageOverride
+            let maxLen = (openTabs[idx].content as NSString).length
+            openTabs[idx].selectedRangeLocation = max(0, min(record.selectedRangeLocation, maxLen))
+            if record.isPinned && !openTabs[idx].isPinned {
+                togglePinTab(openTabs[idx].id)
+            }
+            if let finalTab = openTabs.first(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
+                activeTabID = finalTab.id
+            }
         }
-        let diskText = readTextWithEncodingFallback(from: record.fileURL) ?? record.content
-        var restored = OpenTab(
-            fileURL: record.fileURL,
-            content: diskText,
-            languageOverride: record.languageOverride,
-            isPinned: record.isPinned
-        )
-        restored.selectedRangeLocation = record.selectedRangeLocation
-        if restored.isPinned {
-            openTabs.insert(restored, at: 0)
-        } else {
-            let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
-            openTabs.insert(restored, at: insertIdx)
-        }
-        activeTabID = restored.id
     }
 
     public func moveTabToFront(_ tabID: URL) {
@@ -894,6 +899,7 @@ public final class WorkspaceManager: ObservableObject {
                                    expectedContent: String? = nil, checkForConflicts: Bool = false) -> Bool {
         guard !isApplyingAgentCheckpoint else { return false }
         guard let cleaned = sanitizedSafeRelativePath(relativePath) else { return false }
+        guard !AgentContextSecretGuard.isSensitivePath(cleaned) else { return false }
         guard !Self.hasSymlinkInRelativeChain(cleaned, under: rootURL) else { return false }
         let targetURL = rootURL.appendingPathComponent(cleaned)
         guard !isArchiveOrBinaryExtension(targetURL.pathExtension.lowercased()) else { return false }
@@ -908,7 +914,11 @@ public final class WorkspaceManager: ObservableObject {
         }
         let rootCanon = canonicalPath(rootURL)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-        guard canonicalPath(targetURL).hasPrefix(rootPrefix) else { return false }
+        let targetCanon = canonicalPath(targetURL)
+        guard targetCanon.hasPrefix(rootPrefix) else { return false }
+        let canonicalRel = String(targetCanon.dropFirst(rootPrefix.count))
+        guard !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+              !AgentContextSecretGuard.isSensitivePath(targetCanon) else { return false }
         let tab = openTabs.first { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }
         if let tab, tab.isReadOnlyLargeFile || tab.requiresDiskReview {
             return false
@@ -1078,6 +1088,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func renameItem(at url: URL, to newName: String) {
+        guard !isApplyingAgentCheckpoint else { return }
         guard saveAllTabs() else { return }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1149,6 +1160,10 @@ public final class WorkspaceManager: ObservableObject {
                         replacement.savedContent = oldTab.savedContent
                         replacement.selectedRangeLocation = oldTab.selectedRangeLocation
                         replacement.selectedRangeLength = oldTab.selectedRangeLength
+                        replacement.isReadOnlyLargeFile = oldTab.isReadOnlyLargeFile
+                        replacement.isRecoveredDraft = oldTab.isRecoveredDraft
+                        replacement.recoveryDiskBaseline = oldTab.recoveryDiskBaseline
+                        replacement.requiresDiskReview = oldTab.requiresDiskReview
                         openTabs[idx] = replacement
                         if oldActiveID == oldTab.id {
                             activeTabID = replacement.id
@@ -1166,7 +1181,8 @@ public final class WorkspaceManager: ObservableObject {
                             content: oldRec.content,
                             languageOverride: oldRec.languageOverride,
                             isPinned: oldRec.isPinned,
-                            selectedRangeLocation: oldRec.selectedRangeLocation
+                            selectedRangeLocation: oldRec.selectedRangeLocation,
+                            isReadOnlyLargeFile: oldRec.isReadOnlyLargeFile
                         )
                     }
                 }
@@ -1195,6 +1211,10 @@ public final class WorkspaceManager: ObservableObject {
                     updated.savedContent = oldTab.savedContent
                     updated.selectedRangeLocation = oldTab.selectedRangeLocation
                     updated.selectedRangeLength = oldTab.selectedRangeLength
+                    updated.isReadOnlyLargeFile = oldTab.isReadOnlyLargeFile
+                    updated.isRecoveredDraft = oldTab.isRecoveredDraft
+                    updated.recoveryDiskBaseline = oldTab.recoveryDiskBaseline
+                    updated.requiresDiskReview = oldTab.requiresDiskReview
                     openTabs.insert(updated, at: idx)
                     if wasActive { activeTabID = updated.id }
                 }
@@ -1205,7 +1225,8 @@ public final class WorkspaceManager: ObservableObject {
                         content: oldRec.content,
                         languageOverride: oldRec.languageOverride,
                         isPinned: oldRec.isPinned,
-                        selectedRangeLocation: oldRec.selectedRangeLocation
+                        selectedRangeLocation: oldRec.selectedRangeLocation,
+                        isReadOnlyLargeFile: oldRec.isReadOnlyLargeFile
                     )
                 }
             }
@@ -2000,6 +2021,7 @@ public final class WorkspaceManager: ObservableObject {
     public func collectAllSyncableTextFiles(maxFileBytes: Int = 512_000) -> [String: String] {
         var result = snapshotCurrentDiskTextFiles(at: rootURL)
         for tab in openTabs {
+            guard !tab.isReadOnlyLargeFile else { continue }
             let rel = relativePath(for: tab.fileURL)
             guard !rel.isEmpty, !isArchiveOrBinaryExtension(tab.fileURL.pathExtension.lowercased()) else { continue }
             if tab.content.utf8.count < maxFileBytes {
@@ -2142,6 +2164,10 @@ public final class WorkspaceManager: ObservableObject {
                             updated.savedContent = oldTab.savedContent
                             updated.selectedRangeLocation = oldTab.selectedRangeLocation
                             updated.selectedRangeLength = oldTab.selectedRangeLength
+                            updated.isReadOnlyLargeFile = oldTab.isReadOnlyLargeFile
+                            updated.isRecoveredDraft = oldTab.isRecoveredDraft
+                            updated.recoveryDiskBaseline = oldTab.recoveryDiskBaseline
+                            updated.requiresDiskReview = oldTab.requiresDiskReview
                             openTabs[idx] = updated
                             if activeTabID == oldTab.id { activeTabID = updated.id }
                         }
@@ -2157,7 +2183,8 @@ public final class WorkspaceManager: ObservableObject {
                                 content: oldRec.content,
                                 languageOverride: oldRec.languageOverride,
                                 isPinned: oldRec.isPinned,
-                                selectedRangeLocation: oldRec.selectedRangeLocation
+                                selectedRangeLocation: oldRec.selectedRangeLocation,
+                                isReadOnlyLargeFile: oldRec.isReadOnlyLargeFile
                             )
                         }
                     }
@@ -2184,6 +2211,10 @@ public final class WorkspaceManager: ObservableObject {
                         updated.savedContent = oldTab.savedContent
                         updated.selectedRangeLocation = oldTab.selectedRangeLocation
                         updated.selectedRangeLength = oldTab.selectedRangeLength
+                        updated.isReadOnlyLargeFile = oldTab.isReadOnlyLargeFile
+                        updated.isRecoveredDraft = oldTab.isRecoveredDraft
+                        updated.recoveryDiskBaseline = oldTab.recoveryDiskBaseline
+                        updated.requiresDiskReview = oldTab.requiresDiskReview
                         openTabs[oldIdx] = updated
                         if activeTabID == oldTab.id { activeTabID = updated.id }
                     }
@@ -2194,7 +2225,8 @@ public final class WorkspaceManager: ObservableObject {
                             content: oldRec.content,
                             languageOverride: oldRec.languageOverride,
                             isPinned: oldRec.isPinned,
-                            selectedRangeLocation: oldRec.selectedRangeLocation
+                            selectedRangeLocation: oldRec.selectedRangeLocation,
+                            isReadOnlyLargeFile: oldRec.isReadOnlyLargeFile
                         )
                     }
                 }
@@ -2479,11 +2511,32 @@ public final class WorkspaceManager: ObservableObject {
                 }
                 continue
             }
-            guard !openTabs[i].isDirty,
-                  let text = readTextWithEncodingFallback(from: url) else { continue }
+            guard !openTabs[i].isDirty else { continue }
+            let ext = url.pathExtension.lowercased()
+            guard !isArchiveOrBinaryExtension(ext) else { continue }
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                continue
+            }
+            if st.st_size > Int64(Self.maxEditableFileBytes) {
+                let preview = readLargeFilePreview(from: url, byteLimit: 256 * 1024, totalBytes: Int(st.st_size))
+                openTabs[i].isReadOnlyLargeFile = true
+                openTabs[i].content = preview
+                openTabs[i].savedContent = preview
+                openTabs[i].isRecoveredDraft = false
+                openTabs[i].requiresDiskReview = false
+                openTabs[i].selectedRangeLocation = min(openTabs[i].selectedRangeLocation, (preview as NSString).length)
+                openTabs[i].selectedRangeLength = 0
+                continue
+            }
+            guard let text = readTextWithEncodingFallback(from: url) else { continue }
             let clampedLoc = min(openTabs[i].selectedRangeLocation, (text as NSString).length)
+            openTabs[i].isReadOnlyLargeFile = false
             openTabs[i].content = text
             openTabs[i].savedContent = text
+            openTabs[i].isRecoveredDraft = false
+            openTabs[i].requiresDiskReview = false
             openTabs[i].selectedRangeLocation = clampedLoc
             openTabs[i].selectedRangeLength = 0
         }

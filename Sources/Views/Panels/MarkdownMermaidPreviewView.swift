@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 public struct MarkdownMermaidPreviewView: UIViewRepresentable {
@@ -20,12 +21,15 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = UIColor(hexString: palette.editorBackground)
         webView.scrollView.backgroundColor = UIColor(hexString: palette.editorBackground)
         let html = Self.buildHTML(markdown: markdown, palette: palette)
-        context.coordinator.lastHTML = html
+        context.coordinator.lastMarkdown = markdown
+        context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
+        context.coordinator.isExpectingInitialLoad = true
         webView.loadHTMLString(html, baseURL: baseDirectoryURL)
         return webView
     }
@@ -33,17 +37,65 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     public func updateUIView(_ webView: WKWebView, context: Context) {
         webView.backgroundColor = UIColor(hexString: palette.editorBackground)
         webView.scrollView.backgroundColor = UIColor(hexString: palette.editorBackground)
-        let html = Self.buildHTML(markdown: markdown, palette: palette)
-        if context.coordinator.lastHTML != html || context.coordinator.lastBaseURL != baseDirectoryURL {
-            context.coordinator.lastHTML = html
-            context.coordinator.lastBaseURL = baseDirectoryURL
-            webView.loadHTMLString(html, baseURL: baseDirectoryURL)
+        if context.coordinator.lastMarkdown == markdown,
+           context.coordinator.lastPaletteID == palette.id,
+           context.coordinator.lastBaseURL == baseDirectoryURL {
+            return
         }
+        let html = Self.buildHTML(markdown: markdown, palette: palette)
+        context.coordinator.lastMarkdown = markdown
+        context.coordinator.lastPaletteID = palette.id
+        context.coordinator.lastBaseURL = baseDirectoryURL
+        context.coordinator.isExpectingInitialLoad = true
+        webView.loadHTMLString(html, baseURL: baseDirectoryURL)
     }
 
-    public final class Coordinator {
-        var lastHTML: String = ""
+    public final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastMarkdown: String? = nil
+        var lastPaletteID: String? = nil
         var lastBaseURL: URL? = nil
+        var isExpectingInitialLoad: Bool = false
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .other,
+               (navigationAction.targetFrame?.isMainFrame ?? true),
+               isExpectingInitialLoad {
+                let isAllowedInitialURL: Bool
+                if let url = navigationAction.request.url {
+                    if url.absoluteString == "about:blank" {
+                        isAllowedInitialURL = true
+                    } else if let baseURL = lastBaseURL {
+                        isAllowedInitialURL = url.standardizedFileURL.path == baseURL.standardizedFileURL.path
+                    } else {
+                        isAllowedInitialURL = false
+                    }
+                } else {
+                    isAllowedInitialURL = true
+                }
+                if isAllowedInitialURL {
+                    isExpectingInitialLoad = false
+                    decisionHandler(.allow)
+                    return
+                }
+            }
+
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                DispatchQueue.main.async {
+                    UIApplication.shared.open(url)
+                }
+                decisionHandler(.cancel)
+                return
+            }
+
+            decisionHandler(.cancel)
+        }
     }
 
     // MARK: - Lightweight Native Markdown + Mermaid HTML Compiler

@@ -244,6 +244,7 @@ struct AIImageAnnotatorSheet: View {
         }
         .background(theme.canvas.ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .interactiveDismissDisabled()
     }
 
     private var topBar: some View {

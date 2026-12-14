@@ -21,6 +21,7 @@ public struct SSHQuickTerminalSheet: View {
         initialRemotePath: "~"
     )
     @State private var draftPassword: String = ""
+    @State private var cachedDevicePublicKey: String = ""
     @State private var provisionOutput: String = ""
     @State private var isInstallingCompiler: Bool = false
 
@@ -61,6 +62,7 @@ public struct SSHQuickTerminalSheet: View {
                 savedProfilesSection
                 addNewVPSSection
             }
+            .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle(preferences.tr("Terminal Linux VPS & SSH", "Linux VPS Terminal & SSH"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -72,6 +74,9 @@ public struct SSHQuickTerminalSheet: View {
             }
             .onAppear {
                 sshService.refreshActiveMountedStatus(for: workspace.rootURL)
+                if cachedDevicePublicKey.isEmpty {
+                    cachedDevicePublicKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
+                }
                 if !sshService.isConnected && sshService.savedProfiles.isEmpty {
                     showAddForm = true
                 }
@@ -366,7 +371,7 @@ public struct SSHQuickTerminalSheet: View {
                 TextField(preferences.tr("IP hoặc Domain (vd: 103.x.x.x)", "IP or Domain (e.g. 103.x.x.x)"), text: $draftProfile.host)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                TextField(preferences.tr("Port SSH", "SSH Port"), value: $draftProfile.port, format: .number)
+                TextField(preferences.tr("Port SSH", "SSH Port"), value: $draftProfile.port, format: .number.grouping(.never))
                     .keyboardType(.numberPad)
                 TextField(preferences.tr("Username (vd: root, ubuntu)", "Username (e.g. root, ubuntu)"), text: $draftProfile.username)
                     .autocorrectionDisabled()
@@ -384,17 +389,19 @@ public struct SSHQuickTerminalSheet: View {
                 if draftProfile.authKind == .password {
                     SecureField(preferences.tr("Mật khẩu SSH", "SSH Password"), text: $draftPassword)
                 } else {
-                    let pubKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(pubKey)
+                        Text(cachedDevicePublicKey)
                             .font(.system(size: 10, design: .monospaced))
                             .lineLimit(3)
                         IDEActionButton(prominence: .secondary, tint: .accentColor, compact: true) {
-                            UIPasteboard.general.string = pubKey
+                            if !cachedDevicePublicKey.isEmpty {
+                                UIPasteboard.general.string = cachedDevicePublicKey
+                            }
                         } label: {
                             Image(systemName: "doc.on.doc")
                             Text(preferences.tr("Sao chép Public Key Ed25519", "Copy Ed25519 Public Key"))
                         }
+                        .disabled(cachedDevicePublicKey.isEmpty)
                     }
                 }
 
@@ -402,6 +409,15 @@ public struct SSHQuickTerminalSheet: View {
                     let saved = draftProfile
                     let pwd = draftPassword
                     sshService.saveOrUpdateProfile(saved, password: pwd)
+                    draftProfile = VPSHostProfile(
+                        label: "Linux VPS",
+                        host: "",
+                        port: 22,
+                        username: "root",
+                        authKind: .password,
+                        initialRemotePath: "~"
+                    )
+                    draftPassword = ""
                     showAddForm = false
                     Task {
                         await sshService.connect(to: saved, passwordOverride: pwd.isEmpty ? nil : pwd)

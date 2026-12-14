@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import ZIPFoundation
@@ -861,7 +862,7 @@ public final class XtoolBuildService: ObservableObject {
         [ -n "$MF" ] && PROJ=$(dirname "$MF") && \
         cd "$PROJ" && \
         if command -v xtool >/dev/null 2>&1; then \
-          (xtool dev build --help >/dev/null 2>&1 && xtool dev build 2>&1 || xtool dev 2>&1); \
+          if xtool dev build --help >/dev/null 2>&1; then xtool dev build 2>&1; else xtool dev 2>&1; fi; \
         else \
           echo "[3012] xtool CLI not installed in PATH — fallback swift build --release" && swift build -c release 2>&1; \
         fi
@@ -1013,14 +1014,23 @@ public final class XtoolBuildService: ObservableObject {
 
         try unzipIPAWithFallbackEncodings(from: ipaURL, to: workRoot)
 
+        let canonWorkRoot = WorkspaceManager.canonicalPath(workRoot)
         let payloadDir = workRoot.appendingPathComponent("Payload", isDirectory: true)
-        guard let payloadItems = try? fm.contentsOfDirectory(at: payloadDir, includingPropertiesForKeys: nil),
-              let appBundleURL = payloadItems.first(where: { $0.pathExtension.lowercased() == "app" }) else {
-            throw XtoolInjectionError.invalidIPA("Cấu trúc .ipa không hợp lệ (thiếu Payload/*.app).")
+        guard !isSymbolicLinkViaLstat(payloadDir),
+              isContained(url: payloadDir, inside: canonWorkRoot),
+              let payloadItems = try? fm.contentsOfDirectory(at: payloadDir, includingPropertiesForKeys: nil),
+              let appBundleURL = payloadItems.first(where: { $0.pathExtension.lowercased() == "app" }),
+              !isSymbolicLinkViaLstat(appBundleURL),
+              isContained(url: appBundleURL, inside: canonWorkRoot) else {
+            throw XtoolInjectionError.invalidIPA("Cấu trúc .ipa không hợp lệ hoặc chứa đường dẫn thoát sandbox (Payload/*.app).")
         }
 
         let plistURL = appBundleURL.appendingPathComponent("Info.plist")
-        guard let plistData = try? Data(contentsOf: plistURL),
+        let canonBundle = WorkspaceManager.canonicalPath(appBundleURL)
+        guard !isSymbolicLinkViaLstat(plistURL),
+              isContained(url: plistURL, inside: canonWorkRoot),
+              isContained(url: plistURL, inside: canonBundle),
+              let plistData = try? Data(contentsOf: plistURL),
               var plistDict = try PropertyListSerialization.propertyList(from: plistData, options: .mutableContainersAndLeaves, format: nil) as? [String: Any],
               let execName = plistDict["CFBundleExecutable"] as? String,
               !execName.isEmpty,
@@ -1032,9 +1042,9 @@ public final class XtoolBuildService: ObservableObject {
         }
 
         let executableURL = appBundleURL.appendingPathComponent(execName)
-        let canonBundle = WorkspaceManager.canonicalPath(appBundleURL)
-        let canonExec = WorkspaceManager.canonicalPath(executableURL)
-        guard canonExec.hasPrefix(canonBundle + "/"),
+        guard !isSymbolicLinkViaLstat(executableURL),
+              isContained(url: executableURL, inside: canonWorkRoot),
+              isContained(url: executableURL, inside: canonBundle),
               fm.fileExists(atPath: executableURL.path) else {
             throw XtoolInjectionError.executableMissing("Thiếu file thực thi chính '\(execName)' trong .app.")
         }
@@ -1066,9 +1076,29 @@ public final class XtoolBuildService: ObservableObject {
 
         // Copy .dylib into Payload/<App>.app/Frameworks/
         let frameworksDir = appBundleURL.appendingPathComponent("Frameworks", isDirectory: true)
+        guard !isSymbolicLinkViaLstat(frameworksDir),
+              isContained(url: frameworksDir, inside: canonWorkRoot),
+              isContained(url: frameworksDir, inside: canonBundle) else {
+            throw XtoolInjectionError.invalidIPA("Thư mục Frameworks trong .ipa không hợp lệ.")
+        }
         try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
+        guard !isSymbolicLinkViaLstat(frameworksDir),
+              isContained(url: frameworksDir, inside: canonWorkRoot) else {
+            throw XtoolInjectionError.invalidIPA("Thư mục Frameworks thoát khỏi sandbox giải nén.")
+        }
         let dylibFileName = dylibURL.lastPathComponent
+        guard !dylibFileName.isEmpty,
+              dylibFileName != ".",
+              dylibFileName != "..",
+              !dylibFileName.contains("/"),
+              !dylibFileName.contains("\\") else {
+            throw XtoolInjectionError.dylibNotFound("Tên file .dylib không hợp lệ.")
+        }
         let destDylibURL = frameworksDir.appendingPathComponent(dylibFileName)
+        guard !isSymbolicLinkViaLstat(destDylibURL),
+              isContained(url: destDylibURL, inside: canonWorkRoot) else {
+            throw XtoolInjectionError.invalidIPA("Đường dẫn đích .dylib không hợp lệ.")
+        }
         if fm.fileExists(atPath: destDylibURL.path) {
             try fm.removeItem(at: destDylibURL)
         }
@@ -1092,6 +1122,11 @@ public final class XtoolBuildService: ObservableObject {
 
         if options.stripOldCodeSignature {
             let sigDir = appBundleURL.appendingPathComponent("_CodeSignature", isDirectory: true)
+            guard !isSymbolicLinkViaLstat(sigDir),
+                  isContained(url: sigDir, inside: canonWorkRoot),
+                  isContained(url: sigDir, inside: canonBundle) else {
+                throw XtoolInjectionError.invalidIPA("Thư mục _CodeSignature trong .ipa không hợp lệ.")
+            }
             if fm.fileExists(atPath: sigDir.path) {
                 try? fm.removeItem(at: sigDir)
                 onProgress("• Đã xoá _CodeSignature cũ để sẵn sàng re-sign bằng .p12 / ESign / SideStore")
@@ -1099,7 +1134,9 @@ public final class XtoolBuildService: ObservableObject {
         }
 
         let macOSXDir = workRoot.appendingPathComponent("__MACOSX", isDirectory: true)
-        if fm.fileExists(atPath: macOSXDir.path) {
+        if !isSymbolicLinkViaLstat(macOSXDir),
+           isContained(url: macOSXDir, inside: canonWorkRoot),
+           fm.fileExists(atPath: macOSXDir.path) {
             try? fm.removeItem(at: macOSXDir)
         }
 
@@ -1307,6 +1344,77 @@ public final class XtoolBuildService: ObservableObject {
         data[base + 3] = UInt8((value >> 24) & 0xff)
     }
 
+    private nonisolated static func isSymbolicLinkViaLstat(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    private nonisolated static func isNonSymlinkDirectory(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
+
+    private nonisolated static func isContained(url: URL, inside canonicalRoot: String) -> Bool {
+        let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+        let canon = WorkspaceManager.canonicalPath(url)
+        return canon.hasPrefix(rootPrefix)
+    }
+
+    private nonisolated static func stripOrRejectExtractedSymlinks(in rootURL: URL) throws {
+        let fm = FileManager.default
+        let canonicalRoot = WorkspaceManager.canonicalPath(rootURL)
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+        var symlinks: [URL] = []
+        for case let itemURL as URL in enumerator {
+            if isSymbolicLinkViaLstat(itemURL) {
+                symlinks.append(itemURL)
+            } else if !isContained(url: itemURL, inside: canonicalRoot) {
+                throw XtoolInjectionError.invalidIPA("Phát hiện đường dẫn thoát khỏi thư mục giải nén .ipa.")
+            }
+        }
+        for linkURL in symlinks {
+            let resolved = linkURL.resolvingSymlinksInPath().standardizedFileURL
+            if !isContained(url: resolved, inside: canonicalRoot) {
+                try? fm.removeItem(at: linkURL)
+                throw XtoolInjectionError.invalidIPA("File .ipa chứa symbolic link trỏ ra ngoài sandbox (từ chối để bảo mật).")
+            }
+            try fm.removeItem(at: linkURL)
+        }
+    }
+
+    private nonisolated static func isSensitiveXtoolPackagingPath(
+        relPath: String,
+        itemName: String,
+        isDirectory: Bool
+    ) -> Bool {
+        let lowerName = itemName.lowercased()
+        if lowerName == ".ssh" || lowerName == ".aws" {
+            return true
+        }
+        if isDirectory {
+            return AgentContextSecretGuard.isSensitivePath(relPath)
+        }
+        if lowerName == ".env" || lowerName.hasPrefix(".env.") {
+            return true
+        }
+        let ext = (itemName as NSString).pathExtension.lowercased()
+        let sensitiveExts: Set<String> = [
+            "p12", "pfx", "pem", "key", "p8", "mobileprovision", "provisionprofile"
+        ]
+        if sensitiveExts.contains(ext) {
+            return true
+        }
+        return AgentContextSecretGuard.isSensitivePath(relPath)
+    }
+
     private nonisolated static func unzipIPAWithFallbackEncodings(from archiveURL: URL, to destinationURL: URL) throws {
         let fm = FileManager.default
         do {
@@ -1324,6 +1432,7 @@ public final class XtoolBuildService: ObservableObject {
                 try fm.unzipItem(at: archiveURL, to: destinationURL)
             }
         }
+        try stripOrRejectExtractedSymlinks(in: destinationURL)
     }
 
     // MARK: - Helpers & Templates
@@ -1356,7 +1465,10 @@ public final class XtoolBuildService: ObservableObject {
 
         do {
             try fm.createDirectory(at: projectStage, withIntermediateDirectories: true)
-            let excludedDirs: Set<String> = [".git", ".build", ".swiftpm", "packages", "xtool", ".xtool-tmp", "node_modules", "__MACOSX"]
+            let excludedDirs: Set<String> = [
+                ".git", ".build", ".swiftpm", "packages", "xtool", ".xtool-tmp",
+                "node_modules", "__MACOSX", ".ssh", ".aws"
+            ]
             let canonicalRoot = WorkspaceManager.canonicalPath(workspaceRoot)
             let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
             if let enumerator = fm.enumerator(
@@ -1365,11 +1477,10 @@ public final class XtoolBuildService: ObservableObject {
                 options: []
             ) {
                 for case let url as URL in enumerator {
-                    let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    if rv?.isSymbolicLink == true {
+                    if isSymbolicLinkViaLstat(url) {
                         continue
                     }
-                    let isDir = rv?.isDirectory ?? false
+                    let isDir = isNonSymlinkDirectory(url)
                     let name = url.lastPathComponent
                     if excludedDirs.contains(name) || name.hasPrefix(".3012") || name == ".DS_Store" {
                         if isDir { enumerator.skipDescendants() }
@@ -1382,6 +1493,10 @@ public final class XtoolBuildService: ObservableObject {
                     }
                     let rel = String(canonicalItem.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     guard !rel.isEmpty else { continue }
+                    if isSensitiveXtoolPackagingPath(relPath: rel, itemName: name, isDirectory: isDir) {
+                        if isDir { enumerator.skipDescendants() }
+                        continue
+                    }
                     let targetURL = projectStage.appendingPathComponent(rel)
                     if isDir {
                         try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)

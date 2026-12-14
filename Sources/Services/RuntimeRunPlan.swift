@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
 import CoreFoundation
+#endif
 
 /// Native editor language names are stable IDs here; no dependency on UIKit/Tree-sitter.
 struct RuntimeRunPlan {
@@ -96,7 +98,11 @@ enum RunnerResponse {
         return (output, exit != 0)
     }
     static func code(_ raw: Any?) -> Int? {
+        #if canImport(CoreFoundation) && (os(macOS) || os(iOS) || os(tvOS) || os(watchOS))
         if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        #else
+        if raw is Bool { return nil }
+        #endif
         if let number = raw as? Int { return number }
         if let text = raw as? String { return Int(text) }
         return nil

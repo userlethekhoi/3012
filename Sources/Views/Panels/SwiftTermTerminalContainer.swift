@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import UIKit
 import SwiftTerm
@@ -83,6 +84,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         context.coordinator.syncConnectionModeIfChanged()
     }
 
+    public static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
     private func applyTheme(to termView: TerminalView) {
         let palette = preferences.activePalette
         termView.nativeBackgroundColor = UIColor(hexString: palette.editorBackground)
@@ -93,6 +98,11 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
     }
 
     public final class Coordinator: NSObject, TerminalViewDelegate {
+        @MainActor private static weak var activePTYOwner: Coordinator?
+        @MainActor private static weak var activePTYService: SSHWorkspaceService?
+        @MainActor private static weak var activeDaemonOutputOwner: Coordinator?
+        @MainActor private static weak var activeDaemonService: LocalDaemonService?
+
         var parent: SwiftTermTerminalContainer
         weak var terminalView: TerminalView?
         private var wasConnectedSSH: Bool = false
@@ -109,6 +119,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         private var lastWasCR: Bool = false
         private var pendingCommands: [String] = []
         private var isDrainingCommands: Bool = false
+        private var drainRunID: UInt64 = 0
         private var activeCommandTask: Task<Void, Never>? = nil
         private var sessionEnv: [String: String] = [
             "OS": "iOS_NonJB_Sandbox",
@@ -127,10 +138,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             wasConnectedSSH = parent.sshService.isConnected
             lastSyncedWorkspaceRoot = parent.workspace.rootURL.standardizedFileURL
             localCWD = parent.workspace.rootURL
+            Self.activePTYOwner = self
+            Self.activePTYService = parent.sshService
             parent.sshService.onPTYOutput = { [weak self] bytes in
                 guard let self, let tv = self.terminalView else { return }
                 tv.feed(byteArray: bytes[...])
             }
+            Self.activeDaemonOutputOwner = self
+            Self.activeDaemonService = parent.daemonService
             parent.daemonService.onTerminalOutput = { [weak self] text in
                 guard let self, let tv = self.terminalView, !self.parent.sshService.isConnected else { return }
                 tv.feed(text: "\r\n\u{001B}[38;5;114m\(text)\u{001B}[0m")
@@ -144,6 +159,28 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             } else {
                 feedWelcomeBanner(remote: false)
                 printLocalPrompt()
+            }
+        }
+
+        @MainActor
+        func teardown() {
+            drainRunID &+= 1
+            pendingCommands.removeAll()
+            activeCommandTask?.cancel()
+            activeCommandTask = nil
+            isDrainingCommands = false
+            isExecutingAsyncCommand = false
+            terminalView?.terminalDelegate = nil
+            terminalView = nil
+            if Self.activePTYOwner === self && Self.activePTYService === parent.sshService {
+                parent.sshService.onPTYOutput = nil
+                Self.activePTYOwner = nil
+                Self.activePTYService = nil
+            }
+            if Self.activeDaemonOutputOwner === self && Self.activeDaemonService === parent.daemonService {
+                parent.daemonService.onTerminalOutput = nil
+                Self.activeDaemonOutputOwner = nil
+                Self.activeDaemonService = nil
             }
         }
 
@@ -187,6 +224,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
         @MainActor
         private func printLocalPrompt() {
+            if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+                localCWD = parent.workspace.rootURL
+            }
             let cwd = localCWD ?? parent.workspace.rootURL
             let dirName = (cwd.standardizedFileURL == parent.workspace.rootURL.standardizedFileURL)
                 ? "Workspace"
@@ -303,7 +343,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         public func scrolled(source: TerminalView, position: Double) {}
 
         public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            if let url = URL(string: link) {
+            guard let url = URL(string: link),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return
+            }
+            Task { @MainActor in
                 UIApplication.shared.open(url)
             }
         }
@@ -383,9 +428,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     utf8Accumulator.removeAll()
                     localLineBuffer = ""
                     pendingCommands.removeAll()
+                    drainRunID &+= 1
                     activeCommandTask?.cancel()
                     activeCommandTask = nil
-                    let wasExecuting = isExecutingAsyncCommand
                     isExecutingAsyncCommand = false
                     isDrainingCommands = false
                     if let repl = activeREPL {
@@ -394,9 +439,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     } else {
                         tv.feed(text: "^C\r\n")
                     }
-                    if !wasExecuting {
-                        printLocalPrompt()
-                    }
+                    printLocalPrompt()
                     continue
                 }
                 if b == 0x04 { // Ctrl+D
@@ -472,18 +515,21 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         private func enqueueLocalCommand(_ cmd: String, in tv: TerminalView) {
             pendingCommands.append(cmd)
             guard !isDrainingCommands else { return }
+            drainRunID &+= 1
+            let myRunID = drainRunID
             isDrainingCommands = true
             isExecutingAsyncCommand = true
 
             activeCommandTask = Task { @MainActor [weak self, weak tv] () -> Void in
                 guard let self, let tv else { return }
                 defer {
+                    guard self.drainRunID == myRunID else { return }
                     self.isDrainingCommands = false
                     self.isExecutingAsyncCommand = false
                     self.activeCommandTask = nil
                     self.printLocalPrompt()
                 }
-                while !Task.isCancelled && !self.pendingCommands.isEmpty {
+                while !Task.isCancelled && self.drainRunID == myRunID && !self.pendingCommands.isEmpty {
                     let nextCmd = self.pendingCommands.removeFirst()
                     await self.dispatchEnteredLine(nextCmd, in: tv)
                 }
@@ -498,6 +544,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
         @MainActor
         private func handleTabCompletion(in tv: TerminalView) {
+            if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+                localCWD = parent.workspace.rootURL
+            }
             let cwd = localCWD ?? parent.workspace.rootURL
             let parts = localLineBuffer.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
             let token = parts.last ?? ""
@@ -508,7 +557,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 candidates.append(contentsOf: cmds.filter { token.isEmpty || $0.lowercased().hasPrefix(token.lowercased()) })
             }
 
-            let items = (try? FileManager.default.contentsOfDirectory(at: cwd, includingPropertiesForKeys: nil, options: [])) ?? []
+            let items: [URL]
+            if isWithinWorkspace(cwd, allowRoot: true) {
+                items = (try? FileManager.default.contentsOfDirectory(at: cwd, includingPropertiesForKeys: nil, options: [])) ?? []
+            } else {
+                items = []
+            }
             for u in items {
                 let name = u.lastPathComponent
                 if token.isEmpty || name.lowercased().hasPrefix(token.lowercased()) {
@@ -527,6 +581,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         // MARK: - Command Chaining (&&, ;) & Output Redirection (>, >>)
         @MainActor
         private func dispatchEnteredLine(_ rawLine: String, in tv: TerminalView) async {
+            if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+                localCWD = parent.workspace.rootURL
+            }
             let cwd = localCWD ?? parent.workspace.rootURL
 
             if let repl = activeREPL {
@@ -589,6 +646,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             in tv: TerminalView,
             emit: @escaping @MainActor (String) -> Void
         ) async {
+            if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+                localCWD = parent.workspace.rootURL
+            }
             let cwd = localCWD ?? parent.workspace.rootURL
             let runInBackground = raw.hasSuffix("&") && !raw.hasSuffix("&&")
             let cleanedRaw = runInBackground ? String(raw.dropLast()).trimmingCharacters(in: .whitespaces) : raw
@@ -668,6 +728,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 let targetURL = resolvePath(targetName, cwd: cwd)
+                guard isWithinWorkspace(targetURL, allowRoot: false) else {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(targetName)'\u{001B}[0m\n")
+                    return
+                }
                 if !fm.fileExists(atPath: targetURL.path) {
                     try? fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     let starter = CodeLanguage.detect(from: targetURL).starterTemplate
@@ -694,6 +758,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             case "dir":
                 let targetDir = args.first.map { resolvePath($0, cwd: cwd) } ?? cwd
+                guard isWithinWorkspace(targetDir, allowRoot: true) else {
+                    emit("\u{001B}[31mdir: refusing path outside Workspace\u{001B}[0m\n")
+                    return
+                }
                 let items = (try? fm.contentsOfDirectory(
                     at: targetDir,
                     includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
@@ -728,6 +796,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let longList = args.contains(where: { $0.contains("l") })
                 let pathArg = args.first(where: { !$0.hasPrefix("-") })
                 let dir = pathArg.map { resolvePath($0, cwd: cwd) } ?? cwd
+                guard isWithinWorkspace(dir, allowRoot: true) else {
+                    emit("\u{001B}[31mls: refusing path outside Workspace\u{001B}[0m\n")
+                    return
+                }
                 let opts: FileManager.DirectoryEnumerationOptions = showHidden ? [] : [.skipsHiddenFiles]
                 let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey], options: opts)) ?? []
                 let sorted = urls.sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() })
@@ -754,6 +826,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             case "tree":
                 let targetDir = args.first.map { resolvePath($0, cwd: cwd) } ?? cwd
+                guard isWithinWorkspace(targetDir, allowRoot: true) else {
+                    emit("\u{001B}[31mtree: refusing path outside Workspace\u{001B}[0m\n")
+                    return
+                }
                 emit("\(targetDir.lastPathComponent)/\n")
                 emit(renderDirectoryTree(at: targetDir, prefix: ""))
 
@@ -767,6 +843,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     localCWD = parent.workspace.rootURL
                 } else {
                     let next = resolvePath(targetArg, cwd: cwd)
+                    guard isWithinWorkspace(next, allowRoot: true) else {
+                        emit("\u{001B}[31mcd: refusing path outside Workspace '\(targetArg)'\u{001B}[0m\n")
+                        return
+                    }
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: next.path, isDirectory: &isDir), isDir.boolValue {
                         localCWD = next
@@ -778,6 +858,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "cat", "type", "get-content":
                 guard let first = args.first else { emit("usage: \(cmd) <file>\n"); return }
                 let target = resolvePath(first, cwd: cwd)
+                guard isWithinWorkspace(target, allowRoot: false) else {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(first)'\u{001B}[0m\n")
+                    return
+                }
                 if let content = try? String(contentsOf: target, encoding: .utf8) {
                     emit(content + (content.hasSuffix("\n") ? "" : "\n"))
                 } else {
@@ -794,6 +878,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 guard let f = fileArg else { emit("usage: \(cmd) [-n15] <file>\n"); return }
                 let target = resolvePath(f, cwd: cwd)
+                guard isWithinWorkspace(target, allowRoot: false) else {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(f)'\u{001B}[0m\n")
+                    return
+                }
                 if let content = try? String(contentsOf: target, encoding: .utf8) {
                     let lines = content.components(separatedBy: .newlines)
                     let slice = (cmd == "head") ? Array(lines.prefix(lineLimit)) : Array(lines.suffix(lineLimit))
@@ -805,6 +893,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "wc":
                 guard let first = args.first else { emit("usage: wc <file>\n"); return }
                 let target = resolvePath(first, cwd: cwd)
+                guard isWithinWorkspace(target, allowRoot: false) else {
+                    emit("\u{001B}[31mwc: refusing path outside Workspace '\(first)'\u{001B}[0m\n")
+                    return
+                }
                 if let content = try? String(contentsOf: target, encoding: .utf8) {
                     let lines = content.components(separatedBy: .newlines).count
                     let words = content.split(whereSeparator: { $0.isWhitespace }).count
@@ -817,6 +909,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "stat", "attrib":
                 guard let first = args.first else { emit("usage: \(cmd) <path>\n"); return }
                 let target = resolvePath(first, cwd: cwd)
+                guard isWithinWorkspace(target, allowRoot: true) else {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(first)'\u{001B}[0m\n")
+                    return
+                }
                 guard fm.fileExists(atPath: target.path) else {
                     emit("\u{001B}[31m\(cmd): cannot stat '\(first)': No such file or directory\u{001B}[0m\n")
                     return
@@ -856,7 +952,6 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "rm", "del", "erase", "rmdir", "rd", "remove-item":
                 let paths = args.filter { !$0.hasPrefix("-") && !($0.hasPrefix("/") && $0.count <= 3) }
                 guard !paths.isEmpty else { emit("usage: \(cmd) <target>\n"); return }
-                let canonRoot = WorkspaceManager.canonicalPath(parent.workspace.rootURL)
                 for p in paths {
                     let trimmedP = p.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmedP == "." || trimmedP == ".." || trimmedP == "/" || trimmedP == "~" {
@@ -864,8 +959,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         continue
                     }
                     let target = resolvePath(trimmedP, cwd: cwd)
-                    let canonTarget = WorkspaceManager.canonicalPath(target)
-                    guard canonTarget != canonRoot && canonTarget.hasPrefix(canonRoot + "/") else {
+                    guard isWithinWorkspace(target, allowRoot: false) else {
                         emit("\u{001B}[31m\(cmd): refusing to remove path outside Workspace '\(p)'\u{001B}[0m\n")
                         continue
                     }
@@ -915,6 +1009,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 guard let query = clean.first else { emit("usage: \(cmd) <query> [file]\n"); return }
                 if clean.count >= 2 {
                     let fileURL = resolvePath(clean[1], cwd: cwd)
+                    guard isWithinWorkspace(fileURL, allowRoot: false) else {
+                        emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(clean[1])'\u{001B}[0m\n")
+                        return
+                    }
                     if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
                         for (idx, line) in content.components(separatedBy: .newlines).enumerated() where line.localizedCaseInsensitiveContains(query) {
                             emit("\(clean[1]):\(idx + 1): \(line)\n")
@@ -950,6 +1048,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let targetName = args.first ?? ""
                 guard !targetName.isEmpty else { emit("usage: \(cmd) <file.js> [&]\n"); return }
                 let fileURL = resolvePath(targetName, cwd: cwd)
+                if !isWithinWorkspace(fileURL, allowRoot: false) {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(targetName)'\u{001B}[0m\n")
+                    return
+                }
                 if !fm.fileExists(atPath: fileURL.path) {
                     if cmd == "node" || cmd == "js" {
                         parent.daemonService.keepTerminalAliveInBackground = true
@@ -988,6 +1090,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 let fileURL = resolvePath(fileArg, cwd: cwd)
+                guard isWithinWorkspace(fileURL, allowRoot: false) else {
+                    emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(fileArg)'\u{001B}[0m\n")
+                    return
+                }
                 guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
                     emit("\u{001B}[31m\(cmd): cannot open '\(fileArg)': No such file\u{001B}[0m\n")
                     return
@@ -1021,6 +1127,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let sub = args.first?.lowercased() ?? ""
                 if sub == "init" {
                     let pkgURL = cwd.appendingPathComponent("package.json")
+                    guard isWithinWorkspace(pkgURL, allowRoot: false) else {
+                        emit("\u{001B}[31mnpm init: refusing to write outside Workspace\u{001B}[0m\n")
+                        return
+                    }
                     let pkg = """
                     {
                       "name": "\(cwd.lastPathComponent.lowercased())",
@@ -1036,6 +1146,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("Wrote \(parent.workspace.relativePath(for: pkgURL))\n")
                 } else if sub == "start" || sub == "run" {
                     let pkgURL = cwd.appendingPathComponent("package.json")
+                    guard isWithinWorkspace(pkgURL, allowRoot: false) else {
+                        emit("\u{001B}[31mnpm \(sub): refusing path outside Workspace\u{001B}[0m\n")
+                        return
+                    }
                     var targetScript = "app.js"
                     if let data = try? Data(contentsOf: pkgURL),
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -1049,6 +1163,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         }
                     }
                     let fileURL = resolvePath(targetScript, cwd: cwd)
+                    guard isWithinWorkspace(fileURL, allowRoot: false) else {
+                        emit("\u{001B}[31mnpm ERR!\u{001B}[0m Refusing entry script outside Workspace: \(targetScript)\n")
+                        return
+                    }
                     if fm.fileExists(atPath: fileURL.path) {
                         parent.daemonService.keepTerminalAliveInBackground = true
                         let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
@@ -1074,9 +1192,17 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let archiveName = args[0].hasSuffix(".zip") ? args[0] : "\(args[0]).zip"
                 let zipURL = resolvePath(archiveName, cwd: cwd)
                 let sourceURL = resolvePath(args[1], cwd: cwd)
+                guard isWithinWorkspace(zipURL, allowRoot: false), isWithinWorkspace(sourceURL, allowRoot: true) else {
+                    emit("\u{001B}[31mzip: refusing path outside Workspace\u{001B}[0m\n")
+                    return
+                }
                 do {
-                    if fm.fileExists(atPath: zipURL.path) { try fm.removeItem(at: zipURL) }
-                    try fm.zipItem(at: sourceURL, to: zipURL, shouldKeepParent: true)
+                    try await Task.detached(priority: .userInitiated) {
+                        let bgFM = FileManager.default
+                        try bgFM.createDirectory(at: zipURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if bgFM.fileExists(atPath: zipURL.path) { try bgFM.removeItem(at: zipURL) }
+                        try bgFM.zipItem(at: sourceURL, to: zipURL, shouldKeepParent: true)
+                    }.value
                     parent.workspace.reloadTree()
                     emit("\u{001B}[32m[ZIP]\u{001B}[0m Created \(zipURL.lastPathComponent)\n")
                 } catch {
@@ -1092,9 +1218,16 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 do {
-                    try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
-                    try fm.unzipItem(at: zipURL, to: destURL)
+                    let removedSymlinks = try await Task.detached(priority: .userInitiated) { () throws -> Int in
+                        let bgFM = FileManager.default
+                        try bgFM.createDirectory(at: destURL, withIntermediateDirectories: true)
+                        try bgFM.unzipItem(at: zipURL, to: destURL)
+                        return Coordinator.stripSymlinks(in: destURL)
+                    }.value
                     parent.workspace.reloadTree()
+                    if removedSymlinks > 0 {
+                        emit("\u{001B}[33m[UNZIP]\u{001B}[0m Stripped \(removedSymlinks) symbolic link(s) for sandbox safety.\n")
+                    }
                     emit("\u{001B}[32m[UNZIP]\u{001B}[0m Extracted \(zipURL.lastPathComponent) into \(workspaceRelativeLabel(destURL))\n")
                 } catch {
                     emit("\u{001B}[31munzip error:\u{001B}[0m \(error.localizedDescription)\n")
@@ -1161,23 +1294,53 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             // MARK: Network & System Info
             case "wget", "curl":
-                let saveToFile = (cmd == "wget") || args.contains("-O") || args.contains("--output")
-                let urlArg = args.first(where: { $0.hasPrefix("http://") || $0.hasPrefix("https://") }) ?? args.last ?? ""
+                let saveToFile = (cmd == "wget") || args.contains("-O") || args.contains("-o") || args.contains("--output")
+                var explicitOutName: String? = nil
+                var outNameArgIndex: Int? = nil
+                if let oIdx = args.firstIndex(where: { $0 == "-o" || $0 == "--output" }), oIdx + 1 < args.count {
+                    explicitOutName = args[oIdx + 1]
+                    outNameArgIndex = oIdx + 1
+                } else if let oIdx = args.firstIndex(of: "-O"), oIdx + 1 < args.count {
+                    let candidate = args[oIdx + 1]
+                    if !candidate.hasPrefix("-") && !candidate.contains("://") {
+                        explicitOutName = candidate
+                        outNameArgIndex = oIdx + 1
+                    }
+                }
+                let urlArg: String = {
+                    if let explicit = args.first(where: { $0.contains("://") }) {
+                        return explicit
+                    }
+                    for (idx, token) in args.enumerated().reversed() {
+                        if idx == outNameArgIndex || token.hasPrefix("-") { continue }
+                        return token
+                    }
+                    return ""
+                }()
                 guard !urlArg.isEmpty else { emit("usage: \(cmd) <https://...>\n"); return }
-                let fullURL = urlArg.hasPrefix("http") ? urlArg : "https://\(urlArg)"
-                guard let url = URL(string: fullURL) else { emit("Invalid URL: \(urlArg)\n"); return }
+                let fullURL = urlArg.contains("://") ? urlArg : "https://\(urlArg)"
+                guard let url = URL(string: fullURL),
+                      Self.isAllowedTerminalHTTPURL(fullURL) else {
+                    emit("\u{001B}[31m\(cmd): blocked or invalid URL '\(urlArg)' (only public https URLs allowed)\u{001B}[0m\n")
+                    return
+                }
 
                 if saveToFile {
-                    var outName = url.lastPathComponent.isEmpty ? "downloaded.txt" : url.lastPathComponent
-                    if let oIdx = args.firstIndex(where: { $0 == "-O" || $0 == "-o" }), oIdx + 1 < args.count {
-                        outName = args[oIdx + 1]
+                    let rawLast = url.lastPathComponent
+                    let fallbackName = (rawLast.isEmpty || rawLast == "/" || rawLast == "." || rawLast == "..") ? "downloaded.txt" : rawLast
+                    let outName = explicitOutName ?? fallbackName
+                    let destURL = resolvePath(outName, cwd: cwd)
+                    guard isWithinWorkspace(destURL, allowRoot: false) else {
+                        emit("\u{001B}[31m\(cmd): refusing to write outside Workspace '\(outName)'\u{001B}[0m\n")
+                        return
                     }
                     emit("Downloading \(fullURL) -> \(outName)...\n")
                     do {
-                        let (data, _) = try await URLSession.shared.data(from: url)
-                        let destURL = resolvePath(outName, cwd: cwd)
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 30
+                        let (data, _) = try await Self.streamBoundedDownload(for: req, maxBytes: 10 * 1024 * 1024)
                         try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try data.write(to: destURL)
+                        try data.write(to: destURL, options: .atomic)
                         parent.workspace.reloadTree()
                         emit("\u{001B}[32m[SAVED]\u{001B}[0m \(outName) (\(data.count) bytes)\n")
                     } catch {
@@ -1185,21 +1348,39 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     }
                 } else {
                     emit("Fetching \(fullURL)...\n")
-                    let res = await parent.daemonService.performHTTPGet(urlString: fullURL)
-                    emit(res + "\n")
+                    do {
+                        var req = URLRequest(url: url)
+                        req.timeoutInterval = 30
+                        let (data, resp) = try await Self.streamBoundedDownload(for: req, maxBytes: 1_048_576)
+                        let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                        let body = String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
+                        emit("HTTP \(code) (\(data.count) bytes)\n\(body.prefix(4000))\n")
+                    } catch {
+                        emit("\u{001B}[31m\(cmd): \(error.localizedDescription)\u{001B}[0m\n")
+                    }
                 }
 
             case "ping":
                 guard let hostArg = args.last(where: { !$0.hasPrefix("-") }) else { emit("usage: ping <host_or_url>\n"); return }
-                let targetURLStr = hostArg.hasPrefix("http") ? hostArg : "https://\(hostArg)"
-                guard let url = URL(string: targetURLStr) else { emit("ping: cannot resolve \(hostArg)\n"); return }
+                let targetURLStr = hostArg.contains("://") ? hostArg : "https://\(hostArg)"
+                guard let url = URL(string: targetURLStr),
+                      Self.isAllowedTerminalHTTPURL(targetURLStr) else {
+                    emit("\u{001B}[31mping: blocked or invalid target '\(hostArg)' (only public https hosts allowed)\u{001B}[0m\n")
+                    return
+                }
                 emit("Pinging \(hostArg) via HTTPS probe (4 packets)...\n")
+                let redirectGuard = TerminalHTTPRedirectGuard()
                 for seq in 1...4 {
+                    if Task.isCancelled { break }
                     var req = URLRequest(url: url, timeoutInterval: 6)
                     req.httpMethod = "HEAD"
                     let t0 = Date()
                     do {
-                        let (_, resp) = try await URLSession.shared.data(for: req)
+                        let (_, resp) = try await URLSession.shared.bytes(for: req, delegate: redirectGuard)
+                        if let finalURL = resp.url?.absoluteString, !Self.isAllowedTerminalHTTPURL(finalURL) {
+                            emit("Blocked redirect (seq=\(seq)): non-public target\n")
+                            continue
+                        }
                         let ms = Int(Date().timeIntervalSince(t0) * 1000)
                         let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
                         emit("Reply from \(hostArg): seq=\(seq) status=\(code) time=\(ms)ms\n")
@@ -1336,6 +1517,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 let ipaURL = resolvePath(tail[0], cwd: cwd)
                 let dylibURL = resolvePath(tail[1], cwd: cwd)
+                guard isWithinWorkspace(ipaURL, allowRoot: false), isWithinWorkspace(dylibURL, allowRoot: false) else {
+                    emit("\u{001B}[31m[xtool inject]\u{001B}[0m Refusing path outside Workspace.\n")
+                    return
+                }
                 emit("Injecting \(dylibURL.lastPathComponent) -> \(ipaURL.lastPathComponent)...\n")
                 if let out = await service.injectDylibIntoIPA(
                     ipaURL: ipaURL,
@@ -1453,6 +1638,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "diff":
                 if let fileArg = args.dropFirst().first {
                     let target = resolvePath(fileArg, cwd: cwd)
+                    guard isWithinWorkspace(target, allowRoot: false) else {
+                        emit("\u{001B}[31mgit diff: refusing path outside Workspace '\(fileArg)'\u{001B}[0m\n")
+                        return
+                    }
                     let rel = parent.workspace.relativePath(for: target)
                     emit(parent.gitService.diffPreview(for: rel, workspaceRoot: root) + "\n")
                 } else {
@@ -1784,14 +1973,165 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         }
 
         // MARK: - Helpers
+        private enum TerminalHTTPError: LocalizedError {
+            case blockedURL
+            case responseTooLarge(Int)
+
+            var errorDescription: String? {
+                switch self {
+                case .blockedURL:
+                    return "Blocked URL scheme or private/internal host"
+                case .responseTooLarge(let limit):
+                    return "Download exceeds \(limit / (1024 * 1024)) MiB limit"
+                }
+            }
+        }
+
+        private final class TerminalHTTPRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                if let nextURL = request.url?.absoluteString,
+                   Coordinator.isAllowedTerminalHTTPURL(nextURL) {
+                    completionHandler(request)
+                } else {
+                    completionHandler(nil)
+                }
+            }
+        }
+
+        private static func isAllowedTerminalHTTPURL(_ rawURL: String) -> Bool {
+            let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return false
+            }
+            return AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil)
+        }
+
+        private static func streamBoundedDownload(
+            for request: URLRequest,
+            maxBytes: Int = 10 * 1024 * 1024
+        ) async throws -> (Data, URLResponse) {
+            let redirectGuard = TerminalHTTPRedirectGuard()
+            let (asyncBytes, response) = try await URLSession.shared.bytes(for: request, delegate: redirectGuard)
+            if let finalURL = response.url?.absoluteString, !isAllowedTerminalHTTPURL(finalURL) {
+                throw TerminalHTTPError.blockedURL
+            }
+            if response.expectedContentLength > Int64(maxBytes) {
+                throw TerminalHTTPError.responseTooLarge(maxBytes)
+            }
+            var data = Data()
+            if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+                data.reserveCapacity(Int(response.expectedContentLength))
+            }
+            for try await byte in asyncBytes {
+                try Task.checkCancellation()
+                if data.count >= maxBytes {
+                    throw TerminalHTTPError.responseTooLarge(maxBytes)
+                }
+                data.append(byte)
+            }
+            return (data, response)
+        }
+
+        private static func isSymbolicLinkPath(_ path: String) -> Bool {
+            var st = Darwin.stat()
+            guard Darwin.lstat(path, &st) == 0 else { return false }
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+        }
+
+        private static func isDirectoryPathNoFollow(_ path: String) -> Bool {
+            var st = Darwin.stat()
+            guard Darwin.lstat(path, &st) == 0 else { return false }
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+        }
+
+        @discardableResult
+        private static func stripSymlinks(in directory: URL) -> Int {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: []) else {
+                return 0
+            }
+            var removed = 0
+            for item in entries {
+                if isSymbolicLinkPath(item.path) {
+                    try? fm.removeItem(at: item)
+                    removed += 1
+                } else if isDirectoryPathNoFollow(item.path) {
+                    removed += stripSymlinks(in: item)
+                }
+            }
+            return removed
+        }
+
+        private static func normalizeLexicalPath(_ url: URL) -> String {
+            var path = url.standardizedFileURL.path
+            if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
+                path = String(path.dropFirst("/private".count))
+            }
+            while path.count > 1 && path.hasSuffix("/") {
+                path.removeLast()
+            }
+            return path
+        }
+
+        private static func hasSymlinkInChain(relativePath: String, under root: URL) -> Bool {
+            let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+            var current = root
+            for part in parts {
+                current = current.appendingPathComponent(String(part))
+                if isSymbolicLinkPath(current.path) {
+                    return true
+                }
+            }
+            return false
+        }
+
         @MainActor
         private func isWithinWorkspace(_ url: URL, allowRoot: Bool) -> Bool {
-            let canonRoot = WorkspaceManager.canonicalPath(parent.workspace.rootURL)
+            let rootURL = parent.workspace.rootURL
+            let rawRoot = Self.normalizeLexicalPath(rootURL)
+            let rawTarget = Self.normalizeLexicalPath(url)
+            let rawRootPrefix = rawRoot.hasSuffix("/") ? rawRoot : (rawRoot + "/")
+
+            let canonRoot = WorkspaceManager.canonicalPath(rootURL)
+            let canonPrefix = canonRoot.hasSuffix("/") ? canonRoot : (canonRoot + "/")
+
+            let relativePart: String
+            let chainBase: URL
+            if rawTarget == rawRoot {
+                guard allowRoot else { return false }
+                relativePart = ""
+                chainBase = rootURL
+            } else if rawTarget.hasPrefix(rawRootPrefix) {
+                relativePart = String(rawTarget.dropFirst(rawRootPrefix.count))
+                chainBase = rootURL
+            } else if rawTarget == canonRoot {
+                guard allowRoot else { return false }
+                relativePart = ""
+                chainBase = URL(fileURLWithPath: canonRoot)
+            } else if rawTarget.hasPrefix(canonPrefix) {
+                relativePart = String(rawTarget.dropFirst(canonPrefix.count))
+                chainBase = URL(fileURLWithPath: canonRoot)
+            } else {
+                return false
+            }
+
+            if !relativePart.isEmpty && Self.hasSymlinkInChain(relativePath: relativePart, under: chainBase) {
+                return false
+            }
+
             let canonTarget = WorkspaceManager.canonicalPath(url)
             if canonTarget == canonRoot {
                 return allowRoot
             }
-            return canonTarget.hasPrefix(canonRoot + "/")
+            return canonTarget.hasPrefix(canonPrefix)
         }
 
         @MainActor
@@ -1801,7 +2141,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             if clean.hasPrefix("~/") {
                 return parent.workspace.rootURL.appendingPathComponent(String(clean.dropFirst(2))).standardizedFileURL
             }
-            if clean.hasPrefix("/var/") || clean.hasPrefix("/private/") {
+            if clean.hasPrefix("/") {
                 return URL(fileURLWithPath: clean).standardizedFileURL
             }
             return cwd.appendingPathComponent(clean).standardizedFileURL
@@ -1817,17 +2157,19 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
         private func renderDirectoryTree(at dir: URL, prefix: String, depth: Int = 0) -> String {
             guard depth < 4 else { return "" }
-            let items = (try? FileManager.default.contentsOfDirectory(
+            let items = ((try? FileManager.default.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
-            ))?.sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }) ?? []
+            )) ?? [])
+                .filter { !Self.isSymbolicLinkPath($0.path) }
+                .sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() })
 
             var out = ""
             for (idx, item) in items.enumerated() {
                 let isLast = (idx == items.count - 1)
                 let connector = isLast ? "└── " : "├── "
-                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                let isDir = Self.isDirectoryPathNoFollow(item.path)
                 out += "\(prefix)\(connector)\(item.lastPathComponent)\(isDir ? "/" : "")\n"
                 if isDir {
                     let nextPrefix = prefix + (isLast ? "    " : "│   ")

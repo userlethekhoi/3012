@@ -817,6 +817,21 @@ public struct MainIDEWorkspaceView: View {
             .onChange(of: preferences.enableAutoSave) { enabled in
                 if !enabled { workspace.cancelPendingAutoSaves() }
             }
+            .onChange(of: sshService.activeTunnels) { tunnels in
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
+                    preferences.keepServerInBackground && sshService.isConnected && !tunnels.isEmpty
+                )
+            }
+            .onChange(of: sshService.isConnected) { connected in
+                if !connected {
+                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                }
+            }
+            .onChange(of: preferences.keepServerInBackground) { enabled in
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
+                    enabled && sshService.isConnected && !sshService.activeTunnels.isEmpty
+                )
+            }
             .onChange(of: preferences.enableLiveDiagnostics) { enabled in
                 if enabled {
                     refreshIntelligenceForActiveTab()
@@ -3687,12 +3702,12 @@ public struct MainIDEWorkspaceView: View {
             let generationRoot = workspace.rootURL
             let rootPath = WorkspaceManager.canonicalPath(generationRoot)
             let memoryCtx = projectAgent.memory.context(maxCharacters: 10_000)
-            let safeActiveContent: String? = {
-                guard let active, let relPath, !active.isReadOnlyLargeFile,
-                      !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
-                return active.content
+            let isSafeToShare: Bool = {
+                guard let active, let relPath else { return false }
+                return !active.isReadOnlyLargeFile && !AgentContextSecretGuard.isSensitivePath(relPath)
             }()
-            let snippet = workspace.selectedSnippetInActiveTab()
+            let safeActiveContent: String? = isSafeToShare ? active?.content : nil
+            let snippet: String? = isSafeToShare ? workspace.selectedSnippetInActiveTab() : nil
             let tree = workspace.workspaceSummaryTree()
             let consoleOut = runner.consoleOutput
             Task {
@@ -3749,18 +3764,25 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func runSelectionAIAction(slashCommand: String, instruction: String) {
+        guard !vaultService.isLocked else { return }
         guard let active = workspace.activeTab else { return }
         let relPath = workspace.relativePath(for: active.fileURL)
-        let snippet = workspace.selectedSnippetInActiveTab()
+        let isSafeToShare = !active.isReadOnlyLargeFile && !AgentContextSecretGuard.isSensitivePath(relPath)
+        let safeActiveContent: String? = isSafeToShare ? active.content : nil
+        let snippet: String? = isSafeToShare ? workspace.selectedSnippetInActiveTab() : nil
         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            isFullScreenZenMode = false
             showRightAIPanel = true
         }
         let prompt = "\(slashCommand) @selection (trong \(relPath))\n\(instruction)"
+        if aiService.isThinking || onDeviceAgent.isRunning {
+            aiService.enqueuePrompt(prompt)
+            return
+        }
         let diags = currentDiagnosticsSummary()
         let gitDiff = currentGitDiffSummary()
         let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
         let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
-        let safeActiveContent = AgentContextSecretGuard.isSensitivePath(relPath) ? nil : active.content
         Task {
             await aiService.sendPrompt(
                 userPrompt: prompt,

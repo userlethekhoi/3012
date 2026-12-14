@@ -28,6 +28,8 @@ enum FileProviderSyncIO {
                     var paths = Set<String>()
                     let ignored: Set<String> = [".git", ".3012", ".3012meta", "node_modules", ".build", ".theos", "__pycache__", "DerivedData"]
                     for base in [local, root] {
+                        let basePath = base.resolvingSymlinksInPath().standardizedFileURL.path
+                        let prefix = basePath == "/" ? "/" : basePath + "/"
                         var enumerationError: Error?
                         guard let iterator = FileManager.default.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey], errorHandler: { _, error in enumerationError = error; return false }) else {
                             throw EditorContinuityFailure.stale
@@ -43,9 +45,9 @@ enum FileProviderSyncIO {
                                 continue
                             }
                             if values.isRegularFile == true, (values.fileSize ?? Int.max) <= 1_048_576 {
-                                let prefix = base.standardizedFileURL.path + "/"
-                                guard file.standardizedFileURL.path.hasPrefix(prefix) else { throw EditorContinuityFailure.stale }
-                                let relative = String(file.standardizedFileURL.path.dropFirst(prefix.count))
+                                let childPath = file.resolvingSymlinksInPath().standardizedFileURL.path
+                                guard childPath.hasPrefix(prefix) else { throw EditorContinuityFailure.stale }
+                                let relative = String(childPath.dropFirst(prefix.count))
                                 if TextFileTransaction.readSnapshot(at: file, maxBytes: 1_048_576) != nil { paths.insert(relative) }
                                 guard paths.count <= 400 else { throw EditorContinuityFailure.limit }
                             }

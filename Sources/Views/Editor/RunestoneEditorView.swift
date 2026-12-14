@@ -44,6 +44,15 @@ public enum EditorQuickActionKind: Equatable {
     case moveDown
     case moveLineStart
     case moveLineEnd
+
+    public var isMutating: Bool {
+        switch self {
+        case .copy, .selectAll, .moveLeft, .moveRight, .moveUp, .moveDown, .moveLineStart, .moveLineEnd:
+            return false
+        case .undo, .redo, .paste, .cut, .duplicateLine, .deleteLine, .toggleComment, .moveLineUp, .moveLineDown:
+            return true
+        }
+    }
 }
 
 public struct SelectRangeRequest: Equatable {
@@ -315,50 +324,63 @@ public struct RunestoneEditorView: UIViewRepresentable {
         // Checking afterwards can mistake the action's own edit for stale external text.
         var incomingTextChanged = text != context.coordinator.lastKnownText && textView.text != text
 
+        if !isEditable {
+            context.coordinator.pendingCompletionRequest = nil
+            context.coordinator.pendingToggleComment = false
+            if context.coordinator.pendingQuickAction?.isMutating == true {
+                context.coordinator.pendingQuickAction = nil
+            }
+        }
+
         // 1. Apply Autocomplete / Format-on-Save Replacement cleanly via Runestone's Undo-safe replace(_:withText:)
         // If a completionRequest matches the incoming text (e.g. Format-on-Save), apply it via replace()
         // so Undo history is preserved instead of rebuilding TextViewState from scratch.
         var appliedMatchingCompletion = false
-        if isEditable && !fileChanged,
+        if !fileChanged,
            let comp = completionRequest,
-           comp.token > context.coordinator.lastCompletionToken,
-           (!incomingTextChanged || comp.replacement == text) {
-            context.coordinator.lastCompletionToken = comp.token
-            Coordinator.consumedTokens.markCompletion(comp.token)
-            if gateAccepts {
-                if comp.range.location == 0 && comp.replacement == textView.text {
-                    if let cursorOffset = comp.cursorOffset {
-                        let updatedLen = (textView.text as NSString).length
-                        let targetCursor = min(max(0, cursorOffset), updatedLen)
-                        textView.selectedRange = NSRange(location: targetCursor, length: 0)
-                    }
-                    appliedMatchingCompletion = incomingTextChanged
-                } else {
-                    let totalLen = (textView.text as NSString).length
-                    let safeLoc = min(max(0, comp.range.location), totalLen)
-                    let safeLen = min(max(0, comp.range.length), totalLen - safeLoc)
-                    context.coordinator.isInternalEdit = true
-                    textView.replace(NSRange(location: safeLoc, length: safeLen), withText: comp.replacement)
-                    if let cursorOffset = comp.cursorOffset {
-                        let updatedLen = (textView.text as NSString).length
-                        let targetCursor = min(max(0, safeLoc + cursorOffset), updatedLen)
-                        textView.selectedRange = NSRange(location: targetCursor, length: 0)
-                    }
-                    context.coordinator.ghostView?.isHidden = true
-                    context.coordinator.lastKnownText = textView.text
-                    if !incomingTextChanged {
-                        onTextChange(textView.text, textView.selectedRange)
+           comp.token > context.coordinator.lastCompletionToken {
+            if !isEditable {
+                context.coordinator.lastCompletionToken = comp.token
+                Coordinator.consumedTokens.markCompletion(comp.token)
+                context.coordinator.pendingCompletionRequest = nil
+            } else if !incomingTextChanged || comp.replacement == text {
+                context.coordinator.lastCompletionToken = comp.token
+                Coordinator.consumedTokens.markCompletion(comp.token)
+                if gateAccepts {
+                    if comp.range.location == 0 && comp.replacement == textView.text {
+                        if let cursorOffset = comp.cursorOffset {
+                            let updatedLen = (textView.text as NSString).length
+                            let targetCursor = min(max(0, cursorOffset), updatedLen)
+                            textView.selectedRange = NSRange(location: targetCursor, length: 0)
+                        }
+                        appliedMatchingCompletion = incomingTextChanged
                     } else {
-                        appliedMatchingCompletion = true
-                        incomingTextChanged = (text != context.coordinator.lastKnownText && textView.text != text)
+                        let totalLen = (textView.text as NSString).length
+                        let safeLoc = min(max(0, comp.range.location), totalLen)
+                        let safeLen = min(max(0, comp.range.length), totalLen - safeLoc)
+                        context.coordinator.isInternalEdit = true
+                        textView.replace(NSRange(location: safeLoc, length: safeLen), withText: comp.replacement)
+                        if let cursorOffset = comp.cursorOffset {
+                            let updatedLen = (textView.text as NSString).length
+                            let targetCursor = min(max(0, safeLoc + cursorOffset), updatedLen)
+                            textView.selectedRange = NSRange(location: targetCursor, length: 0)
+                        }
+                        context.coordinator.ghostView?.isHidden = true
+                        context.coordinator.lastKnownText = textView.text
+                        if !incomingTextChanged {
+                            onTextChange(textView.text, textView.selectedRange)
+                        } else {
+                            appliedMatchingCompletion = true
+                            incomingTextChanged = (text != context.coordinator.lastKnownText && textView.text != text)
+                        }
+                        DispatchQueue.main.async {
+                            context.coordinator.isInternalEdit = false
+                        }
                     }
-                    DispatchQueue.main.async {
-                        context.coordinator.isInternalEdit = false
-                    }
+                } else {
+                    context.coordinator.pendingCompletionRequest = comp
+                    appliedMatchingCompletion = incomingTextChanged
                 }
-            } else {
-                context.coordinator.pendingCompletionRequest = comp
-                appliedMatchingCompletion = incomingTextChanged
             }
         }
 
@@ -378,11 +400,13 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 2. Toggle Line Comment (Cmd+/ or Command Palette)
-        if isEditable && !fileChanged && !incomingTextChanged,
+        if !fileChanged && !incomingTextChanged,
            toggleCommentToken > context.coordinator.lastToggleCommentToken {
             context.coordinator.lastToggleCommentToken = toggleCommentToken
             Coordinator.consumedTokens.markToggleComment(toggleCommentToken)
-            if stateReady {
+            if !isEditable {
+                context.coordinator.pendingToggleComment = false
+            } else if stateReady {
                 if ProCodingAccessoryBar.performToggleComment(in: textView, language: language) {
                     context.coordinator.isInternalEdit = true
                     context.coordinator.ghostView?.isHidden = true
@@ -398,24 +422,29 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 2.5 Quick Action (Undo / Redo / Copy / Paste / Cut / Line / Comment / Move Line / Arrows)
-        if isEditable && !fileChanged && !incomingTextChanged,
+        if !fileChanged && !incomingTextChanged,
            let action = quickActionRequest,
            action.token > context.coordinator.lastQuickActionToken {
             context.coordinator.lastQuickActionToken = action.token
             Coordinator.consumedTokens.markQuickAction(action.token)
-            if stateReady {
-                let mutated = ProCodingAccessoryBar.performAction(action.kind, on: textView, language: language)
-                if mutated {
-                    context.coordinator.isInternalEdit = true
-                    context.coordinator.ghostView?.isHidden = true
-                    context.coordinator.lastKnownText = textView.text
-                    onTextChange(textView.text, textView.selectedRange)
-                    DispatchQueue.main.async {
-                        context.coordinator.isInternalEdit = false
-                    }
-                }
+            if action.kind.isMutating && !isEditable {
+                context.coordinator.pendingQuickAction = nil
             } else {
-                context.coordinator.pendingQuickAction = action.kind
+                let canExecuteNow = action.kind.isMutating ? stateReady : (!incomingTextChanged && gateAccepts)
+                if canExecuteNow {
+                    let mutated = ProCodingAccessoryBar.performAction(action.kind, on: textView, language: language)
+                    if mutated {
+                        context.coordinator.isInternalEdit = true
+                        context.coordinator.ghostView?.isHidden = true
+                        context.coordinator.lastKnownText = textView.text
+                        onTextChange(textView.text, textView.selectedRange)
+                        DispatchQueue.main.async {
+                            context.coordinator.isInternalEdit = false
+                        }
+                    }
+                } else {
+                    context.coordinator.pendingQuickAction = action.kind
+                }
             }
         }
 
@@ -924,7 +953,14 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     } else {
                         self.pendingCompletionRequest = nil
                         self.pendingToggleComment = false
-                        self.pendingQuickAction = nil
+                        if let pendingAction = self.pendingQuickAction, !pendingAction.isMutating {
+                            self.pendingQuickAction = nil
+                            MainActor.assumeIsolated {
+                                _ = ProCodingAccessoryBar.performAction(pendingAction, on: textView, language: language)
+                            }
+                        } else {
+                            self.pendingQuickAction = nil
+                        }
                     }
 
                     self.isInternalEdit = false

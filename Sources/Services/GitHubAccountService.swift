@@ -628,7 +628,7 @@ public final class GitHubAccountService: ObservableObject {
     }
 
     private func probePrivateRepoAccess(token: String, userJSON: [String: Any]) async -> Bool {
-        if userJSON["total_private_repos"] != nil || userJSON["owned_private_repos"] != nil {
+        if (userJSON["total_private_repos"] as? Int) != nil || (userJSON["owned_private_repos"] as? Int) != nil {
             return true
         }
         guard let url = githubAPIURL(

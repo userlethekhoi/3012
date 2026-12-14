@@ -379,30 +379,6 @@ public struct InlineAIEditSheet: View {
                 generatedCode = Self.normalizeReplacement(res.text, matching: originalSnippet)
                 let fallbackNote = res.switchedFrom.map { " (Fallback from \($0))" } ?? ""
                 statusMessage = preferences.tr("Hoàn tất • ", "Ready • ") + res.modelLabel + fallbackNote
-
-                if !res.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let projectName: String
-                    if let path = aiService.currentProjectPath, !path.isEmpty {
-                        let last = URL(fileURLWithPath: path).lastPathComponent
-                        projectName = last.isEmpty ? "Workspace" : last
-                    } else {
-                        projectName = "Workspace"
-                    }
-                    let labelParts = res.modelLabel.components(separatedBy: " • ")
-                    let providerName = labelParts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "AI"
-                    let modelID = labelParts.count > 1
-                        ? labelParts.dropFirst().joined(separator: " • ").trimmingCharacters(in: .whitespacesAndNewlines)
-                        : res.modelLabel
-                    let inputTokens = AITokenUsageStore.estimateTokens(for: sysPrompt + "\n" + userTurn)
-                    let outputTokens = AITokenUsageStore.estimateTokens(for: res.text)
-                    _ = MultiAgentOrchestratorService.shared.recordUsage(
-                        projectName: projectName,
-                        providerName: providerName,
-                        modelID: modelID,
-                        inputTokens: inputTokens,
-                        outputTokens: outputTokens
-                    )
-                }
             }
         }
     }

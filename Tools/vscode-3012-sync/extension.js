@@ -114,7 +114,7 @@ function encodeWsFrame(opcode, payloadBuf, masked) {
   return Buffer.concat([header, mask, body]);
 }
 
-function attachWsDecoder(socket, onMessage, onClose) {
+function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
   let buf = Buffer.alloc(0);
   let collecting = false;
   let frags = [];
@@ -169,7 +169,7 @@ function attachWsDecoder(socket, onMessage, onClose) {
       }
       if (opcode === 0x9) {
         try {
-          socket.write(encodeWsFrame(0x0a, payload.subarray(0, 125), false));
+          socket.write(encodeWsFrame(0x0a, payload.subarray(0, 125), isClient));
         } catch {}
         continue;
       }
@@ -256,21 +256,30 @@ class SyncController {
 
   safeResolve(relPath) {
     const root = this.getRoot();
-    if (!root) return null;
-    const clean = String(relPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
-    if (!clean || clean === "." || clean.split("/").some((s) => s === ".." || s === "")) return null;
-    const abs = path.resolve(root, clean);
-    if (abs !== root && !abs.startsWith(root + path.sep)) return null;
+    if (!root || typeof relPath !== "string" || relPath.includes("\0")) return null;
+    const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!clean) return null;
+    const parts = clean.split("/");
+    if (parts.some((s) => !s || s === "." || s === ".." || s === ".git" || s === ".3012" || s === ".3012meta")) {
+      return null;
+    }
+    let realRoot;
     try {
-      let probe = abs;
-      while (probe !== root && !fs.existsSync(probe)) {
-        probe = path.dirname(probe);
-      }
-      const realProbe = fs.realpathSync(probe);
-      const realRoot = fs.realpathSync(root);
-      if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) return null;
+      realRoot = fs.realpathSync(root);
     } catch {
       return null;
+    }
+    const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    const abs = path.resolve(realRoot, ...parts);
+    if (!abs.startsWith(rootPrefix)) return null;
+    let current = realRoot;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        if (fs.lstatSync(current).isSymbolicLink()) return null;
+      } catch (err) {
+        if (err && err.code !== "ENOENT") return null;
+      }
     }
     return abs;
   }
@@ -325,13 +334,18 @@ class SyncController {
     return out;
   }
 
+  refreshPeerOnline() {
+    this.peerOnline = this.relayWorkers.some((w) => w.peerOnline);
+  }
+
   updateStatusBar() {
     if (!this.active) {
       this.statusBar.text = "$(plug) 3012 Sync";
       this.statusBar.tooltip = "Bấm để kết nối & đồng bộ 2 chiều với 3012 trên iPhone/iPad";
       return;
     }
-    if (this.peerOnline || this.lanClients.size > 0) {
+    const hasLanPeer = Array.from(this.lanClients).some((c) => c.authenticated);
+    if (this.peerOnline || hasLanPeer) {
       this.statusBar.text = "$(check) 3012 Sync Live";
       this.statusBar.tooltip = `Đã kết nối với 3012 iOS • Relay: ${this.relayUrl()}`;
     } else if (this.quickPin) {
@@ -365,18 +379,29 @@ class SyncController {
     const abs = this.safeResolve(rel);
     if (!abs) return;
     this.suppressEcho(rel);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, content, "utf8");
+    try {
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, "utf8");
+    } catch (err) {
+      this.output.appendLine(`[<- Mobile] Không thể ghi ${rel}: ${err && err.message ? err.message : err}`);
+      return;
+    }
 
-    const uri = vscode.Uri.file(abs);
-    const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === abs);
+    const openDoc = vscode.workspace.textDocuments.find((d) => {
+      if (d.uri.fsPath === abs) return true;
+      try {
+        return fs.realpathSync(d.uri.fsPath) === abs;
+      } catch {
+        return false;
+      }
+    });
     if (openDoc && openDoc.getText() !== content) {
       const edit = new vscode.WorkspaceEdit();
       const fullRange = new vscode.Range(
         openDoc.positionAt(0),
         openDoc.positionAt(openDoc.getText().length)
       );
-      edit.replace(uri, fullRange, content);
+      edit.replace(openDoc.uri, fullRange, content);
       await vscode.workspace.applyEdit(edit);
       this.suppressEcho(rel);
       if (this.autoSaveIncoming()) {
@@ -391,17 +416,24 @@ class SyncController {
     if (!msg || typeof msg !== "object") return;
     const root = this.getRoot();
     if (msg.type === "hello") {
+      let resolvedRoot = root;
+      if (root) {
+        try {
+          resolvedRoot = fs.realpathSync(root);
+        } catch {
+          resolvedRoot = root;
+        }
+      }
       replyFn({
         type: "welcome",
         projectName: root ? path.basename(root) : "VS Code Workspace",
-        rootDir: root ? fs.realpathSync(root) : root,
+        rootDir: resolvedRoot,
         reviewProtocol: 1,
         reviewPeerID: this.clientId,
         lanUrl: `ws://${getLanIP()}:${this.lanPort}`,
         lanToken: this.permanentKey,
         issuedPermanentKey: isPinRoom ? this.permanentKey : undefined
       });
-      this.peerOnline = true;
       this.updateStatusBar();
       return;
     }
@@ -444,31 +476,47 @@ class SyncController {
     }
     if (msg.type === "delete" && typeof msg.path === "string") {
       const abs = this.safeResolve(msg.path);
-      if (abs && fs.existsSync(abs)) {
-        this.suppressEcho(msg.path);
-        fs.rmSync(abs, { recursive: true, force: true });
-        this.broadcast(msg, broadcastExceptSocket);
-        this.output.appendLine(`[<- Mobile DELETE] ${msg.path}`);
+      if (abs) {
+        try {
+          if (fs.existsSync(abs)) {
+            this.suppressEcho(msg.path);
+            fs.rmSync(abs, { recursive: true, force: true });
+            this.broadcast(msg, broadcastExceptSocket);
+            this.output.appendLine(`[<- Mobile DELETE] ${msg.path}`);
+          }
+        } catch (err) {
+          this.output.appendLine(`[<- Mobile DELETE] Lỗi xóa ${msg.path}: ${err && err.message ? err.message : err}`);
+        }
       }
       return;
     }
     if (msg.type === "rename" && msg.oldPath && msg.path) {
       const src = this.safeResolve(msg.oldPath);
       const dst = this.safeResolve(msg.path);
-      if (src && dst && fs.existsSync(src)) {
-        this.suppressEcho(msg.oldPath);
-        this.suppressEcho(msg.path);
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.renameSync(src, dst);
-        this.broadcast(msg, broadcastExceptSocket);
+      if (src && dst) {
+        try {
+          if (fs.existsSync(src)) {
+            this.suppressEcho(msg.oldPath);
+            this.suppressEcho(msg.path);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.renameSync(src, dst);
+            this.broadcast(msg, broadcastExceptSocket);
+          }
+        } catch (err) {
+          this.output.appendLine(`[<- Mobile RENAME] Lỗi đổi tên ${msg.oldPath} -> ${msg.path}: ${err && err.message ? err.message : err}`);
+        }
       }
       return;
     }
     if (msg.type === "mkdir" && msg.path) {
       const abs = this.safeResolve(msg.path);
       if (abs) {
-        fs.mkdirSync(abs, { recursive: true });
-        this.broadcast(msg, broadcastExceptSocket);
+        try {
+          fs.mkdirSync(abs, { recursive: true });
+          this.broadcast(msg, broadcastExceptSocket);
+        } catch (err) {
+          this.output.appendLine(`[<- Mobile MKDIR] Lỗi tạo thư mục ${msg.path}: ${err && err.message ? err.message : err}`);
+        }
       }
       return;
     }
@@ -477,16 +525,32 @@ class SyncController {
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: "Chưa mở thư mục nào trong VS Code." });
         return;
       }
-      const child = spawn(msg.command, { cwd: root, shell: true });
+      let child;
+      try {
+        child = spawn(msg.command, { cwd: root, shell: true });
+      } catch (err) {
+        replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
+        return;
+      }
       let stdout = "";
       let stderr = "";
+      let replied = false;
       const MAX_OUT = 1024 * 1024;
       const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
-      child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
-      child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
-      child.on("close", (code) => {
+      const finish = (exitCode, extraErr = "") => {
+        if (replied) return;
+        replied = true;
         clearTimeout(timer);
-        replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code ?? 0, stdout, stderr });
+        const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
+        replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
+      };
+      if (child.stdout) child.stdout.on("data", (d) => { if (stdout.length < MAX_OUT) stdout += d.toString("utf8"); });
+      if (child.stderr) child.stderr.on("data", (d) => { if (stderr.length < MAX_OUT) stderr += d.toString("utf8"); });
+      child.on("error", (err) => {
+        finish(-1, String(err && err.message ? err.message : err));
+      });
+      child.on("close", (code) => {
+        finish(code ?? 0);
       });
     }
   }
@@ -527,9 +591,28 @@ class SyncController {
           return;
         }
         if (!client.authenticated) {
-          if (msg.type === "hello" && (msg.token === this.permanentKey || (this.quickPin && msg.token === this.quickPin))) {
+          const usedQuickPin = Boolean(this.quickPin && msg.token === this.quickPin);
+          if (msg.type === "hello" && (msg.token === this.permanentKey || usedQuickPin)) {
             client.authenticated = true;
-            await this.handleProtocolMessage(msg, replyFn, socket, this.quickPin && msg.token === this.quickPin);
+            await this.handleProtocolMessage(msg, replyFn, socket, usedQuickPin);
+            if (usedQuickPin) {
+              this.quickPin = "";
+              if (this.pinExpiryTimer) {
+                clearTimeout(this.pinExpiryTimer);
+                this.pinExpiryTimer = null;
+              }
+              for (const w of this.relayWorkers) {
+                if (w.isPinRoom) {
+                  w.closed = true;
+                  w.ready = false;
+                  w.peerOnline = false;
+                  try { w.sock && w.sock.destroy(); } catch {}
+                }
+              }
+              this.relayReady = this.relayWorkers.some((w) => w.ready);
+              this.refreshPeerOnline();
+              this.updateStatusBar();
+            }
           } else {
             replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
             socket.end();
@@ -540,7 +623,7 @@ class SyncController {
       }, () => {
         this.lanClients.delete(client);
         this.updateStatusBar();
-      });
+      }, false);
     });
 
     let retriedEphemeral = false;
@@ -592,7 +675,7 @@ class SyncController {
     const pathWithQuery = (u.pathname || "/v1/sync") + (u.search || "");
     const room = deriveRoomID(secret);
     const aesKey = deriveAESKey(secret);
-    const worker = { ready: false, closed: false, sock: null, retryMs: 1500, sendApp: () => {} };
+    const worker = { ready: false, peerOnline: false, isPinRoom: Boolean(isPinRoom), closed: false, sock: null, retryMs: 1500, sendApp: () => {} };
 
     const connectOnce = () => {
       if (worker.closed || !this.active) return;
@@ -601,6 +684,8 @@ class SyncController {
         : net.connect({ host: u.hostname, port });
       worker.sock = sock;
       worker.ready = false;
+      worker.peerOnline = false;
+      this.refreshPeerOnline();
 
       const wsKey = crypto.randomBytes(16).toString("base64");
       let upgraded = false;
@@ -673,30 +758,49 @@ class SyncController {
             }
             if (!msg) return;
             await this.handleProtocolMessage(msg, worker.sendApp, null, isPinRoom);
+            if (msg.type === "hello") {
+              worker.peerOnline = true;
+              this.refreshPeerOnline();
+              this.updateStatusBar();
+            }
             if (isPinRoom && msg.type === "hello") {
               this.output.appendLine("[3012 Sync] Đã trao Khóa Vĩnh Viễn cho iPhone qua mã PIN.");
+              this.quickPin = "";
+              if (this.pinExpiryTimer) {
+                clearTimeout(this.pinExpiryTimer);
+                this.pinExpiryTimer = null;
+              }
+              this.updateStatusBar();
               setTimeout(() => {
                 worker.closed = true;
                 worker.ready = false;
+                worker.peerOnline = false;
+                this.relayReady = this.relayWorkers.some((w) => w.ready);
+                this.refreshPeerOnline();
+                this.updateStatusBar();
                 try { worker.sock && worker.sock.destroy(); } catch {}
               }, 1500);
             }
           } else if (env.type === "relay_joined") {
-            if (Array.isArray(env.peers) && env.peers.length > 0) {
-              this.peerOnline = true;
-              this.updateStatusBar();
-            }
+            worker.peerOnline = Array.isArray(env.peers) && env.peers.length > 0;
+            this.refreshPeerOnline();
+            this.updateStatusBar();
           } else if (env.type === "relay_peer_joined") {
-            this.peerOnline = true;
+            worker.peerOnline = true;
+            this.refreshPeerOnline();
             this.updateStatusBar();
           } else if (env.type === "relay_peer_left") {
-            this.peerOnline = false;
+            worker.peerOnline = false;
+            this.refreshPeerOnline();
             this.updateStatusBar();
           }
         }, () => {
           clearInterval(pingTimer);
           worker.ready = false;
-        });
+          worker.peerOnline = false;
+          this.refreshPeerOnline();
+          this.updateStatusBar();
+        }, true);
 
         if (leftover.length > 0) sock.emit("data", leftover);
       };
@@ -705,7 +809,9 @@ class SyncController {
       sock.on("close", () => {
         clearInterval(pingTimer);
         worker.ready = false;
+        worker.peerOnline = false;
         this.relayReady = this.relayWorkers.some((w) => w.ready);
+        this.refreshPeerOnline();
         this.updateStatusBar();
         if (!worker.closed && this.active) {
           const delay = worker.retryMs;
@@ -726,6 +832,7 @@ class SyncController {
     for (const w of this.relayWorkers) {
       w.closed = true;
       w.ready = false;
+      w.peerOnline = false;
       try { w.sock && w.sock.destroy(); } catch {}
     }
     this.relayWorkers = [];
@@ -819,10 +926,21 @@ class SyncController {
       if (wPin) {
         this.relayWorkers.push(wPin);
         this.pinExpiryTimer = setTimeout(() => {
+          this.pinExpiryTimer = null;
           wPin.closed = true;
           wPin.ready = false;
+          wPin.peerOnline = false;
           try { wPin.sock && wPin.sock.destroy(); } catch {}
           this.quickPin = "";
+          this.relayReady = this.relayWorkers.some((w) => w.ready);
+          this.refreshPeerOnline();
+          this.updateStatusBar();
+        }, 180000);
+      } else {
+        this.pinExpiryTimer = setTimeout(() => {
+          this.pinExpiryTimer = null;
+          this.quickPin = "";
+          this.updateStatusBar();
         }, 180000);
       }
     }

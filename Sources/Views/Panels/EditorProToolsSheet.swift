@@ -82,9 +82,16 @@ public struct EditorProToolsSheet: View {
     @State private var todoItems: [TodoAnnotationItem] = []
     @State private var selectedTodoTag: String = "ALL"
 
+    private struct ResolvedInlineImage {
+        let url: URL
+        let relativePath: String
+    }
+
     // Tab 2 — Fold, Colors & Vim (#8, #9, #15)
     @State private var foldedStartLines: Set<Int> = []
     @State private var thumbnailCache: [String: UIImage] = [:]
+    @State private var resolvedInlineImageCache: [String: ResolvedInlineImage] = [:]
+    @State private var cachedSafeRelativePaths: [String] = []
     @State private var vimMode: VimMode = .normal
     @State private var vimLine: Int = 0
     @State private var vimColumn: Int = 0
@@ -173,18 +180,39 @@ public struct EditorProToolsSheet: View {
                 refreshTodos()
                 syncVimCursorFromActiveTab()
                 refreshInlineThumbnails()
+                refreshSafeRelativePaths()
             }
             .onChange(of: selectedTab) { newTab in
                 if newTab == .foldColorsVim {
                     refreshInlineThumbnails()
+                } else if newTab == .splitViewers {
+                    refreshSafeRelativePaths()
                 }
             }
             .onChange(of: workspace.activeTabID) { _ in
                 thumbnailCache.removeAll()
+                resolvedInlineImageCache.removeAll()
                 syncVimCursorFromActiveTab()
                 if selectedTab == .foldColorsVim {
                     refreshInlineThumbnails()
                 }
+            }
+            .onChange(of: workspace.rootURL) { _ in
+                searchMatches = []
+                replacePreviews = []
+                selectedReplacePaths.removeAll()
+                expandedPreviewPaths.removeAll()
+                capturedWorkspaceRoot = ""
+                bookmarks = []
+                todoItems = []
+                foldedStartLines.removeAll()
+                thumbnailCache.removeAll()
+                resolvedInlineImageCache.removeAll()
+                loadBookmarksForCurrentWorkspace()
+                refreshTodos()
+                syncVimCursorFromActiveTab()
+                refreshInlineThumbnails()
+                refreshSafeRelativePaths()
             }
             .sheet(item: $activeViewerSheet) { viewer in
                 switch viewer {
@@ -1041,7 +1069,7 @@ public struct EditorProToolsSheet: View {
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(imageRefs.prefix(15)) { ref in
-                        let resolved = resolveInlineImageURL(ref.relativePath, relativeTo: tab.fileURL)
+                        let resolved = resolvedInlineImageCache[ref.relativePath]
                         HStack(spacing: 8) {
                             if let resolved, let thumb = thumbnailCache[resolved.relativePath] {
                                 Image(uiImage: thumb)
@@ -1218,7 +1246,7 @@ public struct EditorProToolsSheet: View {
     // MARK: - Tab 3: Split Editor & File Viewers (#12, #13, #14)
 
     private var splitAndViewersTab: some View {
-        let allSafeFiles = collectAllSafeRelativePaths()
+        let allSafeFiles = cachedSafeRelativePaths
         let notebookFiles = allSafeFiles.filter { $0.lowercased().hasSuffix(".ipynb") }
         let assetFiles = allSafeFiles.filter { path in
             let ext = (path as NSString).pathExtension.lowercased()
@@ -1376,6 +1404,10 @@ public struct EditorProToolsSheet: View {
             }
         }
         return results
+    }
+
+    private func refreshSafeRelativePaths() {
+        cachedSafeRelativePaths = collectAllSafeRelativePaths()
     }
 
     private func collectAllSafeRelativePaths() -> [String] {
@@ -1680,24 +1712,29 @@ public struct EditorProToolsSheet: View {
     private func refreshInlineThumbnails() {
         guard let tab = workspace.activeTab else {
             thumbnailCache.removeAll()
+            resolvedInlineImageCache.removeAll()
             return
         }
         if let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
            AgentContextSecretGuard.isSensitivePath(rel) {
             thumbnailCache.removeAll()
+            resolvedInlineImageCache.removeAll()
             return
         }
         let refs = EditorVisualDecorationCore.detectInlineImageReferences(in: tab.content)
-        var updated: [String: UIImage] = [:]
+        var updatedResolved: [String: ResolvedInlineImage] = [:]
+        var updatedThumbs: [String: UIImage] = [:]
         for ref in refs.prefix(15) {
             guard let resolved = resolveInlineImageURL(ref.relativePath, relativeTo: tab.fileURL) else { continue }
+            updatedResolved[ref.relativePath] = ResolvedInlineImage(url: resolved.url, relativePath: resolved.relativePath)
             if let existing = thumbnailCache[resolved.relativePath] {
-                updated[resolved.relativePath] = existing
+                updatedThumbs[resolved.relativePath] = existing
             } else if let loaded = loadSmallThumbnail(at: resolved.url) {
-                updated[resolved.relativePath] = loaded
+                updatedThumbs[resolved.relativePath] = loaded
             }
         }
-        thumbnailCache = updated
+        resolvedInlineImageCache = updatedResolved
+        thumbnailCache = updatedThumbs
     }
 
     private func loadSmallThumbnail(at url: URL) -> UIImage? {

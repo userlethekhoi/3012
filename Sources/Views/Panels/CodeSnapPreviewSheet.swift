@@ -1803,6 +1803,33 @@ public struct CodeSnapPreviewSheet: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
 
+                if let notice = exportNotice, !notice.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: exportIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(exportIsError ? .orange : .green)
+                        Text(notice)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(exportIsError ? .orange : .primary)
+                            .lineLimit(2)
+                        Button {
+                            exportNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                    .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+
                 Spacer()
 
                 // Bottom Floating Toolbar

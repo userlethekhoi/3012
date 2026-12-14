@@ -44,7 +44,13 @@ final class CommonJSModuleResolver {
         }
         let packageURL = candidate.appendingPathComponent("package.json")
         if FileManager.default.fileExists(atPath: packageURL.path) {
-            let text = try ProjectFileAccess.text(at: checked(packageURL)) ?? "{}"
+            let checkedPackage = try checked(packageURL)
+            let packageRel = String(checkedPackage.path.dropFirst(root.path.count + 1))
+            guard !hasSymlinkInRelativeChain(packageRel),
+                  !Self.isSensitiveModulePath(packageRel) else {
+                throw ProjectAgentFailure.invalidPath(packageRel)
+            }
+            let text = try ProjectFileAccess.text(at: checkedPackage) ?? "{}"
             if let data = text.data(using: .utf8), let package = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 if package["type"] as? String == "module" { throw unsupported("ES module package") }
                 if let main = package["main"] as? String, !main.isEmpty {
@@ -62,9 +68,79 @@ final class CommonJSModuleResolver {
         }
         throw ProjectAgentFailure.recovery("CommonJS module not found: \(candidate.lastPathComponent)")
     }
+    private static func isSensitiveModulePath(_ relPath: String) -> Bool {
+        let normalized = relPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !normalized.isEmpty else { return false }
+
+        let components = normalized
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { $0.lowercased() }
+        guard let fileName = components.last else { return false }
+
+        let blockedDirs: Set<String> = [".ssh", ".aws", ".git", ".3012vault"]
+        if components.contains(where: { blockedDirs.contains($0) }) {
+            return true
+        }
+
+        let safeEnvSuffixes: Set<String> = [".env.example", ".env.sample", ".env.template", ".env.dist"]
+        if safeEnvSuffixes.contains(fileName) {
+            return false
+        }
+        if fileName == ".env" || fileName.hasPrefix(".env.") {
+            return true
+        }
+
+        let exactSensitiveNames: Set<String> = [
+            "credentials.json", "secrets.json", "google-services.json", "auth.json",
+            "service-account.json", "serviceaccount.json"
+        ]
+        if exactSensitiveNames.contains(fileName) {
+            return true
+        }
+        if (fileName.hasPrefix("service-account") || fileName.hasPrefix("serviceaccount")) && fileName.hasSuffix(".json") {
+            return true
+        }
+
+        let sensitiveExtensions: Set<String> = ["pem", "key", "p12"]
+        if let dotIdx = fileName.lastIndex(of: ".") {
+            let ext = String(fileName[fileName.index(after: dotIdx)...])
+            if sensitiveExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+    private func hasSymlinkInRelativeChain(_ relativePath: String) -> Bool {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in components {
+            current = current.appendingPathComponent(String(part))
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: current.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                return true
+            }
+        }
+        return false
+    }
     private func load(_ url: URL) throws -> Source {
         let url = try checked(url)
         let relative = String(url.path.dropFirst(root.path.count + 1))
+        guard !hasSymlinkInRelativeChain(relative) else {
+            throw ProjectAgentFailure.invalidPath(relative)
+        }
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+        let canonicalTarget = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonicalTarget.hasPrefix(canonicalPrefix) else {
+            throw ProjectAgentFailure.invalidPath(relative)
+        }
+        let canonicalRelative = String(canonicalTarget.dropFirst(canonicalPrefix.count))
+        guard !Self.isSensitiveModulePath(relative),
+              !Self.isSensitiveModulePath(canonicalRelative) else {
+            throw ProjectAgentFailure.invalidPath(relative)
+        }
         if let source = loaded[relative] { return source }
         guard ["js", "cjs", "json"].contains(url.pathExtension.lowercased()) else { throw unsupported(url.lastPathComponent) }
         guard loaded.count < 128, let text = try ProjectFileAccess.text(at: url), bytes + text.utf8.count <= 8 * 1024 * 1024 else {

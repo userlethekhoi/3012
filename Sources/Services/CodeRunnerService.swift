@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Combine
+import Darwin
 
 private final class SQLiteCancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -245,12 +246,17 @@ public final class CodeRunnerService: ObservableObject {
         guard let root = projectRoot,
               let entries = try? FileManager.default.contentsOfDirectory(
                   at: root,
-                  includingPropertiesForKeys: [.isRegularFileKey],
+                  includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
                   options: [.skipsHiddenFiles]
               ) else { return nil }
         let dbExts: Set<String> = ["sqlite", "sqlite3", "db"]
         if let found = entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-            .first(where: { dbExts.contains($0.pathExtension.lowercased()) }) {
+            .first(where: { candidate in
+                guard dbExts.contains(candidate.pathExtension.lowercased()) else { return false }
+                var st = Darwin.stat()
+                guard Darwin.lstat(candidate.path, &st) == 0 else { return false }
+                return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+            }) {
             return found.path
         }
         return nil

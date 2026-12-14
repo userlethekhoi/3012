@@ -53,12 +53,75 @@ private final class WebAuthPresentationAnchor: NSObject, ASWebAuthenticationPres
 // MARK: - Ephemeral Loopback OAuth Callback Listener (127.0.0.1)
 
 private final class LoopbackOAuthServer: @unchecked Sendable {
+    private final class StartGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<UInt16, Error>?
+        private var pendingResult: Result<UInt16, Error>?
+        private var isResolved = false
+        private weak var listener: NWListener?
+
+        init(listener: NWListener) {
+            self.listener = listener
+        }
+
+        func install(_ continuation: CheckedContinuation<UInt16, Error>) -> Bool {
+            lock.lock()
+            if isResolved {
+                let result = pendingResult ?? .failure(LocalOAuthError.cancelled)
+                pendingResult = nil
+                lock.unlock()
+                continuation.resume(with: result)
+                return false
+            }
+            if Task.isCancelled {
+                isResolved = true
+                let activeListener = listener
+                listener = nil
+                lock.unlock()
+                activeListener?.stateUpdateHandler = nil
+                activeListener?.newConnectionHandler = nil
+                activeListener?.cancel()
+                continuation.resume(throwing: LocalOAuthError.cancelled)
+                return false
+            }
+            self.continuation = continuation
+            lock.unlock()
+            return true
+        }
+
+        func resolve(_ result: Result<UInt16, Error>, cancelListener: Bool) {
+            lock.lock()
+            guard !isResolved else {
+                lock.unlock()
+                return
+            }
+            isResolved = true
+            let cont = continuation
+            continuation = nil
+            let activeListener = cancelListener ? listener : nil
+            if cancelListener {
+                listener = nil
+            }
+            if cont == nil {
+                pendingResult = result
+            }
+            lock.unlock()
+
+            if let activeListener {
+                activeListener.stateUpdateHandler = nil
+                activeListener.newConnectionHandler = nil
+                activeListener.cancel()
+            }
+            cont?.resume(with: result)
+        }
+    }
+
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.dev.app3012.oauth.loopback", qos: .userInitiated)
     private let expectedPath: String
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
-    private var startContinuation: CheckedContinuation<UInt16, Error>?
+    private var startGate: StartGate?
     private var callbackContinuation: CheckedContinuation<URL, Error>?
     private var bufferedResult: Result<URL, Error>?
     private var isStopped = false
@@ -72,9 +135,16 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
     }
 
     func start(preferredPort: UInt16?) async throws -> UInt16 {
+        if Task.isCancelled {
+            throw LocalOAuthError.cancelled
+        }
         if let preferredPort, preferredPort > 0 {
             do {
                 return try await startOnPort(preferredPort)
+            } catch LocalOAuthError.cancelled {
+                throw LocalOAuthError.cancelled
+            } catch is CancellationError {
+                throw LocalOAuthError.cancelled
             } catch {
                 resetForRetry()
             }
@@ -87,14 +157,27 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         let oldListener = listener
         listener = nil
         boundPort = 0
-        startContinuation = nil
+        let oldStartGate = startGate
+        startGate = nil
         callbackContinuation = nil
         bufferedResult = nil
         isStopped = false
         lock.unlock()
+        oldStartGate?.resolve(.failure(LocalOAuthError.cancelled), cancelListener: true)
         oldListener?.stateUpdateHandler = nil
         oldListener?.newConnectionHandler = nil
         oldListener?.cancel()
+    }
+
+    private func clearListenerIfMatching(_ targetListener: NWListener, gate: StartGate) {
+        lock.lock()
+        if listener === targetListener {
+            listener = nil
+        }
+        if startGate === gate {
+            startGate = nil
+        }
+        lock.unlock()
     }
 
     private func startOnPort(_ portValue: UInt16) async throws -> UInt16 {
@@ -104,82 +187,132 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: endpointPort)
 
         let newListener = try NWListener(using: params)
+        let gate = StartGate(listener: newListener)
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
-            lock.lock()
-            self.listener = newListener
-            self.startContinuation = continuation
-            lock.unlock()
-
-            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-                guard let self, let newListener else { return }
-                switch state {
-                case .ready:
-                    let resolvedPort = newListener.port?.rawValue ?? 0
-                    self.lock.lock()
-                    guard self.listener === newListener else {
-                        self.lock.unlock()
-                        return
-                    }
-                    self.boundPort = resolvedPort
-                    let startCont = self.startContinuation
-                    self.startContinuation = nil
-                    self.lock.unlock()
-                    if resolvedPort > 0 {
-                        startCont?.resume(returning: resolvedPort)
-                    } else {
-                        startCont?.resume(throwing: LocalOAuthError.invalidCallbackURL)
-                    }
-                case .waiting(let nwError):
-                    self.lock.lock()
-                    guard self.listener === newListener else {
-                        self.lock.unlock()
-                        return
-                    }
-                    let startCont = self.startContinuation
-                    self.startContinuation = nil
-                    self.lock.unlock()
-                    if let startCont {
-                        newListener.stateUpdateHandler = nil
-                        newListener.newConnectionHandler = nil
-                        newListener.cancel()
-                        startCont.resume(throwing: LocalOAuthError.tokenExchangeFailed("Loopback port busy: \(nwError.localizedDescription)"))
-                    }
-                case .failed(let nwError):
-                    self.lock.lock()
-                    guard self.listener === newListener else {
-                        self.lock.unlock()
-                        return
-                    }
-                    let startCont = self.startContinuation
-                    self.startContinuation = nil
-                    self.lock.unlock()
-                    let failure = LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)")
-                    if let startCont {
-                        startCont.resume(throwing: failure)
-                    } else {
-                        self.finishCallback(with: .failure(failure))
-                    }
-                case .cancelled:
-                    self.lock.lock()
-                    guard self.listener === newListener else {
-                        self.lock.unlock()
-                        return
-                    }
-                    let startCont = self.startContinuation
-                    self.startContinuation = nil
-                    self.lock.unlock()
-                    startCont?.resume(throwing: LocalOAuthError.cancelled)
-                default:
-                    break
+        return try await withTaskCancellationHandler {
+            let timeoutTask = Task { [weak self] () -> Void in
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch {
+                    return
                 }
+                self?.clearListenerIfMatching(newListener, gate: gate)
+                gate.resolve(
+                    .failure(LocalOAuthError.tokenExchangeFailed("Loopback OAuth listener startup timed out after 5s.")),
+                    cancelListener: true
+                )
+            }
+            defer {
+                timeoutTask.cancel()
+                lock.lock()
+                if startGate === gate {
+                    startGate = nil
+                }
+                lock.unlock()
             }
 
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
-            }
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+                lock.lock()
+                if isStopped {
+                    lock.unlock()
+                    newListener.cancel()
+                    continuation.resume(throwing: LocalOAuthError.cancelled)
+                    return
+                }
+                self.listener = newListener
+                self.startGate = gate
+                lock.unlock()
 
-            newListener.start(queue: queue)
+                guard gate.install(continuation) else {
+                    self.clearListenerIfMatching(newListener, gate: gate)
+                    return
+                }
+
+                newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                    guard let self, let newListener else { return }
+                    switch state {
+                    case .ready:
+                        let resolvedPort = newListener.port?.rawValue ?? 0
+                        self.lock.lock()
+                        guard self.listener === newListener else {
+                            self.lock.unlock()
+                            return
+                        }
+                        self.boundPort = resolvedPort
+                        if self.startGate === gate {
+                            self.startGate = nil
+                        }
+                        if resolvedPort == 0 {
+                            self.listener = nil
+                        }
+                        self.lock.unlock()
+                        if resolvedPort > 0 {
+                            gate.resolve(.success(resolvedPort), cancelListener: false)
+                        } else {
+                            gate.resolve(.failure(LocalOAuthError.invalidCallbackURL), cancelListener: true)
+                        }
+                    case .waiting(let nwError):
+                        self.lock.lock()
+                        guard self.listener === newListener else {
+                            self.lock.unlock()
+                            return
+                        }
+                        let isStarting = (self.startGate === gate)
+                        if isStarting {
+                            self.startGate = nil
+                            self.listener = nil
+                        }
+                        self.lock.unlock()
+                        if isStarting {
+                            gate.resolve(
+                                .failure(LocalOAuthError.tokenExchangeFailed("Loopback port busy: \(nwError.localizedDescription)")),
+                                cancelListener: true
+                            )
+                        }
+                    case .failed(let nwError):
+                        self.lock.lock()
+                        guard self.listener === newListener else {
+                            self.lock.unlock()
+                            return
+                        }
+                        let isStarting = (self.startGate === gate)
+                        if isStarting {
+                            self.startGate = nil
+                            self.listener = nil
+                        }
+                        self.lock.unlock()
+                        let failure = LocalOAuthError.tokenExchangeFailed("Loopback listener failed: \(nwError.localizedDescription)")
+                        if isStarting {
+                            gate.resolve(.failure(failure), cancelListener: true)
+                        } else {
+                            self.finishCallback(with: .failure(failure))
+                        }
+                    case .cancelled:
+                        self.lock.lock()
+                        guard self.listener === newListener else {
+                            self.lock.unlock()
+                            return
+                        }
+                        if self.startGate === gate {
+                            self.startGate = nil
+                        }
+                        self.listener = nil
+                        self.lock.unlock()
+                        gate.resolve(.failure(LocalOAuthError.cancelled), cancelListener: true)
+                    default:
+                        break
+                    }
+                }
+
+                newListener.newConnectionHandler = { [weak self] connection in
+                    self?.handleConnection(connection)
+                }
+
+                newListener.start(queue: queue)
+            }
+        } onCancel: {
+            self.clearListenerIfMatching(newListener, gate: gate)
+            gate.resolve(.failure(LocalOAuthError.cancelled), cancelListener: true)
         }
     }
 
@@ -226,16 +359,16 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         isStopped = true
         let activeListener = listener
         listener = nil
-        let startCont = startContinuation
-        startContinuation = nil
+        let activeStartGate = startGate
+        startGate = nil
         let cbCont = callbackContinuation
         callbackContinuation = nil
         lock.unlock()
 
+        activeStartGate?.resolve(.failure(LocalOAuthError.cancelled), cancelListener: true)
         activeListener?.stateUpdateHandler = nil
         activeListener?.newConnectionHandler = nil
         activeListener?.cancel()
-        startCont?.resume(throwing: LocalOAuthError.cancelled)
         cbCont?.resume(throwing: LocalOAuthError.cancelled)
     }
 
@@ -997,14 +1130,54 @@ public final class LocalAIAuthService: ObservableObject {
         guard var record = account(id: accountID), record.kind == .chatgptLocal else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
-        let wsAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: workspaceID)
+        let cleanWorkspaceID = workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveWorkspaceID = (cleanWorkspaceID?.isEmpty == false) ? cleanWorkspaceID : nil
+        let targetWorkspace = effectiveWorkspaceID.flatMap { wsID in
+            record.workspaces.first(where: { $0.id == wsID })
+        }
+
+        let wsAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: effectiveWorkspaceID)
         let acctAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
-        let wsAccess = workspaceID != nil
+        let wsAccess = effectiveWorkspaceID != nil
             ? KeychainVault.loadString(forKey: wsAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
         let acctAccess = KeychainVault.loadString(forKey: acctAccessKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strict Personal <-> Business workspace token isolation:
+        // Never fall back to account-level credentials for a Business/non-Personal workspace,
+        // or when the account-level JWT `chatGPTAccountID` belongs to a different workspace.
+        let acctJWTAccountID = acctAccess
+            .flatMap { $0.isEmpty ? nil : LocalJWTClaims.decodeJWT($0)?.chatGPTAccountID }?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowAccountFallback: Bool
+        if let wsID = effectiveWorkspaceID {
+            let isNonPersonalWorkspace: Bool
+            if let targetWorkspace {
+                isNonPersonalWorkspace = (targetWorkspace.classification != .personal)
+            } else {
+                isNonPersonalWorkspace = record.workspaces.contains(where: { $0.classification != .personal })
+            }
+            if isNonPersonalWorkspace {
+                allowAccountFallback = false
+            } else if let acctJWTAccountID, !acctJWTAccountID.isEmpty {
+                allowAccountFallback = (acctJWTAccountID == wsID)
+            } else {
+                allowAccountFallback = record.workspaces.count <= 1
+            }
+        } else {
+            allowAccountFallback = true
+        }
+
+        let workspaceReauthError: () -> LocalOAuthError = {
+            let title = targetWorkspace?.displayTitle ?? effectiveWorkspaceID ?? "Workspace"
+            return LocalOAuthError.refreshFailed(L10n.tr(
+                "Workspace '\(title)' yêu cầu đăng nhập SSO riêng để giữ cách ly token (không dùng lại token tài khoản Personal). Hãy bấm 'Đăng nhập lại Workspace (SSO)' trong Cấu hình AI.",
+                "Workspace '\(title)' requires dedicated SSO sign-in to preserve token isolation (account-level Personal tokens cannot be reused). Please tap 'Re-authenticate Workspace (SSO)' in AI Settings."
+            ))
+        }
+
         let existingAccess = (wsAccess?.isEmpty == false ? wsAccess : nil)
-            ?? (acctAccess?.isEmpty == false ? acctAccess : nil)
+            ?? (allowAccountFallback && acctAccess?.isEmpty == false ? acctAccess : nil)
 
         if !force, let token = existingAccess, !token.isEmpty {
             let now = Date()
@@ -1019,17 +1192,25 @@ public final class LocalAIAuthService: ObservableObject {
             }
         }
 
-        let wsRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: workspaceID)
+        let wsRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: effectiveWorkspaceID)
         let acctRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
-        let wsRefresh = workspaceID != nil
+        let wsRefresh = effectiveWorkspaceID != nil
             ? KeychainVault.loadString(forKey: wsRefreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
-        let acctRefresh = KeychainVault.loadString(forKey: acctRefreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let acctRefresh = allowAccountFallback
+            ? KeychainVault.loadString(forKey: acctRefreshKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
         let usedWorkspaceRefresh = (wsRefresh?.isEmpty == false)
         guard let refreshToken = (usedWorkspaceRefresh ? wsRefresh : acctRefresh),
               !refreshToken.isEmpty else {
-            if let token = existingAccess, !token.isEmpty {
-                return token
+            if !force, let token = existingAccess, !token.isEmpty {
+                let isAlreadyExpired = LocalJWTClaims.decodeJWT(token)?.expiresAt.map { Date() >= $0 } ?? false
+                if !isAlreadyExpired {
+                    return token
+                }
+            }
+            if effectiveWorkspaceID != nil && !allowAccountFallback {
+                throw workspaceReauthError()
             }
             throw LocalOAuthError.refreshFailed(L10n.tr(
                 "Phiên ChatGPT đã hết hạn. Vui lòng đăng nhập lại trong Cấu hình AI.",
@@ -1064,25 +1245,26 @@ public final class LocalAIAuthService: ObservableObject {
         let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
 
-        if usedWorkspaceRefresh && workspaceID != nil {
+        if usedWorkspaceRefresh && effectiveWorkspaceID != nil {
             KeychainVault.saveString(newAccess, forKey: wsAccessKey)
             if let newRefresh, !newRefresh.isEmpty {
                 KeychainVault.saveString(newRefresh, forKey: wsRefreshKey)
             }
         } else {
+            // Never copy account-level refreshed tokens into workspace-scoped keys.
             KeychainVault.saveString(newAccess, forKey: acctAccessKey)
-            if workspaceID != nil {
-                KeychainVault.saveString(newAccess, forKey: wsAccessKey)
-            }
             if let newRefresh, !newRefresh.isEmpty {
                 KeychainVault.saveString(newRefresh, forKey: acctRefreshKey)
-                if workspaceID != nil {
-                    KeychainVault.saveString(newRefresh, forKey: wsRefreshKey)
-                }
+            }
+            if let wsID = effectiveWorkspaceID,
+               let refreshedJWTAccountID = LocalJWTClaims.decodeJWT(newAccess)?.chatGPTAccountID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !refreshedJWTAccountID.isEmpty,
+               refreshedJWTAccountID != wsID {
+                throw workspaceReauthError()
             }
         }
 
-        if !usedWorkspaceRefresh || record.selectedWorkspaceID == workspaceID {
+        if !usedWorkspaceRefresh || record.selectedWorkspaceID == effectiveWorkspaceID {
             record.tokenExpiresAt = LocalJWTClaims.decodeJWT(newAccess)?.expiresAt ?? Date().addingTimeInterval(expiresIn)
         }
         record.lastRefreshedAt = Date()
@@ -1603,8 +1785,11 @@ public final class LocalAIAuthService: ObservableObject {
             let accountID = existing?.id ?? UUID()
             KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
             KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+            let googleRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
             if let refreshToken, !refreshToken.isEmpty {
-                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+                KeychainVault.saveString(refreshToken, forKey: googleRefreshKey)
+            } else {
+                KeychainVault.delete(forKey: googleRefreshKey)
             }
 
             let email = idClaims?.email ?? ""
@@ -1748,8 +1933,11 @@ public final class LocalAIAuthService: ObservableObject {
             let accountID = existing?.id ?? UUID()
             KeychainVault.delete(forKey: WorkspaceIsolationGuard.keychainAPIKey(accountID: accountID))
             KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil))
+            let anthropicRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
             if let refreshToken, !refreshToken.isEmpty {
-                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil))
+                KeychainVault.saveString(refreshToken, forKey: anthropicRefreshKey)
+            } else {
+                KeychainVault.delete(forKey: anthropicRefreshKey)
             }
 
             let record = LocalAIAccountRecord(
@@ -1975,28 +2163,72 @@ public final class LocalAIAuthService: ObservableObject {
 
     // MARK: - ASWebAuthenticationSession Runners
 
-    private final class OnceContinuationBox<T: Sendable>: @unchecked Sendable {
+    private final class CustomSchemeWebAuthGate: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<T, Error>?
+        private var continuation: CheckedContinuation<URL, Error>?
+        private var session: ASWebAuthenticationSession?
+        private var pendingResult: Result<URL, Error>?
+        private var isFinished = false
 
-        init(_ continuation: CheckedContinuation<T, Error>) {
+        func attach(continuation: CheckedContinuation<URL, Error>, session: ASWebAuthenticationSession) -> Bool {
+            lock.lock()
+            if isFinished {
+                let result = pendingResult ?? .failure(LocalOAuthError.cancelled)
+                pendingResult = nil
+                lock.unlock()
+                continuation.resume(with: result)
+                return false
+            }
+            if Task.isCancelled {
+                isFinished = true
+                lock.unlock()
+                continuation.resume(throwing: LocalOAuthError.cancelled)
+                return false
+            }
             self.continuation = continuation
+            self.session = session
+            lock.unlock()
+            return true
         }
 
-        func resume(returning value: T) {
-            lock.lock()
-            let cont = continuation
-            continuation = nil
-            lock.unlock()
-            cont?.resume(returning: value)
+        func resume(returning value: URL) {
+            finish(.success(value), cancelSession: false)
         }
 
         func resume(throwing error: Error) {
+            finish(.failure(error), cancelSession: false)
+        }
+
+        func cancel() {
+            finish(.failure(LocalOAuthError.cancelled), cancelSession: true)
+        }
+
+        private func finish(_ result: Result<URL, Error>, cancelSession: Bool) {
             lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return
+            }
+            isFinished = true
             let cont = continuation
             continuation = nil
+            let activeSession = session
+            session = nil
+            if cont == nil {
+                pendingResult = result
+            }
             lock.unlock()
-            cont?.resume(throwing: error)
+
+            if cancelSession, let activeSession {
+                if Thread.isMainThread {
+                    activeSession.cancel()
+                } else {
+                    DispatchQueue.main.async {
+                        activeSession.cancel()
+                    }
+                }
+            }
+            cont?.resume(with: result)
         }
     }
 
@@ -2005,30 +2237,40 @@ public final class LocalAIAuthService: ObservableObject {
         callbackScheme: String,
         ephemeral: Bool
     ) async throws -> URL {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
-            let box = OnceContinuationBox(continuation)
-            let session = ASWebAuthenticationSession(
-                url: authorizeURL,
-                callbackURLScheme: callbackScheme
-            ) { callbackURL, error in
-                if let callbackURL {
-                    box.resume(returning: callbackURL)
+        let gate = CustomSchemeWebAuthGate()
+        defer {
+            activeWebSession = nil
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+                let session = ASWebAuthenticationSession(
+                    url: authorizeURL,
+                    callbackURLScheme: callbackScheme
+                ) { callbackURL, error in
+                    if let callbackURL {
+                        gate.resume(returning: callbackURL)
+                        return
+                    }
+                    if let authError = error as? ASWebAuthenticationSessionError,
+                       authError.code == .canceledLogin {
+                        gate.resume(throwing: LocalOAuthError.cancelled)
+                        return
+                    }
+                    gate.resume(throwing: error ?? LocalOAuthError.invalidCallbackURL)
+                }
+                session.presentationContextProvider = anchor
+                session.prefersEphemeralWebBrowserSession = ephemeral
+                guard gate.attach(continuation: continuation, session: session) else {
                     return
                 }
-                if let authError = error as? ASWebAuthenticationSessionError,
-                   authError.code == .canceledLogin {
-                    box.resume(throwing: LocalOAuthError.cancelled)
-                    return
+                activeWebSession = session
+                if !session.start() {
+                    activeWebSession = nil
+                    gate.resume(throwing: LocalOAuthError.tokenExchangeFailed("Không thể mở cửa sổ đăng nhập hệ thống (ASWebAuthenticationSession)."))
                 }
-                box.resume(throwing: error ?? LocalOAuthError.invalidCallbackURL)
             }
-            session.presentationContextProvider = anchor
-            session.prefersEphemeralWebBrowserSession = ephemeral
-            activeWebSession = session
-            if !session.start() {
-                activeWebSession = nil
-                box.resume(throwing: LocalOAuthError.tokenExchangeFailed("Không thể mở cửa sổ đăng nhập hệ thống (ASWebAuthenticationSession)."))
-            }
+        } onCancel: {
+            gate.cancel()
         }
     }
 

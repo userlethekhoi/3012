@@ -97,6 +97,7 @@ struct ProjectAgentToolsSheet: View {
                     }
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: AppLanguage.current == .vietnamese)
             .navigationTitle("Project Agent")
             .onChange(of: draft) { _ in memorySaved = false }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng / Close") { dismiss() } } }

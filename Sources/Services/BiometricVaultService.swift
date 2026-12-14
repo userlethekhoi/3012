@@ -149,7 +149,9 @@ public final class BiometricVaultService: ObservableObject {
         case .active:
             refreshBiometryCapabilities()
             isPrivacyBlurActive = false
-            if isAppLockEnabled && isDeviceAuthAvailable, let leftAt = backgroundedAt {
+            if !isDeviceAuthAvailable {
+                isLocked = false
+            } else if isAppLockEnabled, let leftAt = backgroundedAt {
                 let elapsed = Date().timeIntervalSince(leftAt)
                 if elapsed < 0 || elapsed >= TimeInterval(lockGracePeriodSeconds) {
                     isLocked = true

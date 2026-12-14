@@ -44,10 +44,11 @@ enum CoreRegressionTests {
         testAIQuotaAndUsageCore()
         testOnDeviceAgentV3ToolsPolicy()
         testAIWebSearchAndMemoryCore()
+        try await testV960HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -6959,5 +6960,219 @@ enum CoreRegressionTests {
             hasMergeConflicts: false
         )
         precondition(agentToolSelection.contains("web_search"))
+    }
+
+    static func testV960HardeningRegressions() async throws {
+        let fm = FileManager.default
+
+        // 1. SQLiteRunnerCore Sandbox Hardening: block ATTACH & PRAGMA writable_schema while allowing normal SQL + PRAGMA table_info
+        #if canImport(SQLite3)
+        let attachResult = SQLiteRunnerCore.execute(sql: "ATTACH DATABASE ':memory:' AS ext;")
+        precondition(attachResult.failed)
+        precondition(attachResult.output.contains("[SQLite Error]"))
+
+        let writableSchemaResult = SQLiteRunnerCore.execute(sql: "PRAGMA writable_schema = ON;")
+        precondition(writableSchemaResult.failed)
+        precondition(writableSchemaResult.output.contains("[SQLite Error]"))
+
+        let normalSQLResult = SQLiteRunnerCore.execute(sql: """
+        CREATE TABLE hardening_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+        INSERT INTO hardening_items (label) VALUES ('safe-row');
+        SELECT id, label FROM hardening_items;
+        PRAGMA table_info(hardening_items);
+        """)
+        precondition(!normalSQLResult.failed)
+        precondition(normalSQLResult.statementsExecuted == 4)
+        precondition(normalSQLResult.rowsReturned == 3)
+        precondition(normalSQLResult.output.contains("safe-row"))
+        precondition(normalSQLResult.output.contains("label"))
+        #endif
+
+        // 2. CommonJSModuleResolver SecretGuard & Symlink Hardening
+        let cjsRoot = try fixture()
+        defer { try? fm.removeItem(at: cjsRoot) }
+        try #"{"client_secret":"blocked"}"#.write(to: cjsRoot.appendingPathComponent("credentials.json"), atomically: true, encoding: .utf8)
+        try "APP_SECRET=blocked\n".write(to: cjsRoot.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        try #"{"api_key":"blocked"}"#.write(to: cjsRoot.appendingPathComponent("secrets.json"), atomically: true, encoding: .utf8)
+        try "module.exports = { answer: 42 };".write(to: cjsRoot.appendingPathComponent("helper.js"), atomically: true, encoding: .utf8)
+        try #"{"ok":true,"version":"9.6.0"}"#.write(to: cjsRoot.appendingPathComponent("data.json"), atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(
+            at: cjsRoot.appendingPathComponent("linked.json"),
+            withDestinationURL: cjsRoot.appendingPathComponent("data.json")
+        )
+
+        let cjsResolver = CommonJSModuleResolver(root: cjsRoot)
+        expectFailure { _ = try cjsResolver.resolve("./credentials.json", from: "index.js") }
+        expectFailure { _ = try cjsResolver.resolve("./.env", from: "index.js") }
+        expectFailure { _ = try cjsResolver.resolve("./secrets.json", from: "index.js") }
+        expectFailure { _ = try cjsResolver.resolve("./linked.json", from: "index.js") }
+
+        let helperModule = try cjsResolver.resolve("./helper.js", from: "index.js")
+        precondition(helperModule.path == "helper.js" && !helperModule.json && helperModule.source.contains("42"))
+        let dataModule = try cjsResolver.resolve("./data.json", from: "index.js")
+        precondition(dataModule.path == "data.json" && dataModule.json && dataModule.source.contains("9.6.0"))
+
+        // 3. AIWebSearchCore.formatSearchResultsForAgent Pure-Secret Redaction
+        let pureSecretQuery = ["ghp", "_", "1234567890abcdefghijklmnop"].joined()
+        let emptyRedacted = AIWebSearchCore.formatSearchResultsForAgent(query: pureSecretQuery, results: [])
+        precondition(emptyRedacted.contains("\"[redacted]\""))
+        precondition(!emptyRedacted.contains(pureSecretQuery))
+
+        let populatedRedacted = AIWebSearchCore.formatSearchResultsForAgent(
+            query: pureSecretQuery,
+            results: [
+                AIWebSearchResult(
+                    title: "Swift Documentation",
+                    url: "https://swift.org/documentation/",
+                    snippet: "Official language docs."
+                )
+            ]
+        )
+        precondition(populatedRedacted.hasPrefix("Web search results for \"[redacted]\":"))
+        precondition(!populatedRedacted.contains(pureSecretQuery))
+
+        // 4. HTTPCollectionCore Cyclic Variable Isolation
+        let cyclicHTTP = """
+        @a = {{b}}
+        @b = {{a}}
+
+        GET https://example.com/{{a}}/{{b}}
+        """
+        let cyclicDoc = HTTPCollectionCore.parse(cyclicHTTP)
+        precondition(cyclicDoc.variables["a"] == "{{b}}")
+        precondition(cyclicDoc.variables["b"] == "{{a}}")
+        precondition(cyclicDoc.requests.count == 1)
+
+        let cyclicSecretA = ["leak", "_", "secretA_987654321"].joined()
+        let cyclicSecretB = ["leak", "_", "secretB_987654321"].joined()
+        var queriedSecretKeys: [String] = []
+        let cyclicResolved = HTTPCollectionCore.interpolate(
+            "https://example.com/{{a}}/{{b}}",
+            fileVariables: cyclicDoc.variables,
+            secretResolver: { key in
+                queriedSecretKeys.append(key)
+                if key == "a" { return cyclicSecretA }
+                if key == "b" { return cyclicSecretB }
+                return nil
+            }
+        )
+        precondition(cyclicResolved.resolved == "https://example.com/{{a}}/{{b}}")
+        precondition(cyclicResolved.missingKeys.isEmpty)
+        precondition(!cyclicResolved.resolved.contains(cyclicSecretA))
+        precondition(!cyclicResolved.resolved.contains(cyclicSecretB))
+        precondition(queriedSecretKeys.isEmpty)
+
+        // 5. ProjectAgentRepository.checkpoints() Corrupt JSON Tolerance
+        let cpBase = try fixture()
+        defer { try? fm.removeItem(at: cpBase) }
+        let cpRoot = cpBase.appendingPathComponent("workspace")
+        let cpStoreDir = cpBase.appendingPathComponent("store")
+        try fm.createDirectory(at: cpRoot, withIntermediateDirectories: true)
+        let repo = ProjectAgentRepository(root: cpRoot, directory: cpStoreDir)
+
+        let validCheckpoint = try await repo.apply(
+            changes: [ProjectFileChange(path: "hello.swift", before: nil, after: "let v = 960\n")],
+            label: "Valid v9.6.0 checkpoint",
+            messageID: nil,
+            editIDs: []
+        )
+        let corruptURL = cpStoreDir
+            .appendingPathComponent("checkpoints")
+            .appendingPathComponent("corrupt-truncated.json")
+        try Data("{\"id\":\"00000000-0000-0000-0000-000000000000\",\"label\":\"trunc".utf8).write(to: corruptURL)
+
+        let survivingCheckpoints = try await repo.checkpoints()
+        precondition(survivingCheckpoints.count == 1)
+        precondition(survivingCheckpoints[0].id == validCheckpoint.id)
+        precondition(survivingCheckpoints[0].label == "Valid v9.6.0 checkpoint")
+        precondition(survivingCheckpoints[0].state == .applied)
+        precondition(!fm.fileExists(atPath: corruptURL.path))
+        precondition(fm.fileExists(atPath: corruptURL.appendingPathExtension("corrupt").path))
+
+        let followUpCheckpoint = try await repo.apply(
+            changes: [ProjectFileChange(path: "hello.swift", before: "let v = 960\n", after: "let v = 961\n")],
+            label: "Follow-up after corrupt quarantine",
+            messageID: nil,
+            editIDs: []
+        )
+        precondition(followUpCheckpoint.state == .applied)
+        let afterFollowUp = try await repo.checkpoints()
+        precondition(afterFollowUp.count == 2)
+        precondition(afterFollowUp.contains(where: { $0.id == validCheckpoint.id }))
+        precondition(afterFollowUp.contains(where: { $0.id == followUpCheckpoint.id }))
+
+        // 6. EditorProToolsCore.InlineColorLiteral Stable Identity
+        let colorSourceBefore = "let accent = \"#2563EB\"\nlet bg = \"#0F172A\""
+        let colorSourceAfter = "let accent = \"#10B981\"\nlet bg = \"#0F172A\""
+        let detectedBefore = EditorVisualDecorationCore.detectInlineColors(in: colorSourceBefore)
+        let detectedAfter = EditorVisualDecorationCore.detectInlineColors(in: colorSourceAfter)
+        precondition(detectedBefore.count == 2 && detectedAfter.count == 2)
+        precondition(detectedBefore[0].hexString == "#2563EB" && detectedAfter[0].hexString == "#10B981")
+        precondition(detectedBefore[0].lineNumber == detectedAfter[0].lineNumber)
+        precondition(detectedBefore[0].utf16Range.location == detectedAfter[0].utf16Range.location)
+        precondition(detectedBefore[0].id == detectedAfter[0].id)
+        precondition(detectedBefore[0].id != detectedBefore[1].id)
+
+        let directColorA = InlineColorLiteral(
+            lineNumber: 12,
+            hexString: "#FF0000",
+            rawText: "#FF0000",
+            utf16Range: NSRange(location: 140, length: 7)
+        )
+        let directColorB = InlineColorLiteral(
+            lineNumber: 12,
+            hexString: "#00FF00",
+            rawText: "#00FF00",
+            utf16Range: NSRange(location: 140, length: 7)
+        )
+        precondition(directColorA.id == directColorB.id)
+        precondition(directColorA.id == "12-140")
+
+        // 7. AIMemoryCore.stripManagedRulesBlock Deleted-Memory Non-Resurrection
+        let userRulesMarkdown = """
+        # Workspace Rules
+        - Preserve manual user rules outside managed block.
+        - Never bypass SecretGuard.
+        """
+        let syncedMemories: [AIMemoryItem] = [
+            AIMemoryItem(
+                content: "Temporary project memory that user deletes later.",
+                scope: .project,
+                workspacePath: "/demo/v960",
+                isEnabled: true
+            ),
+            AIMemoryItem(
+                content: "Second managed-only memory bullet.",
+                scope: .project,
+                workspacePath: "/demo/v960",
+                isEnabled: true
+            )
+        ]
+        let mergedRules = AIMemoryCore.mergeIntoRulesMarkdown(
+            existing: userRulesMarkdown,
+            projectMemories: syncedMemories
+        )
+        precondition(mergedRules.contains(AIMemoryCore.rulesMarkerStart))
+        precondition(mergedRules.contains(AIMemoryCore.rulesMarkerEnd))
+        precondition(mergedRules.contains("- Temporary project memory that user deletes later."))
+        precondition(mergedRules.contains("- Second managed-only memory bullet."))
+
+        let strippedRules = AIMemoryCore.stripManagedRulesBlock(mergedRules)
+        let importedAfterStrip = AIMemoryCore.parseRulesMarkdown(strippedRules)
+        precondition(importedAfterStrip == [
+            "Preserve manual user rules outside managed block.",
+            "Never bypass SecretGuard."
+        ])
+        precondition(!importedAfterStrip.contains("Temporary project memory that user deletes later."))
+        precondition(!importedAfterStrip.contains("Second managed-only memory bullet."))
+
+        let mergedAfterDeletion = AIMemoryCore.mergeIntoRulesMarkdown(
+            existing: mergedRules,
+            projectMemories: []
+        )
+        precondition(mergedAfterDeletion.contains("- Preserve manual user rules outside managed block."))
+        precondition(mergedAfterDeletion.contains("- Never bypass SecretGuard."))
+        precondition(!mergedAfterDeletion.contains("Temporary project memory that user deletes later."))
+        precondition(!mergedAfterDeletion.contains("Second managed-only memory bullet."))
     }
 }

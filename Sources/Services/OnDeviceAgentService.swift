@@ -884,7 +884,15 @@ public final class OnDeviceAgentService: ObservableObject {
                 // Combine native tool calls (built-in + mcp__*) & XML <agent_tool> fallback invocations cleanly
                 let xmlParsed = OnDeviceAgentToolParser.extract(from: turnOutput.text)
                 var plannedCalls: [PlannedToolCall] = []
-                var seenKeys: Set<String> = []
+                var seenNativeCallIDs: Set<String> = []
+                var seenSemanticKeys: Set<String> = []
+
+                func dedupKey(for inv: AgentToolInvocation) -> String {
+                    let canonicalArgs = inv.arguments.keys.sorted().map {
+                        "\($0)=\(inv.arguments[$0] ?? "")"
+                    }.joined(separator: "\u{1F}")
+                    return "\(inv.tool.rawValue)\u{1E}\(canonicalArgs)\u{1E}\(inv.rawBody)"
+                }
 
                 func makeAuthoritativeMCPCall(callID: String, qualifiedName: String, argumentsJSON: String) -> PlannedToolCall {
                     let desc = MCPClientService.shared.descriptor(forQualifiedName: qualifiedName)
@@ -900,6 +908,20 @@ public final class OnDeviceAgentService: ObservableObject {
                     return PlannedToolCall(callID: callID, invocation: inv, mcpDescriptor: desc)
                 }
 
+                func appendNativePlannedCall(_ planned: PlannedToolCall) {
+                    let semanticKey = dedupKey(for: planned.invocation)
+                    let trimmedID = planned.callID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedID.isEmpty {
+                        // Never collapse distinct native tool calls with distinct non-empty callIDs.
+                        if seenNativeCallIDs.insert(trimmedID).inserted {
+                            seenSemanticKeys.insert(semanticKey)
+                            plannedCalls.append(planned)
+                        }
+                    } else if seenSemanticKeys.insert(semanticKey).inserted {
+                        plannedCalls.append(planned)
+                    }
+                }
+
                 for nativeCall in turnOutput.toolCalls {
                     let trimmedName = nativeCall.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmedName.hasPrefix("mcp__") || MCPClientCore.parseQualifiedToolName(trimmedName) != nil {
@@ -908,10 +930,7 @@ public final class OnDeviceAgentService: ObservableObject {
                             qualifiedName: trimmedName,
                             argumentsJSON: nativeCall.argumentsJSON
                         )
-                        let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
-                        if seenKeys.insert(key).inserted {
-                            plannedCalls.append(planned)
-                        }
+                        appendNativePlannedCall(planned)
                     } else if let inv = nativeCall.toInvocation() {
                         if inv.tool == .mcpTool {
                             let rawQualified = (inv.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -924,39 +943,31 @@ public final class OnDeviceAgentService: ObservableObject {
                                 qualifiedName: qName,
                                 argumentsJSON: rawArgs
                             )
-                            let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
-                            if seenKeys.insert(key).inserted {
-                                plannedCalls.append(planned)
-                            }
+                            appendNativePlannedCall(planned)
                         } else {
-                            let key = "\(inv.tool.rawValue)|\(inv.targetSummary)|\(inv.rawBody.prefix(64))"
-                            if seenKeys.insert(key).inserted {
-                                plannedCalls.append(PlannedToolCall(callID: nativeCall.id, invocation: inv, mcpDescriptor: nil))
-                            }
+                            appendNativePlannedCall(PlannedToolCall(callID: nativeCall.id, invocation: inv, mcpDescriptor: nil))
                         }
                     }
                 }
                 for xmlInv in xmlParsed.invocations {
+                    let planned: PlannedToolCall
                     if xmlInv.tool == .mcpTool {
                         let rawQualified = (xmlInv.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         let qName = rawQualified.isEmpty
                             ? (xmlInv.arguments["tool_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                             : rawQualified
                         let rawArgs = xmlInv.arguments["arguments_json"] ?? xmlInv.rawBody
-                        let planned = makeAuthoritativeMCPCall(
+                        planned = makeAuthoritativeMCPCall(
                             callID: xmlInv.id.uuidString,
                             qualifiedName: qName,
                             argumentsJSON: rawArgs
                         )
-                        let key = "\(planned.invocation.tool.rawValue)|\(planned.invocation.targetSummary)|\(planned.invocation.rawBody.prefix(64))"
-                        if seenKeys.insert(key).inserted {
-                            plannedCalls.append(planned)
-                        }
                     } else {
-                        let key = "\(xmlInv.tool.rawValue)|\(xmlInv.targetSummary)|\(xmlInv.rawBody.prefix(64))"
-                        if seenKeys.insert(key).inserted {
-                            plannedCalls.append(PlannedToolCall(callID: xmlInv.id.uuidString, invocation: xmlInv, mcpDescriptor: nil))
-                        }
+                        planned = PlannedToolCall(callID: xmlInv.id.uuidString, invocation: xmlInv, mcpDescriptor: nil)
+                    }
+                    let key = dedupKey(for: planned.invocation)
+                    if seenSemanticKeys.insert(key).inserted {
+                        plannedCalls.append(planned)
                     }
                 }
 

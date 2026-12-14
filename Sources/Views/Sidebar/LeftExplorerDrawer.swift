@@ -533,8 +533,29 @@ public struct LeftExplorerDrawer: View {
         .sheet(isPresented: $showAddVPSSheet) {
             vpsEditorSheet()
                 .onAppear {
-                    cachedSSHPublicKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
+                    if cachedSSHPublicKey.isEmpty {
+                        cachedSSHPublicKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
+                    }
                 }
+        }
+        .onChange(of: sshService.activeTunnels) { tunnels in
+            if tunnels.isEmpty {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+            } else if preferences.keepServerInBackground {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+            }
+        }
+        .onChange(of: sshService.isConnected) { connected in
+            if !connected {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+            }
+        }
+        .onChange(of: preferences.keepServerInBackground) { keepAlive in
+            if !keepAlive {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+            } else if sshService.isConnected && !sshService.activeTunnels.isEmpty {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+            }
         }
     }
 
@@ -1160,10 +1181,10 @@ public struct LeftExplorerDrawer: View {
                     HStack(spacing: 5) {
                         Button {
                             StudioKeyboardDismiss.dismiss()
+                            guard workspace.saveAllTabs() else { return }
                             let msg = commitMessageInput
                             commitMessageInput = ""
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
-                            guard workspace.saveAllTabs() else { return }
                             Task {
                                 await gitService.commitAll(
                                     message: msg,
@@ -1575,7 +1596,10 @@ public struct LeftExplorerDrawer: View {
                         Spacer()
                         if active {
                             Button("Ngắt") {
-                                Task { await sshService.disconnect() }
+                                Task {
+                                    await sshService.disconnect()
+                                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                                }
                             }
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundColor(.red)
@@ -1658,7 +1682,6 @@ public struct LeftExplorerDrawer: View {
                             Button("Forward") {
                                 if let p = UInt16(tunnelPortString) {
                                     sshService.startLocalPortForward(localPort: p, remotePort: p)
-                                    liveServer.updateBackgroundKeepAlive(enabled: true)
                                 }
                             }
                             .font(.system(size: 11, weight: .bold))
@@ -1676,6 +1699,9 @@ public struct LeftExplorerDrawer: View {
                                     .foregroundColor(palette.isDark ? .cyan : .blue)
                                 Spacer()
                                 Button("Safari") {
+                                    if preferences.keepServerInBackground {
+                                        AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+                                    }
                                     if let u = URL(string: "http://localhost:\(t.localPort)") {
                                         UIApplication.shared.open(u)
                                     }
@@ -1685,6 +1711,9 @@ public struct LeftExplorerDrawer: View {
 
                                 Button {
                                     sshService.stopLocalPortForward(localPort: t.localPort)
+                                    if sshService.activeTunnels.isEmpty {
+                                        AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                                    }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundColor(.red)
                                 }
@@ -1916,7 +1945,7 @@ public struct LeftExplorerDrawer: View {
                     TextField("IP hoặc Domain (vd: 103.x.x.x)", text: $draftVPS.host)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("Port SSH", value: $draftVPS.port, format: .number)
+                    TextField("Port SSH", value: $draftVPS.port, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
                     TextField("Username (vd: root, ubuntu)", text: $draftVPS.username)
                         .autocorrectionDisabled()
@@ -1940,14 +1969,21 @@ public struct LeftExplorerDrawer: View {
                             Text("Public Key Ed25519 của thiết bị (Dán vào ~/.ssh/authorized_keys trên VPS):")
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
-                            Text(cachedSSHPublicKey.isEmpty ? KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine : cachedSSHPublicKey)
+                            Text(cachedSSHPublicKey.isEmpty ? "Đang tải Public Key Ed25519..." : cachedSSHPublicKey)
                                 .font(.system(size: 10, design: .monospaced))
                                 .lineLimit(3)
                             Button {
-                                let pubKey = cachedSSHPublicKey.isEmpty ? KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine : cachedSSHPublicKey
-                                UIPasteboard.general.string = pubKey
+                                if cachedSSHPublicKey.isEmpty {
+                                    cachedSSHPublicKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
+                                }
+                                UIPasteboard.general.string = cachedSSHPublicKey
                             } label: {
                                 Label("Copy SSH Public Key", systemImage: "doc.on.doc")
+                            }
+                        }
+                        .onAppear {
+                            if cachedSSHPublicKey.isEmpty {
+                                cachedSSHPublicKey = KeychainVault.generateOrLoadDeviceEd25519Key().publicKeyAuthorizedLine
                             }
                         }
                     }

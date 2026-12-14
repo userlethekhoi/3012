@@ -1348,6 +1348,7 @@ public struct GitHubAccountAndReposSheet: View {
 
                             HStack(spacing: 8) {
                                 Button {
+                                    prErrorMessage = nil
                                     selectedPRFiles = []
                                     prReviewComment = ""
                                     selectedPRForReview = pr
@@ -1450,7 +1451,33 @@ public struct GitHubAccountAndReposSheet: View {
 
     private func prReviewDetailSheet(pr: GitHubPullRequestItem) -> some View {
         CompatibleNavigationContainer {
-            List {
+            VStack(spacing: 0) {
+                if let err = prErrorMessage, !err.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.red)
+                            .font(.system(size: 13))
+                        Text(err)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            prErrorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.red.opacity(0.12))
+                    Divider()
+                }
+
+                List {
                 Section(preferences.tr("Thông tin PR #\(pr.number)", "PR #\(pr.number) Overview")) {
                     Text(pr.title)
                         .font(.system(size: 14, weight: .bold))
@@ -1557,6 +1584,7 @@ public struct GitHubAccountAndReposSheet: View {
                             .padding(.vertical, 3)
                         }
                     }
+                }
                 }
             }
             .navigationTitle("PR #\(pr.number)")

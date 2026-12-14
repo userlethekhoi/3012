@@ -216,8 +216,56 @@ public final class TheosBuildService: ObservableObject {
     public var onOpenTerminalForLiveMake: (() -> Void)?
     public var onBeforeRemoteMake: (() -> Void)?
 
+    private final class DirectMakeCompletionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Int?, Never>?
+        private var pendingResult: Int?
+        private var hasPending = false
+        private var isFinished = false
+
+        func install(_ continuation: CheckedContinuation<Int?, Never>) {
+            lock.lock()
+            if isFinished {
+                let value = hasPending ? pendingResult : nil
+                pendingResult = nil
+                hasPending = false
+                lock.unlock()
+                continuation.resume(returning: value)
+                return
+            }
+            if Task.isCancelled {
+                isFinished = true
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func finish(exitCode: Int?) {
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return
+            }
+            isFinished = true
+            let cont = continuation
+            continuation = nil
+            if cont == nil {
+                pendingResult = exitCode
+                hasPending = true
+            }
+            lock.unlock()
+            cont?.resume(returning: exitCode)
+        }
+    }
+
     private var activeTask: Task<Void, Never>?
     private var buildGeneration: Int = 0
+    private var directMakeGeneration: UInt64 = 0
+    private weak var activeDirectMakeSSHService: SSHWorkspaceService?
+    private var directMakeGate: DirectMakeCompletionGate?
     private var activeJobID: String?
     private var activeBuildBaseURL: URL?
     private let deviceID: String
@@ -790,6 +838,12 @@ public final class TheosBuildService: ObservableObject {
     public func cancelBuild() {
         let jobToCancel = activeJobID
         let cancelBase = activeBuildBaseURL ?? normalizedBaseURL()
+        activeJobID = nil
+        directMakeGeneration &+= 1
+        activeDirectMakeSSHService?.onPTYMakeCompleted = nil
+        activeDirectMakeSSHService = nil
+        directMakeGate?.finish(exitCode: nil)
+        directMakeGate = nil
         activeTask?.cancel()
         activeTask = nil
         activeBuildBaseURL = nil
@@ -797,7 +851,7 @@ public final class TheosBuildService: ObservableObject {
         buildStatusText = "Đã huỷ build."
         appendLog("\n[3012] Người dùng đã huỷ tiến trình build.\n", runner: nil)
 
-        if let jobID = jobToCancel, let base = cancelBase {
+        if let jobID = jobToCancel, Self.isValidJobID(jobID), let base = cancelBase {
             let deleteURL = base.appendingPathComponent("v1/builds/\(jobID)")
             let dev = deviceID
             Task.detached {
@@ -1192,8 +1246,14 @@ public final class TheosBuildService: ObservableObject {
     ) async {
         do {
             var job = initialJob
+            guard Self.isValidJobID(job.id) else {
+                appendLog("\n[3012] Máy chủ trả về mã phiên build (job.id) không hợp lệ.\n", runner: runner)
+                buildStatusText = "Job ID không hợp lệ"
+                return
+            }
+            let validatedJobID = job.id
             activeBuildBaseURL = primaryBase
-            activeJobID = job.id
+            activeJobID = validatedJobID
             var logOffset = job.logOffset ?? 0
             if let initialLog = job.log, !initialLog.isEmpty {
                 appendLog(initialLog, runner: runner)
@@ -1220,7 +1280,7 @@ public final class TheosBuildService: ObservableObject {
                 do {
                     let pollResult = try await performTheosRequest(
                         primaryBaseURL: pollBase,
-                        escapedPath: "v1/builds/\(job.id)",
+                        escapedPath: "v1/builds/\(validatedJobID)",
                         queryItems: [URLQueryItem(name: "since", value: "\(logOffset)")],
                         method: "GET",
                         headers: ["X-Device-ID": deviceID],
@@ -1251,6 +1311,11 @@ public final class TheosBuildService: ObservableObject {
                     }
 
                     job = try JSONDecoder().decode(TheosBuildJobResponse.self, from: pollResult.data)
+                    guard Self.isValidJobID(job.id), job.id == validatedJobID else {
+                        appendLog("\n[3012] Máy chủ trả về job.id không khớp phiên build hiện tại.\n", runner: runner)
+                        buildStatusText = "Job ID không hợp lệ"
+                        return
+                    }
                     if consecutivePollFailures > 0 {
                         appendLog("\n[3012] Đã khôi phục kết nối theo dõi build.\n", runner: runner)
                     }
@@ -1291,7 +1356,7 @@ public final class TheosBuildService: ObservableObject {
                     let outURL = packagesDir.appendingPathComponent(safeName)
                     let ok = try await downloadTheosArtifactToFile(
                         baseURL: dlBase,
-                        jobID: job.id,
+                        jobID: validatedJobID,
                         fileName: f.name,
                         destinationURL: outURL,
                         runner: runner
@@ -1352,23 +1417,28 @@ public final class TheosBuildService: ObservableObject {
         let remoteDir = prepared.remoteDir
         lastRemoteBuildDir = remoteDir
 
-        let capturedRoot = workspaceRoot
-        let capturedRemoteDir = remoteDir
-        sshService.onPTYMakeCompleted = { [weak self, weak sshService] exitCode in
-            guard let self, let sshService else { return }
-            Task { @MainActor in
-                if exitCode == 0 {
-                    await self.pullCompiledArtifactsFromVPS(
-                        remoteProjectDir: capturedRemoteDir,
-                        localWorkspaceRoot: capturedRoot,
-                        sshService: sshService,
-                        runner: runner,
-                        onWorkspaceChanged: onWorkspaceChanged
-                    )
-                } else {
-                    self.buildStatusText = "make trên VPS báo lỗi (exit \(exitCode))"
-                    self.appendLog("\n[3012] make trên Terminal VPS thoát với mã lỗi \(exitCode).\n", runner: runner)
+        directMakeGeneration &+= 1
+        let makeGen = directMakeGeneration
+        let gate = DirectMakeCompletionGate()
+        activeDirectMakeSSHService = sshService
+        directMakeGate = gate
+
+        defer {
+            if directMakeGeneration == makeGen {
+                sshService.onPTYMakeCompleted = nil
+                if activeDirectMakeSSHService === sshService {
+                    activeDirectMakeSSHService = nil
                 }
+                if directMakeGate === gate {
+                    directMakeGate = nil
+                }
+            }
+        }
+
+        sshService.onPTYMakeCompleted = { [weak self] exitCode in
+            Task { @MainActor [weak self] in
+                guard let self, self.directMakeGeneration == makeGen else { return }
+                gate.finish(exitCode: exitCode)
             }
         }
 
@@ -1381,6 +1451,44 @@ public final class TheosBuildService: ObservableObject {
         appendLog("[3012] Đã mở Terminal VPS và chạy make trực tiếp tại \(remoteDir)\n", runner: runner)
         buildStatusText = "Đang chạy make trực tiếp trên Terminal VPS..."
         sshService.sendPTYCommand(cmd)
+
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 900 * 1_000_000_000)
+            } catch {
+                return
+            }
+            gate.finish(exitCode: nil)
+        }
+        defer { timeoutTask.cancel() }
+
+        let completedExitCode: Int? = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Int?, Never>) in
+                gate.install(continuation)
+            }
+        } onCancel: {
+            gate.finish(exitCode: nil)
+        }
+
+        guard !Task.isCancelled, directMakeGeneration == makeGen else { return }
+        guard let exitCode = completedExitCode else {
+            buildStatusText = "Quá thời gian chờ make trên VPS"
+            appendLog("\n[3012] Quá thời gian chờ make trên Terminal VPS (900s).\n", runner: runner)
+            return
+        }
+
+        if exitCode == 0 {
+            await pullCompiledArtifactsFromVPS(
+                remoteProjectDir: remoteDir,
+                localWorkspaceRoot: workspaceRoot,
+                sshService: sshService,
+                runner: runner,
+                onWorkspaceChanged: onWorkspaceChanged
+            )
+        } else {
+            buildStatusText = "make trên VPS báo lỗi (exit \(exitCode))"
+            appendLog("\n[3012] make trên Terminal VPS thoát với mã lỗi \(exitCode).\n", runner: runner)
+        }
     }
 
     // MARK: - Mode 2B: Private SSH VPS Build (Incremental Delta Sync + Persistent Workspace)
@@ -2061,6 +2169,9 @@ public final class TheosBuildService: ObservableObject {
         destinationURL: URL,
         runner: CodeRunnerService
     ) async throws -> Bool {
+        guard Self.isValidJobID(jobID) else {
+            return false
+        }
         let encodedFile = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
         var rawBase = baseURL.absoluteString
         while rawBase.hasSuffix("/") { rawBase.removeLast() }
@@ -2137,6 +2248,43 @@ public final class TheosBuildService: ObservableObject {
     }
 
     // MARK: - Helpers & Streaming CAS Scanner
+    nonisolated private static func isValidJobID(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 128 else { return false }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57)
+                || (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122)
+                || v == 45
+                || v == 95
+        }
+    }
+
+    nonisolated private static func isSensitiveTheosPackagingPath(
+        relPath: String,
+        itemName: String,
+        isDirectory: Bool
+    ) -> Bool {
+        let lowerName = itemName.lowercased()
+        if lowerName == ".ssh" || lowerName == ".aws" {
+            return true
+        }
+        if isDirectory {
+            return AgentContextSecretGuard.isSensitivePath(relPath)
+        }
+        if lowerName == ".env" || lowerName.hasPrefix(".env.") {
+            return true
+        }
+        let ext = (itemName as NSString).pathExtension.lowercased()
+        let sensitiveExts: Set<String> = [
+            "p12", "pfx", "pem", "key", "p8", "mobileprovision", "provisionprofile"
+        ]
+        if sensitiveExts.contains(ext) {
+            return true
+        }
+        return AgentContextSecretGuard.isSensitivePath(relPath)
+    }
+
     nonisolated private static func formatByteCount(_ bytes: Int64) -> String {
         if bytes <= 0 { return "0 KB" }
         if bytes < 1024 { return "\(bytes) B" }
@@ -2169,10 +2317,14 @@ public final class TheosBuildService: ObservableObject {
         let projectName = sanitizeRemoteSlug(workspaceRoot.lastPathComponent)
         let excludedDirs: Set<String> = [
             ".git", ".theos", "packages", ".build", "build",
-            "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__"
+            "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__",
+            ".ssh", ".aws"
         ]
         let excludedDirSuffixes = [".dsym", ".xcarchive"]
-        let excludedFileExts: Set<String> = ["ipa", "tipa", "deb", "dmg", "iso"]
+        let excludedFileExts: Set<String> = [
+            "ipa", "tipa", "deb", "dmg", "iso",
+            "p12", "pfx", "pem", "key", "p8", "mobileprovision", "provisionprofile"
+        ]
         let canonicalRoot = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
 
@@ -2235,6 +2387,9 @@ public final class TheosBuildService: ObservableObject {
             let rel = String(canonicalItem.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !rel.isEmpty, !rel.contains(".."), rel.count <= 240 else { continue }
             guard rel.split(separator: "/").count <= 12 else { continue }
+            if isSensitiveTheosPackagingPath(relPath: rel, itemName: name, isDirectory: false) {
+                continue
+            }
 
             if files.count >= maxCommunityProjectFiles {
                 truncatedReason = "Dự án vượt quá giới hạn \(maxCommunityProjectFiles) file."
@@ -2472,10 +2627,14 @@ public final class TheosBuildService: ObservableObject {
         let fm = FileManager.default
         let excludedDirs: Set<String> = [
             ".git", ".theos", "packages", ".build", "build",
-            "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__"
+            "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__",
+            ".ssh", ".aws"
         ]
         let excludedDirSuffixes = [".dsym", ".xcarchive"]
-        let excludedFileExts: Set<String> = ["ipa", "tipa", "deb", "dmg", "iso"]
+        let excludedFileExts: Set<String> = [
+            "ipa", "tipa", "deb", "dmg", "iso",
+            "p12", "pfx", "pem", "key", "p8", "mobileprovision", "provisionprofile"
+        ]
         let canonicalRoot = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
 
@@ -2513,6 +2672,9 @@ public final class TheosBuildService: ObservableObject {
             guard canonicalItem.hasPrefix(rootPrefix) else { continue }
             let rel = String(canonicalItem.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !rel.isEmpty, !rel.contains("..") else { continue }
+            if isSensitiveTheosPackagingPath(relPath: rel, itemName: name, isDirectory: false) {
+                continue
+            }
             guard let data = try? Data(contentsOf: url) else { continue }
             let digest = SHA256.hash(data: data)
             let hex = digest.map { String(format: "%02x", $0) }.joined()
@@ -2537,10 +2699,14 @@ public final class TheosBuildService: ObservableObject {
             try fm.createDirectory(at: projectStage, withIntermediateDirectories: true)
             let excludedDirs: Set<String> = [
                 ".git", ".theos", "packages", ".build", "build",
-                "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__"
+                "node_modules", "__MACOSX", ".swiftpm", "DerivedData", "__pycache__",
+                ".ssh", ".aws"
             ]
             let excludedDirSuffixes = [".dsym", ".xcarchive"]
-            let excludedFileExts: Set<String> = ["ipa", "tipa", "deb", "dmg", "iso"]
+            let excludedFileExts: Set<String> = [
+                "ipa", "tipa", "deb", "dmg", "iso",
+                "p12", "pfx", "pem", "key", "p8", "mobileprovision", "provisionprofile"
+            ]
             let canonicalRoot = WorkspaceManager.canonicalPath(workspaceRoot)
             let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
             if let enumerator = fm.enumerator(
@@ -2575,6 +2741,10 @@ public final class TheosBuildService: ObservableObject {
                     }
                     let rel = String(canonicalItem.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     guard !rel.isEmpty else { continue }
+                    if isSensitiveTheosPackagingPath(relPath: rel, itemName: name, isDirectory: isDir) {
+                        if isDir { enumerator.skipDescendants() }
+                        continue
+                    }
                     let targetURL = projectStage.appendingPathComponent(rel)
                     if isDir {
                         try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)

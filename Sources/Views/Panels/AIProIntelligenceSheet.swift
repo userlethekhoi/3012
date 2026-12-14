@@ -1091,7 +1091,7 @@ public struct AIProIntelligenceSheet: View {
                                     ForEach(hit.symbols, id: \.self) { sym in
                                         Button {
                                             callGraphSymbolInput = sym
-                                            orchestrator.findCallers(symbol: sym)
+                                            orchestrator.findCallers(symbol: sym, workspace: workspace)
                                         } label: {
                                             Text(sym)
                                                 .font(.system(size: 10, design: .monospaced))
@@ -1149,11 +1149,11 @@ public struct AIProIntelligenceSheet: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .onSubmit {
-                    orchestrator.findCallers(symbol: callGraphSymbolInput)
+                    orchestrator.findCallers(symbol: callGraphSymbolInput, workspace: workspace)
                 }
 
                 IDEPillButton(prominence: .secondary, tint: .purple) {
-                    orchestrator.findCallers(symbol: callGraphSymbolInput)
+                    orchestrator.findCallers(symbol: callGraphSymbolInput, workspace: workspace)
                 } label: {
                     Text(preferences.tr("Tra cứu", "Callers"))
                         .font(.system(size: 11.5, weight: .bold))

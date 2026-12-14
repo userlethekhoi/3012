@@ -238,6 +238,10 @@ public final class MCPClientService: ObservableObject {
 
     // MARK: - Discovery & Refresh
 
+    private func isCurrentServer(_ server: MCPServerConfig) -> Bool {
+        servers.first(where: { $0.id == server.id })?.endpointURL == server.endpointURL
+    }
+
     public func refreshTools(for serverID: UUID) async {
         guard let server = servers.first(where: { $0.id == serverID }) else { return }
         guard MCPClientCore.isSafePublicHTTPSURL(server.endpointURL) else {
@@ -248,12 +252,14 @@ public final class MCPClientService: ObservableObject {
 
         do {
             try await validatePublicEndpoint(server.endpointURL)
+            guard isCurrentServer(server) else { return }
             if let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()) {
                 let initResponse = try await postJSONRPC(
                     body: initBody,
                     to: server,
                     timeout: Self.discoveryTimeoutSeconds
                 )
+                guard isCurrentServer(server) else { return }
                 if let sid = initResponse.sessionID, !sid.isEmpty {
                     sessionIDsByServer[serverID] = sid
                 }
@@ -267,6 +273,7 @@ public final class MCPClientService: ObservableObject {
                 to: server,
                 timeout: Self.discoveryTimeoutSeconds
             )
+            guard isCurrentServer(server) else { return }
             if let sid = listResponse.sessionID, !sid.isEmpty {
                 sessionIDsByServer[serverID] = sid
             }
@@ -276,10 +283,12 @@ public final class MCPClientService: ObservableObject {
                 server: server,
                 contentType: listResponse.contentType
             )
+            guard isCurrentServer(server) else { return }
             toolsByServer[serverID] = discovered
             serverErrors[serverID] = nil
         } catch {
             if Task.isCancelled { return }
+            guard isCurrentServer(server) else { return }
             serverErrors[serverID] = error.localizedDescription
         }
     }
@@ -322,14 +331,21 @@ public final class MCPClientService: ObservableObject {
 
         // Always enforce SSRF public HTTPS + DNS validation before every outbound MCP request.
         try await validatePublicEndpoint(server.endpointURL)
+        guard isCurrentServer(server) else {
+            throw MCPServiceError.serverNotFound(server.slug)
+        }
 
         if sessionIDsByServer[server.id] == nil,
            let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()) {
-            if let initRes = try? await postJSONRPC(
+            let initRes = try? await postJSONRPC(
                 body: initBody,
                 to: server,
                 timeout: Self.discoveryTimeoutSeconds
-            ), let sid = initRes.sessionID, !sid.isEmpty {
+            )
+            guard isCurrentServer(server) else {
+                throw MCPServiceError.serverNotFound(server.slug)
+            }
+            if let sid = initRes?.sessionID, !sid.isEmpty {
                 sessionIDsByServer[server.id] = sid
             }
         }
@@ -348,20 +364,27 @@ public final class MCPClientService: ObservableObject {
                 to: server,
                 timeout: Self.callTimeoutSeconds
             )
-            if let sid = response.sessionID, !sid.isEmpty {
+            if isCurrentServer(server), let sid = response.sessionID, !sid.isEmpty {
                 sessionIDsByServer[server.id] = sid
             }
             return try MCPClientCore.parseToolCallResponse(
                 response.data,
                 contentType: response.contentType
             )
-        } catch MCPServiceError.httpError(let code, _) where (code == 404 || code == 400) && sessionIDsByServer[server.id] != nil {
+        } catch MCPServiceError.httpError(let code, let detail) where (code == 404 || code == 400) && sessionIDsByServer[server.id] != nil {
+            guard isCurrentServer(server) else {
+                throw MCPServiceError.httpError(code, detail)
+            }
             // Session expired on Streamable HTTP server: re-initialize once and retry cleanly.
             sessionIDsByServer[server.id] = nil
-            if let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()),
-               let initRes = try? await postJSONRPC(body: initBody, to: server, timeout: Self.discoveryTimeoutSeconds),
-               let sid = initRes.sessionID, !sid.isEmpty {
-                sessionIDsByServer[server.id] = sid
+            if let initBody = MCPClientCore.buildInitializeRequest(id: allocateRequestID()) {
+                let initRes = try? await postJSONRPC(body: initBody, to: server, timeout: Self.discoveryTimeoutSeconds)
+                guard isCurrentServer(server) else {
+                    throw MCPServiceError.serverNotFound(server.slug)
+                }
+                if let sid = initRes?.sessionID, !sid.isEmpty {
+                    sessionIDsByServer[server.id] = sid
+                }
             }
             guard let retryBody = MCPClientCore.buildCallToolRequest(
                 id: allocateRequestID(),
@@ -375,7 +398,7 @@ public final class MCPClientService: ObservableObject {
                 to: server,
                 timeout: Self.callTimeoutSeconds
             )
-            if let sid = retryResponse.sessionID, !sid.isEmpty {
+            if isCurrentServer(server), let sid = retryResponse.sessionID, !sid.isEmpty {
                 sessionIDsByServer[server.id] = sid
             }
             return try MCPClientCore.parseToolCallResponse(

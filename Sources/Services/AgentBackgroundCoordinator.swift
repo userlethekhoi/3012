@@ -3,6 +3,10 @@ import Foundation
 import UIKit
 import UserNotifications
 
+private final class BackgroundTaskIDBox: @unchecked Sendable {
+    var taskID: UIBackgroundTaskIdentifier = .invalid
+}
+
 /// Coordinates iOS background execution assertions, optional silent audio keep-alive
 /// (via `AudioKeepAliveCoordinator`), background completion notifications, and tactile
 /// haptic feedback for long-running AI Coding Agent turns.
@@ -28,6 +32,7 @@ public final class AgentBackgroundCoordinator: ObservableObject {
     private var activeJobIDs: Set<UUID> = []
     private var activeJobLabels: [UUID: String] = [:]
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundTaskBox: BackgroundTaskIDBox?
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     private init() {
@@ -120,17 +125,32 @@ public final class AgentBackgroundCoordinator: ObservableObject {
 
     private func acquireBackgroundTaskIfNeeded() {
         guard backgroundTaskID == .invalid else { return }
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "3012.AIAgent") { [weak self] in
+        let box = BackgroundTaskIDBox()
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "3012.AIAgent") { [weak self] in
+            let expiredTaskID = box.taskID
+            box.taskID = .invalid
+            if expiredTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredTaskID)
+            }
             Task { @MainActor [weak self] in
-                self?.endBackgroundTaskIfNeeded()
+                guard let self, self.backgroundTaskID == expiredTaskID else { return }
+                self.backgroundTaskID = .invalid
+                if self.backgroundTaskBox === box {
+                    self.backgroundTaskBox = nil
+                }
             }
         }
+        box.taskID = taskID
+        backgroundTaskBox = box
+        backgroundTaskID = taskID
     }
 
     private func endBackgroundTaskIfNeeded() {
         guard backgroundTaskID != .invalid else { return }
         let taskToEnd = backgroundTaskID
         backgroundTaskID = .invalid
+        backgroundTaskBox?.taskID = .invalid
+        backgroundTaskBox = nil
         UIApplication.shared.endBackgroundTask(taskToEnd)
     }
 

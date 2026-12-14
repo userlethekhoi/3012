@@ -76,13 +76,34 @@ public enum SQLiteRunnerCore {
         }
 
         var db: OpaquePointer?
-        let openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+        let openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         guard sqlite3_open_v2(databasePath, &db, openFlags, nil) == SQLITE_OK, let handle = db else {
             let err = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "Could not open SQLite database"
             if let db { sqlite3_close(db) }
             return SQLiteExecutionResult(output: "[SQLite Error] \(err)", failed: true, statementsExecuted: 0, rowsReturned: 0)
         }
         defer { sqlite3_close(handle) }
+        _ = sqlite3_limit(handle, SQLITE_LIMIT_ATTACHED, 0)
+        guard sqlite3_set_authorizer(handle, { _, actionCode, arg1, _, _, _ -> Int32 in
+            if actionCode == SQLITE_ATTACH || actionCode == SQLITE_DETACH {
+                return SQLITE_DENY
+            }
+            if actionCode == SQLITE_PRAGMA, let arg1 {
+                let pragmaName = String(cString: arg1).lowercased()
+                if pragmaName == "writable_schema" {
+                    return SQLITE_DENY
+                }
+            }
+            return SQLITE_OK
+        }, nil) == SQLITE_OK else {
+            return SQLiteExecutionResult(
+                output: "[SQLite Error] Could not install SQLite authorizer.",
+                failed: true,
+                statementsExecuted: 0,
+                rowsReturned: 0
+            )
+        }
+        defer { _ = sqlite3_set_authorizer(handle, nil, nil) }
 
         final class ExecutionControlBox {
             let deadline: TimeInterval

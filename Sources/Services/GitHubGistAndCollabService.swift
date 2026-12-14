@@ -25,9 +25,12 @@ private final class GistAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate, 
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        guard let targetURL = request.url, targetURL.scheme?.lowercased() == "https" else {
+            completionHandler(nil)
+            return
+        }
         var sanitized = request
-        let isTrustedGitHubAPI = sanitized.url?.scheme?.lowercased() == "https"
-            && sanitized.url?.host?.lowercased() == "api.github.com"
+        let isTrustedGitHubAPI = targetURL.host?.lowercased() == "api.github.com"
         if !isTrustedGitHubAPI {
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         }
@@ -73,6 +76,12 @@ public final class GitHubGistAndCollabService: ObservableObject {
     private var stashLoadRunID: UInt64 = 0
     private var gistListRunID: UInt64 = 0
     private var gistDetailRunID: UInt64 = 0
+
+    // Live Pair-Coding sync tracking to avoid overwriting newer peer revisions on tab switches
+    private var lastAcceptedPairRoomCode: String? = nil
+    private var lastAcceptedPairContent: String? = nil
+    private var lastAcceptedPairRevision: Int? = nil
+    private var lastObservedPairTabContent: String? = nil
 
     private lazy var apiSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -262,13 +271,39 @@ public final class GitHubGistAndCollabService: ObservableObject {
         content: String,
         sourceRelativePath: String? = nil
     ) async -> GitHubGistItem? {
+        let cleanName = GitHubGistCore.sanitizeGistFileName(fileName)
+            ?? fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         if AgentContextSecretGuard.isSensitivePath(fileName)
+            || AgentContextSecretGuard.isSensitivePath(cleanName)
             || (sourceRelativePath.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false) {
             errorMessage = L10n.tr(
                 "SecretGuard đã chặn xuất bản tệp nhạy cảm lên Gist: \(fileName)",
                 "SecretGuard blocked publishing sensitive file to Gist: \(fileName)"
             )
             return nil
+        }
+
+        if BiometricVaultService.preCommitSecretGuardDefaultEnabled() {
+            let scanPath: String
+            if let sourceRel = sourceRelativePath?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceRel.isEmpty {
+                scanPath = sourceRel
+            } else {
+                scanPath = cleanName
+            }
+            let findings = PreCommitSecretScanner.scanFiles([(relativePath: scanPath, content: content)], maxFindings: 20)
+            if !findings.isEmpty {
+                let titles = findings.prefix(3).map { finding -> String in
+                    finding.lineNumber > 0
+                        ? "\(finding.ruleTitle) (L\(finding.lineNumber))"
+                        : finding.ruleTitle
+                }.joined(separator: ", ")
+                let overflow = findings.count > 3 ? " (+\(findings.count - 3))" : ""
+                errorMessage = L10n.tr(
+                    "SecretGuard đã chặn xuất bản Gist vì phát hiện \(findings.count) secret tiềm ẩn: \(titles)\(overflow)",
+                    "SecretGuard blocked publishing Gist — detected \(findings.count) potential secret(s): \(titles)\(overflow)"
+                )
+                return nil
+            }
         }
 
         let capturedAccountID = GitHubAccountService.shared.activeAccountID
@@ -444,13 +479,17 @@ public final class GitHubGistAndCollabService: ObservableObject {
             fileCanon: capturedFileCanon
         )
         let capturedRoomCode = snap.roomCode
+        self.lastAcceptedPairRoomCode = capturedRoomCode
+        self.lastAcceptedPairContent = snap.content
+        self.lastAcceptedPairRevision = snap.revision
+        self.lastObservedPairTabContent = tab.content
 
         liveServer.onPairRemoteContentAccepted = { [weak self, weak workspace, weak liveServer, weak preferences] acceptedFilePath, acceptedContent in
             guard let self, let workspace, let liveServer, let preferences else { return }
-            guard self.pairAutoSyncEnabled else { return }
             guard !workspace.isApplyingAgentCheckpoint else { return }
             guard liveServer.pairRoomStore.isActive,
-                  liveServer.activePairSnapshot?.roomCode == capturedRoomCode,
+                  let activeSnap = liveServer.activePairSnapshot,
+                  activeSnap.roomCode == capturedRoomCode,
                   liveServer.activePairWorkspaceRootCanon == capturedRootCanon,
                   liveServer.activePairFileCanon == capturedFileCanon else {
                 return
@@ -459,30 +498,61 @@ public final class GitHubGistAndCollabService: ObservableObject {
                 liveServer.stopPairCodingRoom()
                 return
             }
-            guard let currentTab = workspace.activeTab,
-                  !currentTab.isReadOnlyLargeFile,
-                  !currentTab.requiresDiskReview else {
-                return
-            }
-            guard let activeValidated = GitHubGistAndCollabService.validatedWorkspaceFile(currentTab.fileURL, in: workspace),
-                  activeValidated.canonicalPath == capturedFileCanon else {
-                return
-            }
             guard let expectedURL = try? ProjectFileAccess.target(acceptedFilePath, root: workspace.rootURL),
                   !GitHubGistAndCollabService.isLeafSymbolicLink(expectedURL),
                   WorkspaceManager.canonicalPath(expectedURL) == capturedFileCanon else {
                 return
             }
-            guard currentTab.content != acceptedContent else { return }
-            workspace.updateActiveContent(acceptedContent, autoSave: preferences.enableAutoSave)
+
+            // Record accepted peer state before checking auto-sync so hostSyncObserver never clobbers it.
+            self.lastAcceptedPairRoomCode = capturedRoomCode
+            self.lastAcceptedPairContent = acceptedContent
+            self.lastAcceptedPairRevision = activeSnap.revision
+
+            guard self.pairAutoSyncEnabled else { return }
+            guard let tabIdx = workspace.openTabs.firstIndex(where: { tabItem in
+                !GitHubGistAndCollabService.isLeafSymbolicLink(tabItem.fileURL)
+                    && WorkspaceManager.canonicalPath(tabItem.fileURL) == capturedFileCanon
+            }) else {
+                return
+            }
+            let matchingTab = workspace.openTabs[tabIdx]
+            guard !matchingTab.isReadOnlyLargeFile,
+                  !matchingTab.requiresDiskReview else {
+                return
+            }
+            guard let validatedTab = GitHubGistAndCollabService.validatedWorkspaceFile(matchingTab.fileURL, in: workspace),
+                  validatedTab.canonicalPath == capturedFileCanon else {
+                return
+            }
+
+            self.lastObservedPairTabContent = acceptedContent
+            guard matchingTab.content != acceptedContent else { return }
+
+            if workspace.activeTabID == matchingTab.id {
+                workspace.updateActiveContent(acceptedContent, autoSave: preferences.enableAutoSave)
+            } else {
+                let utf16Length = (acceptedContent as NSString).length
+                workspace.openTabs[tabIdx].content = acceptedContent
+                workspace.openTabs[tabIdx].selectedRangeLocation = min(workspace.openTabs[tabIdx].selectedRangeLocation, utf16Length)
+                workspace.openTabs[tabIdx].selectedRangeLength = 0
+                if preferences.enableAutoSave,
+                   (try? TextFileTransaction.write(acceptedContent, to: expectedURL)) != nil {
+                    workspace.openTabs[tabIdx].savedContent = acceptedContent
+                    workspace.openTabs[tabIdx].isRecoveredDraft = false
+                    workspace.openTabs[tabIdx].requiresDiskReview = false
+                    workspace.onFileSavedOrChanged?()
+                    workspace.onAnyTabSavedWithURL?(expectedURL, acceptedContent)
+                }
+            }
         }
 
         // Persistent Combine observer so host edits keep pushing to peers even after dismissing GitProStudioSheet.
         let hostSyncObserver = workspace.$openTabs
             .combineLatest(workspace.$rootURL)
-            .sink { [weak workspace, weak liveServer] _, _ in
-                Task { @MainActor [weak workspace, weak liveServer] in
-                    guard let workspace, let liveServer else { return }
+            .sink { [weak self, weak workspace, weak liveServer] _, _ in
+                Task { @MainActor [weak self, weak workspace, weak liveServer] in
+                    guard let self, let workspace, let liveServer else { return }
                     guard liveServer.pairRoomStore.isActive else { return }
                     let currentRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
                     guard currentRootCanon == capturedRootCanon else {
@@ -508,12 +578,33 @@ public final class GitHubGistAndCollabService: ObservableObject {
                           GitHubGistAndCollabService.validatedWorkspaceFile(matchingTab.fileURL, in: workspace)?.canonicalPath == capturedFileCanon else {
                         return
                     }
-                    guard activeSnap.content != matchingTab.content else { return }
-                    liveServer.pushHostPairContent(
-                        content: matchingTab.content,
+                    let tabContent = matchingTab.content
+                    if self.lastAcceptedPairRoomCode == capturedRoomCode {
+                        if let lastObserved = self.lastObservedPairTabContent, tabContent == lastObserved {
+                            return
+                        }
+                        if let lastRev = self.lastAcceptedPairRevision,
+                           activeSnap.revision >= lastRev,
+                           self.lastAcceptedPairContent == activeSnap.content,
+                           tabContent == self.lastAcceptedPairContent {
+                            self.lastObservedPairTabContent = tabContent
+                            return
+                        }
+                    }
+                    guard activeSnap.content != tabContent else {
+                        self.lastObservedPairTabContent = tabContent
+                        return
+                    }
+                    self.lastObservedPairTabContent = tabContent
+                    if let pushed = liveServer.pushHostPairContent(
+                        content: tabContent,
                         filePath: capturedRelPath,
                         hostName: hostName
-                    )
+                    ) {
+                        self.lastAcceptedPairRoomCode = capturedRoomCode
+                        self.lastAcceptedPairContent = pushed.content
+                        self.lastAcceptedPairRevision = pushed.revision
+                    }
                 }
             }
         liveServer.attachPairHostSyncObserver(hostSyncObserver)

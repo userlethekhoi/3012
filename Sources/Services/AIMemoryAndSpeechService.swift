@@ -170,7 +170,7 @@ public final class AIMemoryService: ObservableObject {
             }
         }
 
-        let parsedRules = AIMemoryCore.parseRulesMarkdown(existingMarkdown)
+        let parsedRules = AIMemoryCore.parseRulesMarkdown(AIMemoryCore.stripManagedRulesBlock(existingMarkdown))
         var existingKeys = Set(
             allItems
                 .filter { $0.scope == .project && AIMemoryCore.normalizeWorkspacePath($0.workspacePath) == normalizedRoot }
@@ -356,6 +356,10 @@ public final class AIMemoryService: ObservableObject {
 
 // MARK: - 2. Text-to-Speech Service (AVSpeechSynthesizer)
 
+private final class TrackedSpeechUtterance: AVSpeechUtterance {
+    let trackingToken = UUID()
+}
+
 @MainActor
 public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     public static let shared = AISpeechService()
@@ -372,7 +376,6 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
 
     private let synthesizer = AVSpeechSynthesizer()
     private var activeUtteranceToken: UUID? = nil
-    private var utteranceTokens: [ObjectIdentifier: UUID] = [:]
     private var ownsAudioSession: Bool = false
 
     private override init() {
@@ -472,17 +475,12 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
         let voice = AVSpeechSynthesisVoice(language: preferredLanguage)
             ?? AVSpeechSynthesisVoice(language: "en-US")
 
-        let utterance = AVSpeechUtterance(string: spokenText)
+        let utterance = TrackedSpeechUtterance(string: spokenText)
         utterance.voice = voice
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         utterance.pitchMultiplier = 1.0
 
-        let token = UUID()
-        activeUtteranceToken = token
-        if utteranceTokens.count > 16 {
-            utteranceTokens.removeAll()
-        }
-        utteranceTokens[ObjectIdentifier(utterance)] = token
+        activeUtteranceToken = utterance.trackingToken
 
         speakingMessageID = messageID
         isSpeaking = true
@@ -499,7 +497,6 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
 
     public func stop() {
         activeUtteranceToken = nil
-        utteranceTokens.removeAll()
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -511,24 +508,23 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
     // MARK: AVSpeechSynthesizerDelegate
 
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let finishedObjectID = ObjectIdentifier(utterance)
+        let finishedToken = (utterance as? TrackedSpeechUtterance)?.trackingToken
         Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted(objectID: finishedObjectID)
+            self?.handleUtteranceCompleted(token: finishedToken)
         }
     }
 
     nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let cancelledObjectID = ObjectIdentifier(utterance)
+        let cancelledToken = (utterance as? TrackedSpeechUtterance)?.trackingToken
         Task { @MainActor [weak self] in
-            self?.handleUtteranceCompleted(objectID: cancelledObjectID)
+            self?.handleUtteranceCompleted(token: cancelledToken)
         }
     }
 
     // MARK: Private Helpers
 
-    private func handleUtteranceCompleted(objectID: ObjectIdentifier) {
-        guard let finishedToken = utteranceTokens.removeValue(forKey: objectID),
-              finishedToken == activeUtteranceToken else {
+    private func handleUtteranceCompleted(token: UUID?) {
+        guard let token, token == activeUtteranceToken else {
             return
         }
         activeUtteranceToken = nil

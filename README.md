@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.5.0-2563eb?style=flat-square" alt="Version v9.5.0" />
+    <img src="https://img.shields.io/badge/Version-v9.6.0-2563eb?style=flat-square" alt="Version v9.6.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,16 @@
 
 ## Tổng quan
 
-**3012 v9.5.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.6.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.5.0
+### Điểm mới nổi bật trên v9.6.0 — Full-Codebase Security, Stability & Reliability Hardening
+- **Gia cố Sandbox & Chống thoát Symlink toàn diện:** Chặn `SQLite ATTACH` (`SQLITE_LIMIT_ATTACHED = 0` + authorizer chặn `PRAGMA writable_schema`), áp dụng `SecretGuard` và kiểm tra symlink cho `QuickJS require()`, đồng thời siết chặt bảo vệ symlink cho **Live Server**, **Git**, **Skill Hub** và tệp **`.env`**.
+- **Bảo mật BuildServer (`/sync.mjs`) & WebSocket RFC 6455:** Khắc phục nguy cơ chèn mã JavaScript trên endpoint `/sync.mjs` của BuildServer và chuẩn hóa khung **RFC 6455 Pong** giúp giữ kết nối WebSocket ổn định.
+- **Ổn định AI Agent, Auto-Compaction & Dữ liệu phiên:** Bảo toàn nội dung đang streaming khi chạy **Auto-Compaction**, che `[redacted]` cho truy vấn web thuần bí mật, cách ly vòng lặp biến `.http` khỏi `secretResolver`, chống phục hồi bộ nhớ đã xóa trong khối quản lý `.3012rules` và tự cô lập checkpoint JSON hỏng không làm gián đoạn khởi chạy.
+- **Bảo vệ tệp lớn (>2 MiB) & An toàn Watchdog `beginBackgroundTask`:** Bổ sung ngưỡng bảo vệ trên `WorkspaceManager` cho tệp lớn hơn **2 MiB** tránh tràn RAM (OOM) và đồng bộ hóa an toàn `beginBackgroundTask` trước bộ giám sát nền của iOS.
+- **Mượt hóa điều hướng, `ColorPicker` & Khử rò rỉ tài nguyên:** Hoàn thiện bàn giao điều hướng giữa `ConnectionsHub` / `ServerKiosk`, cố định danh tính `InlineColorLiteral` sửa lỗi giật/mất hàng khi kéo `ColorPicker`, và loại bỏ rò rỉ tài nguyên trên **Voice**, **Audio** và **PC Sync**.
+
+### Điểm nổi bật từ v9.5.0
 - **Tìm kiếm Web thời gian thực & Thẻ trích dẫn (`web_search` + Citations):** Cho phép AI Coding Agent tra cứu tài liệu web công khai theo thời gian thực với hàng rào chặn bí mật (`SecretGuard`) và chống SSRF nghiêm ngặt, hiển thị thẻ trích dẫn nguồn có thể chạm mở trực tiếp.
 - **Vision Image Annotator:** Khoanh vùng, vẽ mũi tên và ghi chú trực tiếp lên ảnh chụp màn hình hoặc ảnh chụp Live Preview trước khi gửi cho Vision AI phân tích lỗi giao diện.
 - **Code Canvas & Smart Apply:** Mở khối mã nguồn từ phản hồi AI dưới dạng bảng Canvas toàn khung và áp dụng thông minh (Smart Apply) vào tệp đang mở kèm kiểm tra an toàn.

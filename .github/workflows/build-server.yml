@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - 'BuildServer/**'
+      - '.github/workflows/build-server.yml'
   workflow_dispatch:
 
 jobs:

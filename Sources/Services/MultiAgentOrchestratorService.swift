@@ -309,7 +309,9 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     // MARK: - #2 Multi-Agent Pipeline (Architect -> Coder -> Reviewer)
 
     public func stopPipeline() {
+        let previousRunID = activePipelineRunID
         activePipelineRunID = UUID()
+        AgentBackgroundCoordinator.shared.endJob(id: previousRunID)
         pipelineTask?.cancel()
         pipelineTask = nil
         if isRunningPipeline {
@@ -338,8 +340,11 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         proposedEdits = []
         stages = Self.makeInitialStages()
         pipelineStatusMessage = "Indexing workspace & rules…"
+        AgentBackgroundCoordinator.shared.beginJob(id: runID, label: "Multi-Agent Pipeline")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: runID)
+        }
 
-        let projectName = workspace.workspaceDisplayName
         let boundRoot = workspace.rootURL
         let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
 
@@ -417,12 +422,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[0].durationMs = archMs
                 self.stages[0].modelLabel = val.modelLabel
                 self.stages[0].output = architectSpec
-                self.recordUsageFromCombinedLabel(
-                    projectName: projectName,
-                    combinedModelLabel: val.modelLabel,
-                    promptText: archSystem + "\n" + archUser,
-                    outputText: architectSpec
-                )
             }
 
             // Stage 2: Coder
@@ -488,12 +487,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[1].durationMs = coderMs
                 self.stages[1].modelLabel = val.modelLabel
                 self.stages[1].output = coderOutput
-                self.recordUsageFromCombinedLabel(
-                    projectName: projectName,
-                    combinedModelLabel: val.modelLabel,
-                    promptText: coderSystem + "\n" + coderUser,
-                    outputText: coderOutput
-                )
             }
 
             // Stage 3: Strict Security & Bug Reviewer
@@ -550,12 +543,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[2].durationMs = revMs
                 self.stages[2].modelLabel = val.modelLabel
                 self.stages[2].output = reviewerOutput
-                self.recordUsageFromCombinedLabel(
-                    projectName: projectName,
-                    combinedModelLabel: val.modelLabel,
-                    promptText: revSystem + "\n" + revUser,
-                    outputText: reviewerOutput
-                )
             }
 
             // Extract final edits: overlay Reviewer's edits onto Coder's edits by normalized path
@@ -729,7 +716,9 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     // MARK: - #5 Visual Design-to-Code Self-Checking Loop
 
     public func stopVisualLoop() {
+        let previousRunID = activeVisualRunID
         activeVisualRunID = UUID()
+        AgentBackgroundCoordinator.shared.endJob(id: previousRunID)
         visualTask?.cancel()
         visualTask = nil
         if isRunningVisualLoop {
@@ -765,13 +754,16 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         visualError = nil
         visualResult = nil
         visualLoopStatus = "Pass 1/2: Generating responsive HTML/CSS/JS from design…"
+        AgentBackgroundCoordinator.shared.beginJob(id: runID, label: "Visual Design Loop")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: runID)
+        }
 
         let attachment = AIAttachmentImage(
             jpegData: compressed.data,
             width: compressed.width,
             height: compressed.height
         )
-        let projectName = workspace.workspaceDisplayName
         let boundRoot = workspace.rootURL
         let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
         let cleanInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -823,12 +815,15 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 usedProvider = val.profileName
                 let inTok = AITokenUsageStore.estimateTokens(for: pass1System + "\n" + pass1User) + 768
                 let outTok = AITokenUsageStore.estimateTokens(for: pass1Raw)
-                self.recordUsage(
-                    projectName: projectName,
+                aiService.recordTokenTelemetry(
+                    projectPath: boundRoot.path,
                     providerName: usedProvider,
                     modelID: usedModel,
-                    inputTokens: inTok,
-                    outputTokens: outTok
+                    promptText: pass1System + "\n" + pass1User,
+                    outputText: pass1Raw,
+                    exactInputTokens: inTok,
+                    exactOutputTokens: outTok,
+                    profileID: profile.id
                 )
             }
 
@@ -890,12 +885,15 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             case .success(let val):
                 let inTok = AITokenUsageStore.estimateTokens(for: pass2System + "\n" + pass2User) + 768
                 let outTok = AITokenUsageStore.estimateTokens(for: val.text)
-                self.recordUsage(
-                    projectName: projectName,
+                aiService.recordTokenTelemetry(
+                    projectPath: boundRoot.path,
                     providerName: val.profileName,
                     modelID: val.modelLabel,
-                    inputTokens: inTok,
-                    outputTokens: outTok
+                    promptText: pass2System + "\n" + pass2User,
+                    outputText: val.text,
+                    exactInputTokens: inTok,
+                    exactOutputTokens: outTok,
+                    profileID: profile.id
                 )
                 let polished = Self.extractHTMLDocument(from: val.text)
                 let finalHTML = polished.isEmpty ? pass1HTML : polished
@@ -977,7 +975,9 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     }
 
     public func stopQueue() {
+        let previousRunID = activeQueueRunID
         activeQueueRunID = UUID()
+        AgentBackgroundCoordinator.shared.endJob(id: previousRunID)
         queueTask?.cancel()
         queueTask = nil
         AgentTaskQueueEngine.cancelPending(in: &queuedTasks)
@@ -992,7 +992,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         projectAgent: ProjectAgentService
     ) async {
         guard !isRunningQueue else { return }
-        let projectName = workspace.workspaceDisplayName
         let boundRoot = workspace.rootURL
         let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
         guard AgentTaskQueueEngine.nextPendingIndex(in: queuedTasks, workspacePath: rootCanon) != nil else {
@@ -1007,6 +1006,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         activeQueueRunID = runID
         isRunningQueue = true
         pipelineError = nil
+        AgentBackgroundCoordinator.shared.beginJob(id: runID, label: "Agent Task Queue")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: runID)
+        }
 
         let runner = Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
@@ -1090,12 +1093,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                         report: err.localizedDescription
                     )
                 case .success(let val):
-                    self.recordUsageFromCombinedLabel(
-                        projectName: projectName,
-                        combinedModelLabel: val.modelLabel,
-                        promptText: sysPrompt + "\n" + userPrompt,
-                        outputText: val.text
-                    )
                     let fileReader: (String) -> String? = { [weak self] rel in
                         guard let self else { return nil }
                         return self.readSafeWorkspaceFile(relativePath: rel, workspace: workspace)
@@ -1218,28 +1215,6 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         if let data = usageStore.encodeJSON() {
             UserDefaults.standard.set(data, forKey: AIAgentService.tokenUsageStorageKey)
         }
-    }
-
-    private func recordUsageFromCombinedLabel(
-        projectName: String,
-        combinedModelLabel: String,
-        promptText: String,
-        outputText: String
-    ) {
-        let parts = combinedModelLabel.components(separatedBy: " • ")
-        let providerName = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "AI"
-        let modelID = parts.count > 1
-            ? parts.dropFirst().joined(separator: " • ").trimmingCharacters(in: .whitespacesAndNewlines)
-            : combinedModelLabel
-        let inTok = AITokenUsageStore.estimateTokens(for: promptText)
-        let outTok = AITokenUsageStore.estimateTokens(for: outputText)
-        _ = recordUsage(
-            projectName: projectName,
-            providerName: providerName,
-            modelID: modelID,
-            inputTokens: inTok,
-            outputTokens: outTok
-        )
     }
 
     // MARK: - Queue Persistence

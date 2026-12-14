@@ -312,7 +312,13 @@ public final class SSHWorkspaceService: ObservableObject {
                 return
             }
 
-            let sftp = try await client.openSFTP()
+            let sftp: SFTPClient
+            do {
+                sftp = try await client.openSFTP()
+            } catch {
+                try? await client.close()
+                throw error
+            }
             guard self.connectGeneration == gen else {
                 try? await sftp.close()
                 try? await client.close()
@@ -359,6 +365,7 @@ public final class SSHWorkspaceService: ObservableObject {
         tunnelListeners.removeAll()
         tunnelConnectionStore.cancelAll()
         activeTunnels.removeAll()
+        AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
         remoteFileBindings.removeAll()
         verifiedRemoteDirs.removeAll()
         pendingSFTPMirrorWrites.removeAll()
@@ -431,13 +438,27 @@ public final class SSHWorkspaceService: ObservableObject {
         await refreshRemoteDirectory(at: parent.isEmpty ? "/" : parent)
     }
 
-    public func downloadRemoteFileToLocalCache(remotePath: String) async -> URL? {
+    public func downloadRemoteFileToLocalCache(remotePath: String, maxBytes: Int = 25 * 1024 * 1024) async -> URL? {
         guard let sftp = sftpClient, let profile = connectedProfile else { return nil }
         do {
             let buffer = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
-                try await file.readAll()
+                if maxBytes > 0, let attrs = try? await file.readAttributes(), let size = attrs.size, size > UInt64(maxBytes) {
+                    throw NSError(
+                        domain: "SSHWorkspaceService",
+                        code: 413,
+                        userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB (\(size) bytes)."]
+                    )
+                }
+                return try await file.readAll()
             }
             let data = Data(buffer.readableBytesView)
+            if maxBytes > 0, data.count > maxBytes {
+                throw NSError(
+                    domain: "SSHWorkspaceService",
+                    code: 413,
+                    userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB (\(data.count) bytes)."]
+                )
+            }
             let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("RemoteSFTP", isDirectory: true)
                 .appendingPathComponent(profile.id.uuidString, isDirectory: true)
@@ -624,14 +645,17 @@ public final class SSHWorkspaceService: ObservableObject {
             statusMessage = "Đã mở cache local của \(canonicalRemote); giữ nguyên thay đổi offline, không tải đè. Git/SFTP dùng để đồng bộ nội dung mới."
             return localMountRoot
         }
-        let mountPrefix = WorkspaceManager.canonicalPath(localMountRoot) + "/"
-        for key in Array(remoteFileBindings.keys) {
-            if WorkspaceManager.canonicalPath(key).hasPrefix(mountPrefix) {
-                remoteFileBindings.removeValue(forKey: key)
+        let mountParent = localMountRoot.deletingLastPathComponent()
+        let stagingDir = mountParent.appendingPathComponent(".3012-mount-\(UUID().uuidString)", isDirectory: true)
+        var didCommitStaging = false
+        defer {
+            if !didCommitStaging {
+                try? fm.removeItem(at: stagingDir)
             }
         }
         do {
-            try fm.createDirectory(at: localMountRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: mountParent, withIntermediateDirectories: true)
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         } catch {
             statusMessage = "Không tạo được thư mục gắn VPS: \(error.localizedDescription)"
             return nil
@@ -651,7 +675,8 @@ public final class SSHWorkspaceService: ObservableObject {
         let maxBytesPerFile: UInt64 = 768 * 1024
 
         var downloadedCount = 0
-        var queue: [(remoteDir: String, localDir: URL, depth: Int)] = [(canonicalRemote, localMountRoot, 0)]
+        var stagedFileBindings: [(relativePath: String, remotePath: String)] = []
+        var queue: [(remoteDir: String, localDir: URL, relPrefix: String, depth: Int)] = [(canonicalRemote, stagingDir, "", 0)]
         var qIndex = 0
 
         while qIndex < queue.count && downloadedCount < maxFiles {
@@ -679,11 +704,12 @@ public final class SSHWorkspaceService: ObservableObject {
 
                     let childRemote = item.remoteDir == "/" ? "/\(fname)" : "\(item.remoteDir)/\(fname)"
                     let childLocal = item.localDir.appendingPathComponent(fname, isDirectory: isDir)
+                    let childRel = item.relPrefix.isEmpty ? fname : "\(item.relPrefix)/\(fname)"
 
                     if isDir {
                         guard !skippedDirs.contains(fname), item.depth < maxDepth else { continue }
                         try? fm.createDirectory(at: childLocal, withIntermediateDirectories: true)
-                        queue.append((childRemote, childLocal, item.depth + 1))
+                        queue.append((childRemote, childLocal, childRel, item.depth + 1))
                     } else {
                         guard downloadedCount < maxFiles else { break }
                         let ext = (fname as NSString).pathExtension.lowercased()
@@ -701,7 +727,7 @@ public final class SSHWorkspaceService: ObservableObject {
                             do {
                                 try fm.createDirectory(at: childLocal.deletingLastPathComponent(), withIntermediateDirectories: true)
                                 try data.write(to: childLocal, options: .atomic)
-                                remoteFileBindings[childLocal.standardizedFileURL] = childRemote
+                                stagedFileBindings.append((relativePath: childRel, remotePath: childRemote))
                                 downloadedCount += 1
                             } catch {
                                 continue
@@ -713,6 +739,29 @@ public final class SSHWorkspaceService: ObservableObject {
         }
 
         guard stillCurrent(), workspace.saveAllTabs() else { return nil }
+        guard !fm.fileExists(atPath: localMountRoot.path) else {
+            statusMessage = "Cache local đã tồn tại trước khi hoàn tất tải. Hủy gắn để tránh ghi đè."
+            return nil
+        }
+        do {
+            try fm.moveItem(at: stagingDir, to: localMountRoot)
+            didCommitStaging = true
+        } catch {
+            statusMessage = "Không thể hoàn tất gắn thư mục VPS: \(error.localizedDescription)"
+            return nil
+        }
+
+        let mountPrefix = WorkspaceManager.canonicalPath(localMountRoot) + "/"
+        for key in Array(remoteFileBindings.keys) {
+            if WorkspaceManager.canonicalPath(key).hasPrefix(mountPrefix) {
+                remoteFileBindings.removeValue(forKey: key)
+            }
+        }
+        for binding in stagedFileBindings {
+            let finalLocalURL = localMountRoot.appendingPathComponent(binding.relativePath).standardizedFileURL
+            remoteFileBindings[finalLocalURL] = binding.remotePath
+        }
+
         let localCanon = Self.normalizedCanonDir(WorkspaceManager.canonicalPath(localMountRoot))
         directoryBindings.removeAll { $0.localCanonicalPath == localCanon }
         directoryBindings.append(RemoteDirectoryBindingRecord(
@@ -734,10 +783,25 @@ public final class SSHWorkspaceService: ObservableObject {
         return localMountRoot
     }
 
+    private nonisolated static func isSafeSingleRemoteComponent(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0") else {
+            return false
+        }
+        return true
+    }
+
     public func createRemoteFile(named name: String) async -> URL? {
         guard let sftp = sftpClient else { return nil }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard Self.isSafeSingleRemoteComponent(trimmed) else {
+            statusMessage = "Tên file SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
+            return nil
+        }
         let remotePath = currentRemoteDirectory == "/" ? "/\(trimmed)" : "\(currentRemoteDirectory)/\(trimmed)"
         let template = CodeLanguage.detect(from: URL(fileURLWithPath: trimmed)).starterTemplate
         do {
@@ -758,7 +822,10 @@ public final class SSHWorkspaceService: ObservableObject {
     public func createRemoteFolder(named name: String) async {
         guard let sftp = sftpClient else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard Self.isSafeSingleRemoteComponent(trimmed) else {
+            statusMessage = "Tên thư mục SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
+            return
+        }
         let remotePath = currentRemoteDirectory == "/" ? "/\(trimmed)" : "\(currentRemoteDirectory)/\(trimmed)"
         do {
             try await sftp.createDirectory(atPath: remotePath)
@@ -814,12 +881,17 @@ public final class SSHWorkspaceService: ObservableObject {
     // MARK: - Remote Command & Zero-Config VPS Code Runner
     public var connectionEpoch: UInt64 { connectGeneration }
 
-    public func executeAgentCommand(_ command: String) async throws -> (exitCode: Int, output: String) {
+    public func executeAgentCommand(_ command: String, timeoutSeconds: Int = 120) async throws -> (exitCode: Int, output: String) {
         guard let client = sshClient else { throw ProjectAgentFailure.recovery("SSH is disconnected") }
         let generation = connectGeneration
         let marker = "__3012_SSH_" + UUID().uuidString + ":"
         let wrapped = "(\n\(command)\n)\n_3012_status=$?\nprintf '\\n\(marker)%s\\n' \"$_3012_status\""
-        let buffer = try await client.executeCommand(wrapped, maxResponseSize: 256 * 1024, mergeStreams: true, inShell: true)
+        let buffer = try await executeSSHExecWithTimeout(
+            client: client,
+            wrappedScript: wrapped,
+            maxResponseSize: 256 * 1024,
+            timeoutSeconds: timeoutSeconds
+        )
         guard generation == connectGeneration else { throw ProjectAgentFailure.recovery("SSH connection changed") }
         let (code, output) = try AgentTestScript.parse(String(buffer: buffer), marker: marker)
         return (code, output)
@@ -1418,7 +1490,8 @@ public final class SSHWorkspaceService: ObservableObject {
             listener.newConnectionHandler = { nwConn in
                 connStore.add(nwConn, forPort: localPort)
                 let startOnce = PortForwardOnceFlag()
-                nwConn.stateUpdateHandler = { state in
+                nwConn.stateUpdateHandler = { [weak nwConn] state in
+                    guard let nwConn else { return }
                     switch state {
                     case .ready:
                         guard startOnce.claim() else { return }
@@ -1439,6 +1512,7 @@ public final class SSHWorkspaceService: ObservableObject {
                             }
                         }
                     case .failed, .cancelled:
+                        nwConn.stateUpdateHandler = nil
                         connStore.remove(nwConn, forPort: localPort)
                     default:
                         break
@@ -1465,12 +1539,13 @@ public final class SSHWorkspaceService: ObservableObject {
                         let message = err.localizedDescription
                         listener?.cancel()
                         Task { @MainActor [weak self, weak listener] in
-                            guard let self else { return }
-                            if let listener, self.tunnelListeners[localPort] === listener {
-                                self.tunnelListeners.removeValue(forKey: localPort)
-                            }
+                            guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
+                            self.tunnelListeners.removeValue(forKey: localPort)
                             self.tunnelConnectionStore.cancelAll(forPort: localPort)
                             self.activeTunnels.removeAll { $0.localPort == localPort }
+                            if self.activeTunnels.isEmpty {
+                                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                            }
                             self.statusMessage = L10n.tr(
                                 "Cổng forward \(localPort) lỗi: \(message)",
                                 "Port forward \(localPort) failed: \(message)"
@@ -1480,12 +1555,13 @@ public final class SSHWorkspaceService: ObservableObject {
                 case .failed(let err):
                     let message = err.localizedDescription
                     Task { @MainActor [weak self, weak listener] in
-                        guard let self else { return }
-                        if let listener, self.tunnelListeners[localPort] === listener {
-                            self.tunnelListeners.removeValue(forKey: localPort)
-                        }
+                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
+                        self.tunnelListeners.removeValue(forKey: localPort)
                         self.tunnelConnectionStore.cancelAll(forPort: localPort)
                         self.activeTunnels.removeAll { $0.localPort == localPort }
+                        if self.activeTunnels.isEmpty {
+                            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                        }
                         self.statusMessage = L10n.tr(
                             "Cổng forward \(localPort) lỗi: \(message)",
                             "Port forward \(localPort) failed: \(message)"
@@ -1493,12 +1569,13 @@ public final class SSHWorkspaceService: ObservableObject {
                     }
                 case .cancelled:
                     Task { @MainActor [weak self, weak listener] in
-                        guard let self else { return }
-                        if let listener, self.tunnelListeners[localPort] === listener {
-                            self.tunnelListeners.removeValue(forKey: localPort)
-                        }
+                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
+                        self.tunnelListeners.removeValue(forKey: localPort)
                         self.tunnelConnectionStore.cancelAll(forPort: localPort)
                         self.activeTunnels.removeAll { $0.localPort == localPort }
+                        if self.activeTunnels.isEmpty {
+                            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                        }
                     }
                 default:
                     break
@@ -1521,6 +1598,9 @@ public final class SSHWorkspaceService: ObservableObject {
         tunnelListeners.removeValue(forKey: localPort)
         tunnelConnectionStore.cancelAll(forPort: localPort)
         activeTunnels.removeAll { $0.localPort == localPort }
+        if activeTunnels.isEmpty {
+            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+        }
     }
 
     nonisolated private static func pumpNWConnectionToSSHChannel(nwConn: NWConnection, sshChannel: Channel, queue: DispatchQueue) {

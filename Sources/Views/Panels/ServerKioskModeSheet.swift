@@ -24,6 +24,7 @@ public struct ServerKioskModeSheet: View {
     @State private var nowDate: Date = Date()
     @State private var copiedNotice: String? = nil
     @State private var expandedWebhookID: String? = nil
+    @State private var pendingDismissAction: (() -> Void)? = nil
 
     private let telemetryTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
 
@@ -101,7 +102,15 @@ public struct ServerKioskModeSheet: View {
         }
         .onDisappear {
             disableKioskIdleLock()
+            guard let action = pendingDismissAction else { return }
+            pendingDismissAction = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
         }
+    }
+
+    private func dismissAndRun(_ action: @escaping () -> Void) {
+        pendingDismissAction = action
+        dismiss()
     }
 
     // MARK: - Tab 0: Spare iPhone Server Kiosk Dashboard
@@ -184,6 +193,11 @@ public struct ServerKioskModeSheet: View {
                     }
                 }
                 .disabled(!liveServer.isRunning)
+                .onChange(of: liveServer.isShareLinkEnabled) { enabled in
+                    if enabled {
+                        liveServer.updateBackgroundKeepAlive(enabled: true)
+                    }
+                }
 
                 Toggle(isOn: $liveServer.isWebhookInspectorEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -210,8 +224,7 @@ public struct ServerKioskModeSheet: View {
                     }
                     Spacer()
                     Button(preferences.tr("Quản lý", "Manage")) {
-                        dismiss()
-                        onOpenDaemonManager()
+                        dismissAndRun { onOpenDaemonManager() }
                     }
                     .buttonStyle(.bordered)
                 }
@@ -409,8 +422,7 @@ public struct ServerKioskModeSheet: View {
                 .foregroundColor(.secondary)
 
                 Button {
-                    dismiss()
-                    onOpenSSH()
+                    dismissAndRun { onOpenSSH() }
                 } label: {
                     HStack {
                         Image(systemName: "terminal.fill")
@@ -542,7 +554,7 @@ public struct ServerKioskModeSheet: View {
     private func disableKioskIdleLock() {
         isOLEDDimShieldActive = false
         keepScreenAwake = false
-        UIApplication.shared.isIdleTimerDisabled = false
+        UIApplication.shared.isIdleTimerDisabled = daemonService.preventScreenSleep
     }
 
     private static func currentResidentMemoryMB() -> Double {

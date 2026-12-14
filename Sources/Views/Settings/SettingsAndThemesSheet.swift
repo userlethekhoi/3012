@@ -43,7 +43,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.5.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.6.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -460,6 +460,9 @@ public struct SettingsAndThemesSheet: View {
                     Toggle(preferences.tr("Giữ localhost:5500 chạy ngầm khi mở Safari", "Keep localhost:5500 Alive in Background", zh: "切换至 Safari 时在后台保持 localhost:5500 运行", ja: "Safari 使用中も localhost:5500 をバックグラウンド維持", ko: "Safari 사용 중에도 localhost:5500 백그라운드 유지", ru: "Держать localhost:5500 в фоне для Safari", es: "Mantener localhost:5500 en segundo plano"), isOn: $preferences.keepServerInBackground)
                         .onChange(of: preferences.keepServerInBackground) { enabled in
                             liveServer.updateBackgroundKeepAlive(enabled: enabled)
+                            if !enabled {
+                                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                            }
                         }
 
                     Text(preferences.tr(

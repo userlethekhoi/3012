@@ -2,7 +2,7 @@ import AVFoundation
 import Foundation
 
 /// Single shared coordinator for optional silent audio background keep-alive across
-/// `LiveServerService`, `LocalDaemonService`, and `AgentBackgroundCoordinator`.
+/// `LiveServerService`, `LocalDaemonService`, `AgentBackgroundCoordinator`, and SSH port forwarding.
 /// Prevents overlapping `AVAudioPlayer` instances and cleanly deactivates `AVAudioSession`
 /// when no service needs keep-alive or while the microphone is temporarily active for voice dictation.
 @MainActor
@@ -12,6 +12,7 @@ public final class AudioKeepAliveCoordinator {
     private var liveServerRequested = false
     private var daemonRequested = false
     private var aiAgentRequested = false
+    private var sshTunnelRequested: Bool = false
     private var pausedForMicrophone = false
     private var speechPlaybackActive = false
     private var silentAudioPlayer: AVAudioPlayer?
@@ -50,6 +51,13 @@ public final class AudioKeepAliveCoordinator {
         return enabled && isActive
     }
 
+    @discardableResult
+    public func setSSHTunnelKeepAlive(_ active: Bool) -> Bool {
+        sshTunnelRequested = active
+        syncAudioState()
+        return active && isActive
+    }
+
     /// Re-assert playback after returning from an OS interruption or entering background.
     public func ensurePlayingIfRequested() {
         syncAudioState()
@@ -77,7 +85,7 @@ public final class AudioKeepAliveCoordinator {
     }
 
     private var shouldBeActive: Bool {
-        !pausedForMicrophone && (liveServerRequested || daemonRequested || aiAgentRequested)
+        !pausedForMicrophone && (liveServerRequested || daemonRequested || aiAgentRequested || sshTunnelRequested)
     }
 
     private func syncAudioState() {

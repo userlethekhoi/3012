@@ -24,6 +24,7 @@ struct AIChatComposerView: View {
     let activeTabRelativePath: String?
     let hasSelectionSnippet: Bool
     @Binding var editDraftText: String?
+    @Binding var editDraftImages: [AIAttachmentImage]?
 
     let sessionID: UUID?
     let autonomousFixLoopEnabled: Bool
@@ -81,6 +82,7 @@ struct AIChatComposerView: View {
         activeTabRelativePath: String?,
         hasSelectionSnippet: Bool,
         editDraftText: Binding<String?>,
+        editDraftImages: Binding<[AIAttachmentImage]?> = .constant(nil),
         sessionID: UUID? = nil,
         autonomousFixLoopEnabled: Bool = false,
         handsFreeAutoSpeak: Bool = false,
@@ -121,6 +123,7 @@ struct AIChatComposerView: View {
         self.activeTabRelativePath = activeTabRelativePath
         self.hasSelectionSnippet = hasSelectionSnippet
         self._editDraftText = editDraftText
+        self._editDraftImages = editDraftImages
         self.sessionID = sessionID
         self._trackedSessionID = State(initialValue: sessionID)
         self.autonomousFixLoopEnabled = autonomousFixLoopEnabled
@@ -444,11 +447,12 @@ struct AIChatComposerView: View {
             }
         }
         .onChange(of: sessionID) { newSessionID in
+            voiceDictation.stop()
             if let previousID = trackedSessionID, previousID != newSessionID {
                 onSaveDraft(previousID, promptInput, pendingImages)
             }
             trackedSessionID = newSessionID
-            sessionGeneration += 1
+            sessionGeneration &+= 1
             if let newSessionID {
                 let restored = onLoadDraft(newSessionID)
                 promptInput = restored.text
@@ -486,6 +490,11 @@ struct AIChatComposerView: View {
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 isPromptFocused = true
             }
+        }
+        .onChange(of: editDraftImages) { newImages in
+            guard let imgs = newImages else { return }
+            pendingImages = imgs
+            editDraftImages = nil
         }
         .onChange(of: workspaceRootPath) { _ in
             voiceDictation.stop()
@@ -1175,6 +1184,7 @@ struct AIChatComposerView: View {
         }
         guard canSend, !isSubmittingPrompt else { return }
         AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        sessionGeneration &+= 1
         let targetSession = trackedSessionID ?? sessionID
         let textToSend = promptInput
         let imagesToSend = pendingImages

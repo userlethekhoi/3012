@@ -58,6 +58,7 @@ public struct GitMergeConflictSheet: View {
                 Divider()
                 bottomApplyBar
             }
+            .studioKeyboardDismissToolbar(isVietnamese: AppLanguage.current == .vietnamese)
             .navigationTitle(L10n.tr("Giải quyết Merge Conflict", "Resolve Merge Conflicts"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

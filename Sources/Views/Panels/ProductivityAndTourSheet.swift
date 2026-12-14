@@ -1127,6 +1127,7 @@ public struct ProductivityAndTourSheet: View {
                     iPadProTab
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: AppLanguage.current == .vietnamese)
             .navigationTitle(L10n.tr("Năng suất, Slide & iPad Pro", "Productivity, Slides & iPad Pro"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

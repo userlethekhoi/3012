@@ -83,6 +83,73 @@ public final class LocalDaemonService: ObservableObject {
     private let monitorQueue = DispatchQueue(label: "com.dev.app3012.daemon.network")
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
+    private final class LockedBackgroundTaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskID: UIBackgroundTaskIdentifier = .invalid
+        private var ended = false
+
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            if !ended {
+                taskID = id
+            }
+            lock.unlock()
+        }
+
+        func takeOnce() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            guard !ended else {
+                lock.unlock()
+                return .invalid
+            }
+            ended = true
+            let current = taskID
+            taskID = .invalid
+            lock.unlock()
+            return current
+        }
+    }
+
+    private final class ActiveBackgroundTaskHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: LockedBackgroundTaskBox?
+
+        func set(_ box: LockedBackgroundTaskBox) {
+            lock.lock()
+            current = box
+            lock.unlock()
+        }
+
+        func takeActiveID() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            let box = current
+            current = nil
+            lock.unlock()
+            return box?.takeOnce() ?? .invalid
+        }
+    }
+
+    private final class LockedRuntimeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handles: [Int: JobRuntimeHandle] = [:]
+
+        var all: [Int: JobRuntimeHandle] {
+            get { lock.lock(); defer { lock.unlock() }; return handles }
+            set { lock.lock(); defer { lock.unlock() }; handles = newValue }
+        }
+
+        func takeAllValues() -> [JobRuntimeHandle] {
+            lock.lock()
+            let current = Array(handles.values)
+            handles.removeAll()
+            lock.unlock()
+            return current
+        }
+    }
+
+    private let activeBGTaskHolder = ActiveBackgroundTaskHolder()
+    private let runtimeBox = LockedRuntimeBox()
+
     private final class ObserverBag: @unchecked Sendable {
         private let lock = NSLock()
         private var tokens: [NSObjectProtocol] = []
@@ -140,7 +207,10 @@ public final class LocalDaemonService: ObservableObject {
         }
     }
 
-    private var runtimes: [Int: JobRuntimeHandle] = [:]
+    private var runtimes: [Int: JobRuntimeHandle] {
+        get { runtimeBox.all }
+        set { runtimeBox.all = newValue }
+    }
     private var jobSources: [Int: (fileURL: URL?, inlineCode: String?)] = [:]
     private let statusSnapshot = DeviceStatusSnapshotBox()
 
@@ -167,6 +237,17 @@ public final class LocalDaemonService: ObservableObject {
     deinit {
         observerBag.removeAll()
         pathMonitor.cancel()
+        let activeHandles = runtimeBox.takeAllValues()
+        let pendingBGTaskID = activeBGTaskHolder.takeActiveID()
+        Task { @MainActor in
+            for handle in activeHandles {
+                handle.teardown()
+            }
+            if pendingBGTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(pendingBGTaskID)
+            }
+            AudioKeepAliveCoordinator.shared.setDaemonKeepAlive(false)
+        }
     }
 
     // MARK: - Best-Effort Background Keep-Alive (delegated to shared AudioKeepAliveCoordinator)
@@ -252,21 +333,29 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     private func beginTransientBackgroundAssertion() {
-        if backgroundTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTaskID)
-            backgroundTaskID = .invalid
-        }
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "3012.LocalDaemonKeepAlive") { [weak self] in
+        endTransientBackgroundAssertion()
+        let box = LockedBackgroundTaskBox()
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "3012.LocalDaemonKeepAlive") { [weak self] in
+            let expiredTaskID = box.takeOnce()
+            if expiredTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredTaskID)
+            }
             Task { @MainActor [weak self] in
-                self?.endTransientBackgroundAssertion()
+                guard let self, self.backgroundTaskID == expiredTaskID else { return }
+                self.backgroundTaskID = .invalid
             }
         }
+        box.set(taskID)
+        activeBGTaskHolder.set(box)
+        backgroundTaskID = taskID
     }
 
     private func endTransientBackgroundAssertion() {
-        if backgroundTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTaskID)
-            backgroundTaskID = .invalid
+        let takenID = activeBGTaskHolder.takeActiveID()
+        let idToEnd = (takenID != .invalid) ? takenID : backgroundTaskID
+        backgroundTaskID = .invalid
+        if idToEnd != .invalid {
+            UIApplication.shared.endBackgroundTask(idToEnd)
         }
     }
 
@@ -647,11 +736,92 @@ public final class LocalDaemonService: ObservableObject {
         runtime.evaluate("__3012RunCommonJS(" + InterruptibleJavaScriptRuntime.literal(source) + "," + InterruptibleJavaScriptRuntime.literal(entry) + ");")
     }
 
+    private enum DaemonHTTPError: LocalizedError {
+        case blockedURL
+        case responseTooLarge(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .blockedURL:
+                return "Blocked URL scheme or private/metadata host"
+            case .responseTooLarge(let limit):
+                return "Response exceeds \(limit / 1024) KiB limit"
+            }
+        }
+    }
+
+    private final class DaemonHTTPRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if let nextURL = request.url?.absoluteString,
+               LocalDaemonService.isAllowedDaemonHTTPURL(nextURL) {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+        }
+    }
+
+    nonisolated private static func isAllowedDaemonHTTPURL(_ rawURL: String) -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil) {
+            return true
+        }
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http",
+              let host = comps.host?.lowercased() else {
+            return false
+        }
+        if (host == "127.0.0.1" || host == "localhost"),
+           let port = comps.port,
+           (1024...65535).contains(port) {
+            return AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: port)
+        }
+        guard trimmed.lowercased().hasPrefix("http://") else { return false }
+        let upgradedForHostCheck = "https://" + String(trimmed.dropFirst("http://".count))
+        return AgentToolkitV3Core.isAllowedAgentHTTPURL(upgradedForHostCheck, allowedLiveServerPort: nil)
+    }
+
+    nonisolated private static func streamBoundedHTTPData(
+        for request: URLRequest,
+        maxBytes: Int = 1_048_576
+    ) async throws -> (Data, URLResponse) {
+        let redirectGuard = DaemonHTTPRedirectGuard()
+        let (asyncBytes, response) = try await URLSession.shared.bytes(for: request, delegate: redirectGuard)
+        if let finalURL = response.url?.absoluteString, !isAllowedDaemonHTTPURL(finalURL) {
+            throw DaemonHTTPError.blockedURL
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            throw DaemonHTTPError.responseTooLarge(maxBytes)
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw DaemonHTTPError.responseTooLarge(maxBytes)
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
     private func fetchForRuntime(handle: JobRuntimeHandle, args: [Any]) {
         guard let id = args[0] as? Int else { return }
-        guard let rawURL = args[1] as? String, let url = URL(string: rawURL),
-              ["https", "http"].contains(url.scheme?.lowercased() ?? "") else {
-            handle.context?.evaluate("__rejectFetch(\(id), 'Invalid HTTP URL');")
+        guard let rawURL = args[1] as? String,
+              let url = URL(string: rawURL),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              Self.isAllowedDaemonHTTPURL(rawURL) else {
+            handle.context?.evaluate("__rejectFetch(\(id), 'Invalid or blocked HTTP URL');")
             return
         }
         guard handle.fetchTasks.count < 16 else {
@@ -667,13 +837,9 @@ public final class LocalDaemonService: ObservableObject {
         if let body = args[4] as? String, !["GET", "HEAD"].contains(request.httpMethod ?? "GET") { request.httpBody = Data(body.utf8) }
         handle.fetchTasks[id] = Task { @MainActor [weak self, weak handle] in
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await Self.streamBoundedHTTPData(for: request, maxBytes: 1_048_576)
                 guard let self, let handle, !handle.cancelled, self.runtimes[handle.pid] === handle else { return }
                 defer { handle.fetchTasks.removeValue(forKey: id) }
-                guard data.count <= 1_048_576 else {
-                    handle.context?.evaluate("__rejectFetch(\(id), 'Response exceeds 1 MiB');")
-                    return
-                }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 200
                 let text = String(data: data, encoding: .utf8) ?? ""
                 handle.context?.evaluate("__resolveFetch(\(id), \((200...299).contains(status) ? "true" : "false"), \(status), '', \(Self.jsStringLiteral(text)));")
@@ -691,13 +857,18 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     public func performHTTPGet(urlString: String) async -> String {
-        guard let url = URL(string: urlString) else {
-            return "curl: invalid URL '\(urlString)'"
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            return "curl: unsupported or invalid URL '\(urlString)'"
+        }
+        guard Self.isAllowedDaemonHTTPURL(trimmed) else {
+            return "curl: blocked private, metadata, or non-public URL '\(urlString)'"
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await Self.streamBoundedHTTPData(for: req, maxBytes: 1_048_576)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
             let body = String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
             return "[HTTP \(code)]\n\(body)"

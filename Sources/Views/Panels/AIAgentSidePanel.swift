@@ -782,6 +782,7 @@ private struct StudioComposerHostView: View {
     let activeTabRelativePath: String?
     let hasSelectionSnippet: Bool
     @Binding var editDraftText: String?
+    @Binding var editDraftImages: [AIAttachmentImage]?
     @Binding var annotatedImageUpdate: AIAnnotatedImageUpdate?
 
     let onCaptureLivePreview: (() async -> Data?)?
@@ -812,6 +813,7 @@ private struct StudioComposerHostView: View {
             activeTabRelativePath: activeTabRelativePath,
             hasSelectionSnippet: hasSelectionSnippet,
             editDraftText: $editDraftText,
+            editDraftImages: $editDraftImages,
             sessionID: aiService.activeSessionID,
             autonomousFixLoopEnabled: onDeviceAgent.autonomousFixLoopEnabled,
             handsFreeAutoSpeak: speechService.handsFreeAutoSpeak,
@@ -889,9 +891,11 @@ public struct AIAgentSidePanel: View {
     // UI & cached state (NEVER observes streamState, quotaTracker, or mid-run onDeviceAgent updates!)
     @State private var showHistoryDrawer: Bool = false
     @State private var editDraftText: String? = nil
+    @State private var editDraftImages: [AIAttachmentImage]? = nil
     @State private var annotatedImageUpdate: AIAnnotatedImageUpdate? = nil
     @State private var statusNotice: String? = nil
     @State private var activeSheet: AgentPanelSheet? = nil
+    @State private var pendingPostSheetAction: (() -> Void)? = nil
     @State private var activeAlert: AgentPanelAlert? = nil
     @State private var newSkillCmd: String = ""
     @State private var newSkillTitle: String = ""
@@ -1123,6 +1127,10 @@ public struct AIAgentSidePanel: View {
             wasBusyForAutoSpeak = isBusy
             refreshWorkspaceCache()
             refreshContextBudget()
+            let activeRoot = workspace.rootURL
+            Task { @MainActor in
+                await projectAgent.activate(activeRoot)
+            }
             aiService.prewarmActiveProviderConnection()
             onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
             if !aiService.queuedPrompts.isEmpty && !isBusy {
@@ -1143,14 +1151,18 @@ public struct AIAgentSidePanel: View {
         .onChange(of: workspace.fileTree) { _ in
             refreshWorkspaceCache()
         }
-        .onChange(of: workspace.rootURL) { _ in
+        .onChange(of: workspace.rootURL) { newRoot in
             activeSheet = nil
+            pendingPostSheetAction = nil
             showHistoryDrawer = false
             onDeviceAgent.stop()
             onDeviceAgent.clearLiveTodoItems()
             statusNotice = nil
             refreshWorkspaceCache()
             refreshContextBudget()
+            Task { @MainActor in
+                await projectAgent.activate(newRoot)
+            }
             onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
         }
         .onChange(of: aiService.messages.count) { _ in
@@ -1170,7 +1182,11 @@ public struct AIAgentSidePanel: View {
             onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
             refreshContextBudget()
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            guard let action = pendingPostSheetAction else { return }
+            pendingPostSheetAction = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
+        }) { sheet in
             switch sheet {
             case .projectTools(let initialCommand):
                 ProjectAgentToolsSheet(
@@ -1212,7 +1228,11 @@ public struct AIAgentSidePanel: View {
                         applyPartialHunkEdits(pairs, messageID: messageID)
                     },
                     onRejectAll: {
-                        for edit in edits {
+                        let liveEdits = aiService.messages.first(where: { $0.id == messageID })?.proposedEdits
+                        for edit in edits where edit.state == .pending {
+                            if let live = liveEdits?.first(where: { $0.id == edit.id }), live.state != .pending {
+                                continue
+                            }
                             aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
                         }
                     },
@@ -1268,16 +1288,16 @@ public struct AIAgentSidePanel: View {
                         }
                     },
                     onSmartApply: { targetLanguage, editedCode in
-                        activeSheet = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        pendingPostSheetAction = {
                             handleSmartApplyCode(language: targetLanguage, code: editedCode)
                         }
+                        activeSheet = nil
                     },
                     onRunCode: { targetLanguage, editedCode in
-                        activeSheet = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        pendingPostSheetAction = {
                             handleRunCodeSnippet(language: targetLanguage, code: editedCode)
                         }
+                        activeSheet = nil
                     },
                     onDismiss: {
                         activeSheet = nil
@@ -1461,8 +1481,6 @@ public struct AIAgentSidePanel: View {
                 onInspectDiff: {
                     if let pendingDiff = latestPendingDiffContext {
                         activeSheet = .hunkDiff(messageID: pendingDiff.messageID, edits: pendingDiff.edits)
-                    } else if let latestEditedMsg = aiService.messages.last(where: { !$0.proposedEdits.isEmpty }) {
-                        activeSheet = .hunkDiff(messageID: latestEditedMsg.id, edits: latestEditedMsg.proposedEdits)
                     } else {
                         activeSheet = .projectTools(initialCommand: nil)
                     }
@@ -1499,6 +1517,7 @@ public struct AIAgentSidePanel: View {
                 activeTabRelativePath: activeRel,
                 hasSelectionSnippet: workspace.selectedSnippetInActiveTab() != nil,
                 editDraftText: $editDraftText,
+                editDraftImages: $editDraftImages,
                 annotatedImageUpdate: $annotatedImageUpdate,
                 onCaptureLivePreview: onCaptureLivePreview,
                 onOpenSkillCreator: {
@@ -3070,7 +3089,9 @@ public struct AIAgentSidePanel: View {
     }
 
     private func stopActiveGeneration() {
-        suppressNextQueueDrain = true
+        if onDeviceAgent.isRunning || aiService.isThinking {
+            suppressNextQueueDrain = true
+        }
         AISpeechService.shared.stop()
         if onDeviceAgent.isRunning {
             onDeviceAgent.stop()
@@ -3133,10 +3154,12 @@ public struct AIAgentSidePanel: View {
 
     private func handleEditAndResend(message: AIChatMessage) {
         guard !isBusy, message.role == .user else { return }
+        let savedImages = message.attachedImages
         stopActiveGeneration()
         onDeviceAgent.activePlan = nil
         if let originalText = aiService.prepareEditAndResend(messageID: message.id) {
             editDraftText = originalText
+            editDraftImages = savedImages
             refreshContextBudget()
         }
     }
@@ -3706,7 +3729,7 @@ public struct AIAgentSidePanel: View {
         return directory.appendingPathComponent("\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
     }
 
-    private func presentMarkdownShareSheet(fileURL: URL) {
+    private func presentMarkdownShareSheet(fileURL: URL, attempt: Int = 0) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         guard let rootVC = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
@@ -3714,8 +3737,15 @@ public struct AIAgentSidePanel: View {
             return
         }
         var topVC = rootVC
-        while let presented = topVC.presentedViewController {
+        while let presented = topVC.presentedViewController, !presented.isBeingDismissed {
             topVC = presented
+        }
+        if topVC.presentedViewController != nil || topVC.isBeingDismissed || topVC.isBeingPresented {
+            guard attempt < 3 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                presentMarkdownShareSheet(fileURL: fileURL, attempt: attempt + 1)
+            }
+            return
         }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activityVC.popoverPresentationController {
@@ -3778,31 +3808,40 @@ public struct AIAgentSidePanel: View {
     }
 
     private func promptTimeTravel(to msg: AIChatMessage) {
-        var targetCheckpointIDs = Set<UUID>()
-        if let targetIdx = aiService.messages.firstIndex(where: { $0.id == msg.id }) {
-            let trailing = aiService.messages[(targetIdx + 1)...]
-            for laterMsg in trailing {
-                targetCheckpointIDs.formUnion(laterMsg.messageCheckpointIDs)
-                if let cpID = laterMsg.messageCheckpointID {
-                    targetCheckpointIDs.insert(cpID)
-                }
-                for edit in laterMsg.proposedEdits where edit.state == .applied {
-                    if let cpID = edit.checkpointID {
+        let originRoot = workspace.rootURL
+        let originSessionID = aiService.activeSessionID
+        Task { @MainActor in
+            await projectAgent.activate(originRoot)
+            guard workspace.rootURL == originRoot,
+                  aiService.activeSessionID == originSessionID else {
+                return
+            }
+            var targetCheckpointIDs = Set<UUID>()
+            if let targetIdx = aiService.messages.firstIndex(where: { $0.id == msg.id }) {
+                let trailing = aiService.messages[(targetIdx + 1)...]
+                for laterMsg in trailing {
+                    targetCheckpointIDs.formUnion(laterMsg.messageCheckpointIDs)
+                    if let cpID = laterMsg.messageCheckpointID {
                         targetCheckpointIDs.insert(cpID)
+                    }
+                    for edit in laterMsg.proposedEdits where edit.state == .applied {
+                        if let cpID = edit.checkpointID {
+                            targetCheckpointIDs.insert(cpID)
+                        }
                     }
                 }
             }
-        }
-        let checkpointsToRestore: [UUID] = projectAgent.checkpoints
-            .filter { $0.state == .applied && targetCheckpointIDs.contains($0.id) }
-            .map(\.id)
+            let checkpointsToRestore: [UUID] = projectAgent.checkpoints
+                .filter { $0.state == .applied && targetCheckpointIDs.contains($0.id) }
+                .map(\.id)
 
-        let preview = String(msg.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
-        activeAlert = .confirmTimeTravel(
-            messageID: msg.id,
-            checkpointIDs: checkpointsToRestore,
-            preview: preview.isEmpty ? "…" : preview
-        )
+            let preview = String(msg.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+            activeAlert = .confirmTimeTravel(
+                messageID: msg.id,
+                checkpointIDs: checkpointsToRestore,
+                preview: preview.isEmpty ? "…" : preview
+            )
+        }
     }
 
     private func performTimeTravel(toMessageID messageID: UUID, checkpointIDs: [UUID]) {
@@ -3899,11 +3938,14 @@ public struct AIAgentSidePanel: View {
         }.joined(separator: "\n\n")
 
         let treeSnapshot = cachedWorkspaceTree.isEmpty ? workspace.workspaceSummaryTree() : cachedWorkspaceTree
-        isReviewingAlternateModel = true
-        statusNotice = preferences.tr(
+        let originSessionID = aiService.activeSessionID
+        let originRoot = workspace.rootURL
+        let requestNotice = preferences.tr(
             "Đang gửi diff để model độc lập kiểm duyệt…",
             "Requesting independent cross-model code review…"
         )
+        isReviewingAlternateModel = true
+        statusNotice = requestNotice
 
         Task {
             defer { isReviewingAlternateModel = false }
@@ -3911,6 +3953,13 @@ public struct AIAgentSidePanel: View {
                 diffSummary: diffSummary,
                 workspaceTree: treeSnapshot
             )
+            guard aiService.activeSessionID == originSessionID,
+                  workspace.rootURL == originRoot else {
+                if statusNotice == requestNotice {
+                    statusNotice = nil
+                }
+                return
+            }
             switch result {
             case .success(let outcome):
                 let header = outcome.usedAlternateModel
@@ -3929,7 +3978,7 @@ public struct AIAgentSidePanel: View {
                     modeRaw: AgentChatMode.ask.rawValue
                 )
                 reviewMsg.providerLabel = preferences.tr("Code Reviewer", "Code Reviewer")
-                reviewMsg.workspacePath = WorkspaceManager.canonicalPath(workspace.rootURL)
+                reviewMsg.workspacePath = WorkspaceManager.canonicalPath(originRoot)
                 aiService.appendMessage(reviewMsg)
                 statusNotice = nil
 

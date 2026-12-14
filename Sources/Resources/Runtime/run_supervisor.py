@@ -64,7 +64,10 @@ def run(root):
             selector.register(process.stdout, selectors.EVENT_READ)
             while True:
                 for key, _ in selector.select(0.04):
-                    data = os.read(key.fd, 65536)
+                    try:
+                        data = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
                     if data:
                         room = 262144 - len(output)
                         output.extend(data[:room])
@@ -121,7 +124,8 @@ def run(root):
             terminate(signal.SIGKILL)
             process.wait()
             # Reap adopted orphans. Keep the acknowledgment pending until none remain.
-            while True:
+            reap_deadline = time.monotonic() + 5.0
+            while time.monotonic() < reap_deadline:
                 try:
                     pid, _ = os.waitpid(-1, os.WNOHANG)
                     if pid == 0:
