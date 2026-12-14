@@ -61,7 +61,7 @@ jobs:
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
     needs: runtime-linux
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout Repository
