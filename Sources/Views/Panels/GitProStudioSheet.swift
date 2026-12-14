@@ -289,81 +289,86 @@ public struct GitProStudioSheet: View {
     }
 
     public var body: some View {
-        let palette = preferences.activePalette
-
         CompatibleNavigationContainer {
-            VStack(spacing: 0) {
-                Picker("Git Pro Tab", selection: $selectedTab) {
-                    Text(preferences.tr("Đồ thị", "Graph")).tag(StudioTab.graph)
-                    Text("Blame").tag(StudioTab.blameDiff)
-                    Text("Stash").tag(StudioTab.stashIgnore)
-                    Text("Pair").tag(StudioTab.livePair)
-                    Text("Gist").tag(StudioTab.gists)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-
-                if let conflictTab = openTabWithMergeConflicts {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.merge")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.orange)
-                        Text(preferences.tr(
-                            "Phát hiện xung đột Git Merge trong \(conflictTab.title)",
-                            "Merge conflicts detected in \(conflictTab.title)"
-                        ))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        Button {
-                            showMergeConflictSheet = true
-                        } label: {
-                            Text(preferences.tr("Giải quyết 3-Way", "3-Way Merge Conflicts"))
-                                .font(.system(size: 11, weight: .bold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(Color.orange)
-                                .foregroundColor(.white)
-                                .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
+            studioContentWithLifecycle
+                .alert(
+                    activeAlertTitle,
+                    isPresented: activeAlertBinding,
+                    presenting: activeAlert,
+                    actions: { alert in
+                        alertActions(for: alert)
+                    },
+                    message: { alert in
+                        alertMessage(for: alert)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.14))
-                }
+                )
+        }
+    }
 
-                if let notice = actionNotice ?? collabService.statusMessage {
-                    statusBannerRow(text: notice, isError: false) {
-                        actionNotice = nil
-                        collabService.statusMessage = nil
-                    }
-                }
-                if let err = errorNotice ?? collabService.errorMessage {
-                    statusBannerRow(text: err, isError: true) {
-                        errorNotice = nil
-                        collabService.errorMessage = nil
-                    }
-                }
-
-                Divider()
-
-                switch selectedTab {
-                case .graph:
-                    commitGraphTab(palette: palette)
-                case .blameDiff:
-                    blameAndTimelineTab(palette: palette)
-                case .stashIgnore:
-                    stashAndGitIgnoreTab(palette: palette)
-                case .livePair:
-                    livePairCodingTab
-                case .gists:
-                    githubGistsTab(palette: palette)
+    private var activeAlertBinding: Binding<Bool> {
+        Binding(
+            get: { activeAlert != nil },
+            set: { isPresented in
+                if !isPresented {
+                    activeAlert = nil
                 }
             }
+        )
+    }
+
+    private var studioContentWithLifecycle: some View {
+        studioContentWithSheet
+            .onAppear {
+                bootstrapInitialData()
+            }
+            .onChange(of: selectedTab) { newTab in
+                handleTabSelectionChange(newTab)
+            }
+            .onChange(of: workspace.rootURL) { _ in
+                handleWorkspaceRootChange()
+            }
+            .onChange(of: sshService.connectionEpoch) { _ in
+                handleSSHEpochChange()
+            }
+            .onChange(of: githubAuth.activeAccountID) { _ in
+                handleGitHubAccountChange()
+            }
+            .onChange(of: workspace.activeTabID) { _ in
+                handleActiveTabChange()
+            }
+            .modifier(
+                GitProCacheObserverModifier(
+                    activeTabContent: workspace.activeTab?.content ?? "",
+                    oldVersionID: oldVersionID,
+                    newVersionID: newVersionID,
+                    snapshotCount: timelineService.activeFileSnapshots.count,
+                    selectedIgnorePresetIDs: selectedIgnorePresetIDs,
+                    existingGitIgnoreContent: existingGitIgnoreContent,
+                    shareablePairURL: liveServer.shareablePairURLString ?? "",
+                    onActiveContentChanged: {
+                        if selectedTab == .blameDiff && blameSubMode == 1 {
+                            recomputeTimelineDiffCache()
+                        }
+                    },
+                    onVersionSelectionChanged: {
+                        recomputeTimelineDiffCache()
+                    },
+                    onSnapshotCountChanged: {
+                        syncDefaultTimelineCompareSelection()
+                        recomputeTimelineDiffCache()
+                    },
+                    onIgnoreInputChanged: {
+                        recomputeGitIgnorePreviewCache()
+                    },
+                    onPairURLChanged: {
+                        refreshPairQRCodeCache()
+                    }
+                )
+            )
+    }
+
+    private var studioContentWithSheet: some View {
+        mainStudioStack
             .navigationTitle(preferences.tr("Git Pro & Cộng tác", "Git Pro & Collab"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -390,190 +395,247 @@ public struct GitProStudioSheet: View {
                 }
             }
             .sheet(isPresented: $showMergeConflictSheet) {
-                if let tab = mergeConflictTargetTab {
-                    let relPath = workspace.relativePath(for: tab.fileURL)
-                    let displayFileName = workspace.relativePathIfInsideRoot(tab.fileURL) ?? tab.title
-                    let isSensitive = AgentContextSecretGuard.isSensitivePath(relPath)
-                        || AgentContextSecretGuard.isSensitivePath(tab.fileURL.path)
-                        || AgentContextSecretGuard.isSensitivePath(tab.title)
-                    GitMergeConflictSheet(
-                        fileName: displayFileName,
-                        initialContent: tab.content,
-                        onApplyResolved: { resolvedText in
-                            Task {
-                                await applyResolvedMergeContent(resolvedText, for: tab)
-                            }
-                        },
-                        onAskAIMerge: isSensitive ? nil : { block in
-                            handleAskAIMerge(fileName: displayFileName, block: block)
-                        }
+                mergeConflictSheetView
+            }
+    }
+
+    private var mainStudioStack: some View {
+        let palette = preferences.activePalette
+        return VStack(spacing: 0) {
+            Picker("Git Pro Tab", selection: $selectedTab) {
+                Text(preferences.tr("Đồ thị", "Graph")).tag(StudioTab.graph)
+                Text("Blame").tag(StudioTab.blameDiff)
+                Text("Stash").tag(StudioTab.stashIgnore)
+                Text("Pair").tag(StudioTab.livePair)
+                Text("Gist").tag(StudioTab.gists)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            if let conflictTab = openTabWithMergeConflicts {
+                mergeConflictBannerRow(for: conflictTab)
+            }
+
+            if let notice = actionNotice ?? collabService.statusMessage {
+                statusBannerRow(text: notice, isError: false) {
+                    actionNotice = nil
+                    collabService.statusMessage = nil
+                }
+            }
+            if let err = errorNotice ?? collabService.errorMessage {
+                statusBannerRow(text: err, isError: true) {
+                    errorNotice = nil
+                    collabService.errorMessage = nil
+                }
+            }
+
+            Divider()
+
+            selectedTabContent(palette: palette)
+        }
+    }
+
+    @ViewBuilder
+    private func selectedTabContent(palette: IDEColorPalette) -> some View {
+        switch selectedTab {
+        case .graph:
+            commitGraphTab(palette: palette)
+        case .blameDiff:
+            blameAndTimelineTab(palette: palette)
+        case .stashIgnore:
+            stashAndGitIgnoreTab(palette: palette)
+        case .livePair:
+            livePairCodingTab
+        case .gists:
+            githubGistsTab(palette: palette)
+        }
+    }
+
+    private func mergeConflictBannerRow(for conflictTab: OpenTab) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.merge")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(.orange)
+            Text(preferences.tr(
+                "Phát hiện xung đột Git Merge trong \(conflictTab.title)",
+                "Merge conflicts detected in \(conflictTab.title)"
+            ))
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(.primary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            Spacer(minLength: 4)
+            Button {
+                showMergeConflictSheet = true
+            } label: {
+                Text(preferences.tr("Giải quyết 3-Way", "3-Way Merge Conflicts"))
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.orange)
+                    .foregroundColor(.white)
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.14))
+    }
+
+    @ViewBuilder
+    private var mergeConflictSheetView: some View {
+        if let tab = mergeConflictTargetTab {
+            let relPath = workspace.relativePath(for: tab.fileURL)
+            let displayFileName = workspace.relativePathIfInsideRoot(tab.fileURL) ?? tab.title
+            let isSensitive = AgentContextSecretGuard.isSensitivePath(relPath)
+                || AgentContextSecretGuard.isSensitivePath(tab.fileURL.path)
+                || AgentContextSecretGuard.isSensitivePath(tab.title)
+            GitMergeConflictSheet(
+                fileName: displayFileName,
+                initialContent: tab.content,
+                onApplyResolved: { resolvedText in
+                    Task {
+                        await applyResolvedMergeContent(resolvedText, for: tab)
+                    }
+                },
+                onAskAIMerge: isSensitive ? nil : { block in
+                    handleAskAIMerge(fileName: displayFileName, block: block)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func alertActions(for alert: GitProConfirmAlert) -> some View {
+        switch alert {
+        case .commitMutation(let pending):
+            Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
+                activeAlert = nil
+            }
+            Button(
+                pending.action == .revert
+                    ? preferences.tr("Chạy Revert", "Run Revert")
+                    : preferences.tr("Chạy Cherry-Pick", "Run Cherry-Pick"),
+                role: .destructive
+            ) {
+                activeAlert = nil
+                Task {
+                    await executeCommitMutation(pending)
+                }
+            }
+        case .dropStash(let pending):
+            Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
+                activeAlert = nil
+            }
+            Button(preferences.tr("Xóa Drop", "Drop Stash"), role: .destructive) {
+                activeAlert = nil
+                guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon,
+                      sshService.connectionEpoch == pending.expectedSSHEpoch else {
+                    errorNotice = preferences.tr(
+                        "Workspace hoặc phiên SSH đã thay đổi; đã hủy xóa Stash.",
+                        "Workspace or SSH session changed; aborted Drop Stash."
                     )
+                    return
                 }
-            }
-            .onAppear {
-                bootstrapInitialData()
-            }
-            .onChange(of: selectedTab) { newTab in
-                handleTabSelectionChange(newTab)
-            }
-            .onChange(of: workspace.rootURL) { _ in
-                activeAlert = nil
-                diffLoadRunID &+= 1
-                isLoadingCommitDiff = false
-                selectedCommit = nil
-                selectedCommitDiff = ""
-                selectedBlameLine = nil
-                lastStashOutput = ""
-                needsGraphReloadOnTabVisit = true
-                refreshExistingGitIgnore()
-                recomputeGitIgnorePreviewCache()
-                if let activeURL = workspace.activeTab?.fileURL {
-                    timelineService.loadSnapshots(for: activeURL)
-                }
-                syncDefaultTimelineCompareSelection()
-                recomputeTimelineDiffCache()
-                seedGistInputsFromActiveTab(force: true)
-                refreshPairQRCodeCache()
-            }
-            .onChange(of: sshService.connectionEpoch) { _ in
-                activeAlert = nil
-                diffLoadRunID &+= 1
-                isLoadingCommitDiff = false
-                selectedCommit = nil
-                selectedCommitDiff = ""
-                selectedBlameLine = nil
-                lastStashOutput = ""
-                needsGraphReloadOnTabVisit = true
-                if selectedTab == .graph {
-                    needsGraphReloadOnTabVisit = false
-                    Task {
-                        await collabService.loadCommitGraph(
-                            workspace: workspace,
-                            sshService: sshService,
-                            timelineService: timelineService
-                        )
-                    }
-                }
-                if selectedTab == .stashIgnore || !sshService.isConnected {
-                    Task {
-                        await collabService.loadStashes(workspace: workspace, sshService: sshService)
-                    }
-                }
-            }
-            .onChange(of: githubAuth.activeAccountID) { _ in
-                activeAlert = nil
-                lastPublishedGist = nil
-                inspectedGist = nil
-                needsGistReloadOnTabVisit = true
-                if githubAuth.isSignedIn {
-                    if selectedTab == .gists {
-                        needsGistReloadOnTabVisit = false
-                        Task {
-                            await collabService.fetchMyGists()
-                        }
-                    }
-                } else {
-                    Task {
-                        await collabService.fetchMyGists()
-                        collabService.errorMessage = nil
-                    }
-                }
-            }
-            .onChange(of: workspace.activeTabID) { _ in
-                selectedBlameLine = nil
-                if let activeURL = workspace.activeTab?.fileURL {
-                    timelineService.loadSnapshots(for: activeURL)
-                }
-                syncDefaultTimelineCompareSelection()
-                recomputeTimelineDiffCache()
-                seedGistInputsFromActiveTab(force: gistSourceMode == 0)
-            }
-            .onChange(of: workspace.activeTab?.content ?? "") { _ in
-                if selectedTab == .blameDiff && blameSubMode == 1 {
-                    recomputeTimelineDiffCache()
-                }
-            }
-            .onChange(of: oldVersionID) { _ in
-                recomputeTimelineDiffCache()
-            }
-            .onChange(of: newVersionID) { _ in
-                recomputeTimelineDiffCache()
-            }
-            .onChange(of: timelineService.activeFileSnapshots.count) { _ in
-                syncDefaultTimelineCompareSelection()
-                recomputeTimelineDiffCache()
-            }
-            .onChange(of: selectedIgnorePresetIDs) { _ in
-                recomputeGitIgnorePreviewCache()
-            }
-            .onChange(of: existingGitIgnoreContent) { _ in
-                recomputeGitIgnorePreviewCache()
-            }
-            .onChange(of: liveServer.shareablePairURLString ?? "") { _ in
-                refreshPairQRCodeCache()
-            }
-            .alert(
-                activeAlertTitle,
-                isPresented: Binding(
-                    get: { activeAlert != nil },
-                    set: { isPresented in
-                        if !isPresented {
-                            activeAlert = nil
-                        }
-                    }
-                ),
-                presenting: activeAlert
-            ) { alert in
-                switch alert {
-                case .commitMutation(let pending):
-                    Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
-                        activeAlert = nil
-                    }
-                    Button(
-                        pending.action == .revert
-                            ? preferences.tr("Chạy Revert", "Run Revert")
-                            : preferences.tr("Chạy Cherry-Pick", "Run Cherry-Pick"),
-                        role: .destructive
-                    ) {
-                        activeAlert = nil
-                        Task {
-                            await executeCommitMutation(pending)
-                        }
-                    }
-                case .dropStash(let pending):
-                    Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
-                        activeAlert = nil
-                    }
-                    Button(preferences.tr("Xóa Drop", "Drop Stash"), role: .destructive) {
-                        activeAlert = nil
-                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == pending.workspaceRootCanon,
-                              sshService.connectionEpoch == pending.expectedSSHEpoch else {
-                            errorNotice = preferences.tr(
-                                "Workspace hoặc phiên SSH đã thay đổi; đã hủy xóa Stash.",
-                                "Workspace or SSH session changed; aborted Drop Stash."
-                            )
-                            return
-                        }
-                        Task {
-                            await performStashAction(.drop, ref: pending.entry.ref)
-                        }
-                    }
-                }
-            } message: { alert in
-                switch alert {
-                case .commitMutation(let pending):
-                    Text(preferences.tr(
-                        "Thực thi `git \(pending.action.rawValue) \(pending.shortSHA)` trên VPS SSH?\n\(pending.subject)",
-                        "Run `git \(pending.action.rawValue) \(pending.shortSHA)` on mounted SSH VPS?\n\(pending.subject)"
-                    ))
-                case .dropStash(let pending):
-                    Text(preferences.tr(
-                        "Xóa \(pending.entry.ref) (\(pending.entry.message))? Thao tác này không thể hoàn tác.",
-                        "Permanently drop \(pending.entry.ref) (\(pending.entry.message))? This cannot be undone."
-                    ))
+                Task {
+                    await performStashAction(.drop, ref: pending.entry.ref)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func alertMessage(for alert: GitProConfirmAlert) -> some View {
+        switch alert {
+        case .commitMutation(let pending):
+            Text(preferences.tr(
+                "Thực thi `git \(pending.action.rawValue) \(pending.shortSHA)` trên VPS SSH?\n\(pending.subject)",
+                "Run `git \(pending.action.rawValue) \(pending.shortSHA)` on mounted SSH VPS?\n\(pending.subject)"
+            ))
+        case .dropStash(let pending):
+            Text(preferences.tr(
+                "Xóa \(pending.entry.ref) (\(pending.entry.message))? Thao tác này không thể hoàn tác.",
+                "Permanently drop \(pending.entry.ref) (\(pending.entry.message))? This cannot be undone."
+            ))
+        }
+    }
+
+    private func handleWorkspaceRootChange() {
+        activeAlert = nil
+        diffLoadRunID &+= 1
+        isLoadingCommitDiff = false
+        selectedCommit = nil
+        selectedCommitDiff = ""
+        selectedBlameLine = nil
+        lastStashOutput = ""
+        needsGraphReloadOnTabVisit = true
+        refreshExistingGitIgnore()
+        recomputeGitIgnorePreviewCache()
+        if let activeURL = workspace.activeTab?.fileURL {
+            timelineService.loadSnapshots(for: activeURL)
+        }
+        syncDefaultTimelineCompareSelection()
+        recomputeTimelineDiffCache()
+        seedGistInputsFromActiveTab(force: true)
+        refreshPairQRCodeCache()
+    }
+
+    private func handleSSHEpochChange() {
+        activeAlert = nil
+        diffLoadRunID &+= 1
+        isLoadingCommitDiff = false
+        selectedCommit = nil
+        selectedCommitDiff = ""
+        selectedBlameLine = nil
+        lastStashOutput = ""
+        needsGraphReloadOnTabVisit = true
+        if selectedTab == .graph {
+            needsGraphReloadOnTabVisit = false
+            Task {
+                await collabService.loadCommitGraph(
+                    workspace: workspace,
+                    sshService: sshService,
+                    timelineService: timelineService
+                )
+            }
+        }
+        if selectedTab == .stashIgnore || !sshService.isConnected {
+            Task {
+                await collabService.loadStashes(workspace: workspace, sshService: sshService)
+            }
+        }
+    }
+
+    private func handleGitHubAccountChange() {
+        activeAlert = nil
+        lastPublishedGist = nil
+        inspectedGist = nil
+        needsGistReloadOnTabVisit = true
+        if githubAuth.isSignedIn {
+            if selectedTab == .gists {
+                needsGistReloadOnTabVisit = false
+                Task {
+                    await collabService.fetchMyGists()
+                }
+            }
+        } else {
+            Task {
+                await collabService.fetchMyGists()
+                collabService.errorMessage = nil
+            }
+        }
+    }
+
+    private func handleActiveTabChange() {
+        selectedBlameLine = nil
+        if let activeURL = workspace.activeTab?.fileURL {
+            timelineService.loadSnapshots(for: activeURL)
+        }
+        syncDefaultTimelineCompareSelection()
+        recomputeTimelineDiffCache()
+        seedGistInputsFromActiveTab(force: gistSourceMode == 0)
     }
 
     // MARK: - Lifecycle & Helpers
@@ -2838,5 +2900,45 @@ public struct GitProStudioSheet: View {
 
     private func formatShortDate(_ date: Date) -> String {
         GitProStudioSheet.shortDateFormatter.string(from: date)
+    }
+}
+
+private struct GitProCacheObserverModifier: ViewModifier {
+    let activeTabContent: String
+    let oldVersionID: String
+    let newVersionID: String
+    let snapshotCount: Int
+    let selectedIgnorePresetIDs: Set<String>
+    let existingGitIgnoreContent: String
+    let shareablePairURL: String
+    let onActiveContentChanged: () -> Void
+    let onVersionSelectionChanged: () -> Void
+    let onSnapshotCountChanged: () -> Void
+    let onIgnoreInputChanged: () -> Void
+    let onPairURLChanged: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: activeTabContent) { _ in
+                onActiveContentChanged()
+            }
+            .onChange(of: oldVersionID) { _ in
+                onVersionSelectionChanged()
+            }
+            .onChange(of: newVersionID) { _ in
+                onVersionSelectionChanged()
+            }
+            .onChange(of: snapshotCount) { _ in
+                onSnapshotCountChanged()
+            }
+            .onChange(of: selectedIgnorePresetIDs) { _ in
+                onIgnoreInputChanged()
+            }
+            .onChange(of: existingGitIgnoreContent) { _ in
+                onIgnoreInputChanged()
+            }
+            .onChange(of: shareablePairURL) { _ in
+                onPairURLChanged()
+            }
     }
 }
