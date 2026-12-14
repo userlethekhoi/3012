@@ -523,11 +523,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             activeCommandTask = Task { @MainActor [weak self, weak tv] () -> Void in
                 guard let self, let tv else { return }
                 defer {
-                    guard self.drainRunID == myRunID else { return }
-                    self.isDrainingCommands = false
-                    self.isExecutingAsyncCommand = false
-                    self.activeCommandTask = nil
-                    self.printLocalPrompt()
+                    if self.drainRunID == myRunID {
+                        self.isDrainingCommands = false
+                        self.isExecutingAsyncCommand = false
+                        self.activeCommandTask = nil
+                        self.printLocalPrompt()
+                    }
                 }
                 while !Task.isCancelled && self.drainRunID == myRunID && !self.pendingCommands.isEmpty {
                     let nextCmd = self.pendingCommands.removeFirst()

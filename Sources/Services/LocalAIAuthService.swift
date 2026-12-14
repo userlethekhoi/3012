@@ -180,6 +180,14 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func clearStartGateIfMatching(_ gate: StartGate) {
+        lock.lock()
+        if startGate === gate {
+            startGate = nil
+        }
+        lock.unlock()
+    }
+
     private func startOnPort(_ portValue: UInt16) async throws -> UInt16 {
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -204,11 +212,7 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
             }
             defer {
                 timeoutTask.cancel()
-                lock.lock()
-                if startGate === gate {
-                    startGate = nil
-                }
-                lock.unlock()
+                clearStartGateIfMatching(gate)
             }
 
             return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
@@ -2203,6 +2207,10 @@ public final class LocalAIAuthService: ObservableObject {
             finish(.failure(LocalOAuthError.cancelled), cancelSession: true)
         }
 
+        private struct UncheckedSendableSessionBox: @unchecked Sendable {
+            let session: ASWebAuthenticationSession
+        }
+
         private func finish(_ result: Result<URL, Error>, cancelSession: Bool) {
             lock.lock()
             guard !isFinished else {
@@ -2220,11 +2228,12 @@ public final class LocalAIAuthService: ObservableObject {
             lock.unlock()
 
             if cancelSession, let activeSession {
+                let sessionBox = UncheckedSendableSessionBox(session: activeSession)
                 if Thread.isMainThread {
-                    activeSession.cancel()
+                    sessionBox.session.cancel()
                 } else {
                     DispatchQueue.main.async {
-                        activeSession.cancel()
+                        sessionBox.session.cancel()
                     }
                 }
             }
