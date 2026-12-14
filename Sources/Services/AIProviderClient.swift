@@ -208,15 +208,77 @@ public enum AIProviderClient {
         cfg.timeoutIntervalForRequest = 180
         cfg.timeoutIntervalForResource = 900
         cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.allowsConstrainedNetworkAccess = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.multipathServiceType = .none
         return URLSession(configuration: cfg)
     }()
 
-    private static func makeStreamingSession() -> URLSession {
+    private static let streamingSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 300
         cfg.timeoutIntervalForResource = 900
         cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.allowsConstrainedNetworkAccess = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.multipathServiceType = .none
         return URLSession(configuration: cfg)
+    }()
+
+    private final class PrewarmTracker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastByHost: [String: TimeInterval] = [:]
+        private let debounceInterval: TimeInterval = 45
+
+        func shouldPrewarm(host: String, now: TimeInterval) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if let last = lastByHost[host], (now - last) < debounceInterval {
+                return false
+            }
+            lastByHost[host] = now
+            if lastByHost.count > 64 {
+                lastByHost = lastByHost.filter { (now - $0.value) < debounceInterval }
+            }
+            return true
+        }
+    }
+
+    private static let prewarmTracker = PrewarmTracker()
+
+    /// Warms DNS + TCP + TLS 1.3 + HTTP/2 connection pool for a public `https://` provider origin.
+    /// Debounced per host (at most once every 45s) using a lightweight detached HEAD probe.
+    public static func prewarmConnection(baseURLString: String) {
+        let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil),
+              let parsed = URL(string: trimmed),
+              parsed.scheme?.lowercased() == "https",
+              let rawHost = parsed.host?.lowercased() else {
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard prewarmTracker.shouldPrewarm(host: rawHost, now: now) else { return }
+
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = rawHost
+        comps.port = parsed.port
+        comps.path = "/"
+        guard let originURL = comps.url else { return }
+
+        Task.detached(priority: .utility) {
+            var req = URLRequest(url: originURL)
+            req.httpMethod = "HEAD"
+            req.timeoutInterval = 3
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            applyStandardHeaders(to: &req)
+            _ = try? await streamingSession.data(for: req)
+        }
     }
 
     public static func defaultUserAgentString() -> String {
@@ -554,53 +616,63 @@ public enum AIProviderClient {
         maxOutputTokens: Int,
         customConfig: AICustomPostConfig? = nil,
         extraHeaders: [String: String] = [:],
-        enablePromptCaching: Bool = true
+        enablePromptCaching: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
+        quotaAccountKey: String? = nil
     ) -> AsyncThrowingStream<String, Error> {
         let rawBase = baseURL
         let base = normalizedBase(baseURL)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return AsyncThrowingStream { continuation in
             let task = Task {
-                do {
-                    let emit: (String) -> Void = { continuation.yield($0) }
-                    switch format {
-                    case .codexAccount:
-                        throw AIProviderError.unavailable("Use the Codex account bridge through the native AI Chat.")
-                    case .chatgptLocalOAuth:
-                        try await streamChatGPTLocalOAuth(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                          history: history, extraHeaders: extraHeaders, emit: emit)
-                    case .githubCopilot:
-                        try await streamGitHubCopilot(base: rawBase, key: key, model: model, system: systemPrompt,
+                await Self.$currentQuotaAccountKey.withValue(quotaAccountKey) {
+                    do {
+                        let emit: (String) -> Void = { continuation.yield($0) }
+                        switch format {
+                        case .codexAccount:
+                            throw AIProviderError.unavailable("Use the Codex account bridge through the native AI Chat.")
+                        case .chatgptLocalOAuth:
+                            try await streamChatGPTLocalOAuth(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                              history: history, extraHeaders: extraHeaders,
+                                                              reasoningEffort: reasoningEffort, emit: emit)
+                        case .githubCopilot:
+                            try await streamGitHubCopilot(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                          history: history, temperature: temperature,
+                                                          maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                          reasoningEffort: reasoningEffort, emit: emit)
+                        case .openAICompatible:
+                            try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                             history: history, temperature: temperature,
+                                                             maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                             reasoningEffort: reasoningEffort, emit: emit)
+                        case .openAIResponses:
+                            try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                            history: history, temperature: temperature,
+                                                            maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                            reasoningEffort: reasoningEffort, emit: emit)
+                        case .anthropic:
+                            try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
                                                       history: history, temperature: temperature,
-                                                      maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
-                    case .openAICompatible:
-                        try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                         history: history, temperature: temperature,
-                                                         maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
-                    case .openAIResponses:
-                        try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                        history: history, temperature: temperature,
-                                                        maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
-                    case .anthropic:
-                        try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                  history: history, temperature: temperature,
-                                                  maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
-                                                  enablePromptCaching: enablePromptCaching, emit: emit)
-                    case .gemini:
-                        try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
-                                               history: history, temperature: temperature,
-                                               maxTokens: maxOutputTokens, extraHeaders: extraHeaders, emit: emit)
-                    case .customPost:
-                        let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
-                        try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
+                                                      maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                      enablePromptCaching: enablePromptCaching,
+                                                      reasoningEffort: reasoningEffort, emit: emit)
+                        case .gemini:
+                            try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
                                                    history: history, temperature: temperature,
-                                                   maxTokens: maxOutputTokens, emit: emit)
-                    case .appleOnDevice:
-                        try await runAppleOnDevice(system: systemPrompt, history: history, emit: emit)
+                                                   maxTokens: maxOutputTokens, extraHeaders: extraHeaders,
+                                                   reasoningEffort: reasoningEffort, emit: emit)
+                        case .customPost:
+                            let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
+                            try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
+                                                       history: history, temperature: temperature,
+                                                       maxTokens: maxOutputTokens, emit: emit)
+                        case .appleOnDevice:
+                            try await runAppleOnDevice(system: systemPrompt, history: history, emit: emit)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
                     }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
                 }
             }
             continuation.onTermination = { @Sendable _ in task.cancel() }
@@ -609,6 +681,8 @@ public enum AIProviderClient {
 
     // MARK: Unified Agent Event Streaming (Text + Thinking + Native Tool Calls + Usage)
 
+    @TaskLocal private static var currentQuotaAccountKey: String? = nil
+
     public static func streamAgentEvents(
         profile: AIProviderProfile,
         apiKey: String,
@@ -616,7 +690,8 @@ public enum AIProviderClient {
         history: [AIChatTurn],
         tools: [AgentToolKind],
         mcpTools: [MCPToolDescriptor] = [],
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        reasoningEffort: AIReasoningEffort = .balanced
     ) -> AsyncThrowingStream<AgentStreamChunk, Error> {
         let format = profile.format
         let rawBase = profile.baseURL
@@ -628,9 +703,16 @@ public enum AIProviderClient {
         let customConfig = profile.customPostConfig
         let enablePromptCaching = profile.enablePromptCaching
         let builtInTools = tools.filter { $0 != .mcpTool }
+        let quotaAccountKey = AIQuotaAndUsageCore.accountKey(
+            profileID: profile.id,
+            presetID: profile.presetID,
+            localAccountID: profile.localAccountID,
+            localWorkspaceID: profile.localWorkspaceID
+        )
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                await Self.$currentQuotaAccountKey.withValue(quotaAccountKey) {
                 do {
                     var reasoningParser = AgentReasoningParser()
                     let emitRaw: (AgentStreamChunk) -> Void = { chunk in
@@ -662,6 +744,7 @@ public enum AIProviderClient {
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             isChatGPTLocal: true,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -677,6 +760,7 @@ public enum AIProviderClient {
                             tools: builtInTools,
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -692,6 +776,7 @@ public enum AIProviderClient {
                             tools: builtInTools,
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -708,6 +793,7 @@ public enum AIProviderClient {
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             isChatGPTLocal: false,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -724,6 +810,7 @@ public enum AIProviderClient {
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
                             enablePromptCaching: enablePromptCaching,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -739,6 +826,7 @@ public enum AIProviderClient {
                             tools: builtInTools,
                             mcpTools: mcpTools,
                             extraHeaders: extraHeaders,
+                            reasoningEffort: reasoningEffort,
                             emit: emitRaw,
                             emitText: emitVisibleText
                         )
@@ -773,6 +861,7 @@ public enum AIProviderClient {
                 } catch {
                     continuation.finish(throwing: error)
                 }
+                }
             }
             continuation.onTermination = { @Sendable _ in task.cancel() }
         }
@@ -802,6 +891,7 @@ public enum AIProviderClient {
         tools: [AgentToolKind],
         mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String],
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -827,6 +917,7 @@ public enum AIProviderClient {
             tools: tools,
             mcpTools: mcpTools,
             extraHeaders: mergedHeaders,
+            reasoningEffort: reasoningEffort,
             emit: emit,
             emitText: emitText
         )
@@ -845,6 +936,8 @@ public enum AIProviderClient {
         extraHeaders: [String: String] = [:],
         allowToolFallbackRetry: Bool = true,
         allowStreamOptions: Bool = true,
+        allowReasoningEffort: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -855,11 +948,16 @@ public enum AIProviderClient {
         let attachTools = (!tools.isEmpty || !mcpTools.isEmpty)
             && !lowerModel.contains("o1-mini")
             && !lowerModel.contains("o1-preview")
+        let attachReasoningEffort = allowReasoningEffort
+            && shouldAttachOpenAIReasoningEffort(base: base, model: model, effort: reasoningEffort)
 
         var payload: [String: Any] = ["model": model, "messages": messages, "stream": true]
         if let temperature, !reasoning { payload["temperature"] = temperature }
         if maxTokens > 0 {
             payload[reasoning ? "max_completion_tokens" : "max_tokens"] = maxTokens
+        }
+        if attachReasoningEffort {
+            payload["reasoning_effort"] = reasoningEffort.openAIValue
         }
         if attachTools {
             var allTools = AgentToolSchemaBuilder.openAIChatTools(for: tools)
@@ -1019,6 +1117,35 @@ public enum AIProviderClient {
         } catch let err as AIProviderError {
             if !produced, case .http(let code, let detail) = err {
                 let low = detail.lowercased()
+                let isReasoningEffortError = attachReasoningEffort
+                    && (code == 400 || code == 422)
+                    && (low.contains("reasoning_effort")
+                        || low.contains("reasoning")
+                        || low.contains("extra_forbidden")
+                        || low.contains("unrecognized")
+                        || low.contains("unknown field")
+                        || low.contains("unknown parameter"))
+                if isReasoningEffortError {
+                    try await streamOpenAICompatibleEvents(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        tools: tools,
+                        mcpTools: mcpTools,
+                        extraHeaders: extraHeaders,
+                        allowToolFallbackRetry: allowToolFallbackRetry,
+                        allowStreamOptions: allowStreamOptions,
+                        allowReasoningEffort: false,
+                        reasoningEffort: reasoningEffort,
+                        emit: emit,
+                        emitText: emitText
+                    )
+                    return
+                }
                 let isStreamOptionsError = includeStreamOptions
                     && (code == 400 || code == 422)
                     && (low.contains("stream_options")
@@ -1042,6 +1169,8 @@ public enum AIProviderClient {
                         extraHeaders: extraHeaders,
                         allowToolFallbackRetry: allowToolFallbackRetry,
                         allowStreamOptions: false,
+                        allowReasoningEffort: allowReasoningEffort,
+                        reasoningEffort: reasoningEffort,
                         emit: emit,
                         emitText: emitText
                     )
@@ -1063,6 +1192,8 @@ public enum AIProviderClient {
                         extraHeaders: extraHeaders,
                         allowToolFallbackRetry: false,
                         allowStreamOptions: false,
+                        allowReasoningEffort: allowReasoningEffort,
+                        reasoningEffort: reasoningEffort,
                         emit: emit,
                         emitText: emitText
                     )
@@ -1085,6 +1216,8 @@ public enum AIProviderClient {
         mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String],
         isChatGPTLocal: Bool,
+        allowReasoning: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -1110,13 +1243,28 @@ public enum AIProviderClient {
             "input": buildResponsesInput(history: history),
             "stream": true
         ]
+        var attachedReasoning = false
         if isChatGPTLocal {
             payload["instructions"] = trimmedSystem.isEmpty ? "You are a helpful assistant." : trimmedSystem
             payload["store"] = false
+            if allowReasoning {
+                payload["reasoning"] = [
+                    "effort": reasoningEffort.openAIValue,
+                    "summary": "auto"
+                ]
+                attachedReasoning = true
+            }
         } else {
             if !trimmedSystem.isEmpty { payload["instructions"] = system }
             if let temperature, !isReasoningModel(model) { payload["temperature"] = temperature }
             if maxTokens > 0 { payload["max_output_tokens"] = maxTokens }
+            if allowReasoning && looksLikeReasoningCapableModel(model) {
+                payload["reasoning"] = [
+                    "effort": reasoningEffort.openAIValue,
+                    "summary": "auto"
+                ]
+                attachedReasoning = true
+            }
         }
         if !tools.isEmpty || !mcpTools.isEmpty {
             var allTools = AgentToolSchemaBuilder.openAIResponsesTools(for: tools)
@@ -1344,6 +1492,28 @@ public enum AIProviderClient {
                 throw AIProviderError.emptyResponse
             }
         } catch let err as AIProviderError {
+            if !produced, attachedReasoning, case .http(let code, let detail) = err,
+               (code == 400 || code == 422),
+               detail.lowercased().contains("reasoning") {
+                try await streamResponsesEvents(
+                    base: base,
+                    key: key,
+                    model: model,
+                    system: system,
+                    history: history,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    tools: tools,
+                    mcpTools: mcpTools,
+                    extraHeaders: extraHeaders,
+                    isChatGPTLocal: isChatGPTLocal,
+                    allowReasoning: false,
+                    reasoningEffort: reasoningEffort,
+                    emit: emit,
+                    emitText: emitText
+                )
+                return
+            }
             if isChatGPTLocal, case .http(let code, let detail) = err, code == 401 || code == 403 {
                 throw AIProviderError.http(
                     code,
@@ -1366,6 +1536,8 @@ public enum AIProviderClient {
         mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:],
         enablePromptCaching: Bool = true,
+        allowThinking: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -1408,7 +1580,14 @@ public enum AIProviderClient {
                 payload["tools"] = allTools
             }
         }
-        if let temperature { payload["temperature"] = min(1.0, temperature) }
+        let thinkingAttached = applyAnthropicReasoning(
+            to: &payload,
+            model: model,
+            effectiveMaxTokens: effectiveMax,
+            temperature: temperature,
+            reasoningEffort: reasoningEffort,
+            allowThinking: allowThinking
+        )
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1433,70 +1612,99 @@ public enum AIProviderClient {
         var outputTokens = 0
         var toolBlocks: [Int: (id: String, name: String, args: String, hasInitialInputOnly: Bool)] = [:]
 
-        let leftover = try await consumeSSE(req) { event in
-            let eventType = (event["type"] as? String) ?? ""
-            switch eventType {
-            case "message_start":
-                if let msg = event["message"] as? [String: Any],
-                   let usage = msg["usage"] as? [String: Any] {
-                    inputTokens = (intValue(usage["input_tokens"]) ?? 0)
-                        + (intValue(usage["cache_read_input_tokens"]) ?? 0)
-                        + (intValue(usage["cache_creation_input_tokens"]) ?? 0)
-                }
-            case "message_delta":
-                if let usage = event["usage"] as? [String: Any],
-                   let outTok = intValue(usage["output_tokens"]) {
-                    outputTokens = outTok
-                }
-            case "content_block_start":
-                let idx = intValue(event["index"]) ?? toolBlocks.count
-                if let block = event["content_block"] as? [String: Any],
-                   (block["type"] as? String) == "tool_use" {
-                    let tid = (block["id"] as? String) ?? UUID().uuidString
-                    let name = (block["name"] as? String) ?? ""
-                    var initialArgs = ""
-                    var hasInitialInputOnly = false
-                    if let inputDict = block["input"] as? [String: Any], !inputDict.isEmpty {
-                        initialArgs = jsonSerializedString(inputDict, fallback: "")
-                        hasInitialInputOnly = !initialArgs.isEmpty
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                let eventType = (event["type"] as? String) ?? ""
+                switch eventType {
+                case "message_start":
+                    if let msg = event["message"] as? [String: Any],
+                       let usage = msg["usage"] as? [String: Any] {
+                        inputTokens = (intValue(usage["input_tokens"]) ?? 0)
+                            + (intValue(usage["cache_read_input_tokens"]) ?? 0)
+                            + (intValue(usage["cache_creation_input_tokens"]) ?? 0)
                     }
-                    toolBlocks[idx] = (id: tid, name: name, args: initialArgs, hasInitialInputOnly: hasInitialInputOnly)
-                    produced = true
-                }
-            case "content_block_delta":
-                let idx = intValue(event["index"]) ?? 0
-                guard let delta = event["delta"] as? [String: Any],
-                      let deltaType = delta["type"] as? String else { return }
-                if deltaType == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
-                    produced = true
-                    emitText(text)
-                } else if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
-                    produced = true
-                    emit(.thinking(thinking))
-                } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
-                    if var entry = toolBlocks[idx], !partial.isEmpty {
-                        if entry.hasInitialInputOnly {
-                            entry.args = partial
-                            entry.hasInitialInputOnly = false
-                        } else {
-                            entry.args += partial
+                case "message_delta":
+                    if let usage = event["usage"] as? [String: Any],
+                       let outTok = intValue(usage["output_tokens"]) {
+                        outputTokens = outTok
+                    }
+                case "content_block_start":
+                    let idx = intValue(event["index"]) ?? toolBlocks.count
+                    if let block = event["content_block"] as? [String: Any],
+                       (block["type"] as? String) == "tool_use" {
+                        let tid = (block["id"] as? String) ?? UUID().uuidString
+                        let name = (block["name"] as? String) ?? ""
+                        var initialArgs = ""
+                        var hasInitialInputOnly = false
+                        if let inputDict = block["input"] as? [String: Any], !inputDict.isEmpty {
+                            initialArgs = jsonSerializedString(inputDict, fallback: "")
+                            hasInitialInputOnly = !initialArgs.isEmpty
                         }
-                        toolBlocks[idx] = entry
+                        toolBlocks[idx] = (id: tid, name: name, args: initialArgs, hasInitialInputOnly: hasInitialInputOnly)
+                        produced = true
                     }
+                case "content_block_delta":
+                    let idx = intValue(event["index"]) ?? 0
+                    guard let delta = event["delta"] as? [String: Any],
+                          let deltaType = delta["type"] as? String else { return }
+                    if deltaType == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+                        produced = true
+                        emitText(text)
+                    } else if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+                        produced = true
+                        emit(.thinking(thinking))
+                    } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
+                        if var entry = toolBlocks[idx], !partial.isEmpty {
+                            if entry.hasInitialInputOnly {
+                                entry.args = partial
+                                entry.hasInitialInputOnly = false
+                            } else {
+                                entry.args += partial
+                            }
+                            toolBlocks[idx] = entry
+                        }
+                    }
+                case "content_block_stop":
+                    let idx = intValue(event["index"]) ?? 0
+                    if let entry = toolBlocks.removeValue(forKey: idx), !entry.name.isEmpty {
+                        produced = true
+                        emit(.toolCall(AgentNativeToolCall(
+                            id: entry.id,
+                            name: entry.name,
+                            argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
+                        )))
+                    }
+                default:
+                    break
                 }
-            case "content_block_stop":
-                let idx = intValue(event["index"]) ?? 0
-                if let entry = toolBlocks.removeValue(forKey: idx), !entry.name.isEmpty {
-                    produced = true
-                    emit(.toolCall(AgentNativeToolCall(
-                        id: entry.id,
-                        name: entry.name,
-                        argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
-                    )))
-                }
-            default:
-                break
             }
+        } catch let err as AIProviderError {
+            if !produced, thinkingAttached, case .http(let code, let detail) = err,
+               (code == 400 || code == 422) {
+                let low = detail.lowercased()
+                if low.contains("thinking") || low.contains("budget_tokens") {
+                    try await streamAnthropicEvents(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        tools: tools,
+                        mcpTools: mcpTools,
+                        extraHeaders: extraHeaders,
+                        enablePromptCaching: enablePromptCaching,
+                        allowThinking: false,
+                        reasoningEffort: reasoningEffort,
+                        emit: emit,
+                        emitText: emitText
+                    )
+                    return
+                }
+            }
+            throw err
         }
 
         // Flush any unclosed tool blocks
@@ -1553,6 +1761,8 @@ public enum AIProviderClient {
         tools: [AgentToolKind],
         mcpTools: [MCPToolDescriptor] = [],
         extraHeaders: [String: String] = [:],
+        allowThinkingConfig: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
     ) async throws {
@@ -1568,6 +1778,11 @@ public enum AIProviderClient {
         var genConfig: [String: Any] = [:]
         if let temperature { genConfig["temperature"] = temperature }
         if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }
+        let attachedThinkingConfig = allowThinkingConfig && applyGeminiReasoning(
+            to: &genConfig,
+            model: model,
+            reasoningEffort: reasoningEffort
+        )
         if !genConfig.isEmpty { payload["generationConfig"] = genConfig }
         if !tools.isEmpty || !mcpTools.isEmpty {
             var declarations: [[String: Any]] = (AgentToolSchemaBuilder.geminiTools(for: tools).first?["functionDeclarations"] as? [[String: Any]]) ?? []
@@ -1637,10 +1852,36 @@ public enum AIProviderClient {
         }
 
         var produced = false
-        let leftover = try await consumeSSE(req) { event in
-            if try emitGeminiEvent(event) {
-                produced = true
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                if try emitGeminiEvent(event) {
+                    produced = true
+                }
             }
+        } catch let err as AIProviderError {
+            if !produced, attachedThinkingConfig, case .http(let code, let detail) = err,
+               (code == 400 || code == 422),
+               detail.lowercased().contains("thinking") {
+                try await streamGeminiEvents(
+                    base: base,
+                    key: key,
+                    model: model,
+                    system: system,
+                    history: history,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    tools: tools,
+                    mcpTools: mcpTools,
+                    extraHeaders: extraHeaders,
+                    allowThinkingConfig: false,
+                    reasoningEffort: reasoningEffort,
+                    emit: emit,
+                    emitText: emitText
+                )
+                return
+            }
+            throw err
         }
         if !produced, !leftover.isEmpty {
             if let obj = jsonObject(leftover) {
@@ -1878,7 +2119,7 @@ public enum AIProviderClient {
         let vendorPrefix = segments.count > 1 ? segments.first : nil
 
         let isOpenAIReasoningPrefix = lastSeg.hasPrefix("o1") || lastSeg.hasPrefix("o3")
-            || lastSeg.hasPrefix("o4") || lastSeg.hasPrefix("gpt-5")
+            || lastSeg.hasPrefix("o4") || lastSeg.hasPrefix("gpt-5") || lastSeg.hasPrefix("gpt-6")
         if isOpenAIReasoningPrefix && (vendorPrefix == nil || vendorPrefix == "openai") {
             return true
         }
@@ -1890,6 +2131,106 @@ public enum AIProviderClient {
         return false
     }
 
+    private static func looksLikeReasoningCapableModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lastSeg = lower.split(separator: "/").last.map(String.init) ?? lower
+        if lastSeg.hasPrefix("o1-mini") || lastSeg.hasPrefix("o1-preview") {
+            return false
+        }
+        return lastSeg.hasPrefix("o1")
+            || lastSeg.hasPrefix("o3")
+            || lastSeg.hasPrefix("o4")
+            || lastSeg.hasPrefix("gpt-5")
+            || lastSeg.hasPrefix("gpt-6")
+            || lastSeg.contains("deepseek-r1")
+            || lastSeg.contains("deepseek-reasoner")
+            || lastSeg.contains("reasoning")
+    }
+
+    private static func shouldAttachOpenAIReasoningEffort(
+        base: String,
+        model: String,
+        effort: AIReasoningEffort
+    ) -> Bool {
+        let lowBase = base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isOpenAIHost = lowBase.contains("api.openai.com") || lowBase.contains("chatgpt.com")
+        let isOpenRouterHost = lowBase.contains("openrouter.ai")
+        let isCopilotHost = lowBase.contains("api.githubcopilot.com")
+        guard isOpenAIHost || isOpenRouterHost || isCopilotHost else {
+            return false
+        }
+        if isOpenRouterHost {
+            return looksLikeReasoningCapableModel(model) || effort != .balanced
+        }
+        return looksLikeReasoningCapableModel(model)
+    }
+
+    private static func supportsAnthropicExtendedThinking(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("claude-3-7")
+            || lower.contains("claude-3.7")
+            || lower.contains("claude-4")
+            || lower.contains("sonnet-4")
+            || lower.contains("opus-4")
+    }
+
+    @discardableResult
+    private static func applyAnthropicReasoning(
+        to payload: inout [String: Any],
+        model: String,
+        effectiveMaxTokens: Int,
+        temperature: Double?,
+        reasoningEffort: AIReasoningEffort,
+        allowThinking: Bool
+    ) -> Bool {
+        let baseMax = max(1024, effectiveMaxTokens)
+        let budget = reasoningEffort.anthropicBudgetTokens
+        if allowThinking,
+           reasoningEffort != .fast,
+           supportsAnthropicExtendedThinking(model),
+           budget >= 1024 {
+            payload["max_tokens"] = max(baseMax, budget + 2048)
+            payload["thinking"] = [
+                "type": "enabled",
+                "budget_tokens": budget
+            ]
+            // Anthropic forbids non-1.0 temperature when extended thinking is enabled.
+            return true
+        }
+        payload["max_tokens"] = baseMax
+        if let temperature {
+            payload["temperature"] = min(1.0, temperature)
+        }
+        return false
+    }
+
+    private static func supportsGeminiThinkingConfig(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("image") || lower.contains("tts") || lower.contains("embedding") {
+            return false
+        }
+        return lower.contains("gemini-2.5")
+            || lower.contains("gemini-2-5")
+            || lower.contains("gemini-3")
+    }
+
+    @discardableResult
+    private static func applyGeminiReasoning(
+        to genConfig: inout [String: Any],
+        model: String,
+        reasoningEffort: AIReasoningEffort
+    ) -> Bool {
+        guard supportsGeminiThinkingConfig(model) else {
+            return false
+        }
+        let rawBudget = reasoningEffort.geminiThinkingBudget
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Gemini 2.5 Pro requires thinking enabled (minimum budget 128); 0 is valid for Flash.
+        let effectiveBudget = (rawBudget == 0 && lower.contains("2.5-pro")) ? 128 : rawBudget
+        genConfig["thinkingConfig"] = ["thinkingBudget": effectiveBudget]
+        return true
+    }
+
     private static func streamChatGPTLocalOAuth(
         base: String,
         key: String,
@@ -1897,6 +2238,8 @@ public enum AIProviderClient {
         system: String,
         history: [AIChatTurn],
         extraHeaders: [String: String],
+        allowReasoning: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (String) -> Void
     ) async throws {
         let endpointString = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1906,13 +2249,19 @@ public enum AIProviderClient {
             throw AIProviderError.invalidURL(endpointString)
         }
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": model,
             "instructions": trimmedSystem.isEmpty ? "You are a helpful assistant." : trimmedSystem,
             "input": buildResponsesInput(history: history),
             "store": false,
             "stream": true
         ]
+        if allowReasoning {
+            payload["reasoning"] = [
+                "effort": reasoningEffort.openAIValue,
+                "summary": "auto"
+            ]
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1984,6 +2333,22 @@ public enum AIProviderClient {
                 throw AIProviderError.emptyResponse
             }
         } catch let err as AIProviderError {
+            if !produced, allowReasoning, case .http(let code, let detail) = err,
+               (code == 400 || code == 422),
+               detail.lowercased().contains("reasoning") {
+                try await streamChatGPTLocalOAuth(
+                    base: base,
+                    key: key,
+                    model: model,
+                    system: system,
+                    history: history,
+                    extraHeaders: extraHeaders,
+                    allowReasoning: false,
+                    reasoningEffort: reasoningEffort,
+                    emit: emit
+                )
+                return
+            }
             if case .http(let code, let detail) = err, code == 401 || code == 403 {
                 throw AIProviderError.http(
                     code,
@@ -2003,6 +2368,7 @@ public enum AIProviderClient {
         temperature: Double?,
         maxTokens: Int,
         extraHeaders: [String: String],
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (String) -> Void
     ) async throws {
         let effectiveBase = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2025,6 +2391,7 @@ public enum AIProviderClient {
             temperature: temperature,
             maxTokens: maxTokens,
             extraHeaders: mergedHeaders,
+            reasoningEffort: reasoningEffort,
             emit: emit
         )
     }
@@ -2032,15 +2399,23 @@ public enum AIProviderClient {
     private static func streamOpenAICompatible(
         base: String, key: String, model: String, system: String,
         history: [AIChatTurn], temperature: Double?, maxTokens: Int,
-        extraHeaders: [String: String] = [:], emit: (String) -> Void
+        extraHeaders: [String: String] = [:],
+        allowReasoningEffort: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
+        emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.chatCompletionsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
         let reasoning = isReasoningModel(model)
+        let attachReasoningEffort = allowReasoningEffort
+            && shouldAttachOpenAIReasoningEffort(base: base, model: model, effort: reasoningEffort)
         var payload: [String: Any] = ["model": model, "messages": messages, "stream": true]
         if let temperature, !reasoning { payload["temperature"] = temperature }
         if maxTokens > 0 {
             payload[reasoning ? "max_completion_tokens" : "max_tokens"] = maxTokens
+        }
+        if attachReasoningEffort {
+            payload["reasoning_effort"] = reasoningEffort.openAIValue
         }
 
         var req = URLRequest(url: url)
@@ -2058,13 +2433,40 @@ public enum AIProviderClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false
-        let leftover = try await consumeSSE(req) { event in
-            if let choices = event["choices"] as? [[String: Any]],
-               let delta = choices.first?["delta"] as? [String: Any],
-               let content = delta["content"] as? String, !content.isEmpty {
-                produced = true
-                emit(content)
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                if let choices = event["choices"] as? [[String: Any]],
+                   let delta = choices.first?["delta"] as? [String: Any],
+                   let content = delta["content"] as? String, !content.isEmpty {
+                    produced = true
+                    emit(content)
+                }
             }
+        } catch let err as AIProviderError {
+            if !produced, attachReasoningEffort, case .http(let code, let detail) = err,
+               (code == 400 || code == 422) {
+                let low = detail.lowercased()
+                if low.contains("reasoning_effort") || low.contains("reasoning")
+                    || low.contains("extra_forbidden") || low.contains("unrecognized")
+                    || low.contains("unknown field") || low.contains("unknown parameter") {
+                    try await streamOpenAICompatible(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        extraHeaders: extraHeaders,
+                        allowReasoningEffort: false,
+                        reasoningEffort: reasoningEffort,
+                        emit: emit
+                    )
+                    return
+                }
+            }
+            throw err
         }
         // Some self-hosted servers ignore `stream: true` and return a single JSON body.
         if !produced, let obj = jsonObject(leftover),
@@ -2082,7 +2484,10 @@ public enum AIProviderClient {
     private static func streamOpenAIResponses(
         base: String, key: String, model: String, system: String,
         history: [AIChatTurn], temperature: Double?, maxTokens: Int,
-        extraHeaders: [String: String] = [:], emit: (String) -> Void
+        extraHeaders: [String: String] = [:],
+        allowReasoning: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
+        emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.responsesURL(base: base) else { throw AIProviderError.invalidURL(base) }
         var payload: [String: Any] = [
@@ -2098,6 +2503,13 @@ public enum AIProviderClient {
         }
         if maxTokens > 0 {
             payload["max_output_tokens"] = maxTokens
+        }
+        let attachedReasoning = allowReasoning && looksLikeReasoningCapableModel(model)
+        if attachedReasoning {
+            payload["reasoning"] = [
+                "effort": reasoningEffort.openAIValue,
+                "summary": "auto"
+            ]
         }
 
         var req = URLRequest(url: url)
@@ -2136,30 +2548,53 @@ public enum AIProviderClient {
             return nil
         }
 
-        let leftover = try await consumeSSE(req) { event in
-            let eventType = (event["type"] as? String) ?? ""
-            if eventType == "response.failed" || eventType == "error" {
-                let errObj = nonNullError(from: event)
-                    ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
-                throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                let eventType = (event["type"] as? String) ?? ""
+                if eventType == "response.failed" || eventType == "error" {
+                    let errObj = nonNullError(from: event)
+                        ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
+                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
+                }
+                if eventType == "response.output_text.delta",
+                   let delta = event["delta"] as? String, !delta.isEmpty {
+                    produced = true
+                    emit(delta)
+                    return
+                }
+                // Compatibility if proxy relays OpenAI Chat Completions deltas on /responses.
+                if let choices = event["choices"] as? [[String: Any]],
+                   let delta = choices.first?["delta"] as? [String: Any],
+                   let content = delta["content"] as? String, !content.isEmpty {
+                    produced = true
+                    emit(content)
+                    return
+                }
+                if (eventType == "response.completed" || eventType == "response.done") && completedFallbackText.isEmpty {
+                    completedFallbackText = extractResponsesOutputText(from: event) ?? ""
+                }
             }
-            if eventType == "response.output_text.delta",
-               let delta = event["delta"] as? String, !delta.isEmpty {
-                produced = true
-                emit(delta)
+        } catch let err as AIProviderError {
+            if !produced, attachedReasoning, case .http(let code, let detail) = err,
+               (code == 400 || code == 422),
+               detail.lowercased().contains("reasoning") {
+                try await streamOpenAIResponses(
+                    base: base,
+                    key: key,
+                    model: model,
+                    system: system,
+                    history: history,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    extraHeaders: extraHeaders,
+                    allowReasoning: false,
+                    reasoningEffort: reasoningEffort,
+                    emit: emit
+                )
                 return
             }
-            // Compatibility if proxy relays OpenAI Chat Completions deltas on /responses.
-            if let choices = event["choices"] as? [[String: Any]],
-               let delta = choices.first?["delta"] as? [String: Any],
-               let content = delta["content"] as? String, !content.isEmpty {
-                produced = true
-                emit(content)
-                return
-            }
-            if (eventType == "response.completed" || eventType == "response.done") && completedFallbackText.isEmpty {
-                completedFallbackText = extractResponsesOutputText(from: event) ?? ""
-            }
+            throw err
         }
 
         if !produced {
@@ -2187,6 +2622,8 @@ public enum AIProviderClient {
         history: [AIChatTurn], temperature: Double?, maxTokens: Int,
         extraHeaders: [String: String] = [:],
         enablePromptCaching: Bool = true,
+        allowThinking: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
         emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
@@ -2220,7 +2657,14 @@ public enum AIProviderClient {
                 payload["system"] = system
             }
         }
-        if let temperature { payload["temperature"] = min(1.0, temperature) }
+        let thinkingAttached = applyAnthropicReasoning(
+            to: &payload,
+            model: model,
+            effectiveMaxTokens: effectiveMax,
+            temperature: temperature,
+            reasoningEffort: reasoningEffort,
+            allowThinking: allowThinking
+        )
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -2241,13 +2685,39 @@ public enum AIProviderClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false
-        let leftover = try await consumeSSE(req) { event in
-            guard (event["type"] as? String) == "content_block_delta",
-                  let delta = event["delta"] as? [String: Any],
-                  (delta["type"] as? String) == "text_delta",
-                  let text = delta["text"] as? String else { return }
-            produced = true
-            emit(text)
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                guard (event["type"] as? String) == "content_block_delta",
+                      let delta = event["delta"] as? [String: Any],
+                      (delta["type"] as? String) == "text_delta",
+                      let text = delta["text"] as? String else { return }
+                produced = true
+                emit(text)
+            }
+        } catch let err as AIProviderError {
+            if !produced, thinkingAttached, case .http(let code, let detail) = err,
+               (code == 400 || code == 422) {
+                let low = detail.lowercased()
+                if low.contains("thinking") || low.contains("budget_tokens") {
+                    try await streamAnthropic(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        extraHeaders: extraHeaders,
+                        enablePromptCaching: enablePromptCaching,
+                        allowThinking: false,
+                        reasoningEffort: reasoningEffort,
+                        emit: emit
+                    )
+                    return
+                }
+            }
+            throw err
         }
         if !produced, let obj = jsonObject(leftover),
            let contentBlocks = obj["content"] as? [[String: Any]] {
@@ -2265,7 +2735,10 @@ public enum AIProviderClient {
     private static func streamGemini(
         base: String, key: String, model: String, system: String,
         history: [AIChatTurn], temperature: Double?, maxTokens: Int,
-        extraHeaders: [String: String] = [:], emit: (String) -> Void
+        extraHeaders: [String: String] = [:],
+        allowThinkingConfig: Bool = true,
+        reasoningEffort: AIReasoningEffort = .balanced,
+        emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.geminiStreamURL(base: base, model: model) else {
             throw AIProviderError.invalidURL(base)
@@ -2279,6 +2752,11 @@ public enum AIProviderClient {
         var genConfig: [String: Any] = [:]
         if let temperature { genConfig["temperature"] = temperature }
         if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }
+        let attachedThinkingConfig = allowThinkingConfig && applyGeminiReasoning(
+            to: &genConfig,
+            model: model,
+            reasoningEffort: reasoningEffort
+        )
         if !genConfig.isEmpty { payload["generationConfig"] = genConfig }
 
         var req = URLRequest(url: url)
@@ -2322,10 +2800,33 @@ public enum AIProviderClient {
         }
 
         var produced = false
-        let leftover = try await consumeSSE(req) { event in
-            if try emitGeminiEvent(event) {
-                produced = true
+        let leftover: String
+        do {
+            leftover = try await consumeSSE(req) { event in
+                if try emitGeminiEvent(event) {
+                    produced = true
+                }
             }
+        } catch let err as AIProviderError {
+            if !produced, attachedThinkingConfig, case .http(let code, let detail) = err,
+               (code == 400 || code == 422),
+               detail.lowercased().contains("thinking") {
+                try await streamGemini(
+                    base: base,
+                    key: key,
+                    model: model,
+                    system: system,
+                    history: history,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    extraHeaders: extraHeaders,
+                    allowThinkingConfig: false,
+                    reasoningEffort: reasoningEffort,
+                    emit: emit
+                )
+                return
+            }
+            throw err
         }
         if !produced, !leftover.isEmpty {
             if let obj = jsonObject(leftover) {
@@ -2716,11 +3217,14 @@ public enum AIProviderClient {
                 throw AIProviderError.emptyResponse
             }
         } else {
-            let streamSession = makeStreamingSession()
-            defer { streamSession.finishTasksAndInvalidate() }
-            let (data, response) = try await streamSession.data(for: built.request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
+            let (data, response) = try await streamingSession.data(for: built.request)
+            if let http = response as? HTTPURLResponse {
+                if let qKey = Self.currentQuotaAccountKey {
+                    AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
+                }
             }
             if let json = try? JSONSerialization.jsonObject(with: data) {
                 if let dict = json as? [String: Any] {
@@ -2788,9 +3292,6 @@ public enum AIProviderClient {
                 errorMessage: error.localizedDescription
             )
         }
-
-        let streamSession = makeStreamingSession()
-        defer { streamSession.finishTasksAndInvalidate() }
 
         var capturedStatus: Int? = nil
         var rawData = Data()
@@ -2866,7 +3367,7 @@ public enum AIProviderClient {
         }
 
         do {
-            let (bytes, response) = try await streamSession.bytes(for: built.request)
+            let (bytes, response) = try await streamingSession.bytes(for: built.request)
             if let http = response as? HTTPURLResponse {
                 capturedStatus = http.statusCode
             }
@@ -2984,17 +3485,19 @@ public enum AIProviderClient {
         _ request: URLRequest,
         onEvent: ([String: Any]) throws -> Void
     ) async throws -> String {
-        let streamSession = makeStreamingSession()
-        defer { streamSession.finishTasksAndInvalidate() }
-
-        let (bytes, response) = try await streamSession.bytes(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            var body = Data()
-            for try await byte in bytes {
-                body.append(byte)
-                if body.count > 32_000 { break }
+        let (bytes, response) = try await streamingSession.bytes(for: request)
+        if let http = response as? HTTPURLResponse {
+            if let qKey = Self.currentQuotaAccountKey {
+                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
             }
-            throw AIProviderError.http(http.statusCode, extractErrorMessage(body))
+            if !(200..<300).contains(http.statusCode) {
+                var body = Data()
+                for try await byte in bytes {
+                    body.append(byte)
+                    if body.count > 32_000 { break }
+                }
+                throw AIProviderError.http(http.statusCode, extractErrorMessage(body))
+            }
         }
 
         var lineBytes: [UInt8] = []

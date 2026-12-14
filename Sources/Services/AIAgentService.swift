@@ -304,6 +304,7 @@ public final class AIAgentStreamState: ObservableObject {
     @Published public var activeMessageID: UUID? = nil
     @Published public var streamingText: String = ""
     @Published public var streamingReasoning: String = ""
+    @Published public var liveStatus: String? = nil
     @Published public var isStreaming: Bool = false
     @Published public var tick: Int = 0
 
@@ -326,8 +327,16 @@ public final class AIAgentStreamState: ObservableObject {
         activeMessageID = messageID
         streamingText = ""
         streamingReasoning = ""
+        liveStatus = nil
         isStreaming = true
         tick &+= 1
+    }
+
+    public func setStatus(_ status: String?) {
+        if liveStatus != status {
+            liveStatus = status
+            tick &+= 1
+        }
     }
 
     public func appendBuffered(text: String = "", reasoning: String = "") {
@@ -364,6 +373,9 @@ public final class AIAgentStreamState: ObservableObject {
         lastFlushTime = CFAbsoluteTimeGetCurrent()
         streamingText = bufferedText
         streamingReasoning = bufferedReasoning
+        if !bufferedText.isEmpty && liveStatus != nil {
+            liveStatus = nil
+        }
         tick &+= 1
     }
 
@@ -374,11 +386,12 @@ public final class AIAgentStreamState: ObservableObject {
         bufferedText = ""
         bufferedReasoning = ""
         lastFlushTime = 0
-        if isStreaming || activeMessageID != nil || !streamingText.isEmpty || !streamingReasoning.isEmpty {
+        if isStreaming || activeMessageID != nil || !streamingText.isEmpty || !streamingReasoning.isEmpty || liveStatus != nil {
             isStreaming = false
             activeMessageID = nil
             streamingText = ""
             streamingReasoning = ""
+            liveStatus = nil
             tick &+= 1
         }
     }
@@ -419,6 +432,8 @@ public final class AIAgentService: ObservableObject {
     private static let customSkillsKey = "3012.ai.customSkills.v1"
     private static let autoFallbackKey = "3012.ai.enableAutoFallback.v1"
     private static let activeChatModeKey = "3012.ai.activeChatMode.v1"
+    private static let reasoningEffortKey = "3012.ai.reasoningEffort.v1"
+    private static let customUserInstructionsKey = "3012.ai.customUserInstructions.v1"
     private static let enableSmartRoutingKey = "3012.ai.enableSmartRouting.v1"
     private static let fastRouteProfileKey = "3012.ai.fastRouteProfileID.v1"
     private static let strongRouteProfileKey = "3012.ai.strongRouteProfileID.v1"
@@ -440,6 +455,12 @@ public final class AIAgentService: ObservableObject {
     }
     @Published public var activeChatMode: AgentChatMode = .agent {
         didSet { UserDefaults.standard.set(activeChatMode.rawValue, forKey: Self.activeChatModeKey) }
+    }
+    @Published public var reasoningEffort: AIReasoningEffort = .balanced {
+        didSet { UserDefaults.standard.set(reasoningEffort.rawValue, forKey: Self.reasoningEffortKey) }
+    }
+    @Published public var customUserInstructions: String = "" {
+        didSet { UserDefaults.standard.set(customUserInstructions, forKey: Self.customUserInstructionsKey) }
     }
     @Published public var enableSmartRouting: Bool = false {
         didSet { UserDefaults.standard.set(enableSmartRouting, forKey: Self.enableSmartRoutingKey) }
@@ -495,6 +516,13 @@ public final class AIAgentService: ObservableObject {
         } else {
             self.activeChatMode = .agent
         }
+        if let rawEffort = defaults.string(forKey: Self.reasoningEffortKey),
+           let parsedEffort = AIReasoningEffort(rawValue: rawEffort) {
+            self.reasoningEffort = parsedEffort
+        } else {
+            self.reasoningEffort = .balanced
+        }
+        self.customUserInstructions = defaults.string(forKey: Self.customUserInstructionsKey) ?? ""
         self.enableSmartRouting = defaults.bool(forKey: Self.enableSmartRoutingKey)
         if let rawFast = defaults.string(forKey: Self.fastRouteProfileKey) {
             self.fastRouteProfileID = UUID(uuidString: rawFast)
@@ -840,7 +868,9 @@ public final class AIAgentService: ObservableObject {
             maxOutputTokens: 160,
             customConfig: creds.profile.customPostConfig,
             extraHeaders: creds.extraHeaders,
-            enablePromptCaching: false
+            enablePromptCaching: false,
+            reasoningEffort: .fast,
+            quotaAccountKey: AIQuotaTrackerService.shared.accountKey(for: creds.profile)
         )
 
         let rawOutput: String? = await withTaskGroup(of: String?.self) { group in
@@ -1177,7 +1207,8 @@ public final class AIAgentService: ObservableObject {
                     providerName: req.profileName,
                     modelID: req.modelLabel,
                     promptText: system + "\n" + user,
-                    outputText: trimmed
+                    outputText: trimmed,
+                    profileID: target.id
                 )
                 return .success((trimmed, "\(req.profileName) • \(req.modelLabel)", usedAlternate))
             } catch {
@@ -1374,7 +1405,9 @@ public final class AIAgentService: ObservableObject {
                 maxOutputTokens: hydrated.maxOutputTokens,
                 customConfig: hydrated.customPostConfig,
                 extraHeaders: resolvedAuth.extraHeaders,
-                enablePromptCaching: hydrated.enablePromptCaching
+                enablePromptCaching: hydrated.enablePromptCaching,
+                reasoningEffort: reasoningEffort,
+                quotaAccountKey: AIQuotaTrackerService.shared.accountKey(for: hydrated)
             )
         }
         return .success((stream, model.isEmpty ? "custom-post" : model, hydrated.name))
@@ -1422,7 +1455,8 @@ public final class AIAgentService: ObservableObject {
                         providerName: req.profileName,
                         modelID: req.modelLabel,
                         promptText: systemPrompt + "\n" + historyPromptText,
-                        outputText: acc
+                        outputText: acc,
+                        profileID: candidateID
                     )
                     let switched = idx > 0 ? primary.name : nil
                     return .success((acc, "\(req.profileName) • \(req.modelLabel)", switched))
@@ -2066,6 +2100,26 @@ public final class AIAgentService: ObservableObject {
                 localAuth.errorMessage = error.localizedDescription
             }
         }
+        prewarmActiveProviderConnection()
+    }
+
+    public func prewarmActiveProviderConnection() {
+        guard let active = activeProfile else { return }
+        switch active.format {
+        case .chatgptLocalOAuth:
+            AIProviderClient.prewarmConnection(baseURLString: "https://chatgpt.com")
+        case .githubCopilot:
+            let base = active.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            AIProviderClient.prewarmConnection(baseURLString: base.isEmpty ? "https://api.githubcopilot.com" : base)
+        case .customPost:
+            let endpoint = active.customPostConfig?.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let target = endpoint.isEmpty ? active.baseURL : endpoint
+            AIProviderClient.prewarmConnection(baseURLString: target)
+        case .appleOnDevice, .codexAccount:
+            return
+        case .openAICompatible, .openAIResponses, .anthropic, .gemini:
+            AIProviderClient.prewarmConnection(baseURLString: active.baseURL)
+        }
     }
 
     public func selectFixedModel(_ modelID: String, for profileID: UUID) {
@@ -2179,7 +2233,9 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func stopGenerating() {
+        let previousID = activeGenerationID
         activeGenerationID = UUID()
+        AgentBackgroundCoordinator.shared.endJob(id: previousID)
         generationTask?.cancel()
         generationTask = nil
         isThinking = false
@@ -2441,7 +2497,7 @@ public final class AIAgentService: ObservableObject {
             guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
             if AgentContextSecretGuard.isSensitivePath(token) {
                 seen.insert(token)
-                sections.append("=== @\(token) ===\n[Skipped automatically by 3012 Secret Guard — do not send secret/key/env files to AI models]")
+                sections.append("=== @\(token) ===\n[Skipped automatically by Secret Guard — do not send secret/key/env files to AI models]")
                 continue
             }
             if token == activeFilePath { continue }
@@ -2654,7 +2710,9 @@ public final class AIAgentService: ObservableObject {
                 maxOutputTokens: finalProfile.maxOutputTokens,
                 customConfig: finalProfile.customPostConfig,
                 extraHeaders: cliAuth.extraHeaders,
-                enablePromptCaching: finalProfile.enablePromptCaching
+                enablePromptCaching: finalProfile.enablePromptCaching,
+                reasoningEffort: self.reasoningEffort,
+                quotaAccountKey: AIQuotaTrackerService.shared.accountKey(for: finalProfile)
             )
 
             var accumulated = ""
@@ -2720,7 +2778,8 @@ public final class AIAgentService: ObservableObject {
                     providerName: finalProfile.name,
                     modelID: displayModel,
                     promptText: systemPrompt + "\n" + promptText,
-                    outputText: accumulated
+                    outputText: accumulated,
+                    profileID: finalProfile.id
                 )
                 self.persistSessions()
             } catch {
@@ -2873,40 +2932,23 @@ public final class AIAgentService: ObservableObject {
         existingFileReader: @escaping (String) -> String?
     ) async {
         guard let rawProfile = self.profile(id: profileID), self.activeGenerationID == generationID else { return }
+        AgentBackgroundCoordinator.shared.beginJob(id: generationID, label: "AI Chat")
+        defer {
+            AgentBackgroundCoordinator.shared.endJob(id: generationID)
+        }
+
         var profile = hydratedProfile(rawProfile)
-
-        var model = profile.resolvedModelID
-        if model.isEmpty && profile.format != .customPost {
-            await refreshModels(for: profileID, announceChanges: false)
-            guard self.activeGenerationID == generationID else { return }
-            if let refreshed = self.profile(id: profileID) {
-                profile = hydratedProfile(refreshed)
-                model = profile.resolvedModelID
-            }
-        }
-        guard self.activeGenerationID == generationID else { return }
-        let allowsEmptyModel = (profile.format == .customPost) && (profile.customPostConfig?.allowEmptyModel ?? true)
-        guard !model.isEmpty || allowsEmptyModel else {
-            let detail = lastRefreshMessage[profileID].map { "\n\n\($0)" } ?? ""
-            messages.append(AIChatMessage(
-                role: .assistant,
-                text: "Chưa xác định được model cho **\(profile.name)**. Mở **Cấu hình AI** để làm mới danh sách model hoặc nhập tay model ID.\(detail)"
-            ))
-            return
-        }
-
-        let systemPrompt = profile.format == .appleOnDevice
-            ? buildCompactSystemPrompt(context)
-            : buildSystemPrompt(context)
-        let history = buildHistory()
-
-        let displayModel = model.isEmpty ? "custom-post" : model
+        let initialModel = profile.resolvedModelID
+        let initialDisplayModel = initialModel.isEmpty
+            ? (profile.format == .customPost ? "custom-post" : profile.name)
+            : initialModel
         let currentMode = activeChatMode
+
         var placeholder = AIChatMessage(
             role: .assistant,
             text: "",
             isStreaming: true,
-            modelLabel: displayModel,
+            modelLabel: initialDisplayModel,
             modeRaw: currentMode.rawValue
         )
         placeholder.providerBrandID = profile.chatBrand?.rawValue
@@ -2919,11 +2961,51 @@ public final class AIAgentService: ObservableObject {
         messages.append(placeholder)
         let messageID = placeholder.id
         streamState.begin(messageID: messageID)
+        streamState.setStatus(L10n.tr("Đang kết nối…", "Connecting…"))
+        streamRevision &+= 1
         defer {
             if self.activeGenerationID == generationID && self.streamState.activeMessageID == messageID {
                 self.streamState.finish()
             }
         }
+
+        var model = initialModel
+        if model.isEmpty && profile.format != .customPost {
+            streamState.setStatus(L10n.tr("Đang tải danh sách model…", "Loading models…"))
+            await refreshModels(for: profileID, announceChanges: false)
+            guard self.activeGenerationID == generationID else { return }
+            if let refreshed = self.profile(id: profileID) {
+                profile = hydratedProfile(refreshed)
+                model = profile.resolvedModelID
+            }
+            streamState.setStatus(L10n.tr("Đang kết nối…", "Connecting…"))
+        }
+        guard self.activeGenerationID == generationID else { return }
+        let allowsEmptyModel = (profile.format == .customPost) && (profile.customPostConfig?.allowEmptyModel ?? true)
+        guard !model.isEmpty || allowsEmptyModel else {
+            let detail = lastRefreshMessage[profileID].map { "\n\n\($0)" } ?? ""
+            updateMessage(messageID) {
+                $0.text = "Chưa xác định được model cho **\(profile.name)**. Mở **Cấu hình AI** để làm mới danh sách model hoặc nhập tay model ID.\(detail)"
+                $0.isStreaming = false
+                $0.pendingCodexOperationID = nil
+                $0.pendingCodexProfileID = nil
+            }
+            streamState.finish()
+            streamRevision &+= 1
+            return
+        }
+
+        let displayModel = model.isEmpty ? "custom-post" : model
+        if displayModel != initialDisplayModel {
+            updateMessage(messageID) {
+                $0.modelLabel = displayModel
+            }
+        }
+
+        let systemPrompt = profile.format == .appleOnDevice
+            ? buildCompactSystemPrompt(context)
+            : buildSystemPrompt(context)
+        let history = buildHistory()
 
         var accumulated = ""
         var accumulatedThinking = ""
@@ -2941,7 +3023,12 @@ public final class AIAgentService: ObservableObject {
                     guard self.activeGenerationID == generationID else { return }
                     let parsed = reasoningParser.ingest(chunk)
                     if !parsed.thinkingText.isEmpty {
-                        if thinkingStartDate == nil { thinkingStartDate = Date() }
+                        if thinkingStartDate == nil {
+                            thinkingStartDate = Date()
+                            if accumulated.isEmpty {
+                                streamState.setStatus(L10n.tr("Đang suy luận…", "Thinking…"))
+                            }
+                        }
                         accumulatedThinking += parsed.thinkingText
                     }
                     if !parsed.visibleText.isEmpty {
@@ -2995,13 +3082,19 @@ public final class AIAgentService: ObservableObject {
                     systemPrompt: systemPrompt,
                     history: history,
                     tools: [],
-                    extraHeaders: outboundAuth.extraHeaders
+                    extraHeaders: outboundAuth.extraHeaders,
+                    reasoningEffort: self.reasoningEffort
                 )
                 for try await event in eventStream {
                     guard self.activeGenerationID == generationID else { return }
                     switch event {
                     case .thinking(let t):
-                        if thinkingStartDate == nil { thinkingStartDate = Date() }
+                        if thinkingStartDate == nil {
+                            thinkingStartDate = Date()
+                            if accumulated.isEmpty {
+                                streamState.setStatus(L10n.tr("Đang suy luận…", "Thinking…"))
+                            }
+                        }
                         accumulatedThinking += t
                         streamState.appendBuffered(text: "", reasoning: t)
                     case .text(let s):
@@ -3068,8 +3161,18 @@ public final class AIAgentService: ObservableObject {
                     promptText: systemPrompt + "\n" + historyPromptText,
                     outputText: accumulated.isEmpty ? finalThinking : accumulated,
                     exactInputTokens: reportedInputTokens,
-                    exactOutputTokens: reportedOutputTokens
+                    exactOutputTokens: reportedOutputTokens,
+                    profileID: profile.id
                 )
+                let completedPreview = testProposal.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let notifyBody = completedPreview.isEmpty
+                    ? L10n.tr("Phản hồi đã hoàn tất.", "Response is ready.")
+                    : String(completedPreview.prefix(120))
+                AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
+                    title: displayModel,
+                    body: notifyBody
+                )
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
             }
         } catch {
             guard self.activeGenerationID == generationID else { return }
@@ -3143,8 +3246,18 @@ public final class AIAgentService: ObservableObject {
                             providerName: backupReq.profileName,
                             modelID: backupReq.modelLabel,
                             promptText: systemPrompt + "\n" + historyPromptText,
-                            outputText: fallbackAccumulated
+                            outputText: fallbackAccumulated,
+                            profileID: backupID
                         )
+                        let fallbackPreview = testProposal.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fallbackBody = fallbackPreview.isEmpty
+                            ? L10n.tr("Phản hồi đã hoàn tất.", "Response is ready.")
+                            : String(fallbackPreview.prefix(120))
+                        AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
+                            title: backupReq.modelLabel,
+                            body: fallbackBody
+                        )
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
                     } catch {
                         guard self.activeGenerationID == generationID else { return }
                         if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -3399,13 +3512,16 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func buildSystemPrompt(_ ctx: PromptContext) -> String {
+        let userInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if ctx.isPlainChatMode {
-            return ""
+            return userInstructions
         }
 
-        var sections: [String] = [
-            "Workspace context attached below. Reply in the user's language and keep explanations concise."
-        ]
+        var sections: [String] = []
+        if !userInstructions.isEmpty {
+            sections.append(userInstructions)
+        }
+        sections.append("Workspace context attached below. Reply in the user's language and keep explanations concise.")
 
         if ctx.allowCodeEdits {
             sections.append("""
@@ -3463,13 +3579,16 @@ public final class AIAgentService: ObservableObject {
 
     /// The on-device model has a small context window, so the context is trimmed aggressively.
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
+        let userInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if ctx.isPlainChatMode {
-            return ""
+            return String(userInstructions.prefix(1500))
         }
 
-        var parts: [String] = [
-            "Workspace context attached below. Reply concisely in the user's language."
-        ]
+        var parts: [String] = []
+        if !userInstructions.isEmpty {
+            parts.append(String(userInstructions.prefix(1000)))
+        }
+        parts.append("Workspace context attached below. Reply concisely in the user's language.")
         if ctx.allowCodeEdits {
             parts.append("""
             To edit a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
@@ -3577,7 +3696,8 @@ public final class AIAgentService: ObservableObject {
         promptText: String,
         outputText: String,
         exactInputTokens: Int? = nil,
-        exactOutputTokens: Int? = nil
+        exactOutputTokens: Int? = nil,
+        profileID: UUID? = nil
     ) {
         let trimmedOutput = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedOutput.isEmpty || (exactOutputTokens ?? 0) > 0 else { return }
@@ -3610,6 +3730,19 @@ public final class AIAgentService: ObservableObject {
         )
         if let encoded = store.encodeJSON() {
             UserDefaults.standard.set(encoded, forKey: Self.tokenUsageStorageKey)
+        }
+        let targetProfile = profileID.flatMap { self.profile(id: $0) }
+            ?? self.profiles.first(where: { $0.name == providerName })
+            ?? self.activeProfile
+        if let targetProfile {
+            let key = AIQuotaTrackerService.shared.accountKey(for: targetProfile)
+            AIQuotaTrackerService.shared.recordUsage(
+                accountKey: key,
+                providerName: providerName,
+                modelID: modelID,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens
+            )
         }
         NotificationCenter.default.post(name: Self.tokenUsageRecordedNotification, object: rec)
         onTokenUsageRecorded?(rec)

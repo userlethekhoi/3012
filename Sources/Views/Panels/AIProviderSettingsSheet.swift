@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -17,6 +18,48 @@ private enum FreeLLMCatalogFilter: String, CaseIterable, Identifiable {
     }
 }
 
+private enum SettingsModal: Identifiable {
+    case quotaUsage
+    case googleGeminiAuth
+    case anthropicAuth
+
+    var id: String {
+        switch self {
+        case .quotaUsage: return "quota_usage"
+        case .googleGeminiAuth: return "google_gemini_auth"
+        case .anthropicAuth: return "anthropic_auth"
+        }
+    }
+}
+
+private enum SettingsConfirmationAlert: Identifiable {
+    case pendingWorkspaceSwitch(
+        account: LocalAIAccountRecord,
+        target: LocalChatGPTWorkspace,
+        sourceLabel: String,
+        crossesBoundary: Bool
+    )
+    case pendingSignOut(account: LocalAIAccountRecord)
+
+    var id: String {
+        switch self {
+        case .pendingWorkspaceSwitch(let account, let target, _, _):
+            return "switch-\(account.id.uuidString)-\(target.id)"
+        case .pendingSignOut(let account):
+            return "signout-\(account.id.uuidString)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .pendingWorkspaceSwitch:
+            return L10n.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
+        case .pendingSignOut(let account):
+            return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out \(account.displayName)?")
+        }
+    }
+}
+
 /// Generic AI provider manager: users add any number of providers (online or offline),
 /// store keys in the Keychain and let 3012 track each provider's newest model automatically.
 public struct AIProviderSettingsSheet: View {
@@ -25,6 +68,10 @@ public struct AIProviderSettingsSheet: View {
     @State private var editingProfileID: UUID?
     @State private var showAdvancedVPSCodex: Bool = false
     @State private var showFreeLLMCatalog: Bool = false
+    @State private var activeModal: SettingsModal? = nil
+    @State private var activeAlert: SettingsConfirmationAlert? = nil
+    @State private var switchingAccountID: UUID? = nil
+    @State private var showCustomInstructions: Bool = false
     @State private var freeLLMFilter: FreeLLMCatalogFilter = .noCardOnly
     @State private var freeLLMSearch: String = ""
 
@@ -35,7 +82,45 @@ public struct AIProviderSettingsSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             List {
-                LocalAIAccountHubSection(ai: aiService, localAuth: aiService.localAuth)
+                Section {
+                    ActiveProviderQuotaSummaryRow(
+                        activeProfile: aiService.activeProfile,
+                        localAccounts: aiService.localAuth.accounts
+                    ) {
+                        activeModal = .quotaUsage
+                    }
+                }
+
+                LocalAIAccountHubSection(
+                    ai: aiService,
+                    localAuth: aiService.localAuth,
+                    externalBusyAccountID: switchingAccountID,
+                    onOpenQuotaUsage: {
+                        activeModal = .quotaUsage
+                    },
+                    onOpenGoogleGeminiAuth: {
+                        activeModal = .googleGeminiAuth
+                    },
+                    onOpenAnthropicAuth: {
+                        activeModal = .anthropicAuth
+                    },
+                    onRequestSwitchWorkspace: { account, target in
+                        let transition = WorkspaceIsolationGuard.describeWorkspaceTransition(
+                            from: account.selectedWorkspaceID,
+                            to: target.id,
+                            workspaces: account.workspaces
+                        )
+                        activeAlert = .pendingWorkspaceSwitch(
+                            account: account,
+                            target: target,
+                            sourceLabel: transition.source,
+                            crossesBoundary: transition.crossesBoundary
+                        )
+                    },
+                    onRequestSignOut: { account in
+                        activeAlert = .pendingSignOut(account: account)
+                    }
+                )
 
                 Section {
                     if aiService.profiles.isEmpty {
@@ -56,6 +141,97 @@ public struct AIProviderSettingsSheet: View {
                     if !aiService.profiles.isEmpty {
                         Text("Chạm để chọn dùng • Chạm biểu tượng (i) để chỉnh sửa • Vuốt trái để xoá.")
                     }
+                }
+
+                Section {
+                    BackgroundAIToggleRow()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("Mức suy nghĩ mặc định", "Default Reasoning Effort"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Picker(
+                            L10n.tr("Mức suy nghĩ mặc định", "Default Reasoning Effort"),
+                            selection: $aiService.reasoningEffort
+                        ) {
+                            ForEach(AIReasoningEffort.allCases) { level in
+                                Text(level.localizedLabel(isVietnamese: AppLanguage.current == .vietnamese))
+                                    .tag(level)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(reasoningEffortCaption(aiService.reasoningEffort))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
+                    DisclosureGroup(isExpanded: $showCustomInstructions) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ZStack(alignment: .topLeading) {
+                                TextEditor(text: $aiService.customUserInstructions)
+                                    .font(.system(size: 13))
+                                    .frame(minHeight: 96)
+                                    .padding(4)
+
+                                if aiService.customUserInstructions.isEmpty {
+                                    Text(L10n.tr(
+                                        "Để trống để AI trả lời hoàn toàn tự nhiên theo mặc định...",
+                                        "Leave empty for completely natural default AI replies..."
+                                    ))
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Color(uiColor: .placeholderText))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 12)
+                                    .allowsHitTesting(false)
+                                }
+                            }
+                            .background(Color(uiColor: .secondarySystemGroupedBackground))
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.secondary.opacity(0.25), lineWidth: 0.75)
+                            )
+
+                            HStack(spacing: 8) {
+                                Text(L10n.tr(
+                                    "Ví dụ: phong cách code, thư viện ưa thích hoặc quy ước nhóm.",
+                                    "E.g. coding style, preferred libraries, or team conventions."
+                                ))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+
+                                Spacer(minLength: 4)
+
+                                if !aiService.customUserInstructions.isEmpty {
+                                    IDEPillButton(prominence: .destructive, tint: .red) {
+                                        aiService.customUserInstructions = ""
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                        Text(L10n.tr("Xoá", "Clear"))
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(L10n.tr("Hướng dẫn tuỳ chỉnh (Tuỳ chọn)", "Custom Instructions (Optional)"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.primary)
+                            Spacer(minLength: 4)
+                            if !aiService.customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(L10n.tr("Đang bật", "Active"))
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(L10n.tr("Chạy ngầm, Tốc độ & Tuỳ chỉnh AI", "Background, Speed & AI Customization"))
                 }
 
                 Section {
@@ -154,6 +330,65 @@ public struct AIProviderSettingsSheet: View {
             .onChange(of: showFreeLLMCatalog) { expanded in
                 if expanded {
                     Task { await aiService.refreshFreeLLMDirectory(force: false) }
+                }
+            }
+            .sheet(item: $activeModal) { modal in
+                switch modal {
+                case .quotaUsage:
+                    AIQuotaUsageSheet(aiService: aiService)
+                case .googleGeminiAuth:
+                    GoogleGeminiLocalAuthSheet(localAuth: aiService.localAuth)
+                case .anthropicAuth:
+                    AnthropicLocalAuthSheet(localAuth: aiService.localAuth)
+                }
+            }
+            .alert(
+                activeAlert?.title ?? "",
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { if !$0 { activeAlert = nil } }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .pendingWorkspaceSwitch(let account, let target, _, _):
+                    Button(L10n.tr("Chuyển & tạo phiên chat mới", "Switch & Start Fresh Chat")) {
+                        switchingAccountID = account.id
+                        Task {
+                            await aiService.switchLocalChatGPTWorkspace(
+                                accountID: account.id,
+                                toWorkspaceID: target.id
+                            )
+                            switchingAccountID = nil
+                        }
+                    }
+                    Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+                case .pendingSignOut(let account):
+                    Button(L10n.tr("Đăng xuất & xoá Keychain", "Sign Out & Purge Keychain"), role: .destructive) {
+                        aiService.signOutLocalAccount(accountID: account.id)
+                    }
+                    Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+                }
+            } message: { alert in
+                switch alert {
+                case .pendingWorkspaceSwitch(_, let target, let sourceLabel, let crossesBoundary):
+                    let boundaryNote = crossesBoundary
+                        ? L10n.tr(
+                            "Chuyển ranh giới Personal ↔ Business sẽ tự động tách hồ sơ riêng và mở phiên chat mới để đảm bảo ngữ cảnh không bao giờ rò rỉ chéo.",
+                            "Crossing the Personal ↔ Business boundary automatically uses an isolated profile and starts a fresh chat thread so context can never cross-leak."
+                        )
+                        : L10n.tr(
+                            "Sẽ tạo phiên chat mới và tải lại model cho workspace mới.",
+                            "A fresh chat thread will start and models will refresh for the target workspace."
+                        )
+                    Text("\(sourceLabel) → \(target.displayTitle)\n\n\(boundaryNote)")
+
+                case .pendingSignOut(let account):
+                    Text(L10n.tr(
+                        "Dừng phản hồi đang chạy, xoá toàn bộ access/refresh token của \(account.displayName) khỏi iOS Keychain và gỡ các hồ sơ liên kết.",
+                        "Stops any active generation, deletes all access/refresh tokens for \(account.displayName) from iOS Keychain, and removes bound profiles."
+                    ))
                 }
             }
         }
@@ -506,6 +741,26 @@ public struct AIProviderSettingsSheet: View {
         }
     }
 
+    private func reasoningEffortCaption(_ level: AIReasoningEffort) -> String {
+        switch level {
+        case .fast:
+            return L10n.tr(
+                "Nhanh: phản hồi tức thì, tiết kiệm token cho câu hỏi ngắn và chỉnh sửa nhanh.",
+                "Fast: instant responses with lower token usage for quick questions and small edits."
+            )
+        case .balanced:
+            return L10n.tr(
+                "Cân bằng: mức suy luận tiêu chuẩn phù hợp đa số tác vụ lập trình hằng ngày.",
+                "Balanced: standard reasoning depth suited for everyday coding tasks."
+            )
+        case .deep:
+            return L10n.tr(
+                "Sâu: dành thêm bước suy luận cho kiến trúc phức tạp, gỡ lỗi khó và refactor lớn.",
+                "Deep: extended reasoning budget for complex architecture, tough bugs, and large refactors."
+            )
+        }
+    }
+
     private func presetButton(_ preset: AIProviderPreset) -> some View {
         Button {
             editingProfileID = aiService.addProfile(preset: preset)
@@ -523,6 +778,175 @@ public struct AIProviderSettingsSheet: View {
                 Spacer()
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .semibold))
+            }
+        }
+    }
+}
+
+// MARK: - Isolated AI Quota & Background Observer Subviews
+
+private struct ActiveProviderQuotaSummaryRow: View {
+    @ObservedObject private var quotaTracker = AIQuotaTrackerService.shared
+    let activeProfile: AIProviderProfile?
+    let localAccounts: [LocalAIAccountRecord]
+    let onTap: () -> Void
+
+    var body: some View {
+        let _ = quotaTracker.revision
+        let now = Date().timeIntervalSince1970
+        let isVI = AppLanguage.current == .vietnamese
+        let status = activeProfile.map {
+            quotaTracker.status(for: $0, localAccounts: localAccounts)
+        }
+        let isLive = (status?.primarySummary.isLiveServerMetric ?? false)
+            || (status?.weeklySummary.isLiveServerMetric ?? false)
+
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 24, height: 24)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(L10n.tr("Token & Hạn mức (Giờ / Tuần)", "Tokens & Quota (Hourly / Weekly)"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+
+                        if isLive {
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 5, height: 5)
+                                Text("Live")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(.green)
+                            }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    if let status {
+                        Text(summaryLine(status: status, now: now, isVietnamese: isVI))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
+
+                        if !status.policy.isUnlimitedLocal, let rawFraction = status.primarySummary.usedFraction {
+                            let clamped = min(1.0, max(0.0, rawFraction))
+                            let tint: Color = clamped >= 0.90 ? .red : (clamped >= 0.70 ? .orange : .green)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.secondary.opacity(0.2))
+                                    Capsule()
+                                        .fill(tint)
+                                        .frame(width: clamped > 0 ? max(4, geo.size.width * CGFloat(clamped)) : 0)
+                                }
+                            }
+                            .frame(height: 3.5)
+                        }
+                    } else {
+                        Text(L10n.tr(
+                            "Xem hạn mức giờ / tuần và thống kê token theo từng tài khoản",
+                            "View hourly / weekly limits and token usage across accounts"
+                        ))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.75))
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func summaryLine(status: AIAccountQuotaStatus, now: TimeInterval, isVietnamese: Bool) -> String {
+        let primary = status.primarySummary
+        let weekly = status.weeklySummary
+
+        let primaryLabel: String = {
+            switch primary.window {
+            case .oneHour: return isVietnamese ? "Giờ" : "1h"
+            case .fiveHours: return isVietnamese ? "Phiên 5h" : "5h"
+            case .oneDay: return isVietnamese ? "Ngày" : "24h"
+            case .sevenDays: return isVietnamese ? "Tuần" : "7d"
+            }
+        }()
+
+        let primaryPart: String = {
+            if status.policy.isUnlimitedLocal {
+                let tok = AIQuotaAndUsageCore.formatCompactTokens(status.hourlySummary.totalTokens)
+                return isVietnamese ? "Giờ: \(tok) tok (Local)" : "1h: \(tok) tok (Local)"
+            }
+            if status.liveHeaderSnapshot?.primaryUsedPercent != nil,
+               status.liveHeaderSnapshot?.primaryLimitRequests == nil,
+               let fraction = primary.usedFraction {
+                return "\(primaryLabel): \(Int((fraction * 100).rounded()))%"
+            }
+            if let limit = primary.requestsLimit, limit > 0 {
+                return "\(primaryLabel): \(primary.requestsUsed)/\(limit)"
+            }
+            if let fraction = primary.usedFraction {
+                return "\(primaryLabel): \(Int((fraction * 100).rounded()))%"
+            }
+            return "\(primaryLabel): \(AIQuotaAndUsageCore.formatCompactTokens(primary.totalTokens)) tok"
+        }()
+
+        let weeklyPart: String = {
+            let label = isVietnamese ? "Tuần" : "Week"
+            let tok = AIQuotaAndUsageCore.formatCompactTokens(weekly.totalTokens)
+            if weekly.isLiveServerMetric, let fraction = weekly.usedFraction {
+                let pct = Int((fraction * 100).rounded())
+                if weekly.totalTokens > 0 {
+                    return "\(label): \(tok) tok (\(pct)%)"
+                }
+                return "\(label): \(pct)%"
+            }
+            return "\(label): \(tok) tok"
+        }()
+
+        var parts = [primaryPart, weeklyPart]
+        if let countdown = AIQuotaAndUsageCore.formatResetCountdown(
+            resetAt: primary.resetAt,
+            now: now,
+            isVietnamese: isVietnamese
+        ) {
+            parts.append(isVietnamese ? "Làm mới: \(countdown)" : "Reset: \(countdown)")
+        }
+        return parts.joined(separator: " • ")
+    }
+}
+
+private struct BackgroundAIToggleRow: View {
+    @ObservedObject private var backgroundCoordinator = AgentBackgroundCoordinator.shared
+
+    var body: some View {
+        Toggle(isOn: $backgroundCoordinator.enableBackgroundExecution) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.tr("Chạy ngầm AI khi thoát app", "Run AI in Background When Leaving App"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                Text(L10n.tr(
+                    "Giữ phiên AI / Agent tiếp tục chạy khi chuyển app; tự giải phóng âm thanh nền và gửi thông báo ngay khi hoàn tất.",
+                    "Keeps AI / Agent alive while you switch apps; automatically releases background audio and notifies you when done."
+                ))
+                .font(.caption)
+                .foregroundColor(.secondary)
             }
         }
     }

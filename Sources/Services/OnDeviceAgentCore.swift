@@ -75,49 +75,66 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
     // Read / Inspect
     case listFiles = "list_files"
     case readFile = "read_file"
+    case readMultipleFiles = "read_multiple_files"
     case searchCode = "search_code"
+    case grepRegex = "grep_regex"
     case semanticSearch = "semantic_search"
     case findSymbol = "find_symbol"
+    case getFileOutline = "get_file_outline"
     case getDiagnostics = "get_diagnostics"
     case getConsoleLogs = "get_console_logs"
+    case inspectLivePreview = "inspect_live_preview"
+    case inspectBuildErrors = "inspect_build_errors"
     case gitStatus = "git_status"
     case gitDiff = "git_diff"
     case gitLog = "git_log"
+    case gitLogAndBranch = "git_log_and_branch"
+    case updateAgentTodo = "update_agent_todo"
 
     // Write / Mutate
     case patchFile = "patch_file"
+    case applyUnifiedDiff = "apply_unified_diff"
     case multiEdit = "multi_edit"
+    case batchReplaceInProject = "batch_replace_in_project"
     case writeFile = "write_file"
     case renameMoveFile = "rename_move_file"
     case deleteFile = "delete_file"
+    case undoLastCheckpoint = "undo_last_checkpoint"
+    case resolveMergeConflict = "resolve_merge_conflict"
 
     // Run / Verify / Web
     case runLocalJS = "run_local_js"
     case runLocalSQL = "run_local_sql"
     case runSSHCommand = "run_ssh_command"
     case runTests = "run_tests"
+    case runProjectTests = "run_project_tests"
     case triggerTheosBuild = "trigger_theos_build"
     case gitCommit = "git_commit"
     case webFetchDocs = "web_fetch_docs"
+    case runHTTPRequest = "run_http_request"
     case mcpTool = "mcp_tool"
 
     public var id: String { rawValue }
 
     public var isReadOnly: Bool {
         switch self {
-        case .listFiles, .readFile, .searchCode, .semanticSearch, .findSymbol,
-             .getDiagnostics, .getConsoleLogs, .gitStatus, .gitDiff, .gitLog:
+        case .listFiles, .readFile, .readMultipleFiles, .searchCode, .grepRegex,
+             .semanticSearch, .findSymbol, .getFileOutline,
+             .getDiagnostics, .getConsoleLogs, .inspectLivePreview, .inspectBuildErrors,
+             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo:
             return true
-        case .patchFile, .multiEdit, .writeFile, .renameMoveFile, .deleteFile,
-             .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests,
-             .triggerTheosBuild, .gitCommit, .webFetchDocs, .mcpTool:
+        case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
+             .writeFile, .renameMoveFile, .deleteFile, .undoLastCheckpoint, .resolveMergeConflict,
+             .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests,
+             .triggerTheosBuild, .gitCommit, .webFetchDocs, .runHTTPRequest, .mcpTool:
             return false
         }
     }
 
     public var isFileMutation: Bool {
         switch self {
-        case .patchFile, .multiEdit, .writeFile, .renameMoveFile, .deleteFile:
+        case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
+             .writeFile, .renameMoveFile, .deleteFile, .undoLastCheckpoint, .resolveMergeConflict:
             return true
         default:
             return false
@@ -135,7 +152,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
 
     public var isCommandExecution: Bool {
         switch self {
-        case .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .triggerTheosBuild:
+        case .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests, .triggerTheosBuild:
             return true
         default:
             return false
@@ -146,26 +163,39 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         switch self {
         case .listFiles: return "folder"
         case .readFile: return "doc.text"
+        case .readMultipleFiles: return "doc.on.doc"
         case .searchCode: return "magnifyingglass"
+        case .grepRegex: return "text.magnifyingglass"
         case .semanticSearch: return "text.magnifyingglass"
         case .findSymbol: return "function"
+        case .getFileOutline: return "list.bullet.indent"
         case .getDiagnostics: return "exclamationmark.triangle"
         case .getConsoleLogs: return "text.alignleft"
+        case .inspectLivePreview: return "safari"
+        case .inspectBuildErrors: return "exclamationmark.triangle"
         case .gitStatus: return "arrow.triangle.branch"
         case .gitDiff: return "plus.forwardslash.minus"
         case .gitLog: return "clock.arrow.circlepath"
+        case .gitLogAndBranch: return "arrow.triangle.branch"
+        case .updateAgentTodo: return "checklist"
         case .patchFile: return "square.and.pencil"
+        case .applyUnifiedDiff: return "doc.badge.plus"
         case .multiEdit: return "doc.on.doc"
+        case .batchReplaceInProject: return "arrow.2.squarepath"
         case .writeFile: return "square.and.pencil"
         case .renameMoveFile: return "arrow.left.arrow.right"
         case .deleteFile: return "trash"
+        case .undoLastCheckpoint: return "arrow.uturn.backward"
+        case .resolveMergeConflict: return "arrow.triangle.merge"
         case .runLocalJS: return "play.circle"
         case .runLocalSQL: return "cylinder.split.1x2"
         case .runSSHCommand: return "terminal"
         case .runTests: return "checkmark.circle"
+        case .runProjectTests: return "checkmark.circle"
         case .triggerTheosBuild: return "hammer"
         case .gitCommit: return "checkmark.seal"
         case .webFetchDocs: return "globe"
+        case .runHTTPRequest: return "network"
         case .mcpTool: return "puzzlepiece.extension"
         }
     }
@@ -178,26 +208,39 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         switch self {
         case .listFiles: return isVietnamese ? "Liệt kê file" : "List Files"
         case .readFile: return isVietnamese ? "Đọc file" : "Read File"
+        case .readMultipleFiles: return isVietnamese ? "Đọc nhiều file" : "Read Multiple Files"
         case .searchCode: return isVietnamese ? "Tìm trong code" : "Search Code"
+        case .grepRegex: return isVietnamese ? "Tìm kiếm Regex" : "Regex Grep"
         case .semanticSearch: return isVietnamese ? "Tìm ngữ nghĩa" : "Semantic Search"
         case .findSymbol: return isVietnamese ? "Tìm symbol & caller" : "Find Symbol"
+        case .getFileOutline: return isVietnamese ? "Cấu trúc file (Outline)" : "Get File Outline"
         case .getDiagnostics: return isVietnamese ? "Kiểm tra lỗi syntax" : "Get Diagnostics"
         case .getConsoleLogs: return isVietnamese ? "Xem log Console" : "Get Console Logs"
+        case .inspectLivePreview: return isVietnamese ? "Kiểm tra Live Preview" : "Inspect Live Preview"
+        case .inspectBuildErrors: return isVietnamese ? "Kiểm tra lỗi Build" : "Inspect Build Errors"
         case .gitStatus: return isVietnamese ? "Trạng thái Git" : "Git Status"
         case .gitDiff: return isVietnamese ? "Xem Git Diff" : "Git Diff"
         case .gitLog: return isVietnamese ? "Lịch sử Git" : "Git Log"
+        case .gitLogAndBranch: return isVietnamese ? "Nhánh & lịch sử Git" : "Git Log & Branch"
+        case .updateAgentTodo: return isVietnamese ? "Cập nhật checklist" : "Update Agent Todo"
         case .patchFile: return isVietnamese ? "Vá file (Patch)" : "Patch File"
+        case .applyUnifiedDiff: return isVietnamese ? "Áp dụng Unified Diff" : "Apply Unified Diff"
         case .multiEdit: return isVietnamese ? "Sửa nhiều file" : "Multi-File Edit"
+        case .batchReplaceInProject: return isVietnamese ? "Thay thế hàng loạt" : "Batch Replace in Project"
         case .writeFile: return isVietnamese ? "Ghi file" : "Write File"
         case .renameMoveFile: return isVietnamese ? "Đổi tên / Di chuyển file" : "Rename / Move File"
         case .deleteFile: return isVietnamese ? "Xóa file" : "Delete File"
+        case .undoLastCheckpoint: return isVietnamese ? "Hoàn tác Checkpoint" : "Undo Last Checkpoint"
+        case .resolveMergeConflict: return isVietnamese ? "Giải quyết Merge Conflict" : "Resolve Merge Conflict"
         case .runLocalJS: return isVietnamese ? "Chạy JS cục bộ" : "Run Local JS"
         case .runLocalSQL: return isVietnamese ? "Chạy SQLite cục bộ" : "Run Local SQL"
         case .runSSHCommand: return isVietnamese ? "Chạy lệnh SSH VPS" : "Run SSH Command"
         case .runTests: return isVietnamese ? "Chạy Test" : "Run Tests"
+        case .runProjectTests: return isVietnamese ? "Chạy kiểm thử dự án" : "Run Project Tests"
         case .triggerTheosBuild: return isVietnamese ? "Build Theos (.deb/.dylib)" : "Trigger Theos Build"
         case .gitCommit: return isVietnamese ? "Commit Git" : "Git Commit"
         case .webFetchDocs: return isVietnamese ? "Tải tài liệu HTTPS" : "Fetch HTTPS Docs"
+        case .runHTTPRequest: return isVietnamese ? "Gửi yêu cầu HTTP" : "Run HTTP Request"
         case .mcpTool: return "MCP Tool"
         }
     }
@@ -236,6 +279,52 @@ public struct AgentToolInvocation: Identifiable, Codable, Equatable, Sendable {
             if !src.isEmpty || !dst.isEmpty {
                 return "\(src) → \(dst)"
             }
+        }
+        if tool == .runHTTPRequest {
+            let method = (arguments["method"] ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let url = (arguments["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !url.isEmpty {
+                return "\(method.isEmpty ? "GET" : method) \(String(url.prefix(70)))"
+            }
+        }
+        if tool == .grepRegex, let pattern = arguments["pattern"], !pattern.isEmpty {
+            if let glob = arguments["glob"], !glob.isEmpty {
+                return "/\(String(pattern.prefix(48)))/ (\(String(glob.prefix(24))))"
+            }
+            return "/\(String(pattern.prefix(64)))/"
+        }
+        if tool == .readMultipleFiles, let rawPaths = arguments["paths"], !rawPaths.isEmpty {
+            let parsed = OnDeviceAgentPolicyEvaluator.parsePathList(from: rawPaths)
+            if !parsed.isEmpty {
+                let head = parsed.prefix(2).joined(separator: ", ")
+                return parsed.count > 2 ? "\(parsed.count) files: \(head)…" : head
+            }
+        }
+        if tool == .batchReplaceInProject, let search = arguments["search"], !search.isEmpty {
+            let rep = arguments["replacement"] ?? ""
+            let dry = (arguments["dry_run"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            return "\"\(String(search.prefix(26)))\" → \"\(String(rep.prefix(26)))\"\(dry ? " [dry-run]" : "")"
+        }
+        if tool == .resolveMergeConflict, let path = arguments["path"], !path.isEmpty {
+            let mode = (arguments["mode"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let choice = (arguments["choice"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tag = !choice.isEmpty ? choice : (mode.isEmpty ? "inspect" : mode)
+            return "\(path) (\(tag))"
+        }
+        if tool == .undoLastCheckpoint {
+            return "Rollback latest checkpoint"
+        }
+        if tool == .inspectLivePreview {
+            return "Live Preview F12"
+        }
+        if tool == .inspectBuildErrors {
+            return "Build Diagnostics"
+        }
+        if tool == .gitLogAndBranch {
+            return "git branch & log"
+        }
+        if tool == .updateAgentTodo {
+            return "Agent Checklist"
         }
         if let path = arguments["path"], !path.isEmpty {
             return path
@@ -430,8 +519,11 @@ public enum OnDeviceAgentPolicyEvaluator {
         if a == 169 && b == 254 { return true }              // 169.254.0.0/16 link-local / IMDS
         if a == 172 && (16...31).contains(b) { return true } // 172.16.0.0/12
         if a == 192 && b == 0 && (c == 0 || c == 2) { return true }
+        if a == 192 && b == 88 && c == 99 { return true }    // 192.88.99.0/24 6to4 relay
         if a == 192 && b == 168 { return true }              // 192.168.0.0/16
         if a == 198 && (b == 18 || b == 19) { return true }  // 198.18.0.0/15 benchmark
+        if a == 198 && b == 51 && c == 100 { return true }   // 198.51.100.0/24 TEST-NET-2
+        if a == 203 && b == 0 && c == 113 { return true }    // 203.0.113.0/24 TEST-NET-3
         if a >= 224 { return true }                          // multicast + reserved + broadcast
         return false
     }
@@ -517,6 +609,57 @@ public enum OnDeviceAgentPolicyEvaluator {
         return false
     }
 
+    /// Parses a JSON string array (e.g. `["a.swift","b.swift:1-40"]`) or comma/newline-separated path list.
+    public static func parsePathList(from raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+            var out: [String] = []
+            for item in arr {
+                if let s = item as? String {
+                    let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { out.append(clean) }
+                } else if let obj = item as? [String: Any], let p = obj["path"] as? String {
+                    let clean = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { out.append(clean) }
+                }
+            }
+            return out
+        }
+        return trimmed
+            .components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Splits an optional `:start-end` or `:line` suffix from a path spec like `Sources/App.swift:10-60`.
+    public static func splitPathAndLineRange(_ spec: String) -> (path: String, startLine: Int?, endLine: Int?) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colonIdx = trimmed.lastIndex(of: ":") else {
+            return (trimmed, nil, nil)
+        }
+        let suffix = String(trimmed[trimmed.index(after: colonIdx)...])
+        let basePath = String(trimmed[..<colonIdx])
+        guard !basePath.isEmpty, !suffix.isEmpty else {
+            return (trimmed, nil, nil)
+        }
+        if let dashIdx = suffix.firstIndex(of: "-") {
+            let sPart = String(suffix[..<dashIdx])
+            let ePart = String(suffix[suffix.index(after: dashIdx)...])
+            if let s = Int(sPart), let e = Int(ePart), s >= 1, e >= s {
+                return (basePath, s, e)
+            }
+            if let s = Int(sPart), ePart.isEmpty, s >= 1 {
+                return (basePath, s, nil)
+            }
+        } else if let line = Int(suffix), line >= 1 {
+            return (basePath, line, line)
+        }
+        return (trimmed, nil, nil)
+    }
+
     private static func validateWorkspacePath(_ rawPath: String) -> String? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -529,19 +672,55 @@ public enum OnDeviceAgentPolicyEvaluator {
         return nil
     }
 
+    private static func validateGlobPattern(_ rawGlob: String) -> String? {
+        let trimmed = rawGlob.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("\0") {
+            return "Unsafe glob pattern rejected: \(trimmed)"
+        }
+        let rawSubPatterns = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+        for rawSub in rawSubPatterns {
+            let sub = String(rawSub).trimmingCharacters(in: .whitespacesAndNewlines)
+            if sub.isEmpty {
+                return "Empty glob sub-pattern rejected: \(trimmed)"
+            }
+            if sub.hasPrefix("/") || sub.contains("\\") || sub.contains("\0") {
+                return "Unsafe glob pattern rejected: \(trimmed)"
+            }
+            let segments = sub.split(separator: "/").map(String.init)
+            for seg in segments {
+                if seg == ".." {
+                    return "Path traversal glob rejected: \(trimmed)"
+                }
+                let low = seg.lowercased()
+                if low == ".env" || low.hasPrefix(".env.") || low == ".ssh" || low == ".aws"
+                    || low.hasSuffix(".pem") || low.hasSuffix(".key") || low.hasSuffix(".p12") || low.hasSuffix(".p8")
+                    || low == "credentials.json" || low == "secrets.json" {
+                    return "Sensitive glob pattern blocked by SecretGuard: \(trimmed)"
+                }
+            }
+            if AgentContextSecretGuard.isSensitivePath(sub) {
+                return "Sensitive glob pattern blocked by SecretGuard: \(trimmed)"
+            }
+        }
+        return nil
+    }
+
     public static func decision(
         for invocation: AgentToolInvocation,
         level: AgentPermissionLevel,
         sessionAllowedTools: Set<AgentToolKind> = [],
         mcpReadOnlyHint: Bool? = nil,
-        mcpDestructiveHint: Bool = false
+        mcpDestructiveHint: Bool = false,
+        allowedLiveServerPort: Int? = nil
     ) -> AgentPermissionDecision {
         evaluate(
             invocation: invocation,
             level: level,
             sessionAllowedTools: sessionAllowedTools,
             mcpReadOnlyHint: mcpReadOnlyHint,
-            mcpDestructiveHint: mcpDestructiveHint
+            mcpDestructiveHint: mcpDestructiveHint,
+            allowedLiveServerPort: allowedLiveServerPort
         )
     }
 
@@ -550,7 +729,8 @@ public enum OnDeviceAgentPolicyEvaluator {
         level: AgentPermissionLevel,
         sessionAllowedTools: Set<AgentToolKind> = [],
         mcpReadOnlyHint: Bool? = nil,
-        mcpDestructiveHint: Bool = false
+        mcpDestructiveHint: Bool = false,
+        allowedLiveServerPort: Int? = nil
     ) -> AgentPermissionDecision {
         // Remote MCP tool policy (never subject to local workspace path validation; fail-closed unless authoritative readOnlyHint is provided)
         if invocation.tool == .mcpTool {
@@ -588,6 +768,26 @@ public enum OnDeviceAgentPolicyEvaluator {
                let error = validateWorkspacePath(rawVal) {
                 return .deny(reason: error)
             }
+        }
+
+        if invocation.tool == .readMultipleFiles || invocation.tool == .gitCommit {
+            let rawPaths = invocation.arguments["paths"] ?? (invocation.tool == .readMultipleFiles ? invocation.rawBody : "")
+            if !rawPaths.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let specs = parsePathList(from: rawPaths)
+                for spec in specs {
+                    let parsed = (invocation.tool == .readMultipleFiles)
+                        ? splitPathAndLineRange(spec).path
+                        : spec
+                    if let error = validateWorkspacePath(parsed) {
+                        return .deny(reason: error)
+                    }
+                }
+            }
+        }
+
+        if let rawGlob = invocation.arguments["glob"], !rawGlob.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let error = validateGlobPattern(rawGlob) {
+            return .deny(reason: error)
         }
 
         if let rawDB = invocation.arguments["database"], !rawDB.isEmpty {
@@ -631,7 +831,29 @@ public enum OnDeviceAgentPolicyEvaluator {
             }
         }
 
-        if invocation.tool == .runSSHCommand || invocation.tool == .runTests {
+        if invocation.tool == .runHTTPRequest {
+            let rawURL = invocation.arguments["url"] ?? ""
+            if !AgentToolkitV3Core.isAllowedAgentHTTPURL(rawURL, allowedLiveServerPort: allowedLiveServerPort) {
+                return .deny(reason: "Blocked unsafe HTTP URL (SSRF guard): \(rawURL)")
+            }
+            let rawMethod = (invocation.arguments["method"] ?? "GET")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            let method = rawMethod.isEmpty ? "GET" : rawMethod
+            let allowedMethods: Set<String> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+            if !allowedMethods.contains(method) {
+                return .deny(reason: "Unsupported HTTP method: \(method)")
+            }
+        }
+
+        if invocation.tool == .batchReplaceInProject {
+            let search = (invocation.arguments["search"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if search.isEmpty {
+                return .deny(reason: "batch_replace_in_project requires a non-empty 'search' pattern.")
+            }
+        }
+
+        if invocation.tool == .runSSHCommand || invocation.tool == .runTests || invocation.tool == .runProjectTests {
             let cmd = invocation.arguments["command"] ?? invocation.rawBody
             if isDangerousShellCommand(cmd) {
                 if level == .readOnly {
@@ -641,9 +863,30 @@ public enum OnDeviceAgentPolicyEvaluator {
             }
         }
 
-        // Read-only tools are always allowed across all 4 levels
+        // Read-only tools (and read-only modes of batch_replace / resolve_merge_conflict) are allowed across all 4 levels
         if invocation.tool.isReadOnly {
             return .allow
+        }
+        if invocation.tool == .batchReplaceInProject {
+            let dryRun = (invocation.arguments["dry_run"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if dryRun == "true" || dryRun == "1" {
+                return .allow
+            }
+        }
+        if invocation.tool == .resolveMergeConflict {
+            let mode = (invocation.arguments["mode"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let choice = (invocation.arguments["choice"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if mode == "inspect" || (mode.isEmpty && choice.isEmpty) {
+                return .allow
+            }
+        }
+
+        let httpMethodIsReadOnly: Bool
+        if invocation.tool == .runHTTPRequest {
+            let rawMethod = (invocation.arguments["method"] ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            httpMethodIsReadOnly = rawMethod.isEmpty || rawMethod == "GET" || rawMethod == "HEAD"
+        } else {
+            httpMethodIsReadOnly = false
         }
 
         // Evaluate mutation / command / web tools against the 4-level matrix
@@ -652,6 +895,12 @@ public enum OnDeviceAgentPolicyEvaluator {
             return .deny(reason: "Permission Level 0 (Read-Only) blocks '\(invocation.tool.rawValue)'.")
 
         case .askEveryAction:
+            if invocation.tool == .runHTTPRequest {
+                if httpMethodIsReadOnly && sessionAllowedTools.contains(.runHTTPRequest) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Level 1 requires confirmation for HTTP request '\(invocation.targetSummary)'.")
+            }
             if sessionAllowedTools.contains(invocation.tool)
                 && invocation.tool != .deleteFile
                 && invocation.tool != .gitCommit {
@@ -661,7 +910,8 @@ public enum OnDeviceAgentPolicyEvaluator {
 
         case .workspaceSafeAuto:
             switch invocation.tool {
-            case .patchFile, .multiEdit, .writeFile:
+            case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
+                 .writeFile, .undoLastCheckpoint, .resolveMergeConflict:
                 return .allow
             case .deleteFile:
                 return .requireApproval(reason: "Deleting files always requires approval at Level 2.")
@@ -669,7 +919,12 @@ public enum OnDeviceAgentPolicyEvaluator {
                 return .requireApproval(reason: "Renaming/moving files requires approval at Level 2.")
             case .gitCommit:
                 return .requireApproval(reason: "Git commit requires approval at Level 2.")
-            case .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .triggerTheosBuild, .webFetchDocs:
+            case .runHTTPRequest:
+                if httpMethodIsReadOnly && sessionAllowedTools.contains(.runHTTPRequest) {
+                    return .allow
+                }
+                return .requireApproval(reason: "Executing HTTP request '\(invocation.targetSummary)' requires approval at Level 2.")
+            case .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests, .triggerTheosBuild, .webFetchDocs:
                 if sessionAllowedTools.contains(invocation.tool) {
                     return .allow
                 }
@@ -731,7 +986,7 @@ public enum OnDeviceAgentToolParser {
             let skipJSONBodyDecode: Bool
             if let attrKind = resolvedFromAttr {
                 switch attrKind {
-                case .writeFile, .patchFile, .runLocalJS, .runLocalSQL, .runSSHCommand:
+                case .writeFile, .patchFile, .applyUnifiedDiff, .resolveMergeConflict, .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests:
                     let hasPath = !(mergedArgs["path"]?.isEmpty ?? true)
                     let hasCommand = !(mergedArgs["command"]?.isEmpty ?? true)
                     skipJSONBodyDecode = hasPath || hasCommand
@@ -811,20 +1066,26 @@ public enum OnDeviceAgentToolParser {
                 continue
             }
 
-            // Support raw content/patch/command/sql/edits directly in tag body preserving indentation
+            // Support raw content/patch/diff/command/sql/edits/todos/paths directly in tag body preserving indentation
             if toolKind == .writeFile && mergedArgs["content"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["content"] = unwrappedBody
             } else if toolKind == .patchFile && mergedArgs["patch"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["patch"] = unwrappedBody
+            } else if toolKind == .applyUnifiedDiff && mergedArgs["diff"] == nil && !unwrappedBody.isEmpty {
+                mergedArgs["diff"] = unwrappedBody
             } else if toolKind == .multiEdit && mergedArgs["edits"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["edits"] = unwrappedBody
+            } else if toolKind == .updateAgentTodo && mergedArgs["todos"] == nil && !unwrappedBody.isEmpty {
+                mergedArgs["todos"] = unwrappedBody
+            } else if toolKind == .readMultipleFiles && mergedArgs["paths"] == nil && !unwrappedBody.isEmpty {
+                mergedArgs["paths"] = unwrappedBody
             } else if toolKind == .runLocalJS && mergedArgs["code"] == nil && mergedArgs["path"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["code"] = unwrappedBody
             } else if toolKind == .runLocalSQL && mergedArgs["sql"] == nil && mergedArgs["path"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["sql"] = unwrappedBody
             } else if toolKind == .runSSHCommand && mergedArgs["command"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["command"] = unwrappedBody
-            } else if toolKind == .runTests && mergedArgs["command"] == nil && !unwrappedBody.isEmpty {
+            } else if (toolKind == .runTests || toolKind == .runProjectTests) && mergedArgs["command"] == nil && mergedArgs["path"] == nil && !unwrappedBody.isEmpty {
                 mergedArgs["command"] = unwrappedBody
             }
 

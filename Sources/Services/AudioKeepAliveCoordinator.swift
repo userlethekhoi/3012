@@ -2,20 +2,25 @@ import AVFoundation
 import Foundation
 
 /// Single shared coordinator for optional silent audio background keep-alive across
-/// `LiveServerService` and `LocalDaemonService`. Prevents overlapping `AVAudioPlayer`
-/// instances and cleanly deactivates `AVAudioSession` when no service needs keep-alive
-/// or while the microphone is temporarily active for voice dictation.
+/// `LiveServerService`, `LocalDaemonService`, and `AgentBackgroundCoordinator`.
+/// Prevents overlapping `AVAudioPlayer` instances and cleanly deactivates `AVAudioSession`
+/// when no service needs keep-alive or while the microphone is temporarily active for voice dictation.
 @MainActor
 public final class AudioKeepAliveCoordinator {
     public static let shared = AudioKeepAliveCoordinator()
 
     private var liveServerRequested = false
     private var daemonRequested = false
+    private var aiAgentRequested = false
     private var pausedForMicrophone = false
     private var silentAudioPlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
 
     public private(set) var isActive: Bool = false
+
+    public var isAIAgentKeepAliveRequested: Bool {
+        aiAgentRequested
+    }
 
     private init() {}
 
@@ -29,6 +34,13 @@ public final class AudioKeepAliveCoordinator {
     @discardableResult
     public func setDaemonKeepAlive(_ enabled: Bool) -> Bool {
         daemonRequested = enabled
+        syncAudioState()
+        return enabled && isActive
+    }
+
+    @discardableResult
+    public func setAIAgentKeepAlive(_ enabled: Bool) -> Bool {
+        aiAgentRequested = enabled
         syncAudioState()
         return enabled && isActive
     }
@@ -53,7 +65,7 @@ public final class AudioKeepAliveCoordinator {
     }
 
     private var shouldBeActive: Bool {
-        !pausedForMicrophone && (liveServerRequested || daemonRequested)
+        !pausedForMicrophone && (liveServerRequested || daemonRequested || aiAgentRequested)
     }
 
     private func syncAudioState() {
@@ -63,24 +75,43 @@ public final class AudioKeepAliveCoordinator {
                 if !existing.isPlaying {
                     let session = AVAudioSession.sharedInstance()
                     try? session.setCategory(.playback, options: [.mixWithOthers])
-                    try? session.setActive(true)
-                    existing.play()
+                    var didActivate = false
+                    do {
+                        try session.setActive(true)
+                        didActivate = true
+                    } catch {
+                        didActivate = false
+                    }
+                    if !existing.play(), didActivate {
+                        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    }
                 }
                 isActive = existing.isPlaying
                 return
             }
+            var activatedSession = false
             do {
                 let session = AVAudioSession.sharedInstance()
                 try session.setCategory(.playback, options: [.mixWithOthers])
                 try session.setActive(true)
+                activatedSession = true
                 let player = try AVAudioPlayer(data: Self.makeSilentWAVData())
                 player.numberOfLoops = -1
                 player.volume = 0.0
                 player.prepareToPlay()
                 let started = player.play()
-                silentAudioPlayer = player
-                isActive = started
+                if started {
+                    silentAudioPlayer = player
+                    isActive = true
+                } else {
+                    try? session.setActive(false, options: .notifyOthersOnDeactivation)
+                    silentAudioPlayer = nil
+                    isActive = false
+                }
             } catch {
+                if activatedSession {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
                 isActive = false
             }
         } else {

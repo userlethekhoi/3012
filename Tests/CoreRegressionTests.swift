@@ -40,10 +40,13 @@ enum CoreRegressionTests {
         testHTTPCollectionCore()
         testAIStreamPerformanceCore()
         testOnDeviceAgentMCPPolicy()
+        try testAgentToolkitV3Core()
+        testAIQuotaAndUsageCore()
+        testOnDeviceAgentV3ToolsPolicy()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -5575,5 +5578,795 @@ enum CoreRegressionTests {
         } else {
             fatalError("Expected OnDeviceAgentPolicyEvaluator.evaluate to fail closed at Level 2 when mcpReadOnlyHint == nil")
         }
+    }
+
+    static func testAgentToolkitV3Core() throws {
+        // 1. matchGlob: single-segment, recursive **, comma lists, and non-matches
+        precondition(AgentToolkitV3Core.matchGlob("Sources/App/Main.swift", pattern: "*.swift"))
+        precondition(AgentToolkitV3Core.matchGlob("Sources/App/Main.swift", pattern: "Sources/**/*.swift"))
+        precondition(AgentToolkitV3Core.matchGlob("Sources/Main.swift", pattern: "Sources/**/*.swift"))
+        precondition(AgentToolkitV3Core.matchGlob("web/components/Button.tsx", pattern: "*.ts,*.tsx"))
+        precondition(AgentToolkitV3Core.matchGlob("web/index.ts", pattern: "*.ts,*.tsx"))
+        precondition(!AgentToolkitV3Core.matchGlob("web/styles.css", pattern: "*.ts,*.tsx"))
+        precondition(!AgentToolkitV3Core.matchGlob("Tests/App/Main.swift", pattern: "Sources/**/*.swift"))
+
+        // 2. grepRegex: glob filter, context lines, case sensitivity, invalid regex throws
+        let grepFiles: [(path: String, content: String)] = [
+            ("Sources/Auth.swift", "import Foundation\nfunc LoginUser() {\n    let token = 1\n    print(token)\n}\n"),
+            ("web/app.ts", "export function loginUser() {\n    return true;\n}\n")
+        ]
+        let ciSwiftHits = try AgentToolkitV3Core.grepRegex(
+            files: grepFiles,
+            pattern: "login\\w+",
+            glob: "*.swift",
+            caseSensitive: false,
+            contextLines: 1
+        )
+        precondition(ciSwiftHits.count == 1)
+        precondition(ciSwiftHits[0].path == "Sources/Auth.swift")
+        precondition(ciSwiftHits[0].line == 2)
+        precondition(ciSwiftHits[0].matchedLine == "func LoginUser() {")
+        precondition(ciSwiftHits[0].contextLines == [
+            "L1: import Foundation",
+            "L2: func LoginUser() {",
+            "L3:     let token = 1"
+        ])
+
+        let csHits = try AgentToolkitV3Core.grepRegex(
+            files: grepFiles,
+            pattern: "loginUser",
+            glob: nil,
+            caseSensitive: true,
+            contextLines: 0
+        )
+        precondition(csHits.count == 1 && csHits[0].path == "web/app.ts" && csHits[0].line == 1 && csHits[0].contextLines.isEmpty)
+
+        expectFailure {
+            _ = try AgentToolkitV3Core.grepRegex(files: grepFiles, pattern: "[unclosed(")
+        }
+
+        // 3. extractFileOutline: Swift, TypeScript, Python indentation endLine, and Logos %hook/%end
+        let swiftSrc = """
+        public struct AuthService {
+            public func login(user: String) -> Bool {
+                return !user.isEmpty
+            }
+        }
+        """
+        let swiftOutline = AgentToolkitV3Core.extractFileOutline(content: swiftSrc, fileExtension: "swift")
+        precondition(swiftOutline.contains(where: { $0.kind == "struct" && $0.name == "AuthService" && $0.startLine == 1 && $0.endLine == 5 }))
+        precondition(swiftOutline.contains(where: { $0.kind == "func" && $0.name == "login" && $0.startLine == 2 && $0.endLine == 4 }))
+
+        let tsSrc = """
+        export interface SessionInfo {
+            id: string;
+        }
+
+        export function fetchSession(id: string): SessionInfo {
+            return { id };
+        }
+        """
+        let tsOutline = AgentToolkitV3Core.extractFileOutline(content: tsSrc, fileExtension: "ts")
+        precondition(tsOutline.contains(where: { $0.kind == "interface" && $0.name == "SessionInfo" && $0.startLine == 1 && $0.endLine == 3 }))
+        precondition(tsOutline.contains(where: { $0.kind == "function" && $0.name == "fetchSession" && $0.startLine == 5 && $0.endLine == 7 }))
+
+        let pySrc = """
+        class Worker:
+            def run(self):
+                val = 1
+                return val
+
+        def helper():
+            return 42
+        """
+        let pyOutline = AgentToolkitV3Core.extractFileOutline(content: pySrc, fileExtension: "py")
+        precondition(pyOutline.contains(where: { $0.kind == "class" && $0.name == "Worker" && $0.startLine == 1 && $0.endLine == 4 }))
+        precondition(pyOutline.contains(where: { $0.kind == "method" && $0.name == "run" && $0.startLine == 2 && $0.endLine == 4 }))
+        precondition(pyOutline.contains(where: { $0.kind == "function" && $0.name == "helper" && $0.startLine == 6 && $0.endLine == 7 }))
+
+        let logosSrc = """
+        %hook SpringBoard
+        - (void)applicationDidFinishLaunching:(id)application {
+            %orig;
+        }
+        %end
+        """
+        let logosOutline = AgentToolkitV3Core.extractFileOutline(content: logosSrc, fileExtension: "x")
+        precondition(logosOutline.contains(where: { $0.kind == "hook" && $0.name == "SpringBoard" && $0.startLine == 1 && $0.endLine == 5 }))
+        precondition(logosOutline.contains(where: { $0.kind == "method" && $0.name == "applicationDidFinishLaunching:" && $0.startLine == 2 && $0.endLine == 4 }))
+
+        // 4. applyUnifiedDiff: exact multi-hunk, fuzzy offset +-5, CRLF preservation, atomic fail-safe
+        let diffOrig = (1...10).map { "line\($0)" }.joined(separator: "\n") + "\n"
+        let multiHunkDiff = """
+        --- a/demo.txt
+        +++ b/demo.txt
+        @@ -1,3 +1,4 @@
+         line1
+        -line2
+        +line2_updated
+        +line2_extra
+         line3
+        @@ -8,3 +9,3 @@
+         line8
+        -line9
+        +line9_updated
+         line10
+        """
+        let multiRes = AgentToolkitV3Core.applyUnifiedDiff(original: diffOrig, diffText: multiHunkDiff)
+        precondition(multiRes.appliedHunks == 2 && multiRes.failedHunks == 0 && multiRes.errorSummary == nil)
+        precondition(multiRes.updatedContent.contains("line1\nline2_updated\nline2_extra\nline3\n"))
+        precondition(multiRes.updatedContent.contains("line8\nline9_updated\nline10\n"))
+
+        let shiftedOrig = (1...12).map { "row_\($0)" }.joined(separator: "\n") + "\n"
+        let fuzzyPlus5Diff = """
+        @@ -2,3 +2,3 @@
+         row_7
+        -row_8
+        +row_8_patched
+         row_9
+        """
+        let fuzzyPlus5Res = AgentToolkitV3Core.applyUnifiedDiff(original: shiftedOrig, diffText: fuzzyPlus5Diff)
+        precondition(fuzzyPlus5Res.appliedHunks == 1 && fuzzyPlus5Res.failedHunks == 0)
+        precondition(fuzzyPlus5Res.updatedContent.contains("row_7\nrow_8_patched\nrow_9\n"))
+
+        let fuzzyMinus5Diff = """
+        @@ -7,3 +7,3 @@
+         row_2
+        -row_3
+        +row_3_patched
+         row_4
+        """
+        let fuzzyMinus5Res = AgentToolkitV3Core.applyUnifiedDiff(original: shiftedOrig, diffText: fuzzyMinus5Diff)
+        precondition(fuzzyMinus5Res.appliedHunks == 1 && fuzzyMinus5Res.failedHunks == 0)
+        precondition(fuzzyMinus5Res.updatedContent.contains("row_2\nrow_3_patched\nrow_4\n"))
+
+        let crlfOrig = "alpha\r\nbeta\r\ngamma\r\n"
+        let crlfDiff = """
+        @@ -1,3 +1,3 @@
+         alpha
+        -beta
+        +BETA
+         gamma
+        """
+        let crlfRes = AgentToolkitV3Core.applyUnifiedDiff(original: crlfOrig, diffText: crlfDiff)
+        precondition(crlfRes.appliedHunks == 1 && crlfRes.failedHunks == 0 && crlfRes.updatedContent == "alpha\r\nBETA\r\ngamma\r\n")
+
+        let atomicFailDiff = """
+        @@ -1,3 +1,3 @@
+         line1
+        -line2
+        +line2_must_revert
+         line3
+        @@ -8,3 +8,3 @@
+         line8
+        -MISSING_CONTEXT_LINE
+        +line9_broken
+         line10
+        """
+        let atomicFailRes = AgentToolkitV3Core.applyUnifiedDiff(original: diffOrig, diffText: atomicFailDiff)
+        precondition(atomicFailRes.appliedHunks == 0 && atomicFailRes.failedHunks == 1 && atomicFailRes.errorSummary != nil)
+        precondition(atomicFailRes.updatedContent == diffOrig)
+
+        // 5. batchReplace: exact + regex + glob filter + empty search throws
+        let replaceFiles: [(path: String, content: String)] = [
+            ("Sources/A.swift", "let item_1 = oldToken\nlet item_2 = oldToken\n"),
+            ("README.md", "Docs mention oldToken and item_1\n")
+        ]
+        let exactMatches = try AgentToolkitV3Core.batchReplace(
+            files: replaceFiles,
+            search: "oldToken",
+            replacement: "newToken",
+            isRegex: false,
+            glob: "*.swift"
+        )
+        precondition(exactMatches.count == 1 && exactMatches[0].path == "Sources/A.swift" && exactMatches[0].replacementCount == 2)
+        precondition(exactMatches[0].updatedContent == "let item_1 = newToken\nlet item_2 = newToken\n")
+
+        let regexMatches = try AgentToolkitV3Core.batchReplace(
+            files: replaceFiles,
+            search: #"item_(\d+)"#,
+            replacement: "entry_$1",
+            isRegex: true,
+            glob: "*.swift"
+        )
+        precondition(regexMatches.count == 1 && regexMatches[0].replacementCount == 2)
+        precondition(regexMatches[0].updatedContent.contains("entry_1") && regexMatches[0].updatedContent.contains("entry_2"))
+
+        expectFailure {
+            _ = try AgentToolkitV3Core.batchReplace(files: replaceFiles, search: "", replacement: "x")
+        }
+
+        // 6. isAllowedAgentHTTPURL: Live Server allowlist + public HTTPS + strict SSRF blocks
+        precondition(AgentToolkitV3Core.isAllowedAgentHTTPURL("http://127.0.0.1:5500/api", allowedLiveServerPort: 5500))
+        precondition(AgentToolkitV3Core.isAllowedAgentHTTPURL("http://localhost:5500/index.html", allowedLiveServerPort: 5500))
+        precondition(!AgentToolkitV3Core.isAllowedAgentHTTPURL("http://127.0.0.1:8080/api", allowedLiveServerPort: 5500))
+        precondition(!AgentToolkitV3Core.isAllowedAgentHTTPURL("http://127.0.0.1:5500/", allowedLiveServerPort: nil))
+        precondition(AgentToolkitV3Core.isAllowedAgentHTTPURL("https://api.example.com/v1", allowedLiveServerPort: nil))
+        precondition(AgentToolkitV3Core.isAllowedAgentHTTPURL("https://api.example.com/v1", allowedLiveServerPort: 5500))
+
+        let blockedAgentURLs = [
+            "https://[::ffff:127.0.0.1]/",
+            "http://[::ffff:127.0.0.1]:5500/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/admin",
+            "https://100.64.0.1/status",
+            "https://0177.0.0.1/",
+            "https://localhost./",
+            "http://localhost.:5500/",
+            "https://metadata.google.internal/computeMetadata/v1/"
+        ]
+        for badURL in blockedAgentURLs {
+            precondition(!AgentToolkitV3Core.isAllowedAgentHTTPURL(badURL, allowedLiveServerPort: 5500), "Should block SSRF URL: \(badURL)")
+        }
+
+        // 7. selectDynamicToolNames: ask -> [], plan -> read-only only, agent -> context-aware pruning
+        let allBuiltInToolNames = AgentToolKind.allCases.filter { $0 != .mcpTool }.map(\.rawValue)
+        let askTools = AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: "ask",
+            allToolNames: allBuiltInToolNames,
+            sshConnected: true,
+            isTheosProject: true,
+            hasSQLFiles: true,
+            liveServerRunning: true,
+            hasMergeConflicts: true
+        )
+        precondition(askTools.isEmpty)
+
+        let planToolsNoLive = AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: "plan",
+            allToolNames: allBuiltInToolNames,
+            sshConnected: true,
+            isTheosProject: true,
+            hasSQLFiles: true,
+            liveServerRunning: false,
+            hasMergeConflicts: true
+        )
+        precondition(planToolsNoLive.contains("read_file") && planToolsNoLive.contains("grep_regex") && planToolsNoLive.contains("get_file_outline"))
+        precondition(!planToolsNoLive.contains("write_file") && !planToolsNoLive.contains("apply_unified_diff") && !planToolsNoLive.contains("run_ssh_command"))
+        precondition(!planToolsNoLive.contains("inspect_live_preview"))
+
+        let planToolsWithLive = AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: "plan",
+            allToolNames: allBuiltInToolNames,
+            sshConnected: false,
+            isTheosProject: false,
+            hasSQLFiles: false,
+            liveServerRunning: true,
+            hasMergeConflicts: false
+        )
+        precondition(planToolsWithLive.contains("inspect_live_preview"))
+
+        let agentPruned = AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: "agent",
+            allToolNames: allBuiltInToolNames,
+            sshConnected: false,
+            isTheosProject: false,
+            hasSQLFiles: false,
+            liveServerRunning: false,
+            hasMergeConflicts: false
+        )
+        precondition(!agentPruned.contains("trigger_theos_build"))
+        precondition(!agentPruned.contains("run_ssh_command"))
+        precondition(!agentPruned.contains("run_local_sql"))
+        precondition(!agentPruned.contains("inspect_live_preview"))
+        precondition(!agentPruned.contains("resolve_merge_conflict"))
+        precondition(agentPruned.contains("apply_unified_diff") && agentPruned.contains("batch_replace_in_project"))
+
+        let agentFull = AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: "agent",
+            allToolNames: allBuiltInToolNames,
+            sshConnected: true,
+            isTheosProject: true,
+            hasSQLFiles: true,
+            liveServerRunning: true,
+            hasMergeConflicts: true
+        )
+        precondition(agentFull.contains("trigger_theos_build"))
+        precondition(agentFull.contains("run_ssh_command"))
+        precondition(agentFull.contains("run_local_sql"))
+        precondition(agentFull.contains("inspect_live_preview"))
+        precondition(agentFull.contains("resolve_merge_conflict"))
+
+        // 8. parseTodoItems: JSON array & Markdown checkboxes
+        let jsonTodos = AgentToolkitV3Core.parseTodoItems(
+            from: #"[{"id":"t1","title":"Inspect files","status":"done"},{"id":"t2","title":"Apply patch","status":"in_progress"},{"id":"t3","title":"Run tests","status":"pending"}]"#
+        )
+        precondition(jsonTodos.count == 3)
+        precondition(jsonTodos[0] == AgentTodoItem(id: "t1", title: "Inspect files", status: .done))
+        precondition(jsonTodos[1] == AgentTodoItem(id: "t2", title: "Apply patch", status: .inProgress))
+        precondition(jsonTodos[2] == AgentTodoItem(id: "t3", title: "Run tests", status: .pending))
+
+        let mdTodos = AgentToolkitV3Core.parseTodoItems(
+            from: """
+            - [x] Read code
+            - [~] Fix bug
+            - [ ] Verify build
+            """
+        )
+        precondition(mdTodos.count == 3)
+        precondition(mdTodos[0].title == "Read code" && mdTodos[0].status == .done)
+        precondition(mdTodos[1].title == "Fix bug" && mdTodos[1].status == .inProgress)
+        precondition(mdTodos[2].title == "Verify build" && mdTodos[2].status == .pending)
+    }
+
+    static func testAIQuotaAndUsageCore() {
+        // 1. accountKey isolates Personal vs Business workspaces on the same localAccountID
+        let profileID = UUID()
+        let sharedAccountID = UUID()
+        let personalKey = AIQuotaAndUsageCore.accountKey(
+            profileID: profileID,
+            presetID: "chatgpt_oauth",
+            localAccountID: sharedAccountID,
+            localWorkspaceID: "personal"
+        )
+        let businessKey = AIQuotaAndUsageCore.accountKey(
+            profileID: profileID,
+            presetID: "chatgpt_oauth",
+            localAccountID: sharedAccountID,
+            localWorkspaceID: "ws-business-org"
+        )
+        let profileOnlyKey = AIQuotaAndUsageCore.accountKey(
+            profileID: profileID,
+            presetID: "chatgpt_oauth",
+            localAccountID: nil,
+            localWorkspaceID: nil
+        )
+        precondition(personalKey != businessKey)
+        precondition(personalKey != profileOnlyKey)
+
+        // 2. defaultPolicy checks across all major providers & plans
+        let kiloPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "builtin_free_ai", providerName: "Kilo Free")
+        precondition(kiloPolicy.primaryWindow == .oneHour && kiloPolicy.primaryRequestLimit == 200 && !kiloPolicy.isUnlimitedLocal)
+
+        let plusPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "chatgpt_oauth", providerName: "ChatGPT", planLabel: "Plus")
+        precondition(plusPolicy.primaryWindow == .fiveHours && plusPolicy.primaryRequestLimit == 80 && plusPolicy.weeklyRequestLimit == 800)
+
+        let bizPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "chatgpt_oauth", providerName: "ChatGPT", planLabel: "Business")
+        precondition(bizPolicy.primaryWindow == .fiveHours && bizPolicy.primaryRequestLimit == 160 && bizPolicy.weeklyRequestLimit == 1_600)
+
+        let bizProlitePolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "chatgpt_oauth", providerName: "ChatGPT", planLabel: "self_serve_business_prolite")
+        precondition(bizProlitePolicy.planTitle == "ChatGPT Business" && bizProlitePolicy.primaryRequestLimit == 160 && bizProlitePolicy.weeklyRequestLimit == 1_600)
+
+        let proPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "chatgpt_oauth", providerName: "ChatGPT", planLabel: "Pro")
+        precondition(proPolicy.primaryWindow == .fiveHours && proPolicy.primaryRequestLimit == 500)
+
+        let claudePolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "anthropic", providerName: "Claude")
+        precondition(claudePolicy.primaryWindow == .fiveHours)
+
+        let geminiPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "gemini", providerName: "Google Gemini")
+        precondition(geminiPolicy.primaryWindow == .oneDay)
+
+        let copilotPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "github_copilot", providerName: "GitHub Copilot")
+        precondition(copilotPolicy.primaryWindow == .oneHour)
+
+        let openRouterFreePolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "openrouter_free", providerName: "OpenRouter")
+        precondition(openRouterFreePolicy.primaryWindow == .oneDay && openRouterFreePolicy.primaryRequestLimit == 50)
+
+        let ollamaPolicy = AIQuotaAndUsageCore.defaultPolicy(presetID: "ollama", providerName: "Ollama")
+        precondition(ollamaPolicy.isUnlimitedLocal)
+
+        // 3. parseRateLimitHeaders: ChatGPT/Codex, OpenAI, and Anthropic
+        let now: TimeInterval = 1_800_000_000
+
+        let codexSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-codex-primary-used-percent": "42",
+                "x-codex-secondary-used-percent": "18",
+                "x-codex-primary-reset-after-seconds": "3600"
+            ],
+            accountKey: personalKey,
+            now: now
+        )
+        precondition(codexSnap != nil)
+        precondition(codexSnap?.primaryWindow == .fiveHours)
+        precondition(codexSnap?.primaryUsedPercent == 42)
+        precondition(codexSnap?.weeklyUsedPercent == 18)
+        precondition(codexSnap?.primaryResetAt == now + 3_600)
+
+        let openAISnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-ratelimit-limit-requests": "200",
+                "x-ratelimit-remaining-requests": "150",
+                "x-ratelimit-reset-requests": "12m30s"
+            ],
+            accountKey: "acct-openai",
+            now: now
+        )
+        precondition(openAISnap != nil)
+        precondition(openAISnap?.primaryLimitRequests == 200)
+        precondition(openAISnap?.primaryRemainingRequests == 150)
+        precondition(abs((openAISnap?.primaryResetAt ?? 0) - (now + 750)) < 0.01)
+
+        let anthropicSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "anthropic-ratelimit-tokens-limit": "100000",
+                "anthropic-ratelimit-tokens-remaining": "75000",
+                "anthropic-ratelimit-requests-reset": "2026-12-14T16:30:00Z"
+            ],
+            accountKey: "acct-claude",
+            now: now
+        )
+        precondition(anthropicSnap != nil)
+        precondition(anthropicSnap?.primaryLimitTokens == 100_000)
+        precondition(anthropicSnap?.primaryRemainingTokens == 75_000)
+        precondition(anthropicSnap?.primaryResetAt != nil)
+
+        // 4. record, prune (>7 days dropped), and summarize (local rolling 1h/5h/7d + live server header overlay)
+        var ledger = AIQuotaLedgerPayload()
+        // Stale event older than 7 days -> must be pruned
+        AIQuotaAndUsageCore.record(
+            event: AIQuotaUsageEvent(
+                timestamp: now - (8 * 86_400),
+                accountKey: personalKey,
+                providerName: "ChatGPT",
+                modelID: "gpt-5",
+                inputTokens: 9_000,
+                outputTokens: 1_000
+            ),
+            into: &ledger,
+            now: now
+        )
+        // 3 days ago -> 7d only
+        AIQuotaAndUsageCore.record(
+            event: AIQuotaUsageEvent(
+                timestamp: now - (3 * 86_400),
+                accountKey: personalKey,
+                providerName: "ChatGPT",
+                modelID: "gpt-5",
+                inputTokens: 1_000,
+                outputTokens: 500
+            ),
+            into: &ledger,
+            now: now
+        )
+        // 2 hours ago -> 5h + 7d (not 1h)
+        AIQuotaAndUsageCore.record(
+            event: AIQuotaUsageEvent(
+                timestamp: now - 7_200,
+                accountKey: personalKey,
+                providerName: "ChatGPT",
+                modelID: "gpt-5",
+                inputTokens: 2_000,
+                outputTokens: 1_000
+            ),
+            into: &ledger,
+            now: now
+        )
+        // 15 minutes ago -> 1h + 5h + 7d
+        AIQuotaAndUsageCore.record(
+            event: AIQuotaUsageEvent(
+                timestamp: now - 900,
+                accountKey: personalKey,
+                providerName: "ChatGPT",
+                modelID: "gpt-5",
+                inputTokens: 4_000,
+                outputTokens: 1_500,
+                cachedInputTokens: 500
+            ),
+            into: &ledger,
+            now: now
+        )
+        // Separate Business workspace event -> must remain isolated
+        AIQuotaAndUsageCore.record(
+            event: AIQuotaUsageEvent(
+                timestamp: now - 300,
+                accountKey: businessKey,
+                providerName: "ChatGPT",
+                modelID: "gpt-5",
+                inputTokens: 600,
+                outputTokens: 400
+            ),
+            into: &ledger,
+            now: now
+        )
+        precondition(ledger.events.count == 4, "Event older than 7 days should have been pruned")
+
+        let localSummary = AIQuotaAndUsageCore.summarize(
+            accountKey: personalKey,
+            displayName: "Personal",
+            policy: plusPolicy,
+            payload: ledger,
+            now: now
+        )
+        precondition(localSummary.hourlySummary.requestsUsed == 1)
+        precondition(localSummary.hourlySummary.totalTokens == 5_500 && localSummary.hourlySummary.cachedInputTokens == 500)
+        precondition(!localSummary.hourlySummary.isLiveServerMetric)
+        precondition(localSummary.primarySummary.window == .fiveHours && localSummary.primarySummary.requestsUsed == 2)
+        precondition(localSummary.primarySummary.totalTokens == 8_500 && !localSummary.primarySummary.isLiveServerMetric)
+        precondition(localSummary.weeklySummary.requestsUsed == 3 && localSummary.weeklySummary.totalTokens == 10_000)
+        precondition(!localSummary.weeklySummary.isLiveServerMetric)
+
+        if let codexSnap {
+            AIQuotaAndUsageCore.recordLiveHeaders(codexSnap, into: &ledger, now: now)
+        }
+        let overlaidSummary = AIQuotaAndUsageCore.summarize(
+            accountKey: personalKey,
+            displayName: "Personal",
+            policy: plusPolicy,
+            payload: ledger,
+            now: now
+        )
+        precondition(overlaidSummary.primarySummary.isLiveServerMetric)
+        precondition(abs((overlaidSummary.primarySummary.usedFraction ?? 0) - 0.42) < 0.001)
+        precondition(overlaidSummary.primarySummary.totalTokens == 8_500)
+        precondition(overlaidSummary.weeklySummary.isLiveServerMetric)
+        precondition(abs((overlaidSummary.weeklySummary.usedFraction ?? 0) - 0.18) < 0.001)
+        precondition(overlaidSummary.weeklySummary.totalTokens == 10_000)
+
+        let bizSummary = AIQuotaAndUsageCore.summarize(
+            accountKey: businessKey,
+            displayName: "Business",
+            policy: bizPolicy,
+            payload: ledger,
+            now: now
+        )
+        precondition(!bizSummary.primarySummary.isLiveServerMetric)
+        precondition(bizSummary.primarySummary.requestsUsed == 1 && bizSummary.primarySummary.totalTokens == 1_000)
+
+        // 5. Decoupled primary vs weekly live-header freshness: after 5h primary reset elapses,
+        // primary falls back to local accounting while weekly live header remains fresh until 7d expiry.
+        let afterPrimaryReset = now + 18_600 // 5h 10m later (past primaryResetAt = now + 3600 and 5h window)
+        let decoupledSummary = AIQuotaAndUsageCore.summarize(
+            accountKey: personalKey,
+            displayName: "Personal",
+            policy: plusPolicy,
+            payload: ledger,
+            now: afterPrimaryReset
+        )
+        precondition(!decoupledSummary.primarySummary.isLiveServerMetric, "Primary live metric must expire after primaryResetAt")
+        precondition(decoupledSummary.weeklySummary.isLiveServerMetric, "Weekly live metric must remain fresh independently after primary reset")
+        precondition(abs((decoupledSummary.weeklySummary.usedFraction ?? 0) - 0.18) < 0.001)
+
+        let afterWeeklyExpiry = now + (8 * 86_400)
+        let fullyExpiredSummary = AIQuotaAndUsageCore.summarize(
+            accountKey: personalKey,
+            displayName: "Personal",
+            policy: plusPolicy,
+            payload: ledger,
+            now: afterWeeklyExpiry
+        )
+        precondition(!fullyExpiredSummary.primarySummary.isLiveServerMetric)
+        precondition(!fullyExpiredSummary.weeklySummary.isLiveServerMetric)
+        precondition(fullyExpiredSummary.liveHeaderSnapshot == nil)
+    }
+
+    static func testOnDeviceAgentV3ToolsPolicy() {
+        // 1. Read-only V3 tools (.grepRegex, .getFileOutline, .updateAgentTodo) auto-allow at L1+
+        let grepInv = AgentToolInvocation(tool: .grepRegex, arguments: ["pattern": "func\\s+main", "glob": "*.swift"])
+        let outlineInv = AgentToolInvocation(tool: .getFileOutline, arguments: ["path": "Sources/App.swift"])
+        let todoInv = AgentToolInvocation(tool: .updateAgentTodo, arguments: ["todos": #"[{"id":"1","title":"Check","status":"done"}]"#])
+        for level in [AgentPermissionLevel.askEveryAction, .workspaceSafeAuto, .fullAutoGuardrailed] {
+            precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: grepInv, level: level) == .allow)
+            precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: outlineInv, level: level) == .allow)
+            precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: todoInv, level: level) == .allow)
+        }
+
+        // 2. .readMultipleFiles blocks sensitive .env inside JSON array at EVERY level
+        let secretReadMulti = AgentToolInvocation(
+            tool: .readMultipleFiles,
+            arguments: ["paths": #"["main.swift", ".env"]"#]
+        )
+        for level in AgentPermissionLevel.allCases {
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: secretReadMulti, level: level) {
+                // Expected
+            } else {
+                fatalError("Expected .readMultipleFiles containing .env to be denied at every level")
+            }
+        }
+        let safeReadMulti = AgentToolInvocation(
+            tool: .readMultipleFiles,
+            arguments: ["paths": #"["Sources/A.swift", "Sources/B.swift:1-40"]"#]
+        )
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeReadMulti, level: .askEveryAction) == .allow)
+
+        // 3. .applyUnifiedDiff blocks .env at every level, gates safe path at L1, allows at L2
+        let secretDiff = AgentToolInvocation(
+            tool: .applyUnifiedDiff,
+            arguments: ["path": ".env", "diff": "@@ -1,1 +1,1 @@\n-KEY=1\n+KEY=2"]
+        )
+        for level in AgentPermissionLevel.allCases {
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: secretDiff, level: level) {
+                // Expected
+            } else {
+                fatalError("Expected .applyUnifiedDiff targeting .env to be denied at every level")
+            }
+        }
+        let safeDiff = AgentToolInvocation(
+            tool: .applyUnifiedDiff,
+            arguments: ["path": "Sources/Demo.swift", "diff": "@@ -1,1 +1,1 @@\n-let a = 1\n+let a = 2"]
+        )
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeDiff, level: .askEveryAction) {} else {
+            fatalError("Expected .applyUnifiedDiff to require approval at L1")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeDiff, level: .workspaceSafeAuto) == .allow)
+
+        // 4. .batchReplaceInProject: dry_run == "true" allows at L1; mutating requires approval at L1 and allows at L2
+        let dryRunBatch = AgentToolInvocation(
+            tool: .batchReplaceInProject,
+            arguments: ["search": "oldSymbol", "replacement": "newSymbol", "dry_run": "true"]
+        )
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: dryRunBatch, level: .askEveryAction) == .allow)
+
+        let mutatingBatch = AgentToolInvocation(
+            tool: .batchReplaceInProject,
+            arguments: ["search": "oldSymbol", "replacement": "newSymbol", "dry_run": "false"]
+        )
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: mutatingBatch, level: .readOnly) {} else {
+            fatalError("Expected mutating .batchReplaceInProject to be denied at L0")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: mutatingBatch, level: .askEveryAction) {} else {
+            fatalError("Expected mutating .batchReplaceInProject to require approval at L1")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: mutatingBatch, level: .workspaceSafeAuto) == .allow)
+
+        // 5. .runHTTPRequest: rejects disallowed port / private IP, allows GET on 127.0.0.1:5500 with policy approval
+        let wrongPortHTTP = AgentToolInvocation(
+            tool: .runHTTPRequest,
+            arguments: ["method": "GET", "url": "http://127.0.0.1:8080/api"]
+        )
+        let privateIPHTTP = AgentToolInvocation(
+            tool: .runHTTPRequest,
+            arguments: ["method": "GET", "url": "https://10.0.0.1/internal"]
+        )
+        for level in AgentPermissionLevel.allCases {
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: wrongPortHTTP,
+                level: level,
+                allowedLiveServerPort: 5500
+            ) {} else {
+                fatalError("Expected .runHTTPRequest to disallowed localhost port to be denied")
+            }
+            if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: privateIPHTTP,
+                level: level,
+                allowedLiveServerPort: 5500
+            ) {} else {
+                fatalError("Expected .runHTTPRequest to private RFC1918 IP to be denied")
+            }
+        }
+
+        let liveServerGET = AgentToolInvocation(
+            tool: .runHTTPRequest,
+            arguments: ["method": "GET", "url": "http://127.0.0.1:5500/api"]
+        )
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: liveServerGET,
+            level: .askEveryAction,
+            allowedLiveServerPort: nil
+        ) {} else {
+            fatalError("Expected .runHTTPRequest to 127.0.0.1:5500 to be denied when allowedLiveServerPort is nil")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: liveServerGET,
+            level: .askEveryAction,
+            allowedLiveServerPort: 5500
+        ) {} else {
+            fatalError("Expected .runHTTPRequest GET on Live Server port to require policy approval at L1")
+        }
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: liveServerGET,
+                level: .askEveryAction,
+                sessionAllowedTools: [.runHTTPRequest],
+                allowedLiveServerPort: 5500
+            ) == .allow
+        )
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: liveServerGET,
+                level: .fullAutoGuardrailed,
+                allowedLiveServerPort: 5500
+            ) == .allow
+        )
+
+        // 6. .resolveMergeConflict: mode == "inspect" is read-only; choice == "keep_incoming" requires L1 approval / L2 allow
+        let inspectConflict = AgentToolInvocation(
+            tool: .resolveMergeConflict,
+            arguments: ["path": "Sources/Conflict.swift", "mode": "inspect"]
+        )
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: inspectConflict, level: .readOnly) == .allow)
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: inspectConflict, level: .askEveryAction) == .allow)
+
+        let resolveConflict = AgentToolInvocation(
+            tool: .resolveMergeConflict,
+            arguments: ["path": "Sources/Conflict.swift", "choice": "keep_incoming"]
+        )
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: resolveConflict, level: .readOnly) {} else {
+            fatalError("Expected mutating .resolveMergeConflict to be denied at L0")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: resolveConflict, level: .askEveryAction) {} else {
+            fatalError("Expected mutating .resolveMergeConflict to require approval at L1")
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: resolveConflict, level: .workspaceSafeAuto) == .allow)
+
+        // 7. .runProjectTests policy: .deny at L0, .requireApproval at L1 & L2 (unless session-allowed),
+        // .allow at L3, and dangerous commands still .requireApproval at L3.
+        let safeProjectTests = AgentToolInvocation(
+            tool: .runProjectTests,
+            arguments: ["command": "swift test"]
+        )
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeProjectTests, level: .readOnly) {} else {
+            fatalError("Expected .runProjectTests to be denied at L0")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeProjectTests, level: .askEveryAction) {} else {
+            fatalError("Expected .runProjectTests to require approval at L1")
+        }
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: safeProjectTests,
+                level: .askEveryAction,
+                sessionAllowedTools: [.runProjectTests]
+            ) == .allow
+        )
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeProjectTests, level: .workspaceSafeAuto) {} else {
+            fatalError("Expected .runProjectTests to require approval at L2 unless session-allowed")
+        }
+        precondition(
+            OnDeviceAgentPolicyEvaluator.evaluate(
+                invocation: safeProjectTests,
+                level: .workspaceSafeAuto,
+                sessionAllowedTools: [.runProjectTests]
+            ) == .allow
+        )
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: safeProjectTests, level: .fullAutoGuardrailed) == .allow)
+
+        let dangerousProjectTests = AgentToolInvocation(
+            tool: .runProjectTests,
+            arguments: ["command": "rm -rf /tmp/something && swift test"]
+        )
+        if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: dangerousProjectTests, level: .readOnly) {} else {
+            fatalError("Expected dangerous .runProjectTests to be denied at L0")
+        }
+        if case .requireApproval = OnDeviceAgentPolicyEvaluator.evaluate(
+            invocation: dangerousProjectTests,
+            level: .fullAutoGuardrailed,
+            sessionAllowedTools: [.runProjectTests]
+        ) {} else {
+            fatalError("Expected dangerous .runProjectTests to require approval even at L3")
+        }
+
+        // 8. Comma-separated glob SecretGuard & traversal bypass rejected at EVERY permission level
+        let validCommaGrep = AgentToolInvocation(
+            tool: .grepRegex,
+            arguments: ["pattern": "func", "glob": "*.swift, *.ts"]
+        )
+        precondition(OnDeviceAgentPolicyEvaluator.evaluate(invocation: validCommaGrep, level: .askEveryAction) == .allow)
+
+        let bypassGlobs = ["*.swift, .env", "*.swift, ../*.txt"]
+        for badGlob in bypassGlobs {
+            let badGrep = AgentToolInvocation(
+                tool: .grepRegex,
+                arguments: ["pattern": "SECRET", "glob": badGlob]
+            )
+            let badBatch = AgentToolInvocation(
+                tool: .batchReplaceInProject,
+                arguments: ["search": "old", "replacement": "new", "glob": badGlob, "dry_run": "true"]
+            )
+            for level in AgentPermissionLevel.allCases {
+                if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: badGrep, level: level) {} else {
+                    fatalError("Expected grep_regex with glob '\(badGlob)' to be denied at level \(level)")
+                }
+                if case .deny = OnDeviceAgentPolicyEvaluator.evaluate(invocation: badBatch, level: level) {} else {
+                    fatalError("Expected batch_replace_in_project with glob '\(badGlob)' to be denied at level \(level)")
+                }
+            }
+        }
+
+        // 9. Reserved RFC IPv4 ranges (192.88.99.0/24, 198.51.100.0/24, 203.0.113.0/24) blocked by SSRF guard
+        for reservedIP in ["192.88.99.1", "198.51.100.1", "203.0.113.1"] {
+            precondition(!OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(reservedIP)/docs"))
+        }
+
+        // 10. .resolveMergeConflict preserves JSON file body when path attribute is provided
+        let mergeJSONRaw = """
+        <agent_tool name="resolve_merge_conflict" path="package.json">
+        {"name": "demo", "path": "hijacked.json"}
+        </agent_tool>
+        """
+        let mergeParsed = OnDeviceAgentToolParser.extract(from: mergeJSONRaw)
+        precondition(mergeParsed.invocations.count == 1)
+        precondition(mergeParsed.invocations[0].tool == .resolveMergeConflict)
+        precondition(mergeParsed.invocations[0].arguments["path"] == "package.json")
+        precondition(mergeParsed.invocations[0].rawBody.contains("\"name\": \"demo\""))
     }
 }

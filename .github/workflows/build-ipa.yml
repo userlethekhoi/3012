@@ -117,6 +117,8 @@ jobs:
             Sources/Services/MCPClientCore.swift \
             Sources/Services/HTTPCollectionCore.swift \
             Sources/Services/AIStreamPerformanceCore.swift \
+            Sources/Services/AgentToolkitV3Core.swift \
+            Sources/Services/AIQuotaAndUsageCore.swift \
             Tests/CoreRegressionTests.swift \
             -lsqlite3 \
             -o build/core-regression-tests

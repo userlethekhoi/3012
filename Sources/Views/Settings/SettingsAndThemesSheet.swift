@@ -43,7 +43,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "4.0.1"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.0.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -140,6 +140,61 @@ public struct SettingsAndThemesSheet: View {
                         ko: "인터페이스 언어 (기본값: 베트남어)",
                         ru: "Язык интерфейса (По умолчанию: Вьетнамский)",
                         es: "Idioma de la Interfaz (Predeterminado: Vietnamita)"
+                    ))
+                }
+
+                // MARK: - 1b. Quick Privacy & Background AI Controls
+                Section {
+                    SettingsPrivacyBlurToggleRow(
+                        title: preferences.tr(
+                            "Làm mờ code khi thoát app (Privacy Blur)",
+                            "Blur Code When Leaving App (Privacy Blur)",
+                            zh: "离开应用时模糊代码 (Privacy Blur)",
+                            ja: "アプリ切替時にコードをぼかす (Privacy Blur)",
+                            ko: "앱 전환 시 코드 흐리게 (Privacy Blur)",
+                            ru: "Размывать код при выходе (Privacy Blur)",
+                            es: "Desenfocar código al salir (Privacy Blur)"
+                        ),
+                        caption: preferences.tr(
+                            "Ẩn mã nguồn trong màn hình đa nhiệm iOS",
+                            "Hide source code in the iOS App Switcher",
+                            zh: "在 iOS 多任务切换界面隐藏源代码",
+                            ja: "iOS アプリスイッチャーでソースコードを隠す",
+                            ko: "iOS 앱 전환기에서 소스 코드 숨기기",
+                            ru: "Скрывает исходный код в переключателе приложений iOS",
+                            es: "Oculta el código fuente en el selector de apps de iOS"
+                        )
+                    )
+
+                    SettingsBackgroundAIToggleRow(
+                        title: preferences.tr(
+                            "Cho phép AI chạy ngầm khi chuyển app",
+                            "Allow AI to Run in Background When Switching Apps",
+                            zh: "切换应用时允许 AI 后台运行",
+                            ja: "アプリ切替時に AI のバックグラウンド実行を許可",
+                            ko: "앱 전환 시 AI 백그라운드 실행 허용",
+                            ru: "Разрешить фоновую работу ИИ при смене приложения",
+                            es: "Permitir que la IA siga en segundo plano al cambiar de app"
+                        ),
+                        caption: preferences.tr(
+                            "Giữ tác vụ AI tiếp tục khi rời 3012; tự tắt âm nền và gửi thông báo khi hoàn tất.",
+                            "Keeps AI turns alive when leaving 3012; auto-releases background audio and notifies when done.",
+                            zh: "离开 3012 时保持 AI 任务运行；完成后自动释放音频并通知。",
+                            ja: "3012 を離れても AI 処理を継続し、完了時に自動解放して通知します。",
+                            ko: "3012를 벗어나도 AI 작업을 유지하며 완료 시 자동으로 오디오를 해제하고 알립니다.",
+                            ru: "Сохраняет работу ИИ при выходе из 3012, освобождает аудио и отправляет уведомление.",
+                            es: "Mantiene la IA activa al salir de 3012; libera el audio y notifica al terminar."
+                        )
+                    )
+                } header: {
+                    Text(preferences.tr(
+                        "Quyền Riêng Tư & Chạy Ngầm AI",
+                        "Privacy & Background AI",
+                        zh: "隐私与后台 AI",
+                        ja: "プライバシーとバックグラウンド AI",
+                        ko: "개인정보 보호 및 백그라운드 AI",
+                        ru: "Конфиденциальность и фоновый ИИ",
+                        es: "Privacidad e IA en Segundo Plano"
                     ))
                 }
 
@@ -669,7 +724,7 @@ public struct SettingsAndThemesSheet: View {
     private func watchdogEventRow(_ event: WatchdogDiagnosticEvent) -> some View {
         let iconName: String = {
             switch event.kind {
-            case .mainThreadFreeze: return "clock.badge.exclamationmark"
+            case .mainThreadFreeze: return "exclamationmark.triangle"
             case .uncleanExit: return "exclamationmark.octagon"
             case .memoryWarning: return "memorychip"
             }
@@ -789,6 +844,58 @@ public struct SettingsAndThemesSheet: View {
                 .padding(.vertical, 3)
                 .background(Color(uiColor: .secondarySystemBackground))
                 .cornerRadius(5)
+        }
+    }
+}
+
+// MARK: - Isolated Privacy & Background AI Toggle Rows (Zero Parent Churn)
+
+private struct SettingsPrivacyBlurToggleRow: View {
+    @ObservedObject private var vault = BiometricVaultService.shared
+    let title: String
+    let caption: String
+
+    var body: some View {
+        Toggle(isOn: $vault.isPrivacyBlurEnabled) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 22, alignment: .center)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct SettingsBackgroundAIToggleRow: View {
+    @ObservedObject private var backgroundCoordinator = AgentBackgroundCoordinator.shared
+    let title: String
+    let caption: String
+
+    var body: some View {
+        Toggle(isOn: $backgroundCoordinator.enableBackgroundExecution) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .frame(width: 22, alignment: .center)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
         }
     }
 }

@@ -40,6 +40,75 @@ public final class LivePreviewSnapshotBridge {
     }
 }
 
+@MainActor
+public final class LivePreviewTelemetryStore {
+    public static let shared = LivePreviewTelemetryStore()
+
+    private weak var liveServerRef: LiveServerService?
+    private var activeURLString: String?
+    private var isTunnelPreview: Bool = false
+    private var consoleErrors: [String] = []
+    private var networkErrors: [String] = []
+    private var providerInstalled: Bool = false
+
+    private init() {}
+
+    public func bindLiveServer(_ liveServer: LiveServerService) {
+        liveServerRef = liveServer
+        Self.installProvider()
+    }
+
+    public func update(
+        activeURL: URL?,
+        isTunnel: Bool,
+        liveServer: LiveServerService,
+        consoleLogs: [WebDevToolsLogEntry],
+        networkLogs: [WebDevToolsNetworkEntry]
+    ) {
+        liveServerRef = liveServer
+        activeURLString = activeURL?.absoluteString
+        isTunnelPreview = isTunnel
+        consoleErrors = consoleLogs
+            .filter { $0.level == "error" }
+            .suffix(25)
+            .map(\.message)
+        networkErrors = networkLogs
+            .filter { $0.status >= 400 || $0.status == 0 }
+            .prefix(25)
+            .map { net in
+                let statusLabel = net.status > 0 ? "HTTP \(net.status)" : "NETWORK_ERR"
+                let previewPart = net.preview.isEmpty ? "" : " | \(net.preview.prefix(120))"
+                return "[\(statusLabel)] \(net.method) \(net.url) (\(net.durationMs)ms)\(previewPart)"
+            }
+        Self.installProvider()
+    }
+
+    public static func installProvider() {
+        let store = LivePreviewTelemetryStore.shared
+        guard !store.providerInstalled else { return }
+        store.providerInstalled = true
+        OnDeviceAgentService.livePreviewTelemetryProvider = {
+            let current = LivePreviewTelemetryStore.shared
+            let server = current.liveServerRef
+            let isRunning = server?.isRunning ?? false
+            let port: Int? = isRunning ? server.map { Int($0.port) } : nil
+            let url: String?
+            if isRunning {
+                url = current.activeURLString ?? server?.serverBaseURLString
+            } else {
+                url = current.isTunnelPreview ? current.activeURLString : nil
+            }
+            return (
+                url: url,
+                isRunning: isRunning,
+                port: port,
+                consoleErrors: current.consoleErrors,
+                networkErrors: current.networkErrors
+            )
+        }
+    }
+}
+
 public enum BottomPanelTab: String, CaseIterable, Identifiable {
     case terminal = "Terminal"
     case problems = "Problems"
@@ -552,11 +621,47 @@ public struct BottomConsolePreviewPanel: View {
             }
         }
         .background(Color(hex: palette.sidebarBackground))
+        .onAppear {
+            LivePreviewTelemetryStore.installProvider()
+            syncLivePreviewTelemetry()
+        }
         .onChange(of: sshService.activeTunnels) { tunnels in
             if let port = selectedPreviewPort, !tunnels.contains(where: { $0.localPort == port }) {
                 selectedPreviewPort = nil
             }
+            syncLivePreviewTelemetry()
         }
+        .onChange(of: liveServer.isRunning) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: liveServer.port) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: selectedPreviewPort) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: webConsoleLogs) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: webNetworkLogs) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: workspace.activeTabID) { _ in
+            syncLivePreviewTelemetry()
+        }
+        .onChange(of: workspace.rootURL) { _ in
+            syncLivePreviewTelemetry()
+        }
+    }
+
+    private func syncLivePreviewTelemetry() {
+        LivePreviewTelemetryStore.shared.update(
+            activeURL: resolvedPreviewURL(),
+            isTunnel: selectedPreviewPort != nil,
+            liveServer: liveServer,
+            consoleLogs: webConsoleLogs,
+            networkLogs: webNetworkLogs
+        )
     }
 
     private func tabLabel(_ tab: BottomPanelTab) -> String {

@@ -1,58 +1,38 @@
+import Foundation
 import SwiftUI
 import UIKit
-
-private enum LocalAccountHubAlert: Identifiable {
-    case confirmWorkspaceSwitch(
-        accountID: UUID,
-        target: LocalChatGPTWorkspace,
-        sourceLabel: String,
-        crossesBoundary: Bool
-    )
-    case confirmSignOut(account: LocalAIAccountRecord)
-
-    var id: String {
-        switch self {
-        case .confirmWorkspaceSwitch(let accountID, let target, _, _):
-            return "switch-\(accountID.uuidString)-\(target.id)"
-        case .confirmSignOut(let account):
-            return "signout-\(account.id.uuidString)"
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .confirmWorkspaceSwitch:
-            return L10n.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
-        case .confirmSignOut(let account):
-            return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out \(account.displayName)?")
-        }
-    }
-}
-
-private enum LocalAccountHubModal: Identifiable {
-    case googleGemini
-    case anthropicClaude
-
-    var id: String {
-        switch self {
-        case .googleGemini: return "google_gemini"
-        case .anthropicClaude: return "anthropic_claude"
-        }
-    }
-}
 
 public struct LocalAIAccountHubSection: View {
     @ObservedObject var ai: AIAgentService
     @ObservedObject var localAuth: LocalAIAuthService
+    let externalBusyAccountID: UUID?
+    let onOpenQuotaUsage: () -> Void
+    let onOpenGoogleGeminiAuth: () -> Void
+    let onOpenAnthropicAuth: () -> Void
+    let onRequestSwitchWorkspace: (LocalAIAccountRecord, LocalChatGPTWorkspace) -> Void
+    let onRequestSignOut: (LocalAIAccountRecord) -> Void
 
-    @State private var activeAlert: LocalAccountHubAlert? = nil
-    @State private var activeModal: LocalAccountHubModal? = nil
     @State private var busyAccountID: UUID? = nil
     @State private var copiedFeedback: Bool = false
 
-    public init(ai: AIAgentService, localAuth: LocalAIAuthService) {
+    public init(
+        ai: AIAgentService,
+        localAuth: LocalAIAuthService,
+        externalBusyAccountID: UUID? = nil,
+        onOpenQuotaUsage: @escaping () -> Void = {},
+        onOpenGoogleGeminiAuth: @escaping () -> Void = {},
+        onOpenAnthropicAuth: @escaping () -> Void = {},
+        onRequestSwitchWorkspace: @escaping (LocalAIAccountRecord, LocalChatGPTWorkspace) -> Void = { _, _ in },
+        onRequestSignOut: @escaping (LocalAIAccountRecord) -> Void = { _ in }
+    ) {
         self.ai = ai
         self.localAuth = localAuth
+        self.externalBusyAccountID = externalBusyAccountID
+        self.onOpenQuotaUsage = onOpenQuotaUsage
+        self.onOpenGoogleGeminiAuth = onOpenGoogleGeminiAuth
+        self.onOpenAnthropicAuth = onOpenAnthropicAuth
+        self.onRequestSwitchWorkspace = onRequestSwitchWorkspace
+        self.onRequestSignOut = onRequestSignOut
     }
 
     public var body: some View {
@@ -148,7 +128,7 @@ public struct LocalAIAccountHubSection: View {
                     .disabled(localAuth.isAuthenticating)
 
                     IDEActionButton(prominence: .secondary, tint: .orange, fullWidth: true, compact: true) {
-                        activeModal = .googleGemini
+                        onOpenGoogleGeminiAuth()
                     } label: {
                         AIProviderLogo(brand: .gemini, size: 14)
                         Text("Google Gemini")
@@ -158,7 +138,7 @@ public struct LocalAIAccountHubSection: View {
                 }
 
                 IDEActionButton(prominence: .secondary, tint: .purple, fullWidth: true, compact: true) {
-                    activeModal = .anthropicClaude
+                    onOpenAnthropicAuth()
                 } label: {
                     AIProviderLogo(brand: .claude, size: 14)
                     Text(L10n.tr("Anthropic Claude (Prompt Caching)", "Anthropic Claude (Prompt Caching)"))
@@ -178,60 +158,6 @@ public struct LocalAIAccountHubSection: View {
                 "100% đăng nhập trực tiếp trên iPhone, mọi OAuth/API token lưu mã hoá trong iOS Keychain. Workspace Personal và Business của ChatGPT được cách ly tuyệt đối theo từng hồ sơ và phiên chat. Lưu ý: Google Antigravity IDE không có OAuth quota API công khai và Anthropic có thể giới hạn OAuth tiêu dùng với IDE bên thứ 3 — khi bị hạn chế hãy dùng GitHub Copilot, OpenRouter 1-Tap OAuth, Gemini API hoặc Anthropic API Key.",
                 "100% on-device iPhone sign-in with all OAuth/API tokens stored encrypted in iOS Keychain. ChatGPT Personal and Business workspaces are strictly isolated per profile and chat thread. Note: Google Antigravity IDE has no public third-party OAuth quota API and Anthropic may restrict consumer OAuth for third-party IDEs — use GitHub Copilot, OpenRouter 1-Tap OAuth, Gemini API, or Anthropic API Key for uninterrupted access."
             ))
-        }
-        .alert(
-            activeAlert?.title ?? "",
-            isPresented: Binding(
-                get: { activeAlert != nil },
-                set: { if !$0 { activeAlert = nil } }
-            ),
-            presenting: activeAlert
-        ) { alert in
-            switch alert {
-            case .confirmWorkspaceSwitch(let accountID, let target, _, _):
-                Button(L10n.tr("Chuyển & tạo phiên chat mới", "Switch & Start Fresh Chat")) {
-                    busyAccountID = accountID
-                    Task {
-                        await ai.switchLocalChatGPTWorkspace(accountID: accountID, toWorkspaceID: target.id)
-                        busyAccountID = nil
-                    }
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-
-            case .confirmSignOut(let account):
-                Button(L10n.tr("Đăng xuất & xoá Keychain", "Sign Out & Purge Keychain"), role: .destructive) {
-                    ai.signOutLocalAccount(accountID: account.id)
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-            }
-        } message: { alert in
-            switch alert {
-            case .confirmWorkspaceSwitch(_, let target, let sourceLabel, let crossesBoundary):
-                let boundaryNote = crossesBoundary
-                    ? L10n.tr(
-                        "Chuyển ranh giới Personal ↔ Business sẽ tự động tách hồ sơ riêng và mở phiên chat mới để đảm bảo ngữ cảnh không bao giờ rò rỉ chéo.",
-                        "Crossing the Personal ↔ Business boundary automatically uses an isolated profile and starts a fresh chat thread so context can never cross-leak."
-                    )
-                    : L10n.tr(
-                        "Sẽ tạo phiên chat mới và tải lại model cho workspace mới.",
-                        "A fresh chat thread will start and models will refresh for the target workspace."
-                    )
-                Text("\(sourceLabel) → \(target.displayTitle)\n\n\(boundaryNote)")
-
-            case .confirmSignOut(let account):
-                Text(L10n.tr(
-                    "Dừng phản hồi đang chạy, xoá toàn bộ access/refresh token của \(account.displayName) khỏi iOS Keychain và gỡ các hồ sơ liên kết.",
-                    "Stops any active generation, deletes all access/refresh tokens for \(account.displayName) from iOS Keychain, and removes bound profiles."
-                ))
-            }
-        }
-        .sheet(item: $activeModal) { modal in
-            switch modal {
-            case .googleGemini:
-                GoogleGeminiLocalAuthSheet(localAuth: localAuth)
-            case .anthropicClaude:
-                AnthropicLocalAuthSheet(localAuth: localAuth)
-            }
         }
     }
 
@@ -308,7 +234,7 @@ public struct LocalAIAccountHubSection: View {
 
     @ViewBuilder
     private func connectedAccountRow(_ account: LocalAIAccountRecord) -> some View {
-        let isBusy = busyAccountID == account.id
+        let isBusy = busyAccountID == account.id || externalBusyAccountID == account.id
         let isActiveInChat = ai.activeProfile?.localAccountID == account.id
 
         VStack(alignment: .leading, spacing: 8) {
@@ -379,17 +305,7 @@ public struct LocalAIAccountHubSection: View {
                         let isSelected = ws.id == account.selectedWorkspaceID
                         Button {
                             guard !isSelected, !ws.isDeactivated else { return }
-                            let transition = WorkspaceIsolationGuard.describeWorkspaceTransition(
-                                from: account.selectedWorkspaceID,
-                                to: ws.id,
-                                workspaces: account.workspaces
-                            )
-                            activeAlert = .confirmWorkspaceSwitch(
-                                accountID: account.id,
-                                target: ws,
-                                sourceLabel: transition.source,
-                                crossesBoundary: transition.crossesBoundary
-                            )
+                            onRequestSwitchWorkspace(account, ws)
                         } label: {
                             HStack(spacing: 8) {
                                 Circle()
@@ -426,6 +342,11 @@ public struct LocalAIAccountHubSection: View {
                         .disabled(isSelected || ws.isDeactivated || isBusy)
                     }
                 }
+            }
+
+            // Compact Quota & Token Micro-Strip (isolated observer leaf)
+            AccountQuotaMicroStrip(account: account) {
+                onOpenQuotaUsage()
             }
 
             // Account Action Buttons (2-row 100%-visible layout — zero horizontal clipping)
@@ -485,7 +406,7 @@ public struct LocalAIAccountHubSection: View {
                         tint: .red,
                         isDestructive: true
                     ) {
-                        activeAlert = .confirmSignOut(account: account)
+                        onRequestSignOut(account)
                     }
                     .disabled(isBusy)
                 }
@@ -551,6 +472,154 @@ public struct LocalAIAccountHubSection: View {
     }
 }
 
+// MARK: - Isolated Per-Account Quota Micro-Strip (Zero Parent Churn)
+
+private struct AccountQuotaMicroStrip: View {
+    @ObservedObject private var quotaTracker = AIQuotaTrackerService.shared
+    let account: LocalAIAccountRecord
+    let onTap: () -> Void
+
+    var body: some View {
+        let _ = quotaTracker.revision
+        let now = Date().timeIntervalSince1970
+        let isVI = AppLanguage.current == .vietnamese
+        let status = quotaTracker.status(for: account)
+        let primary = status.primarySummary
+        let weekly = status.weeklySummary
+        let fraction = min(1.0, max(0.0, primary.usedFraction ?? 0.0))
+        let isLive = primary.isLiveServerMetric || weekly.isLiveServerMetric
+        let resetText = AIQuotaAndUsageCore.formatResetCountdown(
+            resetAt: primary.resetAt,
+            now: now,
+            isVietnamese: isVI
+        )
+        let barColor = progressColor(for: fraction)
+
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Text(primaryMetricText(status: status))
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+                    .layoutPriority(1)
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.22))
+                        .frame(width: 28, height: 3.5)
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: fraction > 0 ? max(3, 28 * CGFloat(fraction)) : 0, height: 3.5)
+                }
+
+                if let resetText {
+                    Text(resetText)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.78)
+                }
+
+                Text("•")
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary.opacity(0.6))
+
+                Text(weeklyMetricText(weekly: weekly))
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.74)
+
+                Spacer(minLength: 2)
+
+                if isLive {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 5, height: 5)
+                        Text("Live")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.green)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary.opacity(0.75))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(uiColor: .tertiarySystemFill))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("Xem chi tiết token và hạn mức", "View token and quota details"))
+    }
+
+    private func shortWindowPrefix(_ kind: AIQuotaWindowKind) -> String {
+        switch kind {
+        case .oneHour: return "1h"
+        case .fiveHours: return "5h"
+        case .oneDay: return "24h"
+        case .sevenDays: return "7d"
+        }
+    }
+
+    private func primaryMetricText(status: AIAccountQuotaStatus) -> String {
+        let primary = status.primarySummary
+        let prefix = shortWindowPrefix(primary.window)
+        if status.policy.isUnlimitedLocal {
+            return "\(prefix): \(AIQuotaAndUsageCore.formatCompactTokens(primary.totalTokens)) tok"
+        }
+        if status.liveHeaderSnapshot?.primaryUsedPercent != nil,
+           status.liveHeaderSnapshot?.primaryLimitRequests == nil,
+           let fraction = primary.usedFraction {
+            let pct = Int((min(1.0, max(0.0, fraction)) * 100).rounded())
+            return "\(prefix): \(pct)%"
+        }
+        if let limit = primary.requestsLimit, limit > 0 {
+            return "\(prefix): \(primary.requestsUsed)/\(limit)"
+        }
+        if let fraction = primary.usedFraction {
+            let pct = Int((min(1.0, max(0.0, fraction)) * 100).rounded())
+            return "\(prefix): \(pct)%"
+        }
+        return "\(prefix): \(AIQuotaAndUsageCore.formatCompactTokens(primary.totalTokens)) tok"
+    }
+
+    private func weeklyMetricText(weekly: AIQuotaWindowSummary) -> String {
+        let label = "7d"
+        let tokText = AIQuotaAndUsageCore.formatCompactTokens(weekly.totalTokens)
+        if weekly.isLiveServerMetric, let fraction = weekly.usedFraction {
+            let pct = Int((min(1.0, max(0.0, fraction)) * 100).rounded())
+            if weekly.totalTokens > 0 {
+                return "\(label): \(tokText) tok (\(pct)%)"
+            }
+            return "\(label): \(pct)%"
+        }
+        return "\(label): \(tokText) tok"
+    }
+
+    private func progressColor(for fraction: Double) -> Color {
+        if fraction >= 0.90 {
+            return .red
+        }
+        if fraction >= 0.70 {
+            return .orange
+        }
+        return .green
+    }
+}
+
 // MARK: - Equal-Width Compact Row Action Button (375pt iPhone Safe)
 
 private struct CompactAccountActionButton: View {
@@ -594,7 +663,7 @@ private struct CompactAccountActionButton: View {
 
 // MARK: - Google Gemini Local Sign-In Sheet (AI Studio 1-Tap + Optional Google OAuth PKCE)
 
-private struct GoogleGeminiLocalAuthSheet: View {
+struct GoogleGeminiLocalAuthSheet: View {
     @ObservedObject var localAuth: LocalAIAuthService
     @Environment(\.dismiss) private var dismiss
 
@@ -696,7 +765,7 @@ private struct GoogleGeminiLocalAuthSheet: View {
 
 // MARK: - Anthropic Claude Local Sign-In Sheet (Console API Key + Prompt Caching + OAuth PKCE)
 
-private struct AnthropicLocalAuthSheet: View {
+struct AnthropicLocalAuthSheet: View {
     @ObservedObject var localAuth: LocalAIAuthService
     @Environment(\.dismiss) private var dismiss
 

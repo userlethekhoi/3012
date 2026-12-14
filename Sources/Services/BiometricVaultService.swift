@@ -63,7 +63,7 @@ public final class BiometricVaultService: ObservableObject {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let savedLock = defaults.object(forKey: BiometricVaultSettingsKeys.appLockEnabled) as? Bool ?? false
-        let savedBlur = defaults.object(forKey: BiometricVaultSettingsKeys.privacyBlurEnabled) as? Bool ?? true
+        let savedBlur = defaults.object(forKey: BiometricVaultSettingsKeys.privacyBlurEnabled) as? Bool ?? false
         let rawGrace = defaults.object(forKey: BiometricVaultSettingsKeys.lockGracePeriodSeconds) as? Int ?? 30
         let savedGuard = defaults.object(forKey: BiometricVaultSettingsKeys.preCommitSecretGuardEnabled) as? Bool ?? true
 
@@ -236,7 +236,7 @@ public final class BiometricVaultService: ObservableObject {
 
         refreshBiometryCapabilities()
 
-        let savedBlur = defaults.object(forKey: BiometricVaultSettingsKeys.privacyBlurEnabled) as? Bool ?? true
+        let savedBlur = defaults.object(forKey: BiometricVaultSettingsKeys.privacyBlurEnabled) as? Bool ?? false
         let rawGrace = defaults.object(forKey: BiometricVaultSettingsKeys.lockGracePeriodSeconds) as? Int ?? 30
         let savedGuard = defaults.object(forKey: BiometricVaultSettingsKeys.preCommitSecretGuardEnabled) as? Bool ?? true
 

@@ -102,11 +102,105 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
-/// Real On-Device Autonomous AI Agent v2 execution engine with native tool calling streaming,
-/// 22 workspace/runtime/web tools, 4-level permission matrix, automatic Checkpoint protection,
+private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let allowedLiveServerPort: Int?
+    let originalScheme: String
+    let originalHost: String
+    let originalPort: Int?
+    let initialWasLocalhost: Bool
+
+    private let stateLock = NSLock()
+    private var _didBlockUnsafeRedirect = false
+    private var _blockedRedirectTarget: String?
+
+    var didBlockUnsafeRedirect: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didBlockUnsafeRedirect
+    }
+
+    var blockedRedirectTarget: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedRedirectTarget
+    }
+
+    private func markBlockedRedirect(_ target: String) {
+        stateLock.lock()
+        _didBlockUnsafeRedirect = true
+        _blockedRedirectTarget = target
+        stateLock.unlock()
+    }
+
+    private static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    init(allowedLiveServerPort: Int?, originalURL: URL, initialWasLocalhost: Bool) {
+        self.allowedLiveServerPort = allowedLiveServerPort
+        self.originalScheme = originalURL.scheme?.lowercased() ?? ""
+        self.originalHost = originalURL.host?.lowercased() ?? ""
+        self.originalPort = Self.effectivePort(for: originalURL)
+        self.initialWasLocalhost = initialWasLocalhost
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url else {
+            markBlockedRedirect("(missing redirect URL)")
+            completionHandler(nil)
+            return
+        }
+        let targetAbsolute = targetURL.absoluteString
+        let effectiveLivePort = initialWasLocalhost ? allowedLiveServerPort : nil
+        guard AgentToolkitV3Core.isAllowedAgentHTTPURL(targetAbsolute, allowedLiveServerPort: effectiveLivePort),
+              let targetHost = targetURL.host?.lowercased(),
+              !targetHost.isEmpty else {
+            markBlockedRedirect(targetAbsolute)
+            completionHandler(nil)
+            return
+        }
+        let targetScheme = targetURL.scheme?.lowercased() ?? ""
+        let isLoopbackLive = (targetScheme == "http")
+            && (targetHost == "127.0.0.1" || targetHost == "localhost")
+        if !isLoopbackLive {
+            guard OnDeviceAgentService.resolveAndValidatePublicHost(targetHost) else {
+                markBlockedRedirect(targetAbsolute)
+                completionHandler(nil)
+                return
+            }
+        }
+        let targetPort = Self.effectivePort(for: targetURL)
+        var sanitized = request
+        if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(sanitized)
+    }
+}
+
+/// Real On-Device Autonomous AI Agent v3 execution engine with native tool calling streaming,
+/// 35 workspace/runtime/web power tools, dynamic tool pruning, 4-level permission matrix,
+/// zero-delay send pipeline, background execution keep-alive, automatic Checkpoint protection,
 /// SecretGuard + symlink + SSRF defenses, autonomous post-edit verification, and unified chat history.
 @MainActor
 public final class OnDeviceAgentService: ObservableObject {
+    /// Live Web F12 preview telemetry hook injected by UI/LiveServer layer without circular dependencies.
+    public static var livePreviewTelemetryProvider: (() -> (url: String?, isRunning: Bool, port: Int?, consoleErrors: [String], networkErrors: [String]))? = nil
+    /// Latest compiler / Theos build diagnostics hook injected by App/Build services.
+    public static var latestBuildDiagnosticsProvider: (() -> String)? = nil
+
     private static let permissionLevelKey = "3012.onDeviceAgent.permissionLevel"
     private static let maxStepsKey = "3012.onDeviceAgent.maxSteps"
     private static let autoVerifyKey = "3012.onDeviceAgent.autoVerifyAfterEdit"
@@ -136,6 +230,10 @@ public final class OnDeviceAgentService: ObservableObject {
     @Published public private(set) var liveStreamingText: String = ""
     @Published public var activePlan: AgentExecutionPlan? = nil
     @Published public private(set) var currentToolSummary: String = ""
+    /// Live Agent task checklist updated via `update_agent_todo`.
+    @Published public private(set) var liveTodoItems: [AgentTodoItem] = []
+    /// Concise 1-line summary for the 32pt Live Process Capsule and Floating Background Agent Pill.
+    @Published public private(set) var liveActivityLabel: String = ""
     /// Ordered list of workspace-relative paths modified during the most recent Agent run.
     @Published public private(set) var lastRunModifiedFiles: [String] = []
     /// Newest-first Checkpoint IDs created during the most recent Agent run (ready for LIFO 1-tap rollback).
@@ -148,8 +246,10 @@ public final class OnDeviceAgentService: ObservableObject {
     }
 
     private static let parallelSafeLocalReadTools: Set<AgentToolKind> = [
-        .listFiles, .readFile, .searchCode, .semanticSearch,
-        .findSymbol, .gitStatus, .gitDiff, .getDiagnostics
+        .listFiles, .readFile, .readMultipleFiles, .searchCode, .grepRegex,
+        .semanticSearch, .findSymbol, .getFileOutline,
+        .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch,
+        .getDiagnostics, .inspectLivePreview, .inspectBuildErrors
     ]
 
     private struct SemanticIndexCacheKey: Equatable {
@@ -166,6 +266,7 @@ public final class OnDeviceAgentService: ObservableObject {
 
     private var runTask: Task<Void, Never>?
     private var activeRunID = UUID()
+    private var activeBackgroundJobID: UUID? = nil
     private var approvalContinuation: CheckedContinuation<OnDeviceAgentApprovalChoice, Never>?
     private weak var activeRunner: CodeRunnerService?
     private weak var activeTheosService: TheosBuildService?
@@ -173,6 +274,7 @@ public final class OnDeviceAgentService: ObservableObject {
     private weak var activeAIService: AIAgentService?
     private var semanticIndexCache: SemanticIndexCacheEntry?
     private var semanticIndexMutationEpoch: Int = 0
+    private var semanticPrewarmTask: Task<Void, Never>? = nil
 
     public init() {
         let defaults = UserDefaults.standard
@@ -205,6 +307,8 @@ public final class OnDeviceAgentService: ObservableObject {
         liveThinkingText = ""
         liveStreamingText = ""
         currentToolSummary = ""
+        liveTodoItems = []
+        liveActivityLabel = ""
         lastRunModifiedFiles = []
         lastRunCheckpointIDs = []
         activePlan = nil
@@ -215,6 +319,84 @@ public final class OnDeviceAgentService: ObservableObject {
     public func clearLastRunSummary() {
         lastRunModifiedFiles = []
         lastRunCheckpointIDs = []
+    }
+
+    /// Prewarms the BM25 semantic codebase index in a detached low-priority background task
+    /// when a workspace opens so sending an AI prompt never stalls on disk indexing.
+    public func prewarmSemanticIndex(workspace: WorkspaceManager) {
+        let rootURL = workspace.rootURL
+        let files = workspace.flattenFiles(in: workspace.fileTree)
+        let maxFiles = 180
+        let cacheKey = computeSemanticIndexCacheKey(
+            workspace: workspace,
+            fileTreeCount: files.count,
+            maxFiles: maxFiles
+        )
+        if let cached = semanticIndexCache,
+           cached.key.workspaceRootPath == cacheKey.workspaceRootPath,
+           cached.key.fileTreeCount == cacheKey.fileTreeCount,
+           cached.key.activeTabHash == cacheKey.activeTabHash,
+           cached.key.maxFiles >= cacheKey.maxFiles {
+            return
+        }
+
+        semanticPrewarmTask?.cancel()
+        let startEpoch = semanticIndexMutationEpoch
+        var openTabBuffers: [String: String] = [:]
+        var skippedOpenTabPaths = Set<String>()
+        for tab in workspace.openTabs {
+            let stdPath = tab.fileURL.standardizedFileURL.path
+            if tab.isReadOnlyLargeFile || tab.content.utf8.count > 96 * 1024 {
+                skippedOpenTabPaths.insert(stdPath)
+            } else {
+                openTabBuffers[stdPath] = tab.content
+            }
+        }
+
+        var candidates: [SemanticCandidateFile] = []
+        candidates.reserveCapacity(files.count)
+        for fileURL in files {
+            let rel = workspace.relativePath(for: fileURL)
+            if AgentContextSecretGuard.isSensitivePath(rel) { continue }
+            candidates.append(SemanticCandidateFile(rel: rel, url: fileURL))
+        }
+
+        let buffersSnapshot = openTabBuffers
+        let skippedSnapshot = skippedOpenTabPaths
+        let candidatesSnapshot = candidates
+
+        semanticPrewarmTask = Task { @MainActor [weak self, weak workspace] in
+            let builtIndex = await Task.detached(priority: .utility) { () -> CodebaseSemanticIndex in
+                let idx = CodebaseSemanticIndex()
+                var entries: [(path: String, content: String)] = []
+                entries.reserveCapacity(min(candidatesSnapshot.count, maxFiles))
+                for item in candidatesSnapshot {
+                    if Task.isCancelled { break }
+                    guard entries.count < maxFiles else { break }
+                    if OnDeviceAgentService.hasSymlinkInRelativeChain(item.rel, under: rootURL) { continue }
+                    let stdPath = item.url.standardizedFileURL.path
+                    if skippedSnapshot.contains(stdPath) { continue }
+                    let content: String?
+                    if let live = buffersSnapshot[stdPath] {
+                        content = live
+                    } else {
+                        content = TextFileTransaction.readSnapshot(at: item.url, maxBytes: 96 * 1024)
+                    }
+                    guard let text = content, !text.isEmpty else { continue }
+                    entries.append((path: item.rel, content: text))
+                }
+                if !Task.isCancelled {
+                    idx.index(files: entries)
+                }
+                return idx
+            }.value
+
+            guard let self, !Task.isCancelled else { return }
+            if let workspace, workspace.rootURL == rootURL, self.semanticIndexMutationEpoch == startEpoch {
+                self.semanticIndexCache = SemanticIndexCacheEntry(key: cacheKey, index: builtIndex)
+            }
+            self.semanticPrewarmTask = nil
+        }
     }
 
     private func finalizeActiveStreamingMessage(interrupted: Bool) {
@@ -257,6 +439,10 @@ public final class OnDeviceAgentService: ObservableObject {
 
     public func stop() {
         activeRunID = UUID()
+        if let jobID = activeBackgroundJobID {
+            activeBackgroundJobID = nil
+            AgentBackgroundCoordinator.shared.endJob(id: jobID)
+        }
         if approvalContinuation != nil {
             resolvePendingApproval(.stopRun)
         }
@@ -272,7 +458,13 @@ public final class OnDeviceAgentService: ObservableObject {
         liveThinkingText = ""
         liveStreamingText = ""
         currentToolSummary = ""
+        liveActivityLabel = ""
         statusBanner = L10n.tr("Đã dừng On-Device Agent.", "On-Device Agent stopped.")
+    }
+
+    public func clearLiveTodoItems() {
+        guard !isRunning else { return }
+        liveTodoItems = []
     }
 
     /// Backward-compatible entry point delegating to the Unified Agent v2 engine in `.agent` mode.
@@ -327,24 +519,21 @@ public final class OnDeviceAgentService: ObservableObject {
             : prompt
 
         let runID = UUID()
-        activeRunID = runID
-        activeRunner = runner
-        activeTheosService = theosService
         steps.removeAll()
         assistantNarrative = ""
         liveThinkingText = ""
         liveStreamingText = ""
         currentToolSummary = ""
+        liveTodoItems = []
         lastRunModifiedFiles = []
         lastRunCheckpointIDs = []
         if mode == .plan {
             activePlan = nil
         }
-        statusBanner = L10n.tr("Đang khởi động Agent...", "Starting Agent...")
         currentTurn = 0
-        isRunning = true
 
-        aiService.activateProject(workspace.rootURL.path)
+        let boundRoot = workspace.rootURL
+        aiService.activateProject(boundRoot.path)
         aiService.appendMessage(AIChatMessage(
             role: .user,
             text: userText,
@@ -352,10 +541,67 @@ public final class OnDeviceAgentService: ObservableObject {
             modeRaw: mode.rawValue
         ))
 
-        let boundRoot = workspace.rootURL
+        let routeIntent: SmartModelRouter.RouteIntent = (mode == .ask) ? .fastLookupOrCompact : .deepCoding
+        guard let initialProfile = aiService.resolvedProfileForIntent(routeIntent) ?? aiService.activeProfile else {
+            let msg = L10n.tr(
+                "Chưa có nhà cung cấp AI nào. Mở **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter hoặc Ollama.",
+                "No AI provider configured. Open **AI Settings** to add OpenAI, Claude, Gemini, DeepSeek, OpenRouter, or Ollama."
+            )
+            statusBanner = msg
+            assistantNarrative = msg
+            liveActivityLabel = ""
+            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
+            return
+        }
+
+        if initialProfile.format == .codexAccount {
+            let msg = L10n.tr(
+                "Hồ sơ **Codex (SSH)** hoạt động qua cầu nối riêng — hãy chuyển sang chế độ Ask hoặc dùng ChatGPT Account (Local) / API Key để chạy Agent v2 đa công cụ.",
+                "The **Codex (SSH)** profile uses a separate bridge — switch to ChatGPT Account (Local) or an API profile for full multi-tool Agent v2."
+            )
+            statusBanner = msg
+            assistantNarrative = msg
+            liveActivityLabel = ""
+            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
+            return
+        }
+
+        // Step 0 (0ms, BEFORE any disk I/O): register background job, append streaming placeholder, and show instant status.
+        activeRunID = runID
+        activeRunner = runner
+        activeTheosService = theosService
+        AgentBackgroundCoordinator.shared.beginJob(id: runID, label: "AI Agent")
+        activeBackgroundJobID = runID
+        isRunning = true
+        liveActivityLabel = L10n.tr("Đang chuẩn bị…", "Preparing…")
+        statusBanner = L10n.tr("Đang kết nối…", "Connecting…")
+
+        var placeholder = AIChatMessage(
+            role: .assistant,
+            text: "",
+            isStreaming: true,
+            modelLabel: initialProfile.resolvedModelID.isEmpty ? "AI" : initialProfile.resolvedModelID,
+            modeRaw: mode.rawValue
+        )
+        placeholder.providerBrandID = initialProfile.chatBrand?.rawValue
+        placeholder.providerLabel = initialProfile.name
+        placeholder.workspacePath = boundRoot.path
+        aiService.appendMessage(placeholder)
+        let assistantMessageID = placeholder.id
+        activeAssistantMessageID = assistantMessageID
+        activeAIService = aiService
+        aiService.streamState.begin(messageID: assistantMessageID)
+        aiService.streamState.setStatus(L10n.tr("Đang kết nối…", "Connecting…"))
+
         runTask = Task { @MainActor [weak self] () -> Void in
+            defer {
+                AgentBackgroundCoordinator.shared.endJob(id: runID)
+            }
             guard let self else { return }
             defer {
+                if self.activeBackgroundJobID == runID {
+                    self.activeBackgroundJobID = nil
+                }
                 if self.activeRunID == runID {
                     if self.approvalContinuation != nil {
                         self.resolvePendingApproval(.stopRun)
@@ -365,6 +611,7 @@ public final class OnDeviceAgentService: ObservableObject {
                     self.liveThinkingText = ""
                     self.liveStreamingText = ""
                     self.currentToolSummary = ""
+                    self.liveActivityLabel = ""
                     self.runTask = nil
                     self.activeRunner = nil
                     self.activeTheosService = nil
@@ -372,6 +619,8 @@ public final class OnDeviceAgentService: ObservableObject {
             }
             await self.executeUnifiedLoop(
                 runID: runID,
+                initialProfile: initialProfile,
+                assistantMessageID: assistantMessageID,
                 userPrompt: userText,
                 mode: mode,
                 attachedImages: attachedImages,
@@ -394,6 +643,8 @@ public final class OnDeviceAgentService: ObservableObject {
 
     private func executeUnifiedLoop(
         runID: UUID,
+        initialProfile: AIProviderProfile,
+        assistantMessageID: UUID,
         userPrompt: String,
         mode: AgentChatMode,
         attachedImages: [AIAttachmentImage],
@@ -409,48 +660,55 @@ public final class OnDeviceAgentService: ObservableObject {
         lastConsoleOutput: String,
         diagnosticsSummary: String
     ) async {
+        defer {
+            if self.activeRunID == runID && self.activeAssistantMessageID == assistantMessageID {
+                self.finalizeActiveStreamingMessage(interrupted: Task.isCancelled)
+            }
+        }
+
         await projectAgent.activate(boundRoot)
         guard self.activeRunID == runID, !Task.isCancelled else { return }
-
-        let routeIntent: SmartModelRouter.RouteIntent = (mode == .ask) ? .fastLookupOrCompact : .deepCoding
-        guard let initialProfile = aiService.resolvedProfileForIntent(routeIntent) ?? aiService.activeProfile else {
-            let msg = L10n.tr(
-                "Chưa có nhà cung cấp AI nào. Mở **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter hoặc Ollama.",
-                "No AI provider configured. Open **AI Settings** to add OpenAI, Claude, Gemini, DeepSeek, OpenRouter, or Ollama."
-            )
-            statusBanner = msg
-            assistantNarrative = msg
-            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
-            return
-        }
-
-        if initialProfile.format == .codexAccount {
-            let msg = L10n.tr(
-                "Hồ sơ **Codex (SSH)** hoạt động qua cầu nối riêng — hãy chuyển sang chế độ Ask hoặc dùng ChatGPT Account (Local) / API Key để chạy Agent v2 đa công cụ.",
-                "The **Codex (SSH)** profile uses a separate bridge — switch to ChatGPT Account (Local) or an API profile for full multi-tool Agent v2."
-            )
-            statusBanner = msg
-            assistantNarrative = msg
-            aiService.appendMessage(AIChatMessage(role: .assistant, text: msg, modeRaw: mode.rawValue))
-            return
-        }
 
         let workspaceRulesBlock = WorkspaceRulesLoader.mergedPromptBlock(
             from: WorkspaceRulesLoader.load(from: boundRoot, maxTotalChars: 4000)
         )
-        let semanticContextBlock = await buildAutomaticSemanticContext(
-            query: userPrompt,
-            workspace: workspace,
-            maxTotalChars: 6000
-        )
+
+        // Zero-stall semantic retrieval: use warm in-memory index (<2ms) if ready; otherwise prewarm in background without blocking Turn 1!
+        let semanticContextBlock: String
+        if let cached = semanticIndexCache,
+           cached.key.workspaceRootPath == boundRoot.standardizedFileURL.path {
+            semanticContextBlock = Self.formatSemanticHits(cached.index.query(userPrompt, topK: 4), maxTotalChars: 6000)
+            let currentTreeCount = workspace.flattenFiles(in: workspace.fileTree).count
+            let currentKey = computeSemanticIndexCacheKey(workspace: workspace, fileTreeCount: currentTreeCount, maxFiles: 180)
+            if cached.key != currentKey {
+                prewarmSemanticIndex(workspace: workspace)
+            }
+        } else {
+            semanticContextBlock = ""
+            prewarmSemanticIndex(workspace: workspace)
+        }
         guard self.activeRunID == runID, !Task.isCancelled else { return }
 
         let effectivePermission: AgentPermissionLevel = (mode == .agent) ? permissionLevel : .readOnly
+        let isTheosProject = theosService?.isTheosWorkspace(boundRoot) ?? false
+        let hasSQLFiles = workspaceHasSQLFiles(workspace)
+        let liveTelemetry = Self.livePreviewTelemetryProvider?()
+        let livePreviewRunning = liveTelemetry?.isRunning ?? false
+        let hasMergeConflicts = workspaceHasOpenMergeConflicts(workspace)
+
+        // Dynamic context-aware tool pruning so only relevant schemas are transmitted.
         let builtInTools: [AgentToolKind] = AgentToolKind.allCases.filter { $0 != .mcpTool }
-        let enabledTools: [AgentToolKind] = (mode == .agent)
-            ? builtInTools
-            : builtInTools.filter(\.isReadOnly)
-        let enabledMCPTools: [MCPToolDescriptor] = (effectivePermission == .readOnly)
+        let selectedToolNames = Set(AgentToolkitV3Core.selectDynamicToolNames(
+            modeRaw: mode.rawValue,
+            allToolNames: builtInTools.map(\.rawValue),
+            sshConnected: sshService.isConnected,
+            isTheosProject: isTheosProject,
+            hasSQLFiles: hasSQLFiles,
+            liveServerRunning: livePreviewRunning,
+            hasMergeConflicts: hasMergeConflicts
+        ))
+        let enabledTools: [AgentToolKind] = builtInTools.filter { selectedToolNames.contains($0.rawValue) }
+        let enabledMCPTools: [MCPToolDescriptor] = (effectivePermission == .readOnly || mode == .ask)
             ? []
             : MCPClientService.shared.allEnabledTools
 
@@ -460,9 +718,11 @@ public final class OnDeviceAgentService: ObservableObject {
             activeFile: workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) },
             permissionLevel: effectivePermission,
             sshConnected: sshService.isConnected,
-            theosAvailable: theosService?.isTheosWorkspace(boundRoot) ?? false,
+            theosAvailable: isTheosProject,
+            enabledTools: enabledTools,
             memoryContext: projectAgent.memory.context(maxCharacters: 3000),
             workspaceRulesBlock: workspaceRulesBlock,
+            customUserInstructions: aiService.customUserInstructions,
             semanticContextBlock: semanticContextBlock,
             diagnosticsSummary: diagnosticsSummary,
             lastConsoleOutput: lastConsoleOutput,
@@ -479,26 +739,7 @@ public final class OnDeviceAgentService: ObservableObject {
             turns = [AIChatTurn(role: .user, text: userPrompt, attachments: attachedImages)]
         }
 
-        var placeholder = AIChatMessage(
-            role: .assistant,
-            text: "",
-            isStreaming: true,
-            modelLabel: initialProfile.resolvedModelID.isEmpty ? "AI" : initialProfile.resolvedModelID,
-            modeRaw: mode.rawValue
-        )
-        placeholder.providerBrandID = initialProfile.chatBrand?.rawValue
-        placeholder.providerLabel = initialProfile.name
-        placeholder.workspacePath = boundRoot.path
-        aiService.appendMessage(placeholder)
-        let assistantMessageID = placeholder.id
-        activeAssistantMessageID = assistantMessageID
-        activeAIService = aiService
-        aiService.streamState.begin(messageID: assistantMessageID)
-        defer {
-            if self.activeRunID == runID && self.activeAssistantMessageID == assistantMessageID {
-                self.finalizeActiveStreamingMessage(interrupted: Task.isCancelled)
-            }
-        }
+        let reasoningEffort = aiService.reasoningEffort
 
         let effectiveMaxTurns: Int
         switch mode {
@@ -531,7 +772,10 @@ public final class OnDeviceAgentService: ObservableObject {
 
             currentTurn = turn
             currentToolSummary = ""
-            statusBanner = L10n.tr("Lượt \(turn)/\(effectiveMaxTurns): Đang suy luận...", "Turn \(turn)/\(effectiveMaxTurns): Reasoning...")
+            let turnLabel = L10n.tr("Lượt \(turn)/\(effectiveMaxTurns): Đang suy luận…", "Turn \(turn)/\(effectiveMaxTurns): Reasoning…")
+            statusBanner = turnLabel
+            liveActivityLabel = L10n.tr("Đang suy luận…", "Reasoning…")
+            aiService.streamState.setStatus(L10n.tr("Đang suy luận…", "Reasoning…"))
 
             let streamOutcome = await streamSingleTurnWithFallback(
                 runID: runID,
@@ -540,6 +784,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 history: turns,
                 tools: enabledTools,
                 mcpTools: enabledMCPTools,
+                reasoningEffort: reasoningEffort,
                 aiService: aiService,
                 assistantMessageID: assistantMessageID,
                 priorNarrative: fullVisibleNarrative,
@@ -601,7 +846,8 @@ public final class OnDeviceAgentService: ObservableObject {
                     promptText: promptCharsText,
                     outputText: turnOutput.text.isEmpty ? turnOutput.thinkingText : turnOutput.text,
                     exactInputTokens: turnOutput.inputTokens,
-                    exactOutputTokens: turnOutput.outputTokens
+                    exactOutputTokens: turnOutput.outputTokens,
+                    profileID: turnOutput.profileID
                 )
                 MultiAgentOrchestratorService.shared.reloadUsageFromPersistence()
 
@@ -799,6 +1045,15 @@ public final class OnDeviceAgentService: ObservableObject {
                         "Hoàn tất sau \(turn) lượt (\(executedTools) công cụ) • \(turnOutput.modelLabel)",
                         "Completed in \(turn) turn(s) (\(executedTools) tool calls) • \(turnOutput.modelLabel)"
                     )
+                    liveActivityLabel = ""
+                    AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
+                        title: L10n.tr("AI Agent đã hoàn tất", "AI Agent Completed"),
+                        body: L10n.tr(
+                            "Hoàn tất sau \(turn) lượt (\(executedTools) công cụ) • \(String(finalDisplay.prefix(100)))",
+                            "Completed in \(turn) turn(s) (\(executedTools) tool calls) • \(String(finalDisplay.prefix(100)))"
+                        )
+                    )
+                    AgentBackgroundCoordinator.shared.triggerSuccessHaptic()
                     await projectAgent.record("On-Device Agent", "[\(mode.shortLabel)] \(String(userPrompt.prefix(80))) — \(executedTools) tools", project: boundRoot)
                     return
                 }
@@ -807,6 +1062,8 @@ public final class OnDeviceAgentService: ObservableObject {
                 let batch = Array(plannedCalls.prefix(6))
                 var toolFeedbackBlocks: [String] = []
                 let allBatchReadOnly = batch.count >= 2 && batch.allSatisfy { isParallelReadOnlyEligible($0) }
+                let turnLiveTelemetry = Self.livePreviewTelemetryProvider?()
+                let activeLiveServerPort = (turnLiveTelemetry?.isRunning == true) ? turnLiveTelemetry?.port : nil
 
                 if allBatchReadOnly {
                     var stepIDByIndex: [Int: UUID] = [:]
@@ -820,7 +1077,8 @@ public final class OnDeviceAgentService: ObservableObject {
                             level: effectivePermission,
                             sessionAllowedTools: sessionAllowedTools,
                             mcpReadOnlyHint: inv.tool == .mcpTool ? (planned.mcpDescriptor?.readOnlyHint ?? false) : nil,
-                            mcpDestructiveHint: inv.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false
+                            mcpDestructiveHint: inv.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false,
+                            allowedLiveServerPort: activeLiveServerPort
                         )
                         let stepID = UUID()
                         stepIDByIndex[idx] = stepID
@@ -856,6 +1114,11 @@ public final class OnDeviceAgentService: ObservableObject {
                             "Running \(runnableItems.count) read tools in parallel"
                         )
                         statusBanner = currentToolSummary
+                        liveActivityLabel = L10n.tr(
+                            "Đang đọc \(runnableItems.count) nguồn song song…",
+                            "Reading \(runnableItems.count) sources…"
+                        )
+                        aiService.streamState.setStatus(liveActivityLabel)
                     }
 
                     let maxConcurrency = 4
@@ -883,7 +1146,9 @@ public final class OnDeviceAgentService: ObservableObject {
                                     gitService: gitService,
                                     intelligence: intelligence,
                                     theosService: theosService,
-                                    lastConsoleOutput: lastConsoleOutput
+                                    lastConsoleOutput: lastConsoleOutput,
+                                    diagnosticsSummary: diagnosticsSummary,
+                                    aiService: aiService
                                 )
                                 let elapsed = Int(Date().timeIntervalSince(t0) * 1000)
                                 return (item.index, exec.ok, exec.output, elapsed)
@@ -919,7 +1184,9 @@ public final class OnDeviceAgentService: ObservableObject {
                                         gitService: gitService,
                                         intelligence: intelligence,
                                         theosService: theosService,
-                                        lastConsoleOutput: lastConsoleOutput
+                                        lastConsoleOutput: lastConsoleOutput,
+                                        diagnosticsSummary: diagnosticsSummary,
+                                        aiService: aiService
                                     )
                                     let elapsed = Int(Date().timeIntervalSince(t0) * 1000)
                                     return (item.index, exec.ok, exec.output, elapsed)
@@ -960,7 +1227,8 @@ public final class OnDeviceAgentService: ObservableObject {
                             level: effectivePermission,
                             sessionAllowedTools: sessionAllowedTools,
                             mcpReadOnlyHint: invocation.tool == .mcpTool ? (planned.mcpDescriptor?.readOnlyHint ?? false) : nil,
-                            mcpDestructiveHint: invocation.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false
+                            mcpDestructiveHint: invocation.tool == .mcpTool ? (planned.mcpDescriptor?.destructiveHint ?? true) : false,
+                            allowedLiveServerPort: activeLiveServerPort
                         )
                         let stepNumber = steps.count + 1
                         let stepID = UUID()
@@ -994,6 +1262,11 @@ public final class OnDeviceAgentService: ObservableObject {
                                 "Chờ bạn duyệt: \(toolLabel) (\(invocation.targetSummary))",
                                 "Awaiting approval: \(toolLabel) (\(invocation.targetSummary))"
                             )
+                            liveActivityLabel = L10n.tr(
+                                "Chờ duyệt: \(invocation.tool.localizedName(isVietnamese: true))",
+                                "Approval needed: \(invocation.tool.displayName)"
+                            )
+                            aiService.streamState.setStatus(liveActivityLabel)
                             let choice = await requestApproval(runID: runID, invocation: invocation, reason: reason)
                             guard self.activeRunID == runID else { return }
                             switch choice {
@@ -1039,6 +1312,9 @@ public final class OnDeviceAgentService: ObservableObject {
                             "Đang chạy \(toolLabel): \(invocation.targetSummary)",
                             "Running \(toolLabel): \(invocation.targetSummary)"
                         )
+                        let shortAct = activityLabel(for: invocation)
+                        liveActivityLabel = shortAct
+                        aiService.streamState.setStatus(shortAct)
 
                         let t0 = Date()
                         let exec = await runTool(
@@ -1051,7 +1327,9 @@ public final class OnDeviceAgentService: ObservableObject {
                             gitService: gitService,
                             intelligence: intelligence,
                             theosService: theosService,
-                            lastConsoleOutput: lastConsoleOutput
+                            lastConsoleOutput: lastConsoleOutput,
+                            diagnosticsSummary: diagnosticsSummary,
+                            aiService: aiService
                         )
                         guard self.activeRunID == runID else { return }
                         let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
@@ -1125,6 +1403,12 @@ public final class OnDeviceAgentService: ObservableObject {
             }
             aiService.streamState.finish()
             aiService.bumpStreamRevision()
+            liveActivityLabel = ""
+            AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
+                title: L10n.tr("AI Agent tạm dừng theo giới hạn lượt", "AI Agent Reached Turn Budget"),
+                body: budgetBanner
+            )
+            AgentBackgroundCoordinator.shared.triggerSuccessHaptic()
         }
     }
 
@@ -1188,6 +1472,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let inputTokens: Int?
         let outputTokens: Int?
         let modelLabel: String
+        let profileID: UUID
         let profileName: String
         let providerBrandID: String?
         let usedFallback: Bool
@@ -1204,6 +1489,7 @@ public final class OnDeviceAgentService: ObservableObject {
         history: [AIChatTurn],
         tools: [AgentToolKind],
         mcpTools: [MCPToolDescriptor],
+        reasoningEffort: AIReasoningEffort,
         aiService: AIAgentService,
         assistantMessageID: UUID,
         priorNarrative: String,
@@ -1252,7 +1538,8 @@ public final class OnDeviceAgentService: ObservableObject {
                     history: history,
                     tools: tools,
                     mcpTools: mcpTools,
-                    extraHeaders: creds.extraHeaders
+                    extraHeaders: creds.extraHeaders,
+                    reasoningEffort: reasoningEffort
                 )
 
                 var turnText = ""
@@ -1264,6 +1551,8 @@ public final class OnDeviceAgentService: ObservableObject {
                 var outTok: Int? = nil
                 var lastCheckpointAt = CFAbsoluteTimeGetCurrent()
                 var committedLiveMetadata = (idx == 0)
+                var announcedThinkingStatus = false
+                var announcedStreamingTextStatus = false
 
                 do {
                     for try await chunk in stream {
@@ -1276,12 +1565,23 @@ public final class OnDeviceAgentService: ObservableObject {
                             if thinkingStart == nil { thinkingStart = Date() }
                             turnThinking += t
                             streamChanged = true
+                            if !announcedThinkingStatus && turnText.isEmpty {
+                                announcedThinkingStatus = true
+                                let label = L10n.tr("Đang suy luận…", "Thinking…")
+                                liveActivityLabel = label
+                                aiService.streamState.setStatus(label)
+                            }
                         case .text(let s):
                             if let start = thinkingStart, thinkingDur == 0 {
                                 thinkingDur = max(0.1, Date().timeIntervalSince(start))
                             }
                             turnText += s
                             streamChanged = true
+                            if !announcedStreamingTextStatus {
+                                announcedStreamingTextStatus = true
+                                liveActivityLabel = L10n.tr("Đang trả lời…", "Responding…")
+                                aiService.streamState.setStatus(nil)
+                            }
                         case .toolCall(let tc):
                             nativeCalls.append(tc)
                         case .usage(let i, let o):
@@ -1327,6 +1627,7 @@ public final class OnDeviceAgentService: ObservableObject {
                         inputTokens: inTok,
                         outputTokens: outTok,
                         modelLabel: creds.model,
+                        profileID: creds.profile.id,
                         profileName: creds.profile.name,
                         providerBrandID: creds.profile.chatBrand?.rawValue,
                         usedFallback: idx > 0
@@ -1391,6 +1692,11 @@ public final class OnDeviceAgentService: ObservableObject {
                     previewText: preview
                 )
                 self.approvalContinuation = continuation
+                AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
+                    title: L10n.tr("Cần duyệt thao tác", "Approval Required"),
+                    body: "\(invocation.tool.displayName): \(invocation.targetSummary)"
+                )
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -1400,15 +1706,80 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    private func activityLabel(for invocation: AgentToolInvocation) -> String {
+        let shortPath: String = {
+            if let p = invocation.arguments["path"], !p.isEmpty {
+                return (p as NSString).lastPathComponent
+            }
+            return invocation.targetSummary
+        }()
+        switch invocation.tool {
+        case .listFiles:
+            return L10n.tr("Đang liệt kê file…", "Listing files…")
+        case .readFile:
+            return L10n.tr("Đang đọc \(shortPath)…", "Reading \(shortPath)…")
+        case .readMultipleFiles:
+            let count = OnDeviceAgentPolicyEvaluator.parsePathList(from: invocation.arguments["paths"] ?? "").count
+            return L10n.tr("Đang đọc \(max(1, count)) file…", "Reading \(max(1, count)) files…")
+        case .searchCode, .grepRegex, .semanticSearch:
+            return L10n.tr("Đang tìm kiếm code…", "Searching code…")
+        case .findSymbol, .getFileOutline:
+            return L10n.tr("Đang phân tích cấu trúc…", "Inspecting outline…")
+        case .patchFile, .applyUnifiedDiff, .writeFile:
+            return L10n.tr("Đang sửa \(shortPath)…", "Editing \(shortPath)…")
+        case .multiEdit:
+            return L10n.tr("Đang sửa nhiều file…", "Applying multi-file edit…")
+        case .batchReplaceInProject:
+            let dry = (invocation.arguments["dry_run"] ?? "").lowercased() == "true"
+            return dry
+                ? L10n.tr("Đang xem trước thay thế…", "Previewing batch replace…")
+                : L10n.tr("Đang thay thế hàng loạt…", "Applying batch replace…")
+        case .renameMoveFile:
+            return L10n.tr("Đang đổi tên / di chuyển file…", "Moving file…")
+        case .deleteFile:
+            return L10n.tr("Đang xóa \(shortPath)…", "Deleting \(shortPath)…")
+        case .undoLastCheckpoint:
+            return L10n.tr("Đang hoàn tác Checkpoint…", "Restoring checkpoint…")
+        case .resolveMergeConflict:
+            return L10n.tr("Đang xử lý xung đột \(shortPath)…", "Resolving conflict in \(shortPath)…")
+        case .inspectLivePreview:
+            return L10n.tr("Đang kiểm tra Live Preview…", "Inspecting Live Preview…")
+        case .runHTTPRequest, .webFetchDocs:
+            return L10n.tr("Đang gửi yêu cầu HTTP…", "Sending HTTP request…")
+        case .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .gitCommit:
+            return L10n.tr("Đang kiểm tra Git…", "Inspecting Git…")
+        case .getDiagnostics, .getConsoleLogs, .inspectBuildErrors:
+            return L10n.tr("Đang kiểm tra lỗi…", "Inspecting diagnostics…")
+        case .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests:
+            return L10n.tr("Đang chạy kiểm thử…", "Running tests…")
+        case .triggerTheosBuild:
+            return L10n.tr("Đang build Theos…", "Building Theos…")
+        case .updateAgentTodo:
+            return L10n.tr("Đang cập nhật checklist…", "Updating checklist…")
+        case .mcpTool:
+            let name = invocation.arguments["tool_name"] ?? "MCP"
+            return L10n.tr("Đang chạy MCP: \(name)…", "Running MCP: \(name)…")
+        }
+    }
+
     private func buildApprovalPreview(for invocation: AgentToolInvocation) -> String {
         switch invocation.tool {
         case .patchFile:
             let p = invocation.arguments["path"] ?? ""
             let body = invocation.arguments["patch"] ?? invocation.rawBody
             return "File: \(p)\n" + String(body.prefix(600))
+        case .applyUnifiedDiff:
+            let p = invocation.arguments["path"] ?? ""
+            let body = invocation.arguments["diff"] ?? invocation.rawBody
+            return "Unified Diff: \(p)\n" + String(body.prefix(600))
         case .multiEdit:
             let body = invocation.arguments["edits"] ?? invocation.rawBody
             return "Multi-File Atomic Edit:\n" + String(body.prefix(600))
+        case .batchReplaceInProject:
+            let search = invocation.arguments["search"] ?? ""
+            let replacement = invocation.arguments["replacement"] ?? ""
+            let glob = invocation.arguments["glob"] ?? "*"
+            return "Batch Replace (\(glob)):\nFind: \(String(search.prefix(200)))\nReplace: \(String(replacement.prefix(200)))"
         case .writeFile:
             let p = invocation.arguments["path"] ?? ""
             let content = invocation.arguments["content"] ?? invocation.rawBody
@@ -1420,6 +1791,12 @@ public final class OnDeviceAgentService: ObservableObject {
             return "Rename / Move: \(src) → \(dst)"
         case .deleteFile:
             return "Delete workspace file: \(invocation.arguments["path"] ?? "")"
+        case .undoLastCheckpoint:
+            return "Restore latest workspace Checkpoint to undo last edit"
+        case .resolveMergeConflict:
+            let p = invocation.arguments["path"] ?? ""
+            let choice = invocation.arguments["choice"] ?? invocation.arguments["mode"] ?? "resolve"
+            return "Resolve Merge Conflict in \(p) (\(choice))"
         case .runLocalJS:
             if let path = invocation.arguments["path"], !path.isEmpty {
                 return "QuickJS Execute File: \(path)"
@@ -1429,7 +1806,10 @@ public final class OnDeviceAgentService: ObservableObject {
             let db = invocation.arguments["database"] ?? ":memory:"
             let sql = invocation.arguments["sql"] ?? invocation.rawBody
             return "SQLite (\(db)):\n" + String(sql.prefix(400))
-        case .runSSHCommand, .runTests:
+        case .runSSHCommand, .runTests, .runProjectTests:
+            if let path = invocation.arguments["path"], !path.isEmpty {
+                return "Run local test file: \(path)"
+            }
             let cmd = invocation.arguments["command"] ?? invocation.rawBody
             return "$ " + (cmd.isEmpty ? "(auto-detected workspace tests)" : cmd)
         case .triggerTheosBuild:
@@ -1439,6 +1819,11 @@ public final class OnDeviceAgentService: ObservableObject {
             return "git commit -m \"\(msg)\""
         case .webFetchDocs:
             return "HTTPS GET: \(invocation.arguments["url"] ?? "")"
+        case .runHTTPRequest:
+            let method = (invocation.arguments["method"] ?? "GET").uppercased()
+            let url = invocation.arguments["url"] ?? ""
+            let body = invocation.arguments["body"] ?? ""
+            return body.isEmpty ? "\(method) \(url)" : "\(method) \(url)\nBody: \(String(body.prefix(300)))"
         case .mcpTool:
             let server = invocation.arguments["server_name"] ?? ""
             let qName = invocation.arguments["qualified_name"] ?? invocation.arguments["tool_name"] ?? "mcp_tool"
@@ -1634,10 +2019,7 @@ public final class OnDeviceAgentService: ObservableObject {
         return builtIndex
     }
 
-    private func buildAutomaticSemanticContext(query: String, workspace: WorkspaceManager, maxTotalChars: Int) async -> String {
-        let index = await buildWorkspaceSemanticIndex(workspace: workspace, maxFiles: 120)
-        guard !Task.isCancelled else { return "" }
-        let hits = index.query(query, topK: 4)
+    private static func formatSemanticHits(_ hits: [SemanticSearchHit], maxTotalChars: Int) -> String {
         guard !hits.isEmpty else { return "" }
         var remaining = maxTotalChars
         var sections: [String] = []
@@ -1649,6 +2031,50 @@ public final class OnDeviceAgentService: ObservableObject {
             sections.append(clipped)
         }
         return sections.joined(separator: "\n\n")
+    }
+
+    private func workspaceHasSQLFiles(_ workspace: WorkspaceManager) -> Bool {
+        let sqlExts: Set<String> = ["sql", "sqlite", "sqlite3", "db"]
+        for tab in workspace.openTabs {
+            if sqlExts.contains(tab.fileURL.pathExtension.lowercased()) {
+                return true
+            }
+        }
+        for node in workspace.fileTree {
+            if !node.isDirectory && sqlExts.contains(node.url.pathExtension.lowercased()) {
+                return true
+            }
+            if let children = node.children {
+                for child in children.prefix(60) where !child.isDirectory {
+                    if sqlExts.contains(child.url.pathExtension.lowercased()) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func workspaceHasOpenMergeConflicts(_ workspace: WorkspaceManager) -> Bool {
+        if let active = workspace.activeTab, !active.isReadOnlyLargeFile,
+           GitMergeConflictCore.hasConflictMarkers(active.content) {
+            return true
+        }
+        for tab in workspace.openTabs where !tab.isReadOnlyLargeFile {
+            if GitMergeConflictCore.hasConflictMarkers(tab.content) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func parseBoolArg(_ raw: String?, default defaultValue: Bool) -> Bool {
+        guard let raw else { return defaultValue }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty { return defaultValue }
+        if normalized == "true" || normalized == "1" || normalized == "yes" { return true }
+        if normalized == "false" || normalized == "0" || normalized == "no" { return false }
+        return defaultValue
     }
 
     private func runPostEditVerification(editedPaths: [String], workspace: WorkspaceManager) -> [String] {
@@ -1669,7 +2095,7 @@ public final class OnDeviceAgentService: ObservableObject {
         return errors
     }
 
-    // MARK: - Real On-Device Tool Execution (22 Tools)
+    // MARK: - Real On-Device Tool Execution (35 Power Tools + MCP)
 
     private func runTool(
         _ invocation: AgentToolInvocation,
@@ -1681,7 +2107,9 @@ public final class OnDeviceAgentService: ObservableObject {
         gitService: GitService?,
         intelligence: CodeIntelligenceService?,
         theosService: TheosBuildService?,
-        lastConsoleOutput: String
+        lastConsoleOutput: String,
+        diagnosticsSummary: String,
+        aiService: AIAgentService
     ) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
         switch invocation.tool {
         case .listFiles:
@@ -2238,6 +2666,573 @@ public final class OnDeviceAgentService: ObservableObject {
             }
             return await fetchPublicDocs(url: url)
 
+        case .grepRegex:
+            let pattern = (invocation.arguments["pattern"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty else {
+                return (false, "Missing 'pattern' argument for grep_regex.", [])
+            }
+            let globArg = invocation.arguments["glob"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveGlob = (globArg?.isEmpty == false) ? globArg : nil
+            let caseSensitive = Self.parseBoolArg(invocation.arguments["case_sensitive"], default: false)
+            let contextLines = max(0, min(3, Int(invocation.arguments["context_lines"] ?? "1") ?? 1))
+            let maxMatches = max(1, min(100, Int(invocation.arguments["max_matches"] ?? "40") ?? 40))
+
+            let files = workspace.flattenFiles(in: workspace.fileTree)
+            var collected: [(path: String, content: String)] = []
+            collected.reserveCapacity(min(files.count, 200))
+            for fileURL in files {
+                if Task.isCancelled || collected.count >= 200 { break }
+                let rel = workspace.relativePath(for: fileURL)
+                if let g = effectiveGlob, !AgentToolkitV3Core.matchGlob(rel, pattern: g) { continue }
+                guard let safe = resolveSafeFile(rel, workspace: workspace),
+                      let text = readLiveText(url: safe.url, workspace: workspace, maxBytes: 256 * 1024) else {
+                    continue
+                }
+                collected.append((path: safe.rel, content: text))
+            }
+
+            do {
+                let hits = try AgentToolkitV3Core.grepRegex(
+                    files: collected,
+                    pattern: pattern,
+                    glob: effectiveGlob,
+                    caseSensitive: caseSensitive,
+                    contextLines: contextLines,
+                    maxMatches: maxMatches
+                )
+                guard !hits.isEmpty else {
+                    return (true, "No regex matches for /\(pattern)/ across \(collected.count) file(s).", [])
+                }
+                let formatted = hits.map { hit -> String in
+                    if contextLines > 0 && !hit.contextLines.isEmpty {
+                        let ctx = hit.contextLines.map { "  \(String($0.prefix(160)))" }.joined(separator: "\n")
+                        return "• \(hit.path):\(hit.line)\n\(ctx)"
+                    }
+                    return "\(hit.path):\(hit.line): \(String(hit.matchedLine.trimmingCharacters(in: .whitespaces).prefix(160)))"
+                }.joined(separator: "\n")
+                return (true, "Matched \(hits.count) hit(s) for /\(pattern)/:\n\(formatted)", [])
+            } catch {
+                return (false, "Invalid regex pattern '\(pattern)': \(error.localizedDescription)", [])
+            }
+
+        case .getFileOutline:
+            guard let rawPath = invocation.arguments["path"],
+                  let target = resolveSafeFile(rawPath, workspace: workspace) else {
+                return (false, "Invalid or restricted file path.", [])
+            }
+            guard let text = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
+                return (false, "Could not read UTF-8 text file (missing, binary, or >512 KiB): \(target.rel)", [])
+            }
+            let symbols = AgentToolkitV3Core.extractFileOutline(
+                content: text,
+                fileExtension: target.url.pathExtension
+            )
+            guard !symbols.isEmpty else {
+                return (true, "No structural outline symbols detected in \(target.rel).", [])
+            }
+            let lines = symbols.map { sym -> String in
+                let rangeLabel = sym.startLine == sym.endLine ? "L\(sym.startLine)" : "L\(sym.startLine)–L\(sym.endLine)"
+                return "\(rangeLabel) \(sym.kind) \(sym.signature)"
+            }
+            return (true, "Outline for \(target.rel) (\(symbols.count) symbol(s)):\n" + lines.joined(separator: "\n"), [])
+
+        case .readMultipleFiles:
+            let rawPaths = invocation.arguments["paths"] ?? invocation.rawBody
+            let specs = OnDeviceAgentPolicyEvaluator.parsePathList(from: rawPaths)
+            guard !specs.isEmpty else {
+                return (false, "Missing 'paths' argument for read_multiple_files.", [])
+            }
+            let maxLinesPerFile = max(10, min(250, Int(invocation.arguments["max_lines_per_file"] ?? "120") ?? 120))
+            let cappedSpecs = Array(specs.prefix(5))
+            var sections: [String] = []
+            for spec in cappedSpecs {
+                let parsed = OnDeviceAgentPolicyEvaluator.splitPathAndLineRange(spec)
+                guard let target = resolveSafeFile(parsed.path, workspace: workspace) else {
+                    sections.append("=== \(parsed.path) ===\n[Error: Invalid or restricted file path]")
+                    continue
+                }
+                guard let text = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
+                    sections.append("=== \(target.rel) ===\n[Error: Could not read UTF-8 text file (missing, binary, or >512 KiB)]")
+                    continue
+                }
+                let allLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+                let total = allLines.count
+                let start = max(1, parsed.startLine ?? 1)
+                guard total > 0, start <= total else {
+                    sections.append("=== \(target.rel) ===\n(EOF: requested line \(start), file has \(total) line(s))")
+                    continue
+                }
+                let defaultEnd = min(total, start + maxLinesPerFile - 1)
+                let requestedEnd = parsed.endLine ?? defaultEnd
+                let end = min(total, max(start, min(requestedEnd, start + 249)))
+                let slice = (start...end).map { ln in "\(ln): \(allLines[ln - 1])" }.joined(separator: "\n")
+                sections.append("=== \(target.rel) (lines \(start)-\(end) of \(total)) ===\n\(slice)")
+            }
+            if specs.count > 5 {
+                sections.append("(Capped at 5 files per call; \(specs.count - 5) additional path(s) omitted.)")
+            }
+            return (true, sections.joined(separator: "\n\n"), [])
+
+        case .applyUnifiedDiff:
+            guard let rawPath = invocation.arguments["path"],
+                  let target = resolveSafeFile(rawPath, workspace: workspace) else {
+                return (false, "Invalid or restricted file path.", [])
+            }
+            guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
+                return (false, "Cannot edit read-only large file: \(target.rel)", [])
+            }
+            guard workspace.saveAllTabs() else {
+                return (false, "Could not save open editor tabs before applying diff to \(target.rel).", [])
+            }
+            let diffText = invocation.arguments["diff"] ?? invocation.rawBody
+            guard !diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (false, "Missing 'diff' argument for apply_unified_diff.", [])
+            }
+            let diskSnapshot = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024)
+            let fileExistsOnDisk = FileManager.default.fileExists(atPath: target.url.path)
+            let isPureCreateDiff = diskSnapshot == nil && !fileExistsOnDisk && diffText.contains("@@ -0,0")
+            guard let original = diskSnapshot ?? (isPureCreateDiff ? "" : nil) else {
+                return (false, "Target file not found or unreadable: \(target.rel)", [])
+            }
+            let applied = AgentToolkitV3Core.applyUnifiedDiff(original: original, diffText: diffText)
+            guard applied.failedHunks == 0 && applied.appliedHunks > 0 else {
+                return (false, "Unified diff rejected for \(target.rel): \(applied.errorSummary ?? "Hunk alignment failed.")", [])
+            }
+            let change = ProjectFileChange(path: target.rel, before: diskSnapshot, after: applied.updatedContent)
+            do {
+                try await projectAgent.applyVPSChanges([change], label: "Agent Diff \(target.rel)", workspace: workspace)
+                let (_, added, removed) = BoundedLineDiff.preview(oldText: original, newText: applied.updatedContent)
+                return (true, "Applied unified diff to \(target.rel) (\(applied.appliedHunks) hunk(s), +\(added)/-\(removed) lines, checkpoint saved).", [target.rel])
+            } catch {
+                return (false, "Checkpoint write failed: \(error.localizedDescription)", [])
+            }
+
+        case .batchReplaceInProject:
+            let search = invocation.arguments["search"] ?? ""
+            guard !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (false, "Missing non-empty 'search' argument for batch_replace_in_project.", [])
+            }
+            let replacement = invocation.arguments["replacement"] ?? ""
+            let isRegex = Self.parseBoolArg(invocation.arguments["is_regex"], default: false)
+            let caseSensitive = Self.parseBoolArg(invocation.arguments["case_sensitive"], default: true)
+            let dryRun = Self.parseBoolArg(invocation.arguments["dry_run"], default: false)
+            let maxFiles = max(1, min(60, Int(invocation.arguments["max_files"] ?? "25") ?? 25))
+            let globArg = invocation.arguments["glob"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveGlob = (globArg?.isEmpty == false) ? globArg : nil
+
+            if !dryRun {
+                guard workspace.saveAllTabs() else {
+                    return (false, "Could not save open editor tabs before batch_replace_in_project.", [])
+                }
+            }
+
+            let files = workspace.flattenFiles(in: workspace.fileTree)
+            var collected: [(path: String, content: String)] = []
+            var originalByPath: [String: String] = [:]
+            for fileURL in files {
+                if Task.isCancelled || collected.count >= 250 { break }
+                let rel = workspace.relativePath(for: fileURL)
+                if let g = effectiveGlob, !AgentToolkitV3Core.matchGlob(rel, pattern: g) { continue }
+                guard let safe = resolveSafeFile(rel, workspace: workspace),
+                      !isReadOnlyLargeOpenTab(url: safe.url, workspace: workspace),
+                      let text = readLiveText(url: safe.url, workspace: workspace, maxBytes: 512 * 1024) else {
+                    continue
+                }
+                collected.append((path: safe.rel, content: text))
+                originalByPath[safe.rel] = text
+            }
+
+            do {
+                let matches = try AgentToolkitV3Core.batchReplace(
+                    files: collected,
+                    search: search,
+                    replacement: replacement,
+                    isRegex: isRegex,
+                    glob: effectiveGlob,
+                    caseSensitive: caseSensitive,
+                    maxFiles: maxFiles
+                )
+                guard !matches.isEmpty else {
+                    return (true, "No matches found for '\(search)' across \(collected.count) file(s).", [])
+                }
+                let totalReplacements = matches.reduce(0) { $0 + $1.replacementCount }
+                if dryRun {
+                    let preview = matches.map { "- \($0.path): \($0.replacementCount) replacement(s)" }.joined(separator: "\n")
+                    return (true, "Dry-run preview: \(totalReplacements) replacement(s) across \(matches.count) file(s) (no files modified):\n\(preview)", [])
+                }
+
+                let changes: [ProjectFileChange] = matches.map { m in
+                    ProjectFileChange(path: m.path, before: originalByPath[m.path], after: m.updatedContent)
+                }
+                try await projectAgent.applyVPSChanges(changes, label: "Agent Batch Replace (\(changes.count) files)", workspace: workspace)
+                let summaryLines = matches.map { "- \($0.path) (\($0.replacementCount))" }.joined(separator: "\n")
+                return (true, "Applied \(totalReplacements) replacement(s) across \(changes.count) file(s) in 1 atomic checkpoint:\n\(summaryLines)", changes.map(\.path))
+            } catch {
+                return (false, "Batch replace failed: \(error.localizedDescription)", [])
+            }
+
+        case .undoLastCheckpoint:
+            let appliedCheckpoints = projectAgent.checkpoints.filter { $0.state == .applied || $0.state == .recoveryRequired }
+            let targetSummary: ProjectCheckpointSummary? = {
+                for cpID in lastRunCheckpointIDs {
+                    if let match = appliedCheckpoints.first(where: { $0.id == cpID }) {
+                        return match
+                    }
+                }
+                return appliedCheckpoints.first ?? projectAgent.checkpoints.first
+            }()
+            guard let targetCP = targetSummary else {
+                return (false, "No workspace Checkpoint available to undo.", [])
+            }
+            guard targetCP.state != .restored else {
+                return (false, "Checkpoint '\(targetCP.label)' has already been restored.", [])
+            }
+            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
+                return (false, "Checkpoint rollback skipped: another workspace checkpoint operation is currently in progress.", [])
+            }
+            guard workspace.saveAllTabs() else {
+                return (false, "Checkpoint rollback failed: could not save open editor tabs before restoring '\(targetCP.label)'.", [])
+            }
+            projectAgent.errorMessage = nil
+            await projectAgent.restore(targetCP.id, workspace: workspace, ai: aiService)
+            if let err = projectAgent.errorMessage, !err.isEmpty {
+                return (false, "Checkpoint rollback failed: \(err)", [])
+            }
+            let updatedCP = projectAgent.checkpoints.first(where: { $0.id == targetCP.id })
+            guard updatedCP?.state == .restored else {
+                return (false, "Checkpoint rollback did not complete for '\(targetCP.label)' (workspace state unchanged).", [])
+            }
+            lastRunCheckpointIDs.removeAll { $0 == targetCP.id }
+            semanticIndexMutationEpoch &+= 1
+            semanticIndexCache = nil
+            return (true, "Restored checkpoint '\(targetCP.label)' (\(targetCP.count) file(s)). Workspace tabs and file tree synced.", [])
+
+        case .inspectLivePreview:
+            guard let telemetry = Self.livePreviewTelemetryProvider?() else {
+                return (true, "Live Preview telemetry unavailable (Live Server not initialized or preview panel closed).", [])
+            }
+            var lines: [String] = [
+                "Live Server Status: \(telemetry.isRunning ? "RUNNING" : "STOPPED")",
+                "URL: \(telemetry.url ?? "(none)")",
+                "Port: \(telemetry.port.map(String.init) ?? "(none)")"
+            ]
+            if telemetry.consoleErrors.isEmpty {
+                lines.append("F12 JS Console Errors: (none)")
+            } else {
+                lines.append("F12 JS Console Errors (\(telemetry.consoleErrors.count)):\n" + telemetry.consoleErrors.suffix(20).map { "- \($0)" }.joined(separator: "\n"))
+            }
+            if telemetry.networkErrors.isEmpty {
+                lines.append("Failed Network Requests: (none)")
+            } else {
+                lines.append("Failed Network Requests (\(telemetry.networkErrors.count)):\n" + telemetry.networkErrors.suffix(20).map { "- \($0)" }.joined(separator: "\n"))
+            }
+            return (true, lines.joined(separator: "\n"), [])
+
+        case .runHTTPRequest:
+            let rawURL = (invocation.arguments["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let telemetry = Self.livePreviewTelemetryProvider?()
+            let livePort = (telemetry?.isRunning == true) ? telemetry?.port : nil
+            guard AgentToolkitV3Core.isAllowedAgentHTTPURL(rawURL, allowedLiveServerPort: livePort),
+                  let url = URL(string: rawURL) else {
+                return (false, "Blocked unsafe HTTP URL (SSRF guard): \(rawURL)", [])
+            }
+            let rawMethod = (invocation.arguments["method"] ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let method = rawMethod.isEmpty ? "GET" : rawMethod
+            return await executeAgentHTTPRequest(
+                url: url,
+                method: method,
+                headersJSON: invocation.arguments["headers"],
+                body: invocation.arguments["body"],
+                allowedLiveServerPort: livePort
+            )
+
+        case .gitLogAndBranch:
+            let limit = max(1, min(25, Int(invocation.arguments["limit"] ?? "10") ?? 10))
+            var sections: [String] = []
+            var fetchedFromSSH = false
+
+            if sshService.isConnected, let remoteDir = sshService.remoteDirectoryBound(to: workspace.rootURL) {
+                let branchRes = await sshService.executeGitCommandOnVPS(["branch", "--show-current"], in: remoteDir, timeoutSeconds: 15)
+                let logRes = await sshService.executeGitCommandOnVPS(["log", "-n", "\(limit)", "--oneline"], in: remoteDir, timeoutSeconds: 15)
+                if branchRes.exitCode == 0 || logRes.exitCode == 0 {
+                    fetchedFromSSH = true
+                    let branch = branchRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    sections.append("Branch (VPS): \(branch.isEmpty ? "(detached)" : branch)")
+                    let logOut = logRes.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    sections.append("Recent Commits (last \(limit)):\n" + (logOut.isEmpty ? "(no commits)" : logOut))
+                }
+            }
+
+            if !fetchedFromSSH {
+                if let gitService {
+                    if gitService.commits.isEmpty {
+                        await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                    }
+                    sections.append("Branch: \(gitService.currentBranch) • Changed files: \(gitService.changedFiles.count)")
+                    let formatter = ISO8601DateFormatter()
+                    let commitLines = gitService.commits.prefix(limit).map { c in
+                        "[\(String(c.id.prefix(8)))] \(formatter.string(from: c.timestamp)) • \(c.message)"
+                    }
+                    sections.append("Recent Commits:\n" + (commitLines.isEmpty ? "(no local commits recorded yet)" : commitLines.joined(separator: "\n")))
+                } else {
+                    sections.append("Git service unavailable.")
+                }
+            }
+
+            // Scan workspace files for Git merge conflict markers
+            var conflictedFiles: [String] = []
+            let files = workspace.flattenFiles(in: workspace.fileTree)
+            for fileURL in files.prefix(150) {
+                let rel = workspace.relativePath(for: fileURL)
+                if AgentContextSecretGuard.isSensitivePath(rel) { continue }
+                if Self.hasSymlinkInRelativeChain(rel, under: workspace.rootURL) { continue }
+                if let text = readLiveText(url: fileURL, workspace: workspace, maxBytes: 256 * 1024),
+                   GitMergeConflictCore.hasConflictMarkers(text) {
+                    conflictedFiles.append(rel)
+                    if conflictedFiles.count >= 25 { break }
+                }
+            }
+            if conflictedFiles.isEmpty {
+                sections.append("Merge Conflicts: none detected.")
+            } else {
+                sections.append("Merge Conflicts (\(conflictedFiles.count) file(s)):\n" + conflictedFiles.map { "- \($0)" }.joined(separator: "\n"))
+            }
+            return (true, sections.joined(separator: "\n\n"), [])
+
+        case .resolveMergeConflict:
+            guard let rawPath = invocation.arguments["path"],
+                  let target = resolveSafeFile(rawPath, workspace: workspace) else {
+                return (false, "Invalid or restricted file path.", [])
+            }
+            guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
+                return (false, "Cannot edit read-only large file: \(target.rel)", [])
+            }
+            guard let liveText = readLiveText(url: target.url, workspace: workspace, maxBytes: 1024 * 1024) else {
+                return (false, "Could not read file: \(target.rel)", [])
+            }
+            let modeArg = (invocation.arguments["mode"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let choiceArg = (invocation.arguments["choice"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            let parsedLive = GitMergeConflictCore.parse(liveText)
+            guard !parsedLive.conflicts.isEmpty else {
+                return (true, "No Git merge conflict markers found in \(target.rel).", [])
+            }
+
+            if modeArg == "inspect" || (modeArg.isEmpty && choiceArg.isEmpty) {
+                let hunkSummaries = parsedLive.conflicts.map { block -> String in
+                    let curLabel = block.currentLabel.isEmpty ? "CURRENT" : block.currentLabel
+                    let incLabel = block.incomingLabel.isEmpty ? "INCOMING" : block.incomingLabel
+                    return """
+                    Conflict #\(block.index) (lines \(block.startLine)–\(block.endLine)): \(curLabel) vs \(incLabel)
+                    --- CURRENT ---
+                    \(String(block.currentContent.prefix(400)))
+                    --- INCOMING ---
+                    \(String(block.incomingContent.prefix(400)))
+                    """
+                }.joined(separator: "\n\n")
+                return (true, "Found \(parsedLive.conflicts.count) conflict(s) in \(target.rel):\n\n\(hunkSummaries)", [])
+            }
+
+            let resolvedChoice: MergeConflictChoice
+            switch choiceArg {
+            case "keep_current", "keepcurrent", "current", "ours":
+                resolvedChoice = .keepCurrent
+            case "keep_incoming", "keepincoming", "incoming", "theirs":
+                resolvedChoice = .keepIncoming
+            case "keep_both", "keepboth", "both":
+                resolvedChoice = .keepBoth
+            case "custom":
+                resolvedChoice = .custom
+            default:
+                return (false, "Invalid 'choice' ('\(choiceArg)'). Use keep_current, keep_incoming, keep_both, or custom.", [])
+            }
+
+            let customContent = invocation.arguments["custom_content"] ?? invocation.rawBody
+            if resolvedChoice == .custom && invocation.arguments["custom_content"] == nil && invocation.rawBody.isEmpty {
+                return (false, "Choice 'custom' requires a 'custom_content' argument.", [])
+            }
+
+            guard workspace.saveAllTabs() else {
+                return (false, "Could not save open editor tabs before resolving conflict in \(target.rel).", [])
+            }
+            guard let diskText = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024) else {
+                return (false, "Target file unreadable on disk: \(target.rel)", [])
+            }
+            var doc = GitMergeConflictCore.parse(diskText)
+            guard !doc.conflicts.isEmpty else {
+                return (true, "No merge conflicts remained in \(target.rel).", [])
+            }
+
+            if let rawIdx = invocation.arguments["conflict_index"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawIdx.isEmpty {
+                guard let idx = Int(rawIdx), idx >= 0 && idx < doc.conflicts.count else {
+                    return (false, "Invalid conflict_index '\(rawIdx)' (file has \(doc.conflicts.count) conflict(s), 0-based).", [])
+                }
+                doc.conflicts[idx].choice = resolvedChoice
+                if resolvedChoice == .custom {
+                    doc.conflicts[idx].customResolution = customContent
+                }
+            } else {
+                for i in doc.conflicts.indices {
+                    doc.conflicts[i].choice = resolvedChoice
+                    if resolvedChoice == .custom {
+                        doc.conflicts[i].customResolution = customContent
+                    }
+                }
+            }
+
+            let resolvedOutput = GitMergeConflictCore.applyResolutions(in: doc)
+            let change = ProjectFileChange(path: target.rel, before: diskText, after: resolvedOutput)
+            do {
+                try await projectAgent.applyVPSChanges([change], label: "Resolve Conflict \(target.rel)", workspace: workspace)
+                return (true, "Resolved conflict(s) in \(target.rel) using '\(choiceArg)' (remaining unresolved: \(doc.unresolvedCount), checkpoint saved).", [target.rel])
+            } catch {
+                return (false, "Failed to save resolved conflict: \(error.localizedDescription)", [])
+            }
+
+        case .inspectBuildErrors:
+            var parts: [String] = []
+            if let providerText = Self.latestBuildDiagnosticsProvider?().trimmingCharacters(in: .whitespacesAndNewlines),
+               !providerText.isEmpty {
+                parts.append("Latest Build Diagnostics:\n\(String(providerText.prefix(2500)))")
+            }
+            if let theosService {
+                let status = theosService.buildStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let errLines = theosService.buildLog
+                    .components(separatedBy: "\n")
+                    .filter { line in
+                        let low = line.lowercased()
+                        return low.contains(": error:") || low.contains("fatal error:") || low.contains("ld: ") || low.contains("make: ***")
+                    }
+                if !errLines.isEmpty {
+                    parts.append("Theos Build Errors (\(status)):\n" + errLines.prefix(25).joined(separator: "\n"))
+                }
+            }
+            let liveConsole = runner.consoleOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let consoleSource = liveConsole.isEmpty ? lastConsoleOutput : liveConsole
+            let consoleTrimmed = consoleSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !consoleTrimmed.isEmpty {
+                parts.append("Latest Console Output:\n\(String(consoleTrimmed.suffix(2000)))")
+            }
+            let diagTrimmed = diagnosticsSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !diagTrimmed.isEmpty {
+                parts.append("Workspace Diagnostics:\n\(String(diagTrimmed.prefix(2000)))")
+            } else if let intelligence, !intelligence.diagnostics.isEmpty {
+                let activeName = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) } ?? "(active)"
+                let lines = intelligence.diagnostics.prefix(25).map { d in
+                    "\(activeName):\(d.line):\(d.column) [\(d.severity.rawValue)] \(d.message)"
+                }
+                parts.append("Active File Diagnostics:\n" + lines.joined(separator: "\n"))
+            }
+            return (true, parts.isEmpty ? "No build or syntax errors detected." : parts.joined(separator: "\n\n"), [])
+
+        case .runProjectTests:
+            let explicitPath = (invocation.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitCmd = (invocation.arguments["command"] ?? invocation.rawBody).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // 1. Offline QuickJS / SQLite test file execution when a local .js/.sql file path is provided
+            if !explicitPath.isEmpty {
+                guard let target = resolveSafeFile(explicitPath, workspace: workspace),
+                      let source = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
+                    return (false, "Could not read local test file: \(explicitPath)", [])
+                }
+                let ext = target.url.pathExtension.lowercased()
+                if ext == "js" || ext == "mjs" || ext == "cjs" {
+                    let res = await runner.executeCodeSnapshot(
+                        code: source,
+                        language: .javascript,
+                        fileName: target.rel,
+                        stdin: "",
+                        sshService: nil,
+                        projectRoot: workspace.rootURL,
+                        entryPath: target.rel,
+                        bypassCache: true
+                    )
+                    return (!res.failed, "Local QuickJS Test (\(target.rel)) • Exit \(res.failed ? 1 : 0) • \(res.durationMs)ms\n\(String(res.output.suffix(4000)))", [])
+                } else if ext == "sql" {
+                    let cancelFlag = AgentCancelFlag()
+                    let sqlResult = await withTaskCancellationHandler {
+                        await Task.detached(priority: .userInitiated) {
+                            SQLiteRunnerCore.execute(
+                                sql: source,
+                                databasePath: ":memory:",
+                                timeoutSeconds: 6.0,
+                                maxRowsPerQuery: 200,
+                                isCancelled: { cancelFlag.isCancelled }
+                            )
+                        }.value
+                    } onCancel: {
+                        cancelFlag.cancel()
+                    }
+                    return (!sqlResult.failed, "Local SQLite Test (\(target.rel)) • Exit \(sqlResult.failed ? 1 : 0) • \(sqlResult.statementsExecuted) stmt(s)\n\(String(sqlResult.output.suffix(4000)))", [])
+                }
+            }
+
+            // 2. SSH VPS test suite execution (pytest / npm test / swift test / cargo test / go test)
+            let detectedCmd: String = {
+                if !explicitCmd.isEmpty { return explicitCmd }
+                let snapCmd = AgentTestSnapshot.suggestedCommand(root: workspace.rootURL)
+                if !snapCmd.isEmpty { return snapCmd }
+                return ProjectTestPresets.detect(in: workspace.rootURL).first?.command ?? ""
+            }()
+
+            if sshService.isConnected {
+                guard !detectedCmd.isEmpty else {
+                    return (false, "Could not auto-detect a project test command. Pass 'command' (e.g. 'pytest -q', 'npm test', 'swift test') or a local .js/.sql 'path'.", [])
+                }
+                if let result = await projectAgent.runTest(command: detectedCmd, workspace: workspace, ssh: sshService) {
+                    let statusTag = result.exitCode == 0 ? "PASSED" : "FAILED"
+                    return (
+                        result.exitCode == 0,
+                        "Test Command: \(detectedCmd)\nExit Code: \(result.exitCode) (\(statusTag))\n\n\(String(result.evidence.suffix(4000)))",
+                        []
+                    )
+                }
+                return (false, projectAgent.errorMessage ?? "SSH test command failed to execute.", [])
+            }
+
+            // 3. Offline fallback: auto-discover a local .js or .sql test file if SSH is disconnected
+            let candidateFiles = workspace.flattenFiles(in: workspace.fileTree)
+            if let localJSTest = candidateFiles.first(where: { url in
+                let name = url.lastPathComponent.lowercased()
+                return name == "test.js" || name == "tests.js" || name.hasSuffix(".test.js") || name.hasSuffix(".spec.js")
+            }), let safe = resolveSafeFile(workspace.relativePath(for: localJSTest), workspace: workspace),
+               let source = readLiveText(url: safe.url, workspace: workspace, maxBytes: 512 * 1024) {
+                let res = await runner.executeCodeSnapshot(
+                    code: source,
+                    language: .javascript,
+                    fileName: safe.rel,
+                    stdin: "",
+                    sshService: nil,
+                    projectRoot: workspace.rootURL,
+                    entryPath: safe.rel,
+                    bypassCache: true
+                )
+                return (!res.failed, "Offline QuickJS Test (\(safe.rel)) • Exit \(res.failed ? 1 : 0) • \(res.durationMs)ms\n\(String(res.output.suffix(4000)))", [])
+            }
+
+            let hintCmd = detectedCmd.isEmpty ? "project tests" : "'\(detectedCmd)'"
+            return (false, "No SSH VPS connected to run \(hintCmd), and no offline .js/.sql test file found. Connect an SSH VPS or pass a local .js/.sql 'path'.", [])
+
+        case .updateAgentTodo:
+            let rawTodos = invocation.arguments["todos"] ?? invocation.arguments["items"] ?? invocation.rawBody
+            let parsed = AgentToolkitV3Core.parseTodoItems(from: rawTodos)
+            liveTodoItems = parsed
+            let doneCount = parsed.filter { $0.status == .done }.count
+            if let active = parsed.first(where: { $0.status == .inProgress }) {
+                liveActivityLabel = active.title
+            }
+            let lines = parsed.map { item -> String in
+                let box: String
+                switch item.status {
+                case .done: box = "[x]"
+                case .inProgress: box = "[~]"
+                case .pending: box = "[ ]"
+                }
+                return "\(box) \(item.title)"
+            }
+            return (true, "Updated checklist (\(doneCount)/\(parsed.count) done):\n" + (lines.isEmpty ? "(empty)" : lines.joined(separator: "\n")), [])
+
         case .mcpTool:
             let qName = (invocation.arguments["qualified_name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !qName.isEmpty else {
@@ -2318,6 +3313,147 @@ public final class OnDeviceAgentService: ObservableObject {
             }
         }
         return resolvedCount > 0
+    }
+
+    private func executeAgentHTTPRequest(
+        url: URL,
+        method: String,
+        headersJSON: String?,
+        body: String?,
+        allowedLiveServerPort: Int?
+    ) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
+        guard let initialHost = url.host?.lowercased(), !initialHost.isEmpty else {
+            return (false, "Blocked URL without a valid host (SSRF guard): \(url.absoluteString)", [])
+        }
+        let isLocalLiveServer = (url.scheme?.lowercased() == "http")
+            && (initialHost == "127.0.0.1" || initialHost == "localhost")
+            && (allowedLiveServerPort != nil && url.port == allowedLiveServerPort)
+
+        if !isLocalLiveServer {
+            let dnsAllowed = await Task.detached(priority: .userInitiated) {
+                OnDeviceAgentService.resolveAndValidatePublicHost(initialHost)
+            }.value
+            guard dnsAllowed else {
+                return (false, "Blocked host resolving to non-public or private IP (SSRF DNS guard): \(initialHost)", [])
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        let delegate = SafeAgentHTTPRedirectDelegate(
+            allowedLiveServerPort: allowedLiveServerPort,
+            originalURL: url,
+            initialWasLocalhost: isLocalLiveServer
+        )
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 12
+        req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+
+        var hasContentType = false
+        let blockedHeaders: Set<String> = ["host", "content-length", "connection", "transfer-encoding", "proxy-authorization"]
+        if let rawHeaders = headersJSON?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHeaders.isEmpty,
+           let hData = rawHeaders.data(using: .utf8),
+           let hObj = try? JSONSerialization.jsonObject(with: hData) as? [String: Any] {
+            for (k, v) in hObj {
+                let cleanKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowerKey = cleanKey.lowercased()
+                guard !cleanKey.isEmpty,
+                      !cleanKey.contains("\r"),
+                      !cleanKey.contains("\n"),
+                      !blockedHeaders.contains(lowerKey) else { continue }
+                let strVal: String
+                if let s = v as? String {
+                    strVal = s
+                } else if let n = v as? NSNumber {
+                    #if canImport(CoreFoundation)
+                    if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                        strVal = n.boolValue ? "true" : "false"
+                    } else {
+                        strVal = n.stringValue
+                    }
+                    #else
+                    strVal = n.stringValue
+                    #endif
+                } else {
+                    continue
+                }
+                guard !strVal.contains("\r"), !strVal.contains("\n") else { continue }
+                req.setValue(strVal, forHTTPHeaderField: cleanKey)
+                if lowerKey == "content-type" { hasContentType = true }
+            }
+        }
+
+        if method != "GET" && method != "HEAD", let body, !body.isEmpty {
+            req.httpBody = Data(body.utf8)
+            let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !hasContentType && (trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[")) {
+                req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            }
+        }
+
+        let t0 = Date()
+        do {
+            let (bytes, response) = try await session.bytes(for: req)
+            if delegate.didBlockUnsafeRedirect {
+                let blockedTarget = delegate.blockedRedirectTarget
+                    ?? (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location")
+                    ?? "(unknown)"
+                return (false, "Blocked unsafe HTTP redirect (SSRF guard): \(blockedTarget)", [])
+            }
+            let effectiveLivePort = isLocalLiveServer ? allowedLiveServerPort : nil
+            if let finalURL = response.url?.absoluteString,
+               !AgentToolkitV3Core.isAllowedAgentHTTPURL(finalURL, allowedLiveServerPort: effectiveLivePort) {
+                return (false, "Blocked redirect to unsafe destination: \(finalURL)", [])
+            }
+
+            let maxReadBytes = 64 * 1024
+            var data = Data()
+            data.reserveCapacity(8192)
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                data.append(byte)
+                if data.count >= maxReadBytes { break }
+            }
+
+            let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var headerLines: [String] = []
+            if let http = response as? HTTPURLResponse {
+                let interestingKeys = ["content-type", "content-length", "location", "cache-control", "x-request-id"]
+                for (k, v) in http.allHeaderFields {
+                    let keyStr = String(describing: k)
+                    if interestingKeys.contains(keyStr.lowercased()) {
+                        headerLines.append("\(keyStr): \(v)")
+                    }
+                }
+            }
+
+            let maxBodyChars = 8192
+            let decoded = String(decoding: data, as: UTF8.self)
+            let truncated = decoded.count > maxBodyChars || data.count >= maxReadBytes
+            let bodyPreview = truncated
+                ? String(decoded.prefix(maxBodyChars)) + "\n… [truncated to 8 KiB]"
+                : decoded
+
+            var out = "HTTP \(statusCode) \(method) \(url.absoluteString) (\(elapsedMs)ms, \(data.count) bytes)"
+            if !headerLines.isEmpty {
+                out += "\nHeaders:\n" + headerLines.sorted().joined(separator: "\n")
+            }
+            if !bodyPreview.isEmpty {
+                out += "\n\nBody:\n\(bodyPreview)"
+            }
+            return ((200..<400).contains(statusCode), out, [])
+        } catch {
+            return (false, "HTTP request failed: \(error.localizedDescription)", [])
+        }
     }
 
     private func fetchPublicDocs(url: URL) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
@@ -2420,8 +3556,10 @@ public final class OnDeviceAgentService: ObservableObject {
         permissionLevel: AgentPermissionLevel,
         sshConnected: Bool,
         theosAvailable: Bool,
+        enabledTools: [AgentToolKind],
         memoryContext: String,
         workspaceRulesBlock: String,
+        customUserInstructions: String,
         semanticContextBlock: String,
         diagnosticsSummary: String,
         lastConsoleOutput: String,
@@ -2438,6 +3576,20 @@ public final class OnDeviceAgentService: ObservableObject {
             mcpSummaryBlock = "\nMCP External Tools: \(toolList)."
         }
 
+        let toolsSummaryBlock: String
+        if enabledTools.isEmpty && mcpTools.isEmpty {
+            toolsSummaryBlock = "Available Tools: None (direct answer mode)."
+        } else {
+            let readList = enabledTools.filter(\.isReadOnly).map { "`\($0.rawValue)`" }.joined(separator: ", ")
+            let mutateList = enabledTools.filter { !$0.isReadOnly && $0.isFileMutation }.map { "`\($0.rawValue)`" }.joined(separator: ", ")
+            let execList = enabledTools.filter { !$0.isReadOnly && !$0.isFileMutation }.map { "`\($0.rawValue)`" }.joined(separator: ", ")
+            var lines: [String] = ["Available Tools:"]
+            if !readList.isEmpty { lines.append("Read/Inspect: \(readList).") }
+            if !mutateList.isEmpty { lines.append("Write/Mutate: \(mutateList).") }
+            if !execList.isEmpty { lines.append("Run/Verify/Web: \(execList).") }
+            toolsSummaryBlock = lines.joined(separator: "\n") + mcpSummaryBlock
+        }
+
         var sections: [String] = [
             """
             You are an AI coding assistant with access to local workspace tools. Use tools when needed to inspect, search, edit, or verify code; be concise and reply in the user's language.
@@ -2452,22 +3604,24 @@ public final class OnDeviceAgentService: ObservableObject {
             - If native tool calling is unavailable, emit structured XML tool tags:
               <agent_tool name="TOOL_NAME">{"arg":"value"}</agent_tool>
             - For `patch_file`: <agent_tool name="patch_file" path="rel/path">\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n</agent_tool>
+            - For `apply_unified_diff`: <agent_tool name="apply_unified_diff" path="rel/path">\n@@ -1,3 +1,3 @@\n...\n</agent_tool>
             - For `write_file`: <agent_tool name="write_file" path="rel/path">\nfull content\n</agent_tool>
 
-            Available Tools:
-            Read/Inspect: `list_files`, `read_file`, `search_code`, `semantic_search`, `find_symbol`, `get_diagnostics`, `get_console_logs`, `git_status`, `git_diff`, `git_log`.
-            Write/Mutate: `patch_file`, `multi_edit`, `write_file`, `rename_move_file`, `delete_file`.
-            Run/Verify/Web: `run_local_js`, `run_local_sql`, `run_ssh_command`, `run_tests`, `trigger_theos_build`, `git_commit`, `web_fetch_docs`.\(mcpSummaryBlock)
+            \(toolsSummaryBlock)
 
             Hard Guardrails:
             - Always inspect files before modifying them. Never fabricate contents.
-            - Prefer `patch_file` or `multi_edit` (atomic checkpoint) over rewriting whole files.
+            - Prefer `patch_file`, `apply_unified_diff`, `multi_edit`, or `batch_replace_in_project` (atomic checkpoint) over rewriting whole files.
             - Never attempt to read or write `.env`, private keys, certificates, or paths outside the workspace.
             - Never fabricate test results; only report what tool output confirmed.
             - When finished, respond cleanly without any tool calls.
             """
         ]
 
+        let trimmedCustomInstructions = customUserInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCustomInstructions.isEmpty {
+            sections.append("Custom User Instructions:\n\(String(trimmedCustomInstructions.prefix(2000)))")
+        }
         if !workspaceRulesBlock.isEmpty {
             sections.append(workspaceRulesBlock)
         }

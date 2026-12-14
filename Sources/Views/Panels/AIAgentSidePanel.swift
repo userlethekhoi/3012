@@ -25,6 +25,7 @@ private extension View {
 private enum AgentPanelSheet: Identifiable {
     case projectTools(initialCommand: String?)
     case config
+    case quotaUsage
     case skillCreator
     case aiArena
     case hunkDiff(messageID: UUID, edits: [AgentProposedEdit])
@@ -36,6 +37,8 @@ private enum AgentPanelSheet: Identifiable {
             return "projectTools-\(cmd ?? "none")"
         case .config:
             return "config"
+        case .quotaUsage:
+            return "quotaUsage"
         case .skillCreator:
             return "skillCreator"
         case .aiArena:
@@ -81,11 +84,752 @@ private enum AgentPanelAlert: Identifiable {
     }
 }
 
-// MARK: - Full-Screen ChatGPT / Claude / Gemini Mobile AI Workspace
+// MARK: - Decoupled Leaf Subviews (Prevent Message Timeline Invalidations)
+
+/// Leaf observer that ONLY re-renders when `AIQuotaTrackerService.shared` updates.
+private struct StudioActiveQuotaPill: View {
+    @ObservedObject private var quotaTracker = AIQuotaTrackerService.shared
+    let profile: AIProviderProfile?
+    let localAccounts: [LocalAIAccountRecord]
+    let theme: StudioAIChatTheme
+
+    var body: some View {
+        Group {
+            let _ = quotaTracker.revision
+            if let profile {
+                let status = quotaTracker.status(for: profile, localAccounts: localAccounts)
+                if !status.policy.isUnlimitedLocal {
+                    let primaryFrac = status.primarySummary.usedFraction ?? 0
+                    let weeklyFrac = status.weeklySummary.usedFraction ?? 0
+                    let peakFrac = max(primaryFrac, weeklyFrac)
+                    let isLive = status.primarySummary.isLiveServerMetric || status.weeklySummary.isLiveServerMetric
+
+                    if peakFrac >= 0.75 {
+                        let dotColor = StudioProgressBar.statusColor(for: peakFrac)
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 5, height: 5)
+                            Text("\(Int((min(1.0, peakFrac) * 100.0).rounded()))%")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(dotColor)
+                        }
+                    } else if isLive {
+                        Circle()
+                            .fill(theme.positive)
+                            .frame(width: 5, height: 5)
+                    } else if status.primarySummary.requestsUsed > 0 || status.weeklySummary.requestsUsed > 0 {
+                        Circle()
+                            .fill(theme.accent.opacity(0.70))
+                            .frame(width: 5, height: 5)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-size leaf observer bridging ONLY boolean `onDeviceAgent.isRunning` transitions to root state.
+private struct StudioAgentLifecycleObserver: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    @Binding var isAgentRunning: Bool
+    let onRunStateChanged: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                if isAgentRunning != onDeviceAgent.isRunning {
+                    isAgentRunning = onDeviceAgent.isRunning
+                }
+            }
+            .onChange(of: onDeviceAgent.isRunning) { running in
+                isAgentRunning = running
+                onRunStateChanged()
+            }
+    }
+}
+
+/// Zero-size leaf observer auto-scrolling timeline on agent tool steps without invalidating parent.
+private struct StudioAgentScrollTriggerView: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let autoFollowBottom: Bool
+    let scrollProxy: ScrollViewProxy
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: onDeviceAgent.steps.count) { _ in
+                guard autoFollowBottom else { return }
+                scrollProxy.scrollTo("agent-chat-bottom", anchor: .bottom)
+            }
+    }
+}
+
+/// 1-Line Collapsible Live Process Capsule (32pt height collapsed by default; expands to todos or plan steps).
+/// Observes ONLY `onDeviceAgent` so mid-run updates never redraw the chat timeline.
+private struct StudioLiveProcessDock: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let fallbackPlan: AgentExecutionPlan?
+    let theme: StudioAIChatTheme
+    let isVietnamese: Bool
+    let isBusy: Bool
+    let onStop: () -> Void
+    let onExecutePlan: (AgentExecutionPlan) -> Void
+
+    @State private var isExpanded: Bool = false
+    @State private var dismissedPlanID: UUID? = nil
+
+    private var activePlan: AgentExecutionPlan? {
+        if let live = onDeviceAgent.activePlan {
+            return live
+        }
+        if let fallbackPlan, fallbackPlan.id != dismissedPlanID {
+            return fallbackPlan
+        }
+        return nil
+    }
+
+    private var shouldDisplay: Bool {
+        onDeviceAgent.isRunning
+            || !onDeviceAgent.liveTodoItems.isEmpty
+            || activePlan != nil
+    }
+
+    private var headerLabel: String {
+        let liveAct = onDeviceAgent.liveActivityLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !liveAct.isEmpty { return liveAct }
+        let toolSum = onDeviceAgent.currentToolSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !toolSum.isEmpty { return toolSum }
+        if let plan = activePlan, !plan.title.isEmpty { return plan.title }
+        if let banner = onDeviceAgent.statusBanner, !banner.isEmpty { return banner }
+        return isVietnamese ? "Đang xử lý…" : "Working…"
+    }
+
+    private var counterBadge: String? {
+        let todos = onDeviceAgent.liveTodoItems
+        if !todos.isEmpty {
+            let done = todos.filter { $0.status == .done }.count
+            return "\(done)/\(todos.count)"
+        }
+        if let plan = activePlan, !plan.steps.isEmpty {
+            return "\(plan.completedCount)/\(plan.steps.count)"
+        }
+        if onDeviceAgent.isRunning && onDeviceAgent.currentTurn > 0 {
+            return "\(onDeviceAgent.currentTurn)/\(onDeviceAgent.maxSteps)"
+        }
+        return nil
+    }
+
+    private var isExpandable: Bool {
+        !onDeviceAgent.liveTodoItems.isEmpty || (activePlan?.steps.isEmpty == false)
+    }
+
+    private var isAllComplete: Bool {
+        guard !onDeviceAgent.isRunning else { return false }
+        let todos = onDeviceAgent.liveTodoItems
+        if !todos.isEmpty {
+            return todos.allSatisfy { $0.status == .done }
+        }
+        if let plan = activePlan, !plan.steps.isEmpty {
+            return plan.completedCount == plan.steps.count
+        }
+        return false
+    }
+
+    var body: some View {
+        Group {
+            if shouldDisplay {
+                VStack(alignment: .leading, spacing: 0) {
+                // Collapsed 32pt 1-Line Capsule Row
+                HStack(spacing: 7) {
+                    Button {
+                        guard isExpandable else { return }
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 7) {
+                            if onDeviceAgent.isRunning {
+                                StudioThinkingRingView(size: 12, lineWidth: 1.6)
+                            } else if isAllComplete {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(theme.positive)
+                            } else {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(theme.accent)
+                            }
+
+                            Text(headerLabel)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.textPrimary)
+                                .lineLimit(1)
+
+                            if let counterBadge {
+                                Text("· \(counterBadge)")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(theme.textSecondary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            if isExpandable {
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(theme.textSecondary)
+                            }
+
+                            Spacer(minLength: 4)
+                        }
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if onDeviceAgent.isRunning {
+                        Button {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            onStop()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(theme.destructive)
+                                .frame(width: 24, height: 24)
+                                .background(theme.destructive.opacity(theme.isDark ? 0.18 : 0.12))
+                                .clipShape(Circle())
+                                .overlay(
+                                    Circle()
+                                        .stroke(theme.destructive.opacity(0.36), lineWidth: 0.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isVietnamese ? "Dừng tiến trình" : "Stop Process")
+                    } else {
+                        Button {
+                            if let plan = activePlan {
+                                dismissedPlanID = plan.id
+                            }
+                            onDeviceAgent.activePlan = nil
+                            onDeviceAgent.clearLiveTodoItems()
+                            isExpanded = false
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(theme.textSecondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isVietnamese ? "Ẩn tiến trình" : "Dismiss Process")
+                    }
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 32)
+
+                // Expanded Compact Checklist
+                if isExpanded && isExpandable {
+                    Rectangle()
+                        .fill(theme.border)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+
+                    expandedChecklistBody
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                }
+            }
+            .background(theme.surface)
+            .clipShape(
+                RoundedRectangle(
+                    cornerRadius: isExpanded ? 14 : 16,
+                    style: .continuous
+                )
+            )
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: isExpanded ? 14 : 16,
+                    style: .continuous
+                )
+                .stroke(
+                    onDeviceAgent.isRunning
+                        ? theme.accent.opacity(theme.isDark ? 0.36 : 0.28)
+                        : theme.border,
+                    lineWidth: 0.5
+                )
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .onChange(of: fallbackPlan?.id) { newID in
+                if let newID, newID != dismissedPlanID {
+                    dismissedPlanID = nil
+                }
+            }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var expandedChecklistBody: some View {
+        let todos = onDeviceAgent.liveTodoItems
+        if !todos.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(todos) { item in
+                    HStack(spacing: 7) {
+                        todoStatusIcon(item.status)
+                            .frame(width: 13, height: 13)
+                        Text(item.title)
+                            .strikethrough(item.status == .done)
+                            .font(.system(size: 11.5, weight: item.status == .inProgress ? .semibold : .regular))
+                            .foregroundColor(
+                                item.status == .done ? theme.textSecondary : theme.textPrimary
+                            )
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        } else if let plan = activePlan {
+            VStack(alignment: .leading, spacing: 6) {
+                StudioProgressBar(
+                    progress: plan.progressRatio,
+                    theme: theme,
+                    height: 3.5,
+                    overrideColor: plan.progressRatio >= 1.0 ? theme.positive : theme.accent
+                )
+
+                ForEach(plan.steps) { step in
+                    HStack(alignment: .top, spacing: 7) {
+                        planStepIcon(step.status)
+                            .frame(width: 13, height: 13)
+                            .padding(.top, 1.5)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(step.title)
+                                .strikethrough(step.status == .done)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(
+                                    step.status == .done ? theme.textSecondary : theme.textPrimary
+                                )
+                            if !step.detail.isEmpty {
+                                Text(step.detail)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(theme.textSecondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                if !plan.isApproved && !isBusy {
+                    HStack {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Thực thi Plan" : "Execute Plan",
+                            icon: "play.fill",
+                            tone: .solidAccent,
+                            theme: theme,
+                            height: 26,
+                            horizontalPadding: 11
+                        ) {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            onExecutePlan(plan)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func todoStatusIcon(_ status: AgentTodoItem.Status) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle")
+                .font(.system(size: 10.5))
+                .foregroundColor(theme.textSecondary)
+        case .inProgress:
+            StudioThinkingRingView(size: 11, lineWidth: 1.5)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundColor(theme.positive)
+        }
+    }
+
+    @ViewBuilder
+    private func planStepIcon(_ status: AgentPlanStep.Status) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle")
+                .font(.system(size: 10.5))
+                .foregroundColor(theme.textSecondary)
+        case .inProgress:
+            StudioThinkingRingView(size: 11, lineWidth: 1.5)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundColor(theme.positive)
+        case .failed:
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundColor(theme.destructive)
+        }
+    }
+}
+
+/// Slim Floating Approval Dock directly above composer. Observes ONLY `onDeviceAgent`.
+private struct StudioApprovalDock: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let theme: StudioAIChatTheme
+    let isVietnamese: Bool
+    let onStopRun: () -> Void
+
+    @State private var isPreviewExpanded: Bool = false
+
+    var body: some View {
+        Group {
+            if let approval = onDeviceAgent.pendingApproval {
+                let tool = approval.invocation.tool
+            let compactTarget: String = {
+                let trimmedReason = approval.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedReason.isEmpty { return trimmedReason }
+                return approval.previewText
+                    .components(separatedBy: .newlines)
+                    .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+            }()
+
+            VStack(alignment: .leading, spacing: 7) {
+                // 1-Line Tool Header + Target Summary
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isPreviewExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: tool.symbol)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(theme.warning)
+
+                        Text(tool.localizedName(isVietnamese: isVietnamese))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(theme.textPrimary)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        if !compactTarget.isEmpty {
+                            Text("· \(compactTarget)")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if !approval.previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Image(systemName: isPreviewExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(theme.textSecondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isPreviewExpanded, !approval.previewText.isEmpty {
+                    ScrollView {
+                        Text(approval.previewText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(theme.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 82)
+                    .padding(7)
+                    .background(theme.codeBody)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(theme.border, lineWidth: 0.5)
+                    )
+                }
+
+                // Single Sleek Row of 28pt Micro-Pills
+                HStack(spacing: 6) {
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Duyệt" : "Approve",
+                        icon: "checkmark",
+                        tone: .solidAccent,
+                        theme: theme,
+                        height: 28,
+                        horizontalPadding: 11
+                    ) {
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        isPreviewExpanded = false
+                        onDeviceAgent.resolvePendingApproval(.approveOnce)
+                    }
+
+                    if tool != .deleteFile && tool != .gitCommit {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Cả phiên" : "Allow Session",
+                            tone: .neutral,
+                            theme: theme,
+                            height: 28,
+                            horizontalPadding: 10
+                        ) {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            isPreviewExpanded = false
+                            onDeviceAgent.resolvePendingApproval(.allowToolForSession)
+                        }
+                    }
+
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Từ chối" : "Deny",
+                        tone: .neutral,
+                        theme: theme,
+                        height: 28,
+                        horizontalPadding: 10
+                    ) {
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        isPreviewExpanded = false
+                        onDeviceAgent.resolvePendingApproval(.deny)
+                    }
+
+                    Spacer(minLength: 2)
+
+                    StudioIconChipButton(
+                        systemImage: "xmark",
+                        theme: theme,
+                        size: 28,
+                        iconSize: 11,
+                        weight: .bold,
+                        tint: theme.destructive,
+                        fill: theme.destructive.opacity(theme.isDark ? 0.16 : 0.11),
+                        borderColor: theme.destructive.opacity(0.36),
+                        accessibilityLabel: isVietnamese ? "Dừng Agent" : "Stop Agent Run"
+                    ) {
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        isPreviewExpanded = false
+                        onStopRun()
+                    }
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(theme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(theme.warning.opacity(0.42), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            }
+        }
+    }
+}
+
+/// Slim 30pt Run Summary Micro-Bar shown after Agent edits files. Observes ONLY `onDeviceAgent`.
+private struct StudioRunSummaryMicroBar: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let theme: StudioAIChatTheme
+    let isVietnamese: Bool
+    let isBusy: Bool
+    let isRollingBack: Bool
+    let isApplyingCheckpoint: Bool
+    let onInspectDiff: () -> Void
+    let onUndoRun: () -> Void
+
+    var body: some View {
+        Group {
+            let count = onDeviceAgent.lastRunModifiedFiles.count
+            if count > 0 && !onDeviceAgent.isRunning {
+            let canRollback = !onDeviceAgent.lastRunCheckpointIDs.isEmpty
+
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(theme.positive)
+
+                Text(
+                    isVietnamese
+                        ? "Đã sửa \(count) file"
+                        : "Edited \(count) file\(count == 1 ? "" : "s")"
+                )
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+                .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                StudioMicroPillButton(
+                    title: "Diff",
+                    icon: "text.magnifyingglass",
+                    tone: .accent,
+                    theme: theme,
+                    height: 26,
+                    horizontalPadding: 8
+                ) {
+                    onInspectDiff()
+                }
+
+                if canRollback {
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Hoàn tác" : "Undo",
+                        icon: "arrow.uturn.backward",
+                        tone: .warning,
+                        theme: theme,
+                        height: 26,
+                        horizontalPadding: 8,
+                        isLoading: isRollingBack,
+                        isDisabled: isBusy || isApplyingCheckpoint
+                    ) {
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        onUndoRun()
+                    }
+                }
+
+                StudioIconChipButton(
+                    systemImage: "xmark",
+                    theme: theme,
+                    size: 24,
+                    iconSize: 9.5,
+                    weight: .bold,
+                    tint: theme.textSecondary,
+                    fill: theme.elevatedChip,
+                    accessibilityLabel: isVietnamese ? "Ẩn tóm tắt" : "Dismiss Summary"
+                ) {
+                    onDeviceAgent.clearLastRunSummary()
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 5)
+            .frame(height: 30)
+            .background(theme.surface)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(theme.positive.opacity(0.32), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            }
+        }
+    }
+}
+
+/// Leaf menu toggle observing `AgentBackgroundCoordinator.shared` without invalidating parent timeline.
+private struct StudioBackgroundKeepAliveMenuButton: View {
+    @ObservedObject private var coordinator = AgentBackgroundCoordinator.shared
+    let title: String
+
+    var body: some View {
+        Button {
+            coordinator.enableBackgroundExecution.toggle()
+        } label: {
+            if coordinator.enableBackgroundExecution {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Label(title, systemImage: "clock")
+            }
+        }
+    }
+}
+
+/// Leaf menu toggle observing `onDeviceAgent.autoVerifyAfterEdit` without invalidating parent timeline.
+private struct StudioAutoVerifyMenuButton: View {
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let title: String
+
+    var body: some View {
+        Button {
+            onDeviceAgent.autoVerifyAfterEdit.toggle()
+        } label: {
+            if onDeviceAgent.autoVerifyAfterEdit {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Label(title, systemImage: "stethoscope")
+            }
+        }
+    }
+}
+
+/// Decoupled host bridging `onDeviceAgent` permission/step settings & `aiService` reasoningEffort into `AIChatComposerView`.
+private struct StudioComposerHostView: View {
+    @ObservedObject var aiService: AIAgentService
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let isSubmittingPrompt: Bool
+    let palette: IDEColorPalette
+    let isVietnamese: Bool
+    let workspaceRootPath: String
+    let relativeFilePaths: [String]
+    let activeTabTitle: String?
+    let activeTabRelativePath: String?
+    let hasSelectionSnippet: Bool
+    @Binding var editDraftText: String?
+
+    let onCaptureLivePreview: (() async -> Data?)?
+    let onOpenSkillCreator: () -> Void
+    let onCompact: () -> Void
+    let onPreviewImage: (AIAttachmentImage) -> Void
+    let onSubmitPrompt: (String, [AIAttachmentImage]) -> Void
+    let onEnqueuePrompt: (String) -> Void
+    let onStopGeneration: () -> Void
+
+    var body: some View {
+        AIChatComposerView(
+            activeChatMode: aiService.activeChatMode,
+            reasoningEffort: aiService.reasoningEffort,
+            permissionLevel: onDeviceAgent.permissionLevel,
+            maxSteps: onDeviceAgent.maxSteps,
+            autoVerifyAfterEdit: onDeviceAgent.autoVerifyAfterEdit,
+            hasSessionToolGrants: !onDeviceAgent.sessionAllowedTools.isEmpty,
+            isBusy: aiService.isThinking || onDeviceAgent.isRunning,
+            isSubmittingPrompt: isSubmittingPrompt,
+            palette: palette,
+            isVietnamese: isVietnamese,
+            workspaceRootPath: workspaceRootPath,
+            skills: aiService.allSkills,
+            relativeFilePaths: relativeFilePaths,
+            activeTabTitle: activeTabTitle,
+            activeTabRelativePath: activeTabRelativePath,
+            hasSelectionSnippet: hasSelectionSnippet,
+            editDraftText: $editDraftText,
+            onCaptureLivePreview: onCaptureLivePreview,
+            onChangeMode: { mode in
+                aiService.activeChatMode = mode
+            },
+            onChangeReasoningEffort: { effort in
+                aiService.reasoningEffort = effort
+            },
+            onChangePermission: { level in
+                onDeviceAgent.permissionLevel = level
+            },
+            onChangeMaxSteps: { limit in
+                onDeviceAgent.maxSteps = limit
+            },
+            onToggleAutoVerify: {
+                onDeviceAgent.autoVerifyAfterEdit.toggle()
+            },
+            onRevokeSessionGrants: {
+                onDeviceAgent.resetSessionPermissions()
+            },
+            onOpenSkillCreator: onOpenSkillCreator,
+            onCompact: onCompact,
+            onPreviewImage: onPreviewImage,
+            onSubmitPrompt: onSubmitPrompt,
+            onEnqueuePrompt: onEnqueuePrompt,
+            onStopGeneration: onStopGeneration
+        )
+    }
+}
+
+// MARK: - Studio AI Mobile Workspace Side Panel
 
 public struct AIAgentSidePanel: View {
     @ObservedObject var aiService: AIAgentService
-    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    private let onDeviceAgent: OnDeviceAgentService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var preferences: EditorPreferences
@@ -103,7 +847,7 @@ public struct AIAgentSidePanel: View {
     var onCaptureLivePreview: (() async -> Data?)?
     var onInsertCodeInEditor: ((String) -> Void)?
 
-    // UI & cached state (NEVER holds composer typing state or live streamState!)
+    // UI & cached state (NEVER observes streamState, quotaTracker, or mid-run onDeviceAgent updates!)
     @State private var showHistoryDrawer: Bool = false
     @State private var editDraftText: String? = nil
     @State private var statusNotice: String? = nil
@@ -113,13 +857,13 @@ public struct AIAgentSidePanel: View {
     @State private var newSkillTitle: String = ""
     @State private var newSkillInstruction: String = ""
     @State private var showContextInspector: Bool = false
-    @State private var isLivePlanExpanded: Bool = true
     @State private var cachedWorkspaceTree: String = ""
     @State private var cachedRelativeFilePaths: [String] = []
     @State private var cachedContextUsage: AgentContextUsage = AgentContextUsage(usedTokens: 0, windowTokens: 128_000)
     @State private var autoFollowBottom: Bool = true
     @State private var lastBottomAnchorMaxY: CGFloat = 0
     @State private var lastViewportHeight: CGFloat = 0
+    @State private var isAgentRunning: Bool = false
     @State private var isSubmittingPrompt: Bool = false
     @State private var isReviewingAlternateModel: Bool = false
     @State private var isRollingBackLastRun: Bool = false
@@ -163,7 +907,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private var isBusy: Bool {
-        aiService.isThinking || onDeviceAgent.isRunning
+        aiService.isThinking || isAgentRunning
     }
 
     private var isVN: Bool {
@@ -182,8 +926,8 @@ public struct AIAgentSidePanel: View {
         AIChatBrandingHelper.shortModelName(aiService.modelName, fallback: activeProviderTitle)
     }
 
-    private var currentLivePlan: AgentExecutionPlan? {
-        onDeviceAgent.activePlan ?? aiService.messages.last(where: { $0.executionPlan != nil })?.executionPlan
+    private var latestMessagePlan: AgentExecutionPlan? {
+        aiService.messages.last(where: { $0.executionPlan != nil })?.executionPlan
     }
 
     private var latestPendingDiffContext: (messageID: UUID, edits: [AgentProposedEdit])? {
@@ -200,7 +944,6 @@ public struct AIAgentSidePanel: View {
         isActiveProfileBusinessIsolated()
             || cachedContextUsage.ratio >= 0.50
             || showContextInspector
-            || !onDeviceAgent.lastRunModifiedFiles.isEmpty
     }
 
     private var activeAlertTitle: String {
@@ -221,13 +964,23 @@ public struct AIAgentSidePanel: View {
 
     public var body: some View {
         let palette = preferences.activePalette
+        let theme = StudioAIChatTheme.resolve(for: palette)
 
         GeometryReader { containerGeo in
             ZStack(alignment: .leading) {
-                mainChatWorkspace(palette: palette)
+                mainChatWorkspace(palette: palette, theme: theme)
+
+                // Zero-size decoupled lifecycle bridge for `onDeviceAgent.isRunning`
+                StudioAgentLifecycleObserver(
+                    onDeviceAgent: onDeviceAgent,
+                    isAgentRunning: $isAgentRunning
+                ) {
+                    refreshContextBudget()
+                    drainQueuedPromptIfIdle()
+                }
 
                 if showHistoryDrawer {
-                    Color.black.opacity(0.38)
+                    Color.black.opacity(theme.isDark ? 0.46 : 0.30)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -247,6 +1000,7 @@ public struct AIAgentSidePanel: View {
                             aiService.switchSession(to: sessionID)
                             onDeviceAgent.activePlan = nil
                             onDeviceAgent.clearLastRunSummary()
+                            onDeviceAgent.clearLiveTodoItems()
                             autoFollowBottom = true
                             refreshContextBudget()
                         },
@@ -256,7 +1010,11 @@ public struct AIAgentSidePanel: View {
                         onDeleteSession: { sessionID in
                             aiService.deleteSession(id: sessionID)
                             onDeviceAgent.activePlan = nil
+                            onDeviceAgent.clearLiveTodoItems()
                             refreshContextBudget()
+                        },
+                        onOpenQuotaUsage: {
+                            activeSheet = .quotaUsage
                         },
                         onOpenAISettings: {
                             activeSheet = .config
@@ -293,10 +1051,13 @@ public struct AIAgentSidePanel: View {
                 }
             }
         }
-        .background(Color(hex: palette.editorBackground))
+        .background(theme.canvas)
         .onAppear {
+            isAgentRunning = onDeviceAgent.isRunning
             refreshWorkspaceCache()
             refreshContextBudget()
+            aiService.prewarmActiveProviderConnection()
+            onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
             if !aiService.queuedPrompts.isEmpty && !isBusy {
                 drainQueuedPromptIfIdle()
             }
@@ -311,9 +1072,11 @@ public struct AIAgentSidePanel: View {
             activeSheet = nil
             showHistoryDrawer = false
             onDeviceAgent.stop()
+            onDeviceAgent.clearLiveTodoItems()
             statusNotice = nil
             refreshWorkspaceCache()
             refreshContextBudget()
+            onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
         }
         .onChange(of: aiService.messages.count) { _ in
             refreshContextBudget()
@@ -322,14 +1085,12 @@ public struct AIAgentSidePanel: View {
             refreshContextBudget()
             drainQueuedPromptIfIdle()
         }
-        .onChange(of: onDeviceAgent.isRunning) { _ in
-            refreshContextBudget()
-            drainQueuedPromptIfIdle()
-        }
         .onChange(of: aiService.activeProfileID) { _ in
             if onDeviceAgent.isRunning {
                 onDeviceAgent.stop()
             }
+            aiService.prewarmActiveProviderConnection()
+            onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
             refreshContextBudget()
         }
         .sheet(item: $activeSheet) { sheet in
@@ -351,6 +1112,9 @@ public struct AIAgentSidePanel: View {
 
             case .config:
                 AIProviderSettingsSheet(aiService: aiService)
+
+            case .quotaUsage:
+                AIQuotaUsageSheet(aiService: aiService)
 
             case .skillCreator:
                 skillCreatorSheet
@@ -465,87 +1229,108 @@ public struct AIAgentSidePanel: View {
 
     // MARK: - Main Workspace Column
 
-    private func mainChatWorkspace(palette: IDEColorPalette) -> some View {
+    private func mainChatWorkspace(palette: IDEColorPalette, theme: StudioAIChatTheme) -> some View {
         VStack(spacing: 0) {
-            topNavigationBar(palette: palette)
+            topNavigationBar(theme: theme)
 
             if shouldShowConditionalStatusStrip {
-                conditionalStatusStrip(palette: palette)
+                conditionalStatusStrip(theme: theme)
             }
 
             if showContextInspector {
-                contextInspectorPanel(palette: palette)
+                contextInspectorPanel(theme: theme)
             }
 
-            if let livePlan = currentLivePlan {
-                livePlanChecklistBanner(plan: livePlan, palette: palette)
-            }
+            // Decoupled 1-Line Collapsible Live Process Capsule (32pt collapsed default)
+            StudioLiveProcessDock(
+                onDeviceAgent: onDeviceAgent,
+                fallbackPlan: latestMessagePlan,
+                theme: theme,
+                isVietnamese: isVN,
+                isBusy: isBusy,
+                onStop: {
+                    stopActiveGeneration()
+                },
+                onExecutePlan: { plan in
+                    executeApprovedPlan(plan, sourceMessageID: nil)
+                }
+            )
 
-            Divider().overlay(AIChatBrandingHelper.subtleHairlineColor(palette))
+            Rectangle()
+                .fill(theme.border)
+                .frame(height: 0.5)
 
             if aiService.messages.isEmpty {
-                emptyCanvasView(palette: palette)
+                emptyCanvasView(theme: theme)
             } else {
-                chatTimelineView(palette: palette)
+                chatTimelineView(palette: palette, theme: theme)
             }
 
-            // Sticky Approval Card (always reachable directly above composer)
-            if let approval = onDeviceAgent.pendingApproval {
-                stickyApprovalCard(approval, palette: palette)
-            }
+            // Slim Floating Approval Dock (Decoupled leaf observing only onDeviceAgent)
+            StudioApprovalDock(
+                onDeviceAgent: onDeviceAgent,
+                theme: theme,
+                isVietnamese: isVN,
+                onStopRun: {
+                    suppressNextQueueDrain = true
+                    onDeviceAgent.resolvePendingApproval(.stopRun)
+                }
+            )
 
-            // Floating Pending Diff Summary Bar
+            // Slim 30pt Pending Diff Micro-Bar
             if let pendingDiff = latestPendingDiffContext {
-                pendingDiffSummaryBar(
+                pendingDiffMicroBar(
                     messageID: pendingDiff.messageID,
                     edits: pendingDiff.edits,
-                    palette: palette
+                    theme: theme
                 )
             }
 
+            // Slim 30pt Post-Run Modified Files Micro-Bar (Decoupled leaf observing only onDeviceAgent)
+            StudioRunSummaryMicroBar(
+                onDeviceAgent: onDeviceAgent,
+                theme: theme,
+                isVietnamese: isVN,
+                isBusy: isBusy,
+                isRollingBack: isRollingBackLastRun,
+                isApplyingCheckpoint: projectAgent.isApplying || workspace.isApplyingAgentCheckpoint,
+                onInspectDiff: {
+                    if let pendingDiff = latestPendingDiffContext {
+                        activeSheet = .hunkDiff(messageID: pendingDiff.messageID, edits: pendingDiff.edits)
+                    } else if let latestEditedMsg = aiService.messages.last(where: { !$0.proposedEdits.isEmpty }) {
+                        activeSheet = .hunkDiff(messageID: latestEditedMsg.id, edits: latestEditedMsg.proposedEdits)
+                    } else {
+                        activeSheet = .projectTools(initialCommand: nil)
+                    }
+                },
+                onUndoRun: {
+                    rollbackLastAgentRun()
+                }
+            )
+
             // Prompt Queue Bar
             if !aiService.queuedPrompts.isEmpty {
-                promptQueueBar(palette: palette)
+                promptQueueBar(theme: theme)
             }
 
             // Transient Status / Error Notices
-            statusBannersSection(palette: palette)
+            statusBannersSection(theme: theme)
 
-            // Isolated Floating Pill Composer (owns all typing & dictation state)
+            // Isolated Studio Floating Pill Composer
             let activeRel = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
-            AIChatComposerView(
-                activeChatMode: aiService.activeChatMode,
-                permissionLevel: onDeviceAgent.permissionLevel,
-                maxSteps: onDeviceAgent.maxSteps,
-                autoVerifyAfterEdit: onDeviceAgent.autoVerifyAfterEdit,
-                hasSessionToolGrants: !onDeviceAgent.sessionAllowedTools.isEmpty,
-                isBusy: isBusy,
+            StudioComposerHostView(
+                aiService: aiService,
+                onDeviceAgent: onDeviceAgent,
                 isSubmittingPrompt: isSubmittingPrompt,
                 palette: palette,
                 isVietnamese: isVN,
                 workspaceRootPath: workspace.rootURL.path,
-                skills: aiService.allSkills,
                 relativeFilePaths: cachedRelativeFilePaths,
                 activeTabTitle: workspace.activeTab?.title,
                 activeTabRelativePath: activeRel,
                 hasSelectionSnippet: workspace.selectedSnippetInActiveTab() != nil,
                 editDraftText: $editDraftText,
                 onCaptureLivePreview: onCaptureLivePreview,
-                onChangeMode: { mode in
-                    aiService.activeChatMode = mode
-                },
-                onChangePermission: { level in
-                    onDeviceAgent.permissionLevel = level
-                },
-                onChangeMaxSteps: { limit in
-                    onDeviceAgent.maxSteps = limit
-                },
-                onToggleAutoVerify: {
-                    onDeviceAgent.autoVerifyAfterEdit.toggle()
-                },
-                onRevokeSessionGrants: {
-                    onDeviceAgent.resetSessionPermissions()
-                },
                 onOpenSkillCreator: {
                     activeSheet = .skillCreator
                 },
@@ -568,113 +1353,103 @@ public struct AIAgentSidePanel: View {
                     stopActiveGeneration()
                 }
             )
-            .padding(.top, 4)
+            .padding(.top, 5)
         }
-        .background(Color(hex: palette.editorBackground))
+        .background(theme.canvas)
     }
 
-    // MARK: - 1. Clean 3-Item Top Bar (48pt Height)
+    // MARK: - 1. Minimal 44pt Studio Top Bar
 
-    private func topNavigationBar(palette: IDEColorPalette) -> some View {
+    private func topNavigationBar(theme: StudioAIChatTheme) -> some View {
         HStack(spacing: 6) {
-            // Left: Sidebar / History Drawer Toggle (36x36)
-            Button {
+            // Left: Sidebar / History Drawer (28x28pt)
+            StudioIconChipButton(
+                systemImage: "line.3.horizontal",
+                theme: theme,
+                size: 28,
+                iconSize: 13.5,
+                weight: .medium,
+                tint: theme.textPrimary,
+                fill: theme.surface,
+                accessibilityLabel: preferences.tr("Lịch sử đoạn chat", "Chat History")
+            ) {
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
                 dismissKeyboard()
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
                     showHistoryDrawer.toggle()
                 }
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(preferences.tr("Lịch sử đoạn chat", "Chat History"))
 
             Spacer(minLength: 4)
 
-            // Center: Model Selector Pill
-            centeredModelSelectorPill(palette: palette)
+            // Center: 30pt Translucent Model & Quota Pill
+            centeredModelSelectorPill(theme: theme)
 
             Spacer(minLength: 4)
 
-            // Right: New Chat + Optional iPad Full-Screen Toggle + Code/Close Pill
-            HStack(spacing: 4) {
-                Button {
+            // Right: New Chat + Optional iPad Split/Expand + 28pt Minimize/Close Chip
+            HStack(spacing: 5) {
+                StudioIconChipButton(
+                    systemImage: "square.and.pencil",
+                    theme: theme,
+                    size: 28,
+                    iconSize: 13,
+                    weight: .medium,
+                    tint: theme.textPrimary,
+                    fill: theme.surface,
+                    accessibilityLabel: preferences.tr("Đoạn chat mới", "New Chat")
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
                     startFreshChat()
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 16.5, weight: .medium))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(preferences.tr("Đoạn chat mới", "New Chat"))
 
                 if let onToggleFullScreen {
-                    Button {
-                        onToggleFullScreen()
-                    } label: {
-                        Image(
-                            systemName: isFullScreenMode
-                                ? "arrow.down.right.and.arrow.up.left"
-                                : "arrow.up.left.and.arrow.down.right"
-                        )
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        isFullScreenMode
+                    StudioIconChipButton(
+                        systemImage: isFullScreenMode
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right",
+                        theme: theme,
+                        size: 28,
+                        iconSize: 11.5,
+                        weight: .medium,
+                        tint: theme.textPrimary,
+                        fill: theme.surface,
+                        accessibilityLabel: isFullScreenMode
                             ? preferences.tr("Thu gọn khung chia đôi", "Switch to Split View")
                             : preferences.tr("Mở toàn màn hình", "Expand Full Screen")
-                    )
-                }
-
-                Button {
-                    dismissKeyboard()
-                    onClose()
-                } label: {
-                    if isFullScreenMode {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left.forwardslash.chevron.right")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Text("Code")
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.8)
-                        )
-                    } else {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .frame(width: 32, height: 32)
-                            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                            .clipShape(Circle())
+                    ) {
+                        onToggleFullScreen()
                     }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(preferences.tr("Quay lại trình soạn thảo Code", "Return to Code Editor"))
+
+                // 28pt Minimize (when running in background) or Close (when idle)
+                StudioIconChipButton(
+                    systemImage: isBusy ? "chevron.down" : "xmark",
+                    theme: theme,
+                    size: 28,
+                    iconSize: isBusy ? 12.5 : 11.5,
+                    weight: .semibold,
+                    tint: isBusy ? theme.accent : theme.textPrimary,
+                    fill: isBusy
+                        ? theme.accent.opacity(theme.isDark ? 0.16 : 0.11)
+                        : theme.elevatedChip,
+                    borderColor: isBusy ? theme.accent.opacity(0.36) : theme.border,
+                    accessibilityLabel: isBusy
+                        ? preferences.tr("Thu nhỏ (Agent tiếp tục chạy ngầm)", "Minimize (Agent continues in background)")
+                        : preferences.tr("Quay lại trình soạn thảo Code", "Return to Code Editor")
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    dismissKeyboard()
+                    onClose()
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 48)
-        .background(Color(hex: palette.editorBackground))
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .background(theme.canvas)
     }
 
-    private func centeredModelSelectorPill(palette: IDEColorPalette) -> some View {
+    private func centeredModelSelectorPill(theme: StudioAIChatTheme) -> some View {
         Menu {
             if !aiService.profiles.isEmpty {
                 Section(preferences.tr("Nhà cung cấp", "Providers")) {
@@ -721,10 +1496,19 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
-            // Personal <-> Business Workspace Switching (with Isolation Alert)
+            // ChatGPT Personal <-> Business Workspace Switcher (Isolated)
             workspaceSwitchMenuSection()
 
-            Section(preferences.tr("Ngữ cảnh & Công cụ", "Context & Tools")) {
+            Section(preferences.tr("Hạn mức & Công cụ", "Quotas & Tools")) {
+                Button {
+                    activeSheet = .quotaUsage
+                } label: {
+                    Label(
+                        preferences.tr("Token & Hạn mức (Giờ / Tuần)", "Tokens & Quotas (Hourly / Weekly)"),
+                        systemImage: "chart.bar.xaxis"
+                    )
+                }
+
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showContextInspector.toggle()
@@ -760,13 +1544,17 @@ public struct AIAgentSidePanel: View {
                     activeSheet = .config
                 } label: {
                     Label(
-                        preferences.tr("Cài đặt AI & MCP Servers", "AI Settings & MCP Servers"),
+                        preferences.tr("Cài đặt AI & MCP", "AI Settings & MCP"),
                         systemImage: "slider.horizontal.3"
                     )
                 }
             }
 
-            Section(preferences.tr("Định tuyến & Kiểm chứng", "Routing & Verification")) {
+            Section(preferences.tr("Định tuyến & Vận hành", "Routing & Runtime")) {
+                StudioBackgroundKeepAliveMenuButton(
+                    title: preferences.tr("Giữ Agent chạy ngầm", "Background Agent Keep-Alive")
+                )
+
                 Button {
                     aiService.enableSmartRouting.toggle()
                 } label: {
@@ -781,16 +1569,10 @@ public struct AIAgentSidePanel: View {
                     }
                 }
 
-                Button {
-                    onDeviceAgent.autoVerifyAfterEdit.toggle()
-                } label: {
-                    let title = preferences.tr("Tự kiểm tra & Tự sửa lỗi", "Auto-Verify & Self-Heal")
-                    if onDeviceAgent.autoVerifyAfterEdit {
-                        Label(title, systemImage: "checkmark")
-                    } else {
-                        Label(title, systemImage: "stethoscope")
-                    }
-                }
+                StudioAutoVerifyMenuButton(
+                    onDeviceAgent: onDeviceAgent,
+                    title: preferences.tr("Tự kiểm tra & Tự sửa lỗi", "Auto-Verify & Self-Heal")
+                )
 
                 Button {
                     aiService.enableAutoFallback.toggle()
@@ -821,6 +1603,7 @@ public struct AIAgentSidePanel: View {
                     aiService.clearConversation()
                     onDeviceAgent.activePlan = nil
                     onDeviceAgent.clearLastRunSummary()
+                    onDeviceAgent.clearLiveTodoItems()
                     refreshContextBudget()
                 } label: {
                     Label(
@@ -833,30 +1616,36 @@ public struct AIAgentSidePanel: View {
             HStack(spacing: 6) {
                 AIProviderLogo(
                     brand: activeBrand,
-                    size: 16,
-                    tint: Color(hex: palette.foreground)
+                    size: 15,
+                    tint: theme.textPrimary
                 )
 
                 Text(activeModelShortLabel)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
+                StudioActiveQuotaPill(
+                    profile: aiService.activeProfile,
+                    localAccounts: localAuth.accounts,
+                    theme: theme
+                )
+
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(theme.textSecondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(theme.surface)
             .clipShape(Capsule())
             .overlay(
                 Capsule()
-                    .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.8)
+                    .stroke(theme.border, lineWidth: 0.5)
             )
         }
-        .accessibilityLabel(preferences.tr("Chọn nhà cung cấp và model AI", "Select AI Provider and Model"))
+        .accessibilityLabel(preferences.tr("Chọn nhà cung cấp, model và hạn mức", "Select Provider, Model, and Quotas"))
     }
 
     @ViewBuilder
@@ -927,67 +1716,49 @@ public struct AIAgentSidePanel: View {
         }
     }
 
-    // MARK: - 2. Subtle Conditional Status Strip (Hidden When Clean/Idle)
+    // MARK: - 2. Subtle Conditional Status Strip
 
-    private func conditionalStatusStrip(palette: IDEColorPalette) -> some View {
+    private func conditionalStatusStrip(theme: StudioAIChatTheme) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if isActiveProfileBusinessIsolated() {
-                    businessIsolationBadge(palette: palette)
+                    businessIsolationBadge(theme: theme)
                 }
 
                 if cachedContextUsage.ratio >= 0.50 || showContextInspector {
-                    let meterColor = contextMeterColor(usage: cachedContextUsage, palette: palette)
-                    Button {
+                    let meterColor = StudioProgressBar.statusColor(for: cachedContextUsage.clampedRatio)
+                    StudioMicroPillButton(
+                        title: formattedContextMeter(cachedContextUsage),
+                        icon: cachedContextUsage.ratio >= 0.80 ? "exclamationmark.triangle.fill" : "gauge",
+                        tone: .custom(meterColor),
+                        theme: theme,
+                        height: 26
+                    ) {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             showContextInspector.toggle()
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: cachedContextUsage.ratio >= 0.80 ? "exclamationmark.triangle.fill" : "gauge")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(formattedContextMeter(cachedContextUsage))
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        }
-                        .foregroundColor(meterColor)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(meterColor.opacity(0.15))
-                        .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
 
-                    Button {
+                    StudioMicroPillButton(
+                        title: "/compact",
+                        icon: "arrow.down.right.and.arrow.up.left",
+                        tone: .warning,
+                        theme: theme,
+                        height: 26,
+                        isDisabled: isBusy
+                    ) {
                         performCompactConversation()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text("/compact")
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        }
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.orange.opacity(0.16))
-                        .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-                }
-
-                if !onDeviceAgent.lastRunModifiedFiles.isEmpty {
-                    agentRunSummaryPill(palette: palette)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
         }
-        .background(Color(hex: palette.editorBackground))
+        .background(theme.canvas)
     }
 
     @ViewBuilder
-    private func businessIsolationBadge(palette: IDEColorPalette) -> some View {
+    private func businessIsolationBadge(theme: StudioAIChatTheme) -> some View {
         if let active = aiService.activeProfile {
             let info: (classification: WorkspaceClassification, label: String) = {
                 switch active.format {
@@ -1029,10 +1800,18 @@ public struct AIAgentSidePanel: View {
                 workspaceSwitchMenuSection()
                 Divider()
                 Button {
+                    activeSheet = .quotaUsage
+                } label: {
+                    Label(
+                        preferences.tr("Token & Hạn mức", "Tokens & Quotas"),
+                        systemImage: "chart.bar.xaxis"
+                    )
+                }
+                Button {
                     activeSheet = .config
                 } label: {
                     Label(
-                        preferences.tr("Quản lý Tài khoản & Workspace...", "Manage Accounts & Workspaces..."),
+                        preferences.tr("Quản lý Tài khoản & Workspace…", "Manage Accounts & Workspaces…"),
                         systemImage: "person.crop.circle.badge.checkmark"
                     )
                 }
@@ -1040,7 +1819,7 @@ public struct AIAgentSidePanel: View {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(badgeColor)
-                        .frame(width: 6, height: 6)
+                        .frame(width: 5, height: 5)
                     Image(systemName: workspaceBadgeSymbol(info.classification))
                         .font(.system(size: 10, weight: .semibold))
                     Text(info.label)
@@ -1048,84 +1827,16 @@ public struct AIAgentSidePanel: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundColor(badgeColor)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(badgeColor.opacity(0.15))
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(badgeColor.opacity(theme.isDark ? 0.16 : 0.11))
                 .clipShape(Capsule())
                 .overlay(
                     Capsule()
-                        .stroke(badgeColor.opacity(0.38), lineWidth: 0.8)
+                        .stroke(badgeColor.opacity(0.32), lineWidth: 0.5)
                 )
             }
         }
-    }
-
-    private func agentRunSummaryPill(palette: IDEColorPalette) -> some View {
-        let count = onDeviceAgent.lastRunModifiedFiles.count
-        let canRollback = !onDeviceAgent.lastRunCheckpointIDs.isEmpty
-
-        return HStack(spacing: 7) {
-            Image(systemName: "doc.badge.gearshape")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(.green)
-
-            Text(
-                preferences.tr(
-                    "Đã sửa \(count) file",
-                    "Edited \(count) file\(count == 1 ? "" : "s")"
-                )
-            )
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(Color(hex: palette.foreground))
-            .fixedSize(horizontal: true, vertical: false)
-
-            if canRollback {
-                Button {
-                    rollbackLastAgentRun()
-                } label: {
-                    if isRollingBackLastRun {
-                        ProgressView()
-                            .scaleEffect(0.58)
-                            .frame(width: 16, height: 16)
-                    } else {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(preferences.tr("Hoàn tác", "Undo"))
-                                .font(.system(size: 10.5, weight: .bold))
-                        }
-                        .foregroundColor(.orange)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Color.orange.opacity(0.18))
-                        .clipShape(Capsule())
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(isBusy || isRollingBackLastRun || projectAgent.isApplying || workspace.isApplyingAgentCheckpoint)
-            }
-
-            Button {
-                onDeviceAgent.clearLastRunSummary()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(preferences.tr("Ẩn tóm tắt thay đổi", "Dismiss Edit Summary"))
-        }
-        .padding(.leading, 10)
-        .padding(.trailing, 6)
-        .padding(.vertical, 4)
-        .background(Color.green.opacity(palette.isDark ? 0.14 : 0.10))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(Color.green.opacity(0.32), lineWidth: 0.8)
-        )
     }
 
     private func workspaceBadgeColor(_ classification: WorkspaceClassification) -> Color {
@@ -1153,12 +1864,12 @@ public struct AIAgentSidePanel: View {
             if trimmed.isEmpty || trimmed.caseInsensitiveCompare("Workspace") == .orderedSame {
                 return "Business Workspace"
             }
-            return "Business • \(trimmed)"
+            return "Business · \(trimmed)"
         case .edu:
             if trimmed.isEmpty || trimmed.caseInsensitiveCompare("Workspace") == .orderedSame {
                 return "Edu Workspace"
             }
-            return "Edu • \(trimmed)"
+            return "Edu · \(trimmed)"
         }
     }
 
@@ -1171,37 +1882,30 @@ public struct AIAgentSidePanel: View {
         return WorkspaceClassification.classify(planType: planType)
     }
 
-    // MARK: - 3. Pure Empty Canvas (Pure AI Intermediary / Zero Pre-Canned Bubble)
+    // MARK: - 3. Gemini-Style Clean Empty Canvas (36pt Logo + 30pt Action Chip Strip)
 
-    private struct EmptySuggestionItem: Identifiable {
+    private struct EmptyActionChip: Identifiable {
         let id: String
         let icon: String
         let title: String
-        let subtitle: String
         let action: () -> Void
     }
 
-    private func emptyCanvasView(palette: IDEColorPalette) -> some View {
+    private func emptyCanvasView(theme: StudioAIChatTheme) -> some View {
         let activeTab = workspace.activeTab
         let activeRelPath = activeTab.map { workspace.relativePath(for: $0.fileURL) }
-        let safeActiveFileTitle: String? = {
-            guard let tab = activeTab, let rel = activeRelPath, !AgentContextSecretGuard.isSensitivePath(rel) else {
-                return nil
-            }
-            return tab.title
+        let safeActiveRel: String? = {
+            guard let rel = activeRelPath, !AgentContextSecretGuard.isSensitivePath(rel) else { return nil }
+            return rel
         }()
 
-        let suggestions: [EmptySuggestionItem] = [
-            EmptySuggestionItem(
+        let chips: [EmptyActionChip] = [
+            EmptyActionChip(
                 id: "explain",
                 icon: "doc.text",
-                title: safeActiveFileTitle.map { preferences.tr("Giải thích \($0)", "Explain \($0)") }
-                    ?? preferences.tr("Kiến trúc dự án", "Project overview"),
-                subtitle: safeActiveFileTitle != nil
-                    ? preferences.tr("Tóm tắt luồng xử lý & điểm lưu ý", "Walk through logic & edge cases")
-                    : preferences.tr("Đọc nhanh cấu trúc & file chính", "Inspect modules & entry points"),
+                title: preferences.tr("Giải thích code", "Explain code"),
                 action: {
-                    if let rel = activeRelPath, !AgentContextSecretGuard.isSensitivePath(rel) {
+                    if let rel = safeActiveRel {
                         executePrompt(
                             preferences.tr(
                                 "/explain @\(rel) Giải thích rõ luồng hoạt động và các điểm cần chú ý trong file này.",
@@ -1222,11 +1926,10 @@ public struct AIAgentSidePanel: View {
                     }
                 }
             ),
-            EmptySuggestionItem(
+            EmptyActionChip(
                 id: "fix-bugs",
                 icon: "wrench.and.screwdriver",
                 title: preferences.tr("Tìm & sửa lỗi", "Find & fix bugs"),
-                subtitle: preferences.tr("Quét @problems & tự vá sạch", "Inspect @problems & patch cleanly"),
                 action: {
                     executePrompt(
                         preferences.tr(
@@ -1238,11 +1941,10 @@ public struct AIAgentSidePanel: View {
                     )
                 }
             ),
-            EmptySuggestionItem(
+            EmptyActionChip(
                 id: "review-git",
                 icon: "arrow.triangle.branch",
-                title: preferences.tr("Review Git diff", "Review Git diff"),
-                subtitle: preferences.tr("Kiểm tra thay đổi trước commit", "Audit local changes before commit"),
+                title: preferences.tr("Review Git", "Review Git"),
                 action: {
                     executePrompt(
                         preferences.tr(
@@ -1254,15 +1956,12 @@ public struct AIAgentSidePanel: View {
                     )
                 }
             ),
-            EmptySuggestionItem(
-                id: "visual-or-refactor",
+            EmptyActionChip(
+                id: "preview-ui",
                 icon: onCaptureLivePreview != nil ? "macwindow" : "slider.horizontal.3",
                 title: onCaptureLivePreview != nil
                     ? preferences.tr("Chụp Preview sửa UI", "Capture Preview UI")
-                    : preferences.tr("Tái cấu trúc sạch", "Clean refactor"),
-                subtitle: onCaptureLivePreview != nil
-                    ? preferences.tr("Gửi ảnh Live Web để chỉnh giao diện", "Snap Live Web Preview to polish UI")
-                    : preferences.tr("Gọn code, bỏ trùng lặp với /refactor", "Simplify & modularize via /refactor"),
+                    : preferences.tr("Tái cấu trúc", "Refactor"),
                 action: {
                     if onCaptureLivePreview != nil {
                         triggerEmptyStatePreviewFix()
@@ -1277,103 +1976,117 @@ public struct AIAgentSidePanel: View {
                         )
                     }
                 }
+            ),
+            EmptyActionChip(
+                id: "write-tests",
+                icon: "checkmark.circle",
+                title: preferences.tr("Viết test", "Write tests"),
+                action: {
+                    if let rel = safeActiveRel {
+                        executePrompt(
+                            preferences.tr(
+                                "@\(rel) Viết bộ unit test bao phủ luồng chính và edge case cho file này.",
+                                "@\(rel) Write comprehensive unit tests covering main flows and edge cases for this file."
+                            ),
+                            mode: aiService.activeChatMode,
+                            images: []
+                        )
+                    } else {
+                        executePrompt(
+                            preferences.tr(
+                                "Đề xuất và viết bộ unit test quan trọng nhất cho các module chính trong dự án.",
+                                "Propose and write high-value unit tests for the core modules in this project."
+                            ),
+                            mode: aiService.activeChatMode,
+                            images: []
+                        )
+                    }
+                }
             )
-        ]
-
-        let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10)
         ]
 
         return ScrollView {
             VStack(spacing: 24) {
-                Spacer(minLength: 28)
+                Spacer(minLength: 56)
 
-                // Provider Hero Mark + Title (Pure Intermediary Branding)
+                // Centered 36pt Provider Mark + Clean Model/Provider Title
                 VStack(spacing: 12) {
                     ZStack {
                         Circle()
-                            .fill(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                            .frame(width: 72, height: 72)
+                            .fill(theme.surface)
+                            .frame(width: 60, height: 60)
                             .overlay(
                                 Circle()
-                                    .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 1)
+                                    .stroke(theme.border, lineWidth: 0.5)
                             )
 
                         AIProviderLogo(
                             brand: activeBrand,
-                            size: 42,
-                            tint: Color(hex: palette.foreground)
+                            size: 36,
+                            tint: theme.textPrimary
                         )
                     }
 
                     VStack(spacing: 5) {
                         Text(activeProviderTitle)
-                            .font(.system(size: 21, weight: .bold))
-                            .foregroundColor(Color(hex: palette.foreground))
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundColor(theme.textPrimary)
                             .lineLimit(1)
 
                         if activeModelShortLabel.caseInsensitiveCompare(activeProviderTitle) != .orderedSame {
                             Text(activeModelShortLabel)
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(theme.textSecondary)
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 3.5)
-                                .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+                                .frame(height: 24)
+                                .background(theme.surface)
                                 .clipShape(Capsule())
+                                .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
                     }
                 }
 
-                // 2x2 Clean Tappable Suggestion Cards
-                LazyVGrid(columns: columns, spacing: 10) {
-                    ForEach(suggestions) { item in
-                        Button {
-                            item.action()
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
+                // Single Clean Horizontal Scrollable Strip of 30pt Action Chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(chips) { chip in
+                            let loading = (chip.id == "preview-ui" && isCapturingEmptyStatePreview)
+                            Button {
+                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                chip.action()
+                            } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: item.icon)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(Color(hex: palette.accent))
-                                    Spacer(minLength: 0)
-                                    if item.id == "visual-or-refactor" && isCapturingEmptyStatePreview {
-                                        ProgressView()
-                                            .scaleEffect(0.65)
+                                    if loading {
+                                        StudioThinkingRingView(size: 11.5, lineWidth: 1.5)
+                                    } else {
+                                        Image(systemName: chip.icon)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundColor(theme.accent)
                                     }
+                                    Text(chip.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(theme.textPrimary)
+                                        .lineLimit(1)
                                 }
-
-                                Text(item.title)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .lineLimit(1)
-                                    .multilineTextAlignment(.leading)
-
-                                Text(item.subtitle)
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(theme.surface)
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .stroke(theme.border, lineWidth: 0.5)
+                                )
                             }
-                            .padding(12)
-                            .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
-                            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.9)
-                            )
+                            .buttonStyle(.plain)
+                            .disabled(isBusy || isCapturingEmptyStatePreview)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy || isCapturingEmptyStatePreview)
                     }
+                    .padding(.horizontal, 16)
                 }
-                .padding(.horizontal, 16)
-                .frame(maxWidth: 560)
 
-                Spacer(minLength: 24)
+                Spacer(minLength: 32)
             }
             .frame(maxWidth: .infinity)
         }
@@ -1416,9 +2129,10 @@ public struct AIAgentSidePanel: View {
 
     // MARK: - 4. High-FPS Streaming Chat Timeline (Zero Parent Stream Observation)
 
-    private func chatTimelineView(palette: IDEColorPalette) -> some View {
+    private func chatTimelineView(palette: IDEColorPalette, theme: StudioAIChatTheme) -> some View {
         let canonicalWorkspacePath = WorkspaceManager.canonicalPath(workspace.rootURL)
         let isApplyingEdits = projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
+        let streamingLast = aiService.messages.last?.isStreaming ?? false
 
         return GeometryReader { viewportGeo in
             let viewportHeight = viewportGeo.size.height
@@ -1498,9 +2212,20 @@ public struct AIAgentSidePanel: View {
                                 }
                             }
 
-                            if isBusy {
-                                liveBusyIndicatorRow(palette: palette)
-                                    .id("live-busy-indicator")
+                            if aiService.isThinking && !streamingLast && !isAgentRunning {
+                                HStack(spacing: 8) {
+                                    StudioThinkingRingView(size: 13, lineWidth: 1.6)
+                                    Text(preferences.tr("Đang kết nối…", "Connecting…"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(theme.textSecondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 11)
+                                .frame(height: 32)
+                                .background(theme.surface)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
+                                .id("live-busy-indicator")
                             }
 
                             Color.clear
@@ -1553,483 +2278,164 @@ public struct AIAgentSidePanel: View {
                             }
                         }
                     }
-                    .onChange(of: onDeviceAgent.steps.count) { _ in
-                        if autoFollowBottom {
-                            proxy.scrollTo("agent-chat-bottom", anchor: .bottom)
-                        }
-                    }
 
-                    // Isolated leaf observer for throttled stream auto-scroll (max 1 scroll / 120ms)
+                    // Isolated leaf observers for throttled stream + agent step auto-scroll
                     StreamAutoScrollTriggerView(
                         streamState: aiService.streamState,
                         autoFollowBottom: autoFollowBottom,
                         scrollProxy: proxy
                     )
+                    StudioAgentScrollTriggerView(
+                        onDeviceAgent: onDeviceAgent,
+                        autoFollowBottom: autoFollowBottom,
+                        scrollProxy: proxy
+                    )
 
-                    // Floating jump-to-bottom circular button (ChatGPT / Claude Mobile style)
+                    // Sleek 30pt Jump-to-Bottom Chip
                     if !autoFollowBottom && lastBottomAnchorMaxY > max(40, lastViewportHeight) + 28 {
-                        Button {
+                        StudioIconChipButton(
+                            systemImage: "arrow.down",
+                            theme: theme,
+                            size: 30,
+                            iconSize: 12.5,
+                            weight: .bold,
+                            tint: theme.textPrimary,
+                            fill: theme.surface,
+                            borderColor: theme.borderStrong,
+                            accessibilityLabel: preferences.tr("Cuộn xuống cuối", "Scroll to Bottom")
+                        ) {
                             autoFollowBottom = true
                             withAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo("agent-chat-bottom", anchor: .bottom)
                             }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .frame(width: 34, height: 34)
-                                .background(Color(hex: palette.sidebarBackground))
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 1)
-                                )
-                                .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 2)
                         }
-                        .buttonStyle(.plain)
+                        .shadow(color: theme.shadow, radius: 6, x: 0, y: 2)
                         .padding(.bottom, 10)
-                        .accessibilityLabel(preferences.tr("Cuộn xuống cuối", "Scroll to Bottom"))
                     }
                 }
             }
         }
     }
 
-    @ViewBuilder
-    private func liveBusyIndicatorRow(palette: IDEColorPalette) -> some View {
-        let streamingLast = aiService.messages.last?.isStreaming ?? false
-        let liveTool = onDeviceAgent.currentToolSummary
-        let statusText: String? = {
-            if !liveTool.isEmpty {
-                return preferences.tr("Đang chạy: ", "Running: ") + liveTool
-            }
-            if onDeviceAgent.isRunning, let banner = onDeviceAgent.statusBanner, !banner.isEmpty {
-                return banner
-            }
-            if aiService.isThinking && !streamingLast {
-                return preferences.tr("Đang chuẩn bị phản hồi...", "Preparing response...")
-            }
-            return nil
-        }()
+    // MARK: - 5. Slim 30pt Pending Diff Micro-Bar, Queue Bar & Status Banners
 
-        if let statusText {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .scaleEffect(0.70)
-                Text(statusText)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-                if onDeviceAgent.isRunning && onDeviceAgent.currentTurn > 0 {
-                    Text("\(onDeviceAgent.currentTurn)/\(onDeviceAgent.maxSteps)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.accent))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-    }
-
-    // MARK: - 5. Collapsible Live Execution Plan Checklist Banner
-
-    private func livePlanChecklistBanner(plan: AgentExecutionPlan, palette: IDEColorPalette) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        isLivePlanExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet.rectangle.fill")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundColor(.orange)
-                        Text(plan.title)
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .lineLimit(1)
-                        Text("\(plan.completedCount)/\(plan.steps.count)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.18))
-                            .foregroundColor(.orange)
-                            .clipShape(Capsule())
-                        Spacer()
-                        Image(systemName: isLivePlanExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                    }
-                }
-                .buttonStyle(.plain)
-
-                if onDeviceAgent.activePlan != nil && !onDeviceAgent.isRunning {
-                    Button {
-                        onDeviceAgent.activePlan = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(AIChatBrandingHelper.subtleHairlineColor(palette))
-                        .frame(height: 3)
-                    Capsule()
-                        .fill(plan.progressRatio >= 1.0 ? Color.green : Color.orange)
-                        .frame(width: max(0, geo.size.width * CGFloat(plan.progressRatio)), height: 3)
-                }
-            }
-            .frame(height: 3)
-
-            if isLivePlanExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(plan.steps) { step in
-                        HStack(alignment: .top, spacing: 7) {
-                            planStepIcon(step.status)
-                                .frame(width: 14, height: 14)
-                                .padding(.top, 1)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(step.title)
-                                    .strikethrough(step.status == .done)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(
-                                        step.status == .done
-                                            ? Color(hex: palette.gutterForeground)
-                                            : Color(hex: palette.foreground)
-                                    )
-                                if !step.detail.isEmpty {
-                                    Text(step.detail)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(Color(hex: palette.gutterForeground))
-                                        .lineLimit(2)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
-
-                    if !plan.isApproved && !isBusy {
-                        Button {
-                            executeApprovedPlan(plan, sourceMessageID: nil)
-                        } label: {
-                            Label(
-                                preferences.tr("Thực thi Plan (Agent)", "Execute Plan (Agent)"),
-                                systemImage: "play.fill"
-                            )
-                            .font(.system(size: 11.5, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(Color.orange)
-                            .foregroundColor(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 2)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(palette.isDark ? 0.10 : 0.07))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .frame(height: 1)
-                .foregroundColor(Color.orange.opacity(0.28))
-        }
-    }
-
-    @ViewBuilder
-    private func planStepIcon(_ status: AgentPlanStep.Status) -> some View {
-        switch status {
-        case .pending:
-            Image(systemName: "circle")
-                .font(.system(size: 10.5))
-                .foregroundColor(.secondary)
-        case .inProgress:
-            ProgressView()
-                .scaleEffect(0.55)
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 11.5))
-                .foregroundColor(.green)
-        case .failed:
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 11.5))
-                .foregroundColor(.red)
-        }
-    }
-
-    // MARK: - 6. Sticky Approval Card, Floating Pending Diff Summary, Prompt Queue & Status Banners
-
-    private func stickyApprovalCard(_ approval: OnDeviceAgentPendingApproval, palette: IDEColorPalette) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.orange)
-                Text(preferences.tr("Yêu cầu cấp quyền thao tác", "Action Approval Required"))
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.orange)
-                Spacer()
-                Text(approval.invocation.tool.rawValue)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.orange.opacity(0.20))
-                    .foregroundColor(.orange)
-                    .clipShape(Capsule())
-            }
-
-            Text(approval.reason)
-                .font(.system(size: 11.5))
-                .foregroundColor(Color(hex: palette.foreground))
-                .lineLimit(2)
-
-            ScrollView {
-                Text(approval.previewText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: 86)
-            .padding(8)
-            .background(Color(hex: palette.sidebarBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    Button {
-                        onDeviceAgent.resolvePendingApproval(.approveOnce)
-                    } label: {
-                        Text(preferences.tr("Duyệt 1 lần", "Approve Once"))
-                            .font(.system(size: 12, weight: .bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(Color.green)
-                            .foregroundColor(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    if approval.invocation.tool != .deleteFile && approval.invocation.tool != .gitCommit {
-                        Button {
-                            onDeviceAgent.resolvePendingApproval(.allowToolForSession)
-                        } label: {
-                            Text(preferences.tr("Cho cả phiên", "Allow Session"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.blue.opacity(0.18))
-                                .foregroundColor(.blue)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        onDeviceAgent.resolvePendingApproval(.deny)
-                    } label: {
-                        Text(preferences.tr("Từ chối", "Deny"))
-                            .font(.system(size: 12, weight: .bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(Color.red.opacity(0.18))
-                            .foregroundColor(.red)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        suppressNextQueueDrain = true
-                        onDeviceAgent.resolvePendingApproval(.stopRun)
-                    } label: {
-                        Text(preferences.tr("Dừng", "Stop"))
-                            .font(.system(size: 12, weight: .bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(12)
-        .background(Color.orange.opacity(palette.isDark ? 0.14 : 0.09))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.orange.opacity(0.55), lineWidth: 1.1)
-        )
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-    }
-
-    private func pendingDiffSummaryBar(
+    private func pendingDiffMicroBar(
         messageID: UUID,
         edits: [AgentProposedEdit],
-        palette: IDEColorPalette
+        theme: StudioAIChatTheme
     ) -> some View {
         let totalAdded = edits.reduce(0) { $0 + $1.addedCount }
         let totalRemoved = edits.reduce(0) { $0 + $1.removedCount }
 
-        return VStack(spacing: 7) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.badge.gearshape")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(Color(hex: palette.accent))
-                Text(preferences.tr(
-                    "\(edits.count) file thay đổi",
-                    "\(edits.count) file\(edits.count == 1 ? "" : "s") changed"
-                ))
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(Color(hex: palette.foreground))
+        return HStack(spacing: 6) {
+            Image(systemName: "doc.badge.gearshape")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(theme.accent)
 
-                Text("•")
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+            Text(
+                preferences.tr(
+                    "\(edits.count) file",
+                    "\(edits.count) file\(edits.count == 1 ? "" : "s")"
+                )
+            )
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(theme.textPrimary)
+            .fixedSize(horizontal: true, vertical: false)
 
-                Text("+\(totalAdded)")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.green)
-                Text("−\(totalRemoved)")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.red)
+            Text("+\(totalAdded)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(theme.positive)
+            Text("−\(totalRemoved)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(theme.destructive)
 
-                Spacer()
+            Spacer(minLength: 4)
 
-                Button {
-                    triggerCrossModelReview(for: edits)
-                } label: {
-                    if isReviewingAlternateModel {
-                        ProgressView()
-                            .scaleEffect(0.6)
-                    } else {
-                        Image(systemName: "checkmark.shield")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.purple)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(isReviewingAlternateModel || isBusy)
-                .accessibilityLabel(preferences.tr("Review bằng model khác", "Cross-Model Review"))
+            StudioMicroPillButton(
+                title: "Diff",
+                icon: "text.magnifyingglass",
+                tone: .accent,
+                theme: theme,
+                height: 26,
+                horizontalPadding: 8
+            ) {
+                activeSheet = .hunkDiff(messageID: messageID, edits: edits)
             }
 
-            HStack(spacing: 7) {
-                Button {
-                    activeSheet = .hunkDiff(messageID: messageID, edits: edits)
-                } label: {
-                    Label(preferences.tr("Duyệt Hunk", "Review Hunks"), systemImage: "text.magnifyingglass")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color(hex: palette.accent).opacity(0.18))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
+            StudioMicroPillButton(
+                title: preferences.tr("Áp dụng", "Apply"),
+                icon: "checkmark",
+                tone: .solidPositive,
+                theme: theme,
+                height: 26,
+                horizontalPadding: 8,
+                isDisabled: projectAgent.isApplying
+            ) {
+                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                applyEditsSafely(edits, messageID: messageID)
+            }
 
-                Button {
-                    applyEditsSafely(edits, messageID: messageID)
-                } label: {
-                    Label(preferences.tr("Duyệt tất cả", "Accept All"), systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.green)
-                        .foregroundColor(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(projectAgent.isApplying)
-
-                Button {
-                    aiService.rejectAllEdits(in: messageID)
-                } label: {
-                    Text(preferences.tr("Từ chối", "Reject"))
-                        .font(.system(size: 11.5, weight: .bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.red.opacity(0.16))
-                        .foregroundColor(.red)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
+            StudioIconChipButton(
+                systemImage: "xmark",
+                theme: theme,
+                size: 24,
+                iconSize: 9.5,
+                weight: .bold,
+                tint: theme.destructive,
+                fill: theme.destructive.opacity(theme.isDark ? 0.16 : 0.10),
+                borderColor: theme.destructive.opacity(0.30),
+                accessibilityLabel: preferences.tr("Từ chối tất cả thay đổi", "Reject All Changes")
+            ) {
+                aiService.rejectAllEdits(in: messageID)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.leading, 10)
+        .padding(.trailing, 5)
+        .frame(height: 30)
+        .background(theme.surface)
+        .clipShape(Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color(hex: palette.accent).opacity(0.32), lineWidth: 1)
+            Capsule()
+                .stroke(theme.accent.opacity(0.32), lineWidth: 0.5)
         )
         .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
-    private func promptQueueBar(palette: IDEColorPalette) -> some View {
+    private func promptQueueBar(theme: StudioAIChatTheme) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "text.badge.plus")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.orange)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(theme.warning)
                 Text(preferences.tr(
                     "Hàng đợi (\(aiService.queuedPrompts.count))",
                     "Queued (\(aiService.queuedPrompts.count))"
                 ))
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(.orange)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(theme.warning)
                 Spacer()
-                Button {
+                StudioMicroPillButton(
+                    title: preferences.tr("Xóa hết", "Clear"),
+                    tone: .neutral,
+                    theme: theme,
+                    height: 22,
+                    horizontalPadding: 7
+                ) {
                     aiService.clearPromptQueue()
-                } label: {
-                    Text(preferences.tr("Xóa hết", "Clear"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
                 }
-                .buttonStyle(.plain)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     ForEach(aiService.queuedPrompts) { queued in
                         HStack(spacing: 5) {
                             Image(systemName: queued.mode.symbol)
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(AIChatBrandingHelper.modeAccentColor(queued.mode, palette: palette))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(AIChatBrandingHelper.modeAccentColor(queued.mode, theme: theme))
                             Text(queued.text)
                                 .font(.system(size: 11.5))
-                                .foregroundColor(Color(hex: palette.foreground))
+                                .foregroundColor(theme.textPrimary)
                                 .lineLimit(1)
                                 .frame(maxWidth: 180, alignment: .leading)
                             Button {
@@ -2037,113 +2443,111 @@ public struct AIAgentSidePanel: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 12))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .foregroundColor(theme.textSecondary)
                             }
                             .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color(hex: palette.sidebarBackground))
+                        .frame(height: 26)
+                        .background(theme.surface)
                         .clipShape(Capsule())
                         .overlay(
                             Capsule()
-                                .stroke(Color.orange.opacity(0.30), lineWidth: 0.8)
+                                .stroke(theme.warning.opacity(0.30), lineWidth: 0.5)
                         )
                     }
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.top, 5)
     }
 
     @ViewBuilder
-    private func statusBannersSection(palette: IDEColorPalette) -> some View {
+    private func statusBannersSection(theme: StudioAIChatTheme) -> some View {
         if let statusNotice {
             HStack(spacing: 7) {
                 Image(systemName: "info.circle.fill")
                     .font(.system(size: 11.5))
-                    .foregroundColor(Color(hex: palette.accent))
+                    .foregroundColor(theme.accent)
                 Text(statusNotice)
                     .font(.system(size: 11.5))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .foregroundColor(theme.textPrimary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     self.statusNotice = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(theme.textSecondary)
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .background(Color(hex: palette.accent).opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(theme.accent.opacity(theme.isDark ? 0.14 : 0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(theme.accent.opacity(0.28), lineWidth: 0.5)
+            )
             .padding(.horizontal, 12)
             .padding(.top, 4)
         }
 
         if let agentErr = projectAgent.errorMessage {
-            HStack(spacing: 7) {
-                Text(agentErr)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    projectAgent.errorMessage = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.orange)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.plain)
+            warningNoticeBanner(text: agentErr, theme: theme) {
+                projectAgent.errorMessage = nil
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
         }
 
         if let authErr = localAuth.errorMessage, !authErr.isEmpty {
-            HStack(spacing: 7) {
-                Text(authErr)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    localAuth.errorMessage = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.orange)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.plain)
+            warningNoticeBanner(text: authErr, theme: theme) {
+                localAuth.errorMessage = nil
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.10))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
         }
 
         if let historyError = aiService.historySaveError {
             Text(preferences.tr("Chưa lưu được lịch sử chat: ", "Chat history was not saved: ") + historyError)
                 .font(.system(size: 11))
-                .foregroundColor(.orange)
+                .foregroundColor(theme.warning)
                 .padding(.horizontal, 14)
                 .padding(.top, 4)
         }
     }
 
-    // MARK: - 7. Context Inspector Panel (Cached Budget, Zero Per-Frame Recalculation)
+    private func warningNoticeBanner(
+        text: String,
+        theme: StudioAIChatTheme,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 7) {
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.warning)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(theme.warning)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(theme.warning.opacity(theme.isDark ? 0.12 : 0.09))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(theme.warning.opacity(0.28), lineWidth: 0.5)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+    }
+
+    // MARK: - 6. Context Inspector Panel (Cached Budget, Zero Per-Frame Recalculation)
 
     private func computeEstimatedContextChars() -> Int {
         let activeChars: Int = {
@@ -2162,31 +2566,13 @@ public struct AIAgentSidePanel: View {
         cachedContextUsage = aiService.currentContextUsage(systemPromptChars: computeEstimatedContextChars())
     }
 
-    private func contextMeterColor(usage: AgentContextUsage, palette: IDEColorPalette) -> Color {
-        if usage.ratio >= 0.80 { return .red }
-        if usage.ratio >= 0.65 { return .orange }
-        return showContextInspector ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground)
-    }
-
-    private func formatCompactTokens(_ count: Int) -> String {
-        if count >= 1_000_000 {
-            let m = Double(count) / 1_000_000.0
-            return m == floor(m) ? "\(Int(m))M" : String(format: "%.1fM", m)
-        }
-        if count >= 10_000 {
-            return "\(count / 1000)K"
-        }
-        if count >= 1_000 {
-            return String(format: "%.1fK", Double(count) / 1000.0)
-        }
-        return "\(count)"
-    }
-
     private func formattedContextMeter(_ usage: AgentContextUsage) -> String {
-        "~\(formatCompactTokens(usage.usedTokens)) / \(formatCompactTokens(usage.windowTokens)) (\(usage.percentUsed)%)"
+        let used = AIQuotaAndUsageCore.formatCompactTokens(usage.usedTokens)
+        let window = AIQuotaAndUsageCore.formatCompactTokens(usage.windowTokens)
+        return "~\(used) / \(window) (\(usage.percentUsed)%)"
     }
 
-    private func contextInspectorPanel(palette: IDEColorPalette) -> some View {
+    private func contextInspectorPanel(theme: StudioAIChatTheme) -> some View {
         let activeRel = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
         let isActiveSensitive = activeRel.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false
         let diagCount = intelligence?.diagnostics.count ?? 0
@@ -2195,50 +2581,69 @@ public struct AIAgentSidePanel: View {
             maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000
         ).count
 
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label(preferences.tr("Ngữ cảnh & Cửa sổ Token", "Context & Token Window"), systemImage: "eye.fill")
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(Color(hex: palette.accent))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(theme.accent)
                 Spacer()
                 Text(formattedContextMeter(cachedContextUsage))
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(contextMeterColor(usage: cachedContextUsage, palette: palette))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(StudioProgressBar.statusColor(for: cachedContextUsage.clampedRatio))
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showContextInspector = false
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(theme.textSecondary)
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
             }
 
+            StudioProgressBar(progress: cachedContextUsage.clampedRatio, theme: theme, height: 4)
+
             HStack(spacing: 8) {
                 Text(preferences.tr("File đang mở:", "Active:") + " \(activeRel ?? "—")")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(isActiveSensitive ? .orange : Color(hex: palette.foreground))
+                    .foregroundColor(isActiveSensitive ? theme.warning : theme.textPrimary)
                     .lineLimit(1)
                 if isActiveSensitive {
                     Text(preferences.tr("Đã ẩn (.env/key)", "Protected"))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.orange)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.warning)
                 }
             }
 
-            Text("Files: \(cachedRelativeFilePaths.count) • Memory: \(memLen) chars • @problems: \(diagCount) • @git: \(gitCount) • SecretGuard: ON")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(Color(hex: palette.gutterForeground))
+            HStack {
+                Text("Files: \(cachedRelativeFilePaths.count) · Memory: \(memLen)c · @problems: \(diagCount) · @git: \(gitCount)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                StudioMicroPillButton(
+                    title: preferences.tr("Hạn mức", "Quotas"),
+                    icon: "chart.bar.xaxis",
+                    tone: .accent,
+                    theme: theme,
+                    height: 22,
+                    horizontalPadding: 7
+                ) {
+                    activeSheet = .quotaUsage
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+        .background(theme.surface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.border).frame(height: 0.5)
+        }
     }
 
-    // MARK: - 8. Custom Slash Skill Manager Sheet
+    // MARK: - 7. Custom Slash Skill Manager Sheet
 
     private var skillCreatorSheet: some View {
         CompatibleNavigationContainer {
@@ -2249,7 +2654,7 @@ public struct AIAgentSidePanel: View {
                         .textInputAutocapitalization(.never)
                     TextField(preferences.tr("Tên ngắn gọn", "Short Title"), text: $newSkillTitle)
                     TextField(
-                        preferences.tr("Chỉ dẫn chi tiết cho AI khi gọi skill này...", "Instruction injected when calling this skill..."),
+                        preferences.tr("Chỉ dẫn chi tiết cho AI khi gọi skill này…", "Instruction injected when calling this skill…"),
                         text: $newSkillInstruction
                     )
                     Button {
@@ -2307,7 +2712,7 @@ public struct AIAgentSidePanel: View {
         }
     }
 
-    // MARK: - 9. Actions, Dispatch, Session Controls & Safety Guards
+    // MARK: - 8. Actions, Dispatch, Session Controls & Safety Guards
 
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -2318,6 +2723,7 @@ public struct AIAgentSidePanel: View {
         aiService.createNewSession()
         onDeviceAgent.activePlan = nil
         onDeviceAgent.clearLastRunSummary()
+        onDeviceAgent.clearLiveTodoItems()
         statusNotice = nil
         autoFollowBottom = true
         refreshContextBudget()
@@ -2447,7 +2853,6 @@ public struct AIAgentSidePanel: View {
         var approved = plan
         approved.isApproved = true
         onDeviceAgent.activePlan = approved
-        isLivePlanExpanded = true
         let resolvedMessageID = sourceMessageID
             ?? aiService.messages.last(where: { $0.executionPlan?.id == plan.id })?.id
         if let targetMessageID = resolvedMessageID {
@@ -2484,6 +2889,10 @@ public struct AIAgentSidePanel: View {
             let low = trimmed.lowercased()
             if low == "/config" || low == "/model" {
                 activeSheet = .config
+                return
+            }
+            if low == "/quota" || low == "/usage" {
+                activeSheet = .quotaUsage
                 return
             }
             if low == "/memory" || low == "/checkpoints" || low == "/sshtest" {
@@ -2609,7 +3018,7 @@ public struct AIAgentSidePanel: View {
         return TextFileTransaction.readSnapshot(at: url, maxBytes: 256 * 1024)
     }
 
-    // MARK: - 10. Checkpoint-Safe Apply, Partial Hunk Apply, Undo, Time-Travel, Fork & Cross-Model Review
+    // MARK: - 9. Checkpoint-Safe Apply, Partial Hunk Apply, Undo, Time-Travel, Fork & Cross-Model Review
 
     private func applyEditsSafely(_ edits: [AgentProposedEdit], messageID: UUID) {
         guard !edits.isEmpty, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
@@ -2747,7 +3156,7 @@ public struct AIAgentSidePanel: View {
         activeAlert = .confirmTimeTravel(
             messageID: msg.id,
             checkpointIDs: checkpointsToRestore,
-            preview: preview.isEmpty ? "..." : preview
+            preview: preview.isEmpty ? "…" : preview
         )
     }
 
@@ -2847,8 +3256,8 @@ public struct AIAgentSidePanel: View {
         let treeSnapshot = cachedWorkspaceTree.isEmpty ? workspace.workspaceSummaryTree() : cachedWorkspaceTree
         isReviewingAlternateModel = true
         statusNotice = preferences.tr(
-            "Đang gửi diff để model độc lập kiểm duyệt...",
-            "Requesting independent cross-model code review..."
+            "Đang gửi diff để model độc lập kiểm duyệt…",
+            "Requesting independent cross-model code review…"
         )
 
         Task {

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Combine
 import Speech
 
 /// On-device / Apple Speech voice dictation controller for the AI Agent composer.
@@ -13,6 +14,7 @@ public final class VoiceDictationService: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
+    private var didPauseKeepAlive: Bool = false
 
     public init() {}
 
@@ -59,6 +61,7 @@ public final class VoiceDictationService: ObservableObject {
         }
 
         AudioKeepAliveCoordinator.shared.pauseForMicrophoneCapture()
+        didPauseKeepAlive = true
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -66,9 +69,11 @@ public final class VoiceDictationService: ObservableObject {
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let engine = AVAudioEngine()
+            self.audioEngine = engine
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.taskHint = .dictation
+            self.recognitionRequest = request
 
             let inputNode = engine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
@@ -81,8 +86,6 @@ public final class VoiceDictationService: ObservableObject {
             try engine.start()
 
             self.recognizer = rec
-            self.audioEngine = engine
-            self.recognitionRequest = request
             self.isRecording = true
 
             self.recognitionTask = rec.recognitionTask(with: request) { [weak self] result, error in
@@ -120,8 +123,9 @@ public final class VoiceDictationService: ObservableObject {
         recognitionTask = nil
         recognizer = nil
 
-        if isRecording {
+        if isRecording || didPauseKeepAlive {
             isRecording = false
+            didPauseKeepAlive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             AudioKeepAliveCoordinator.shared.resumeAfterMicrophoneCapture()
         }

@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v8.5.0-2563eb?style=flat-square" alt="Version v8.5.0" />
+    <img src="https://img.shields.io/badge/Version-v9.0.0-2563eb?style=flat-square" alt="Version v9.0.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,17 @@
 
 ## Tổng quan
 
-**3012 v8.5.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.0.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v8.5.0
+### Điểm mới nổi bật trên v9.0.0
+- **Studio AI Mobile UI:** Thiết kế lại trải nghiệm AI Chat di động tối giản, sắc nét theo phong cách Studio với **Live Process Capsule** gọn gàng, danh sách kiểm tra tác vụ (`Agent Checklist`) trực tiếp và kiểm soát hoàn toàn bố cục từ màn hình nhỏ iPhone đến iPad.
+- **Background AI Agent, Thông báo iOS & Floating Agent Pill:** Cho phép AI Coding Agent tiếp tục chạy ngầm an toàn khi rời ứng dụng hoặc thu gọn bảng chat, gửi thông báo cục bộ iOS khi hoàn tất/cần duyệt thao tác (chạm mở thẳng AI Chat), kèm **Floating Background Agent Pill** nổi tinh gọn trên Editor với nút `[Mở]` và dừng nhanh `[■]`.
+- **35+ Agent Tools & Dynamic Tool Pruning:** Nâng cấp bộ công cụ Agent cục bộ lên hơn **35 công cụ chuyên sâu** (`grep_regex`, `get_file_outline` đa ngôn ngữ Swift/TS/Python/Logos, `apply_unified_diff` nguyên tử, `batch_replace_in_project`, `inspect_live_preview` F12, `inspect_build_errors`, `run_http_request` kèm hàng rào chống SSRF chặt chẽ, `resolve_merge_conflict`, `update_agent_todo`...) cùng cơ chế **Dynamic Tool Pruning** chỉ gửi schema công cụ phù hợp ngữ cảnh.
+- **Bộ theo dõi Token & Hạn mức Giờ / Phiên / Tuần (`AIQuotaAndUsageCore`):** Theo dõi token vào/ra/cached và hạn mức cuộn `1h` / `5h` / `24h` / `7d` tách biệt cho từng hồ sơ AI và Workspace ChatGPT Personal/Business, kết hợp đọc trực tiếp header rate-limit từ server (Codex/ChatGPT, OpenAI, Anthropic, OpenRouter).
+- **Tăng tốc kết nối TLS Pre-Warm & Tùy chọn Reasoning Effort:** Khởi động trước phiên TLS và chỉ mục ngữ nghĩa BM25 nền để gửi prompt tức thì, đồng thời cho phép chọn nhanh mức suy luận **`Fast` / `Balanced` / `Deep`** phù hợp từng tác vụ.
+- **Khắc phục triệt để `Outbox chờ duyệt` & Privacy Blur:** Chỉ hiển thị thanh `Outbox chờ duyệt` khi có PC ghép đôi thực sự, bổ sung nút `Xoá` / `✕` 1 chạm dọn sạch Outbox ngay lập tức, đồng thời đảm bảo lớp phủ Privacy Blur hoạt động ổn định và nhất quán.
+
+### Điểm nổi bật từ v8.5.0
 - **Thiết kế lại AI Chat Toàn Màn Hình cho Di động (Zero Forced Persona):** Hiển thị AI Chat **100% tràn viền (edge-to-edge)** trên iPhone và hỗ trợ chuyển đổi linh hoạt Split / Toàn màn hình trên iPad; gỡ bỏ hoàn toàn nhân cách ép buộc để phản hồi kỹ thuật tự nhiên, trung lập và nhất quán theo ngữ cảnh người dùng.
 - **Tối ưu Streaming 60–120fps & Bộ nhận diện 18 Logo AI Chuẩn Vector:** Tách trạng thái token streaming (`AIAgentStreamState`), gộp delta theo chu kỳ ~55ms (`AIStreamCoalescerCore`), kết hợp trình phân tích Markdown tuyến tính O(n) (`AIMarkdownBlockParser`) không gây giật khi cuộn; hoàn thiện lại toàn bộ **18 logo nhà cung cấp AI** sắc nét trên cả Light/Dark Mode.
 - **Vision AI + Chụp nhanh Live Preview 1 Chạm & Inline Ghost Text (`Tab`):** Chụp ảnh trực tiếp từ khung Live Web Preview (`WKWebView`) gửi thẳng cho Vision AI để soát lỗi giao diện; tích hợp **Inline Ghost Text Autocomplete** (Fill-In-the-Middle) ngay tại con trỏ, nhận nhanh bằng phím `Tab` hoặc nút chèn trên Pro Coding Bar.

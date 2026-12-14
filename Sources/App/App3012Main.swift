@@ -4,6 +4,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 import Runestone
 
 public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
@@ -105,6 +106,30 @@ private struct App3012RootVaultContainer<Content: View>: View {
     }
 }
 
+private final class App3012NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = App3012NotificationDelegate()
+
+    @MainActor static var pendingOpenAIChatOnAppear: Bool = false
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let route = response.notification.request.content.userInfo["route"] as? String
+        Task { @MainActor in
+            if route == AgentBackgroundCoordinator.openAIChatNotification.rawValue {
+                Self.pendingOpenAIChatOnAppear = true
+                NotificationCenter.default.post(
+                    name: AgentBackgroundCoordinator.openAIChatNotification,
+                    object: nil
+                )
+            }
+        }
+        completionHandler()
+    }
+}
+
 @main
 struct App3012Main: App {
     @Environment(\.scenePhase) private var appScenePhase
@@ -124,6 +149,10 @@ struct App3012Main: App {
     @StateObject private var xtoolService = XtoolBuildService()
     @StateObject private var daemonService = LocalDaemonService()
     @StateObject private var pcSyncService = PCSyncService()
+
+    init() {
+        UNUserNotificationCenter.current().delegate = App3012NotificationDelegate.shared
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -323,22 +352,53 @@ public struct MainIDEWorkspaceView: View {
                         // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side or Full-Screen Agent)
                         HStack(spacing: 0) {
                             VStack(spacing: 0) {
-                                if let activeTab = workspace.activeTab {
-                                    centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
-                                        .background(
-                                            ThreeFingerTabSwipeHost(
-                                                isEnabled: enableThreeFingerTabSwipe
-                                                    && !vaultService.isLocked
-                                                    && workspace.openTabs.count > 1
-                                                    && !showLeftExplorer
-                                                    && !isCompactAIFullScreen
-                                                    && !isPadAIFullScreen,
-                                                onSwipeLeft: { cycleOpenTab(step: 1) },
-                                                onSwipeRight: { cycleOpenTab(step: -1) }
+                                ZStack(alignment: .bottom) {
+                                    if let activeTab = workspace.activeTab {
+                                        centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
+                                            .background(
+                                                ThreeFingerTabSwipeHost(
+                                                    isEnabled: enableThreeFingerTabSwipe
+                                                        && !vaultService.isLocked
+                                                        && workspace.openTabs.count > 1
+                                                        && !showLeftExplorer
+                                                        && !isCompactAIFullScreen
+                                                        && !isPadAIFullScreen,
+                                                    onSwipeLeft: { cycleOpenTab(step: 1) },
+                                                    onSwipeRight: { cycleOpenTab(step: -1) }
+                                                )
                                             )
+                                    } else {
+                                        emptyEditorPlaceholder(palette: palette)
+                                    }
+
+                                    if !showRightAIPanel && !showLeftExplorer && !vaultService.isLocked {
+                                        let isAutocompleteShown = isEditorKeyboardActive
+                                            && preferences.enableCodeCompletion
+                                            && (!intelligence.completions.isEmpty || intelligence.activeSignatureHint != nil)
+                                        FloatingBackgroundAgentPill(
+                                            aiService: aiService,
+                                            onDeviceAgent: onDeviceAgent,
+                                            isDark: palette.isDark,
+                                            isVietnamese: preferences.appLanguage == .vietnamese,
+                                            onOpen: {
+                                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                                    isFullScreenZenMode = false
+                                                    showRightAIPanel = true
+                                                }
+                                            },
+                                            onStop: {
+                                                if onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil {
+                                                    onDeviceAgent.stop()
+                                                }
+                                                if aiService.isThinking {
+                                                    aiService.stopGenerating()
+                                                }
+                                            }
                                         )
-                                } else {
-                                    emptyEditorPlaceholder(palette: palette)
+                                        .padding(.horizontal, 12)
+                                        .padding(.bottom, isAutocompleteShown ? 54 : 14)
+                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                    }
                                 }
 
                                 if !isFullScreenZenMode && !isPadAIFullScreen && showBottomPanel {
@@ -604,9 +664,65 @@ public struct MainIDEWorkspaceView: View {
                     serving: workspace.rootURL,
                     keepAliveInBackground: false
                 )
+                LivePreviewTelemetryStore.shared.bindLiveServer(liveServer)
+                OnDeviceAgentService.latestBuildDiagnosticsProvider = { [weak intelligence, weak runner, weak theosService, weak workspace] in
+                    var sections: [String] = []
+
+                    if let intelligence, !intelligence.diagnostics.isEmpty {
+                        let activePath = workspace?.activeTab.map { tab in
+                            workspace?.relativePath(for: tab.fileURL) ?? tab.title
+                        } ?? "(active)"
+                        let diagLines = intelligence.diagnostics.prefix(25).map { diag in
+                            "\(activePath):\(diag.line):\(diag.column) [\(diag.severity.rawValue)] \(diag.message)"
+                        }
+                        sections.append("Editor Diagnostics (\(intelligence.diagnostics.count)):\n" + diagLines.joined(separator: "\n"))
+                    }
+
+                    if let theosService {
+                        let rawLog = theosService.buildLog.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !rawLog.isEmpty {
+                            let errorLines = rawLog
+                                .components(separatedBy: "\n")
+                                .filter { line in
+                                    let low = line.lowercased()
+                                    return low.contains(": error:")
+                                        || low.contains("fatal error:")
+                                        || low.contains("ld: ")
+                                        || low.contains("make: ***")
+                                        || low.contains("undefined symbol")
+                                }
+                            if !errorLines.isEmpty {
+                                let status = theosService.buildStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                sections.append("Theos Build Errors (\(status)):\n" + errorLines.suffix(25).joined(separator: "\n"))
+                            }
+                        }
+                    }
+
+                    if let runner {
+                        let summary = runner.lastErrorSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if runner.lastExecutionFailed || !summary.isEmpty {
+                            let tail = String(runner.consoleOutput.suffix(1_200)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let body = summary.isEmpty ? tail : summary
+                            if !body.isEmpty {
+                                sections.append("Runner Error Output:\n\(body)")
+                            }
+                        }
+                    }
+
+                    return String(sections.joined(separator: "\n\n").prefix(2_400))
+                }
                 intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: workspace.fileTree))
+                onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
                 refreshIntelligenceForActiveTab()
                 scheduleStickyScopeUpdate(immediate: true)
+                if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
+                    guard !vaultService.isLocked else { return }
+                    App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isFullScreenZenMode = false
+                        showRightAIPanel = true
+                    }
+                }
             }
             .onChange(of: scenePhase) { newPhase in
                 PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
@@ -641,6 +757,7 @@ public struct MainIDEWorkspaceView: View {
                     onDeviceAgent.stop()
                 }
                 onDeviceAgent.activePlan = nil
+                onDeviceAgent.clearLiveTodoItems()
                 rootDropRunID &+= 1
                 rootDropImportTask?.cancel()
                 rootDropImportTask = nil
@@ -653,6 +770,7 @@ public struct MainIDEWorkspaceView: View {
                     await gitService.refreshStatus(workspaceRoot: newRoot, sshService: sshService)
                 }
                 intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: workspace.fileTree))
+                onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
                 if workspace.activeTab?.language != .markdown {
                     markdownMode = .editor
                 }
@@ -697,6 +815,13 @@ public struct MainIDEWorkspaceView: View {
                     dismissAllPresentedSheetsForVaultLock()
                 } else {
                     scheduleStickyScopeUpdate(immediate: true)
+                    if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
+                        App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isFullScreenZenMode = false
+                            showRightAIPanel = true
+                        }
+                    }
                 }
             }
             .onChange(of: preferences.enableAutoSave) { enabled in
@@ -767,6 +892,14 @@ public struct MainIDEWorkspaceView: View {
             .onReceive(NotificationCenter.default.publisher(for: ProCodingAccessoryBar.vimSaveCommandNotification).receive(on: DispatchQueue.main)) { _ in
                 guard !vaultService.isLocked else { return }
                 saveActiveTabWithCheckpoint()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AgentBackgroundCoordinator.openAIChatNotification).receive(on: DispatchQueue.main)) { _ in
+                guard !vaultService.isLocked else { return }
+                App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    isFullScreenZenMode = false
+                    showRightAIPanel = true
+                }
             }
     }
 
@@ -1131,32 +1264,57 @@ public struct MainIDEWorkspaceView: View {
     // MARK: - Central Editor + Floating Live Autocomplete + Markdown/Mermaid View
     @ViewBuilder
     private var continuityStatusBar: some View {
+        let showPendingOutbox = pcSyncService.pendingOutboxCount > 0
+            && (pcSyncService.isConnected || pcSyncService.hasActivePairedPC)
         Group {
-            if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || pcSyncService.pendingOutboxCount > 0 {
+            if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || showPendingOutbox {
                 HStack(spacing: 8) {
                     Button {
-                        if workspace.syncReviews.isEmpty && pcSyncService.pendingOutboxCount > 0 { showPCSyncSheet = true }
+                        if workspace.syncReviews.isEmpty && showPendingOutbox { showPCSyncSheet = true }
                         else { showSyncReviewSheet = true }
                     } label: {
                         Label(
                             workspace.syncReviews.isEmpty
-                                ? (pcSyncService.pendingOutboxCount > 0
+                                ? (showPendingOutbox
                                     ? preferences.tr("Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))", "Pending Outbox (\(pcSyncService.pendingOutboxCount))")
                                     : preferences.tr("Bản nháp & Đồng bộ", "Drafts & Sync"))
                                 : preferences.tr("Duyệt đồng bộ (\(workspace.syncReviews.count))", "Review Sync (\(workspace.syncReviews.count))"),
                             systemImage: "arrow.triangle.2.circlepath"
                         )
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                     if !workspace.fileProviderLinks.isEmpty {
                         Button("Files/iCloud") { showFilesSyncSheet = true }.font(.system(size: 12, weight: .semibold))
                     }
-                    if workspace.syncReviews.isEmpty {
+                    if workspace.syncReviews.isEmpty && showPendingOutbox {
+                        Button {
+                            pcSyncService.clearOutboxAndDismiss()
+                            workspace.editorRecoveryMessage = nil
+                            workspace.syncReviewError = nil
+                        } label: {
+                            Text(preferences.tr("Xoá", "Clear"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .frame(height: 26)
+                                .background(Color.orange.opacity(0.22))
+                                .foregroundColor(.orange)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(preferences.tr("Đóng & Xoá Outbox", "Dismiss & Clear Outbox"))
+                    } else if workspace.syncReviews.isEmpty && !showPendingOutbox {
                         Button {
                             workspace.editorRecoveryMessage = nil
                             workspace.syncReviewError = nil
-                        } label: { Image(systemName: "xmark") }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(preferences.tr("Đóng thông báo", "Dismiss Notice"))
                     }
                 }
                 .padding(.horizontal, 12).frame(minHeight: 36)
@@ -5258,6 +5416,135 @@ private struct HeaderToolsMenuView: View, Equatable {
                         .frame(width: 5, height: 5)
                         .offset(x: -3, y: 5)
                 }
+            }
+        }
+    }
+}
+
+private struct FloatingBackgroundAgentPill: View {
+    @ObservedObject var aiService: AIAgentService
+    @ObservedObject var onDeviceAgent: OnDeviceAgentService
+    let isDark: Bool
+    let isVietnamese: Bool
+    let onOpen: () -> Void
+    let onStop: () -> Void
+
+    @State private var pulseExpanded: Bool = false
+
+    private var isVisible: Bool {
+        aiService.isThinking || onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil
+    }
+
+    private var needsApproval: Bool {
+        onDeviceAgent.pendingApproval != nil
+    }
+
+    private var indicatorColor: Color {
+        needsApproval ? Color.orange : Color(red: 0.36, green: 0.45, blue: 0.98)
+    }
+
+    private var statusText: String {
+        if needsApproval {
+            return isVietnamese ? "Cần duyệt thao tác" : "Approval required"
+        }
+        let activity = onDeviceAgent.liveActivityLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !activity.isEmpty {
+            return activity
+        }
+        return isVietnamese ? "AI đang chạy ngầm…" : "AI running in background…"
+    }
+
+    private var todoBadgeText: String? {
+        guard !needsApproval, !onDeviceAgent.liveTodoItems.isEmpty else { return nil }
+        let doneCount = onDeviceAgent.liveTodoItems.filter { $0.status == .done }.count
+        return "\(doneCount)/\(onDeviceAgent.liveTodoItems.count)"
+    }
+
+    var body: some View {
+        if isVisible {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(indicatorColor.opacity(pulseExpanded ? 0.16 : 0.36))
+                        .frame(width: pulseExpanded ? 14 : 9, height: pulseExpanded ? 14 : 9)
+                    Circle()
+                        .fill(indicatorColor)
+                        .frame(width: 7, height: 7)
+                }
+                .frame(width: 14, height: 14)
+
+                Text(statusText)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.86))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let badge = todoBadgeText {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(isDark ? Color.white.opacity(0.62) : Color.black.opacity(0.55))
+                        .fixedSize()
+                }
+
+                Button {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onOpen()
+                } label: {
+                    Text(isVietnamese ? "Mở" : "Open")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(indicatorColor)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onStop()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.red)
+                        .frame(width: 24, height: 24)
+                        .background(Color.red.opacity(isDark ? 0.22 : 0.14))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isVietnamese ? "Dừng AI đang chạy" : "Stop running AI")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(height: 34)
+            .background(
+                ZStack {
+                    Capsule().fill(.ultraThinMaterial)
+                    Capsule().fill(
+                        isDark
+                            ? Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.62)
+                            : Color.white.opacity(0.74)
+                    )
+                }
+            )
+            .overlay(
+                Capsule().stroke(
+                    needsApproval
+                        ? Color.orange.opacity(0.45)
+                        : (isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.12)),
+                    lineWidth: 0.5
+                )
+            )
+            .shadow(color: Color.black.opacity(isDark ? 0.36 : 0.14), radius: 10, x: 0, y: 4)
+            .frame(maxWidth: 360)
+            .onAppear {
+                pulseExpanded = false
+                withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                    pulseExpanded = true
+                }
+            }
+            .onDisappear {
+                pulseExpanded = false
             }
         }
     }

@@ -92,14 +92,14 @@ enum AIChatBrandingHelper {
             text = String(text.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let cleanedLower = text.lowercased()
-        if cleanedLower.isEmpty || cleanedLower == "3012" || cleanedLower == "ai" || cleanedLower == "agent" {
-            return "AI"
+        if cleanedLower.isEmpty || cleanedLower == "3012" || cleanedLower == "ai" || cleanedLower == "agent" || cleanedLower == "coding agent" {
+            return "Assistant"
         }
         return text
     }
 
     static func providerDisplayName(for profile: AIProviderProfile?) -> String {
-        guard let profile else { return "AI" }
+        guard let profile else { return "Assistant" }
         switch profile.format {
         case .chatgptLocalOAuth, .codexAccount:
             return "ChatGPT"
@@ -182,7 +182,7 @@ enum AIChatBrandingHelper {
             if let provider = message.providerLabel, !provider.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return sanitizedName(provider)
             }
-            return "AI"
+            return "Assistant"
         }()
 
         if let rawModel = message.modelLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty {
@@ -199,12 +199,16 @@ enum AIChatBrandingHelper {
         }
     }
 
-    static func modeAccentColor(_ mode: AgentChatMode, palette: IDEColorPalette) -> Color {
+    static func modeAccentColor(_ mode: AgentChatMode, theme: StudioAIChatTheme) -> Color {
         switch mode {
-        case .ask: return palette.isDark ? Color.cyan : Color.blue
-        case .plan: return Color.orange
-        case .agent: return Color(hex: palette.accent)
+        case .ask: return theme.accent
+        case .plan: return theme.warning
+        case .agent: return theme.accentSecondary
         }
+    }
+
+    static func modeAccentColor(_ mode: AgentChatMode, palette: IDEColorPalette) -> Color {
+        modeAccentColor(mode, theme: StudioAIChatTheme.resolve(for: palette))
     }
 
     static func permissionColor(_ level: AgentPermissionLevel) -> Color {
@@ -226,31 +230,19 @@ enum AIChatBrandingHelper {
     }
 
     static func subtleHairlineColor(_ palette: IDEColorPalette) -> Color {
-        palette.isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
+        StudioAIChatTheme.resolve(for: palette).border
     }
 
     static func elevatedSurfaceColor(_ palette: IDEColorPalette) -> Color {
-        palette.isDark ? Color.white.opacity(0.065) : Color.black.opacity(0.045)
+        StudioAIChatTheme.resolve(for: palette).elevatedChip
     }
 
     static func userBubbleFill(_ palette: IDEColorPalette) -> Color {
-        palette.isDark
-            ? Color(hex: palette.currentLineBackground)
-            : Color(hex: palette.accent).opacity(0.11)
+        StudioAIChatTheme.resolve(for: palette).userBubble
     }
 
     static func userBubbleBorder(_ palette: IDEColorPalette) -> Color {
-        palette.isDark
-            ? Color.white.opacity(0.10)
-            : Color(hex: palette.accent).opacity(0.22)
-    }
-
-    static func primaryInkColor(_ palette: IDEColorPalette) -> Color {
-        palette.isDark ? Color.white : Color.black
-    }
-
-    static func primaryInvertedInkColor(_ palette: IDEColorPalette) -> Color {
-        palette.isDark ? Color.black : Color.white
+        StudioAIChatTheme.resolve(for: palette).border
     }
 }
 
@@ -303,9 +295,9 @@ struct AIImageLightboxSheet: View {
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 32, height: 32)
                     .background(Color.white.opacity(0.18))
                     .clipShape(Circle())
             }
@@ -316,116 +308,95 @@ struct AIImageLightboxSheet: View {
     }
 }
 
-// MARK: - Styled Code Block View (Copy + Insert into Editor)
+// MARK: - Styled Code Block View (24-26pt Copy & Insert Micro-Pills)
 
 private struct AIChatCodeBlockView: View {
     let language: String
     let code: String
-    let palette: IDEColorPalette
+    let theme: StudioAIChatTheme
     let isVietnamese: Bool
     let onInsertCodeInEditor: ((String) -> Void)?
 
     @State private var didCopy: Bool = false
     @State private var didInsert: Bool = false
 
-    private var headerBg: Color {
-        palette.isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
-    }
-
-    private var bodyBg: Color {
-        palette.isDark ? Color(hex: palette.sidebarBackground) : Color.black.opacity(0.03)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(language.isEmpty ? "code" : language)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(theme.textSecondary)
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+                    .frame(height: 22)
+                    .background(theme.elevatedChip)
                     .clipShape(Capsule())
+                    .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
 
                 Spacer(minLength: 4)
 
                 if let onInsertCodeInEditor {
-                    Button {
+                    StudioMicroPillButton(
+                        title: didInsert
+                            ? (isVietnamese ? "Đã chèn" : "Inserted")
+                            : (isVietnamese ? "Chèn" : "Insert"),
+                        icon: didInsert ? "checkmark" : "text.insert",
+                        tone: didInsert ? .positive : .accent,
+                        theme: theme,
+                        height: 24,
+                        horizontalPadding: 8
+                    ) {
+                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
                         onInsertCodeInEditor(code)
                         didInsert = true
                         Task { @MainActor in
                             try? await Task.sleep(nanoseconds: 1_400_000_000)
                             didInsert = false
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: didInsert ? "checkmark" : "text.insert")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(
-                                didInsert
-                                    ? (isVietnamese ? "Đã chèn" : "Inserted")
-                                    : (isVietnamese ? "Chèn vào Code" : "Insert")
-                            )
-                            .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundColor(didInsert ? .green : Color(hex: palette.accent))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            (didInsert ? Color.green : Color(hex: palette.accent)).opacity(0.14)
-                        )
-                        .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
                 }
 
-                Button {
+                StudioMicroPillButton(
+                    title: didCopy
+                        ? (isVietnamese ? "Đã chép" : "Copied")
+                        : "Copy",
+                    icon: didCopy ? "checkmark" : "doc.on.doc",
+                    tone: didCopy ? .positive : .neutral,
+                    theme: theme,
+                    height: 24,
+                    horizontalPadding: 8
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
                     UIPasteboard.general.string = code
                     didCopy = true
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_400_000_000)
                         didCopy = false
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(
-                            didCopy
-                                ? (isVietnamese ? "Đã chép" : "Copied")
-                                : (isVietnamese ? "Sao chép" : "Copy")
-                        )
-                        .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundColor(didCopy ? .green : Color(hex: palette.gutterForeground))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-                    .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(headerBg)
+            .padding(.vertical, 6)
+            .background(theme.codeHeader)
 
-            Divider().overlay(AIChatBrandingHelper.subtleHairlineColor(palette))
+            Rectangle()
+                .fill(theme.border)
+                .frame(height: 0.5)
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .lineSpacing(3)
+                    .foregroundColor(theme.textPrimary)
+                    .lineSpacing(3.5)
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(minWidth: 160, alignment: .leading)
             }
-            .background(bodyBg)
+            .background(theme.codeBody)
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.9)
+                .stroke(theme.border, lineWidth: 0.5)
         )
     }
 }
@@ -449,6 +420,8 @@ struct AIChatThinkingDisclosureView: View {
     }
 
     var body: some View {
+        let theme = StudioAIChatTheme.resolve(for: palette)
+
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
@@ -457,33 +430,32 @@ struct AIChatThinkingDisclosureView: View {
             } label: {
                 HStack(spacing: 6) {
                     if isLiveThinking {
-                        ProgressView()
-                            .scaleEffect(0.65)
+                        StudioThinkingRingView(size: 12, lineWidth: 1.5)
                     } else {
                         Image(systemName: "list.bullet.indent")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.purple)
+                            .foregroundColor(theme.accentSecondary)
                     }
                     Text(
                         isLiveThinking
-                            ? (isVietnamese ? "Đang suy luận..." : "Thinking...")
+                            ? (isVietnamese ? "Đang suy luận…" : "Reasoning…")
                             : (isVietnamese ? "Quá trình suy luận" : "Thought process")
                     )
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
 
                     if !durationBadge.isEmpty {
                         Text(durationBadge)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.textSecondary)
                     }
                     Spacer(minLength: 4)
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -492,21 +464,21 @@ struct AIChatThinkingDisclosureView: View {
                 ScrollView {
                     Text(thinkingText)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .foregroundColor(theme.textSecondary)
                         .lineSpacing(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
                 .frame(maxHeight: 180)
-                .padding(.horizontal, 11)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 9)
             }
         }
-        .background(Color.purple.opacity(palette.isDark ? 0.10 : 0.06))
+        .background(theme.accentSecondary.opacity(theme.isDark ? 0.09 : 0.06))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.purple.opacity(0.24), lineWidth: 0.8)
+                .stroke(theme.accentSecondary.opacity(0.24), lineWidth: 0.5)
         )
     }
 }
@@ -520,7 +492,7 @@ struct AIChatToolTimelineView: View {
 
     @State private var isExpanded: Bool = false
 
-    private var summaryInfo: (text: String, accent: Color, hasRunning: Bool, hasFailed: Bool) {
+    private func summaryInfo(theme: StudioAIChatTheme) -> (text: String, accent: Color, hasRunning: Bool, hasFailed: Bool) {
         var readCount = 0
         var editCount = 0
         var checkCount = 0
@@ -562,24 +534,25 @@ struct AIChatToolTimelineView: View {
         if checkCount > 0 {
             segments.append(isVietnamese ? "\(checkCount) kiểm tra" : "\(checkCount) check")
         }
-        let summaryText = segments.joined(separator: " • ") + (hasRunning ? "" : (hasFailed ? " !" : " ✓"))
-        let accent: Color = hasRunning ? (palette.isDark ? .cyan : .blue) : (hasFailed ? .orange : .green)
+        let summaryText = segments.joined(separator: " · ") + (hasRunning ? "" : (hasFailed ? " !" : " ✓"))
+        let accent: Color = hasRunning ? theme.accent : (hasFailed ? theme.warning : theme.positive)
         return (summaryText, accent, hasRunning, hasFailed)
     }
 
-    private func toolStatusColor(_ raw: String) -> Color {
+    private func toolStatusColor(_ raw: String, theme: StudioAIChatTheme) -> Color {
         switch raw {
-        case OnDeviceAgentStepStatus.awaitingApproval.rawValue: return .orange
-        case OnDeviceAgentStepStatus.running.rawValue: return palette.isDark ? .cyan : .blue
-        case OnDeviceAgentStepStatus.succeeded.rawValue: return .green
-        case OnDeviceAgentStepStatus.denied.rawValue: return palette.isDark ? .yellow : .orange
-        case OnDeviceAgentStepStatus.failed.rawValue: return .red
-        default: return .secondary
+        case OnDeviceAgentStepStatus.awaitingApproval.rawValue: return theme.warning
+        case OnDeviceAgentStepStatus.running.rawValue: return theme.accent
+        case OnDeviceAgentStepStatus.succeeded.rawValue: return theme.positive
+        case OnDeviceAgentStepStatus.denied.rawValue: return theme.warning
+        case OnDeviceAgentStepStatus.failed.rawValue: return theme.destructive
+        default: return theme.textSecondary
         }
     }
 
     var body: some View {
-        let info = summaryInfo
+        let theme = StudioAIChatTheme.resolve(for: palette)
+        let info = summaryInfo(theme: theme)
 
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -589,33 +562,32 @@ struct AIChatToolTimelineView: View {
             } label: {
                 HStack(spacing: 6) {
                     if info.hasRunning {
-                        ProgressView()
-                            .scaleEffect(0.65)
+                        StudioThinkingRingView(size: 12, lineWidth: 1.5)
                     } else {
-                        Image(systemName: info.hasFailed ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver.fill")
+                        Image(systemName: info.hasFailed ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(info.accent)
                     }
                     Text(info.text)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.foreground))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
                         let toolKind = AgentToolKind(rawValue: step.toolName)
-                        let statusColor = toolStatusColor(step.statusRaw)
+                        let statusColor = toolStatusColor(step.statusRaw, theme: theme)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -623,53 +595,57 @@ struct AIChatToolTimelineView: View {
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundColor(statusColor)
                                 Text("#\(idx + 1) \(step.toolName)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(theme.textPrimary)
                                 Text(step.summary)
                                     .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .foregroundColor(theme.textSecondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 if let ms = step.durationMs {
                                     Text("\(ms)ms")
                                         .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                        .foregroundColor(theme.textSecondary)
                                 }
                                 Text(step.statusRaw)
-                                    .font(.system(size: 9, weight: .bold))
+                                    .font(.system(size: 9, weight: .semibold))
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
-                                    .background(statusColor.opacity(0.16))
+                                    .background(statusColor.opacity(0.14))
                                     .foregroundColor(statusColor)
                                     .clipShape(Capsule())
                             }
                             if !step.detail.isEmpty {
                                 Text(step.detail)
                                     .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .foregroundColor(theme.textSecondary)
                                     .lineLimit(4)
                                     .textSelection(.enabled)
                             }
                         }
                         .padding(8)
-                        .background(Color(hex: palette.sidebarBackground))
+                        .background(theme.codeBody)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(theme.border, lineWidth: 0.5)
+                        )
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.bottom, 9)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
             }
         }
-        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+        .background(theme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(info.accent.opacity(0.28), lineWidth: 0.8)
+                .stroke(info.accent.opacity(0.24), lineWidth: 0.5)
         )
     }
 }
 
-// MARK: - Leaf View 1: Active Streaming Assistant Message (ONLY view observing live stream text)
+// MARK: - Leaf View 1: Active Streaming Assistant Message (ONLY view observing live streamState)
 
 struct ActiveStreamingAssistantView: View {
     let message: AIChatMessage
@@ -697,7 +673,20 @@ struct ActiveStreamingAssistantView: View {
         return message.thinkingText ?? ""
     }
 
+    private var resolvedLiveStatus: String {
+        if isMatchingActiveStream,
+           let status = streamState.liveStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !status.isEmpty {
+            return status
+        }
+        if !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return isVietnamese ? "Đang phân tích…" : "Analyzing…"
+        }
+        return isVietnamese ? "Đang kết nối…" : "Connecting…"
+    }
+
     var body: some View {
+        let theme = StudioAIChatTheme.resolve(for: palette)
         let brand = AIChatBrandingHelper.assistantBrand(for: message)
         let label = AIChatBrandingHelper.assistantLabel(for: message)
         let mode = message.modeRaw.flatMap(AgentChatMode.init(rawValue:))
@@ -707,27 +696,28 @@ struct ActiveStreamingAssistantView: View {
             HStack(spacing: 7) {
                 AIProviderLogo(
                     brand: brand,
-                    size: 16,
-                    tint: Color(hex: palette.foreground)
+                    size: 15,
+                    tint: theme.textPrimary
                 )
 
                 Text(label)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
 
                 if let mode, mode == .plan || mode == .agent {
+                    let modeAccent = AIChatBrandingHelper.modeAccentColor(mode, theme: theme)
                     Text(AIChatBrandingHelper.modeShortPillTitle(mode))
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(AIChatBrandingHelper.modeAccentColor(mode, palette: palette).opacity(0.16))
-                        .foregroundColor(AIChatBrandingHelper.modeAccentColor(mode, palette: palette))
+                        .background(modeAccent.opacity(theme.isDark ? 0.16 : 0.11))
+                        .foregroundColor(modeAccent)
                         .clipShape(Capsule())
+                        .overlay(Capsule().stroke(modeAccent.opacity(0.28), lineWidth: 0.5))
                 }
 
-                ProgressView()
-                    .scaleEffect(0.62)
+                StudioThinkingRingView(size: 12, lineWidth: 1.5)
 
                 Spacer(minLength: 0)
             }
@@ -751,17 +741,21 @@ struct ActiveStreamingAssistantView: View {
             }
 
             if liveText.isEmpty {
-                if liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.toolSteps.isEmpty {
-                    Text(isVietnamese ? "Đang kết nối..." : "Connecting...")
-                        .font(.system(size: 14))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                // Instant 0ms TTFT indicator so users NEVER see a frozen empty bubble
+                HStack(spacing: 8) {
+                    StudioThinkingRingView(size: 13, lineWidth: 1.7)
+                    Text(resolvedLiveStatus)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(2)
                 }
+                .padding(.vertical, 2)
             } else {
                 // Lightweight plain Text during active streaming for locked 60-120fps scrolling
                 Text(liveText + " ▍")
-                    .font(.system(size: 15))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .lineSpacing(4)
+                    .font(.system(size: 14.5))
+                    .foregroundColor(theme.textPrimary)
+                    .lineSpacing(4.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
@@ -793,7 +787,7 @@ struct StreamAutoScrollTriggerView: View {
     }
 }
 
-// MARK: - Completed Message Row (User Bubble / Full-Width Borderless Assistant Prose / System Note)
+// MARK: - Completed Message Row (User Bubble / Full-Width Editorial Assistant Prose / System Note)
 
 struct AIChatMessageRow: View {
     let message: AIChatMessage
@@ -822,6 +816,10 @@ struct AIChatMessageRow: View {
     @State private var isSystemExpanded: Bool = false
     @State private var didCopyMessage: Bool = false
 
+    private var theme: StudioAIChatTheme {
+        StudioAIChatTheme.resolve(for: palette)
+    }
+
     var body: some View {
         switch message.role {
         case .system:
@@ -841,12 +839,12 @@ struct AIChatMessageRow: View {
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color(hex: palette.gutterForeground))
+                .foregroundColor(theme.textSecondary)
                 .padding(.top, 2)
 
             Text(isLong && !isSystemExpanded ? String(message.text.prefix(140)) + "…" : message.text)
                 .font(.system(size: 12))
-                .foregroundColor(Color(hex: palette.gutterForeground))
+                .foregroundColor(theme.textSecondary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -858,7 +856,7 @@ struct AIChatMessageRow: View {
                 } label: {
                     Image(systemName: isSystemExpanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .foregroundColor(theme.textSecondary)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
@@ -866,11 +864,15 @@ struct AIChatMessageRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+        .background(theme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(theme.border, lineWidth: 0.5)
+        )
     }
 
-    // MARK: User Message Bubble (Right-Aligned ~82% Max Width)
+    // MARK: User Message Bubble (Right-Aligned Editorial Bubble)
 
     private var userMessageView: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -888,11 +890,11 @@ struct AIChatMessageRow: View {
                                         Image(uiImage: uiImg)
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: 82, height: 82)
+                                            .frame(width: 80, height: 80)
                                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.8)
+                                                    .stroke(theme.border, lineWidth: 0.5)
                                             )
                                     }
                                     .buttonStyle(.plain)
@@ -900,71 +902,68 @@ struct AIChatMessageRow: View {
                             }
                         }
                     }
-                    .frame(maxWidth: CGFloat(message.attachedImages.count) * 90, alignment: .trailing)
+                    .frame(maxWidth: CGFloat(message.attachedImages.count) * 88, alignment: .trailing)
                 }
 
                 if !message.text.isEmpty {
                     Text(message.text)
-                        .font(.system(size: 15))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .lineSpacing(3.5)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(theme.textPrimary)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(AIChatBrandingHelper.userBubbleFill(palette))
+                        .background(theme.userBubble)
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(AIChatBrandingHelper.userBubbleBorder(palette), lineWidth: 0.8)
+                                .stroke(theme.border, lineWidth: 0.5)
                         )
                         .contextMenu {
                             userContextMenuButtons
                         }
                 }
 
-                // Subtle inline action strip under user bubble
-                HStack(spacing: 12) {
-                    Button {
+                // Refined 24-26pt micro-controls under user bubble
+                HStack(spacing: 6) {
+                    StudioMicroPillButton(
+                        title: didCopyMessage ? (isVietnamese ? "Đã chép" : "Copied") : "",
+                        icon: didCopyMessage ? "checkmark" : "doc.on.doc",
+                        tone: didCopyMessage ? .positive : .neutral,
+                        theme: theme,
+                        height: 24,
+                        horizontalPadding: didCopyMessage ? 8 : 7
+                    ) {
                         copyMessageText()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: didCopyMessage ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10.5, weight: .medium))
-                            if didCopyMessage {
-                                Text(isVietnamese ? "Đã chép" : "Copied")
-                                    .font(.system(size: 10.5, weight: .medium))
-                            }
-                        }
-                        .foregroundColor(didCopyMessage ? .green : Color(hex: palette.gutterForeground))
                     }
-                    .buttonStyle(.plain)
                     .accessibilityLabel(isVietnamese ? "Sao chép" : "Copy")
 
-                    Button {
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Sửa" : "Edit",
+                        icon: "pencil",
+                        tone: .neutral,
+                        theme: theme,
+                        height: 24,
+                        horizontalPadding: 8,
+                        isDisabled: isBusy
+                    ) {
                         onEditAndResend()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "pencil")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text(isVietnamese ? "Sửa" : "Edit")
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        .foregroundColor(Color(hex: palette.gutterForeground))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
 
                     Menu {
                         userContextMenuButtons
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .frame(width: 24, height: 20)
-                            .contentShape(Rectangle())
+                            .foregroundColor(theme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(theme.elevatedChip)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(theme.border, lineWidth: 0.5))
+                            .contentShape(Circle())
                     }
                 }
-                .padding(.trailing, 4)
+                .padding(.trailing, 2)
             }
             .frame(maxWidth: 540, alignment: .trailing)
         }
@@ -1001,7 +1000,7 @@ struct AIChatMessageRow: View {
         }
     }
 
-    // MARK: Assistant Full-Width Borderless Prose
+    // MARK: Assistant Full-Width Editorial Prose
 
     private var assistantMessageView: some View {
         let brand = AIChatBrandingHelper.assistantBrand(for: message)
@@ -1011,34 +1010,36 @@ struct AIChatMessageRow: View {
         let blocks = AIMarkdownBlockCache.blocks(messageID: message.id, text: message.text)
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Compact top meta line: [Logo] <modelOrProvider> + Plan/Agent badge only
+            // Compact top meta line: [Logo] <modelOrProvider> + Plan/Agent micro-badge
             HStack(spacing: 7) {
                 AIProviderLogo(
                     brand: brand,
-                    size: 16,
-                    tint: Color(hex: palette.foreground)
+                    size: 15,
+                    tint: theme.textPrimary
                 )
 
                 Text(label)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
                 if let mode, mode == .plan || mode == .agent {
+                    let modeAccent = AIChatBrandingHelper.modeAccentColor(mode, theme: theme)
                     Text(AIChatBrandingHelper.modeShortPillTitle(mode))
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(AIChatBrandingHelper.modeAccentColor(mode, palette: palette).opacity(0.16))
-                        .foregroundColor(AIChatBrandingHelper.modeAccentColor(mode, palette: palette))
+                        .background(modeAccent.opacity(theme.isDark ? 0.16 : 0.11))
+                        .foregroundColor(modeAccent)
                         .clipShape(Capsule())
+                        .overlay(Capsule().stroke(modeAccent.opacity(0.28), lineWidth: 0.5))
                 }
 
                 Spacer(minLength: 0)
             }
 
-            // Attached Images (if any on assistant)
+            // Attached Images
             if !message.attachedImages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1050,8 +1051,12 @@ struct AIChatMessageRow: View {
                                     Image(uiImage: uiImg)
                                         .resizable()
                                         .scaledToFill()
-                                        .frame(width: 82, height: 82)
+                                        .frame(width: 80, height: 80)
                                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .stroke(theme.border, lineWidth: 0.5)
+                                        )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1081,7 +1086,7 @@ struct AIChatMessageRow: View {
                 )
             }
 
-            // Structured Markdown Blocks
+            // Structured Markdown Blocks (14.5pt Editorial Prose)
             if !blocks.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(blocks) { block in
@@ -1090,9 +1095,9 @@ struct AIChatMessageRow: View {
                 }
             } else if !message.text.isEmpty {
                 Text(message.text)
-                    .font(.system(size: 15))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .lineSpacing(4)
+                    .font(.system(size: 14.5))
+                    .foregroundColor(theme.textPrimary)
+                    .lineSpacing(4.5)
                     .textSelection(.enabled)
             }
 
@@ -1101,68 +1106,48 @@ struct AIChatMessageRow: View {
                 executionPlanCard(plan: plan)
             }
 
-            // Multi-Edit Summary & Cross-Model Review Row
+            // Multi-Edit Summary & Cross-Model Review Row (26pt Micro-Pills)
             if !message.proposedEdits.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         if pendingEditsCount > 1 {
-                            Button {
+                            StudioMicroPillButton(
+                                title: isVietnamese
+                                    ? "Duyệt tất cả (\(pendingEditsCount))"
+                                    : "Accept All (\(pendingEditsCount))",
+                                icon: "checkmark",
+                                tone: .solidPositive,
+                                theme: theme,
+                                height: 26,
+                                isDisabled: isApplyingEdits
+                            ) {
+                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
                                 let pending = message.proposedEdits.filter { $0.state == .pending }
                                 onAcceptEdits(pending)
-                            } label: {
-                                Label(
-                                    isVietnamese ? "Duyệt tất cả (\(pendingEditsCount))" : "Accept All (\(pendingEditsCount))",
-                                    systemImage: "checkmark.circle.fill"
-                                )
-                                .font(.system(size: 11.5, weight: .bold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.green)
-                                .foregroundColor(.white)
-                                .clipShape(Capsule())
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isApplyingEdits)
 
-                            Button {
+                            StudioMicroPillButton(
+                                title: isVietnamese ? "Từ chối hết" : "Reject All",
+                                icon: "xmark",
+                                tone: .destructive,
+                                theme: theme,
+                                height: 26
+                            ) {
                                 onRejectAllEdits()
-                            } label: {
-                                Label(
-                                    isVietnamese ? "Từ chối hết" : "Reject All",
-                                    systemImage: "xmark.circle"
-                                )
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.red.opacity(0.16))
-                                .foregroundColor(.red)
-                                .clipShape(Capsule())
                             }
-                            .buttonStyle(.plain)
                         }
 
-                        Button {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Review model khác" : "Cross-Model",
+                            icon: "checkmark.shield",
+                            tone: .custom(theme.accentSecondary),
+                            theme: theme,
+                            height: 26,
+                            isLoading: isReviewingAlternateModel,
+                            isDisabled: isBusy
+                        ) {
                             onCrossModelReview(message.proposedEdits)
-                        } label: {
-                            HStack(spacing: 5) {
-                                if isReviewingAlternateModel {
-                                    ProgressView()
-                                        .scaleEffect(0.6)
-                                } else {
-                                    Image(systemName: "checkmark.shield")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                Text(isVietnamese ? "Review model khác" : "Cross-Model Review")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.purple.opacity(0.16))
-                            .foregroundColor(.purple)
-                            .clipShape(Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isReviewingAlternateModel || isBusy)
                     }
                 }
             }
@@ -1174,33 +1159,31 @@ struct AIChatMessageRow: View {
 
             // Proposed SSH Test Command
             if let command = message.proposedTestCommand {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text(command)
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.foreground))
+                        .foregroundColor(theme.textPrimary)
                         .textSelection(.enabled)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(hex: palette.sidebarBackground))
+                        .background(theme.codeBody)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(theme.border, lineWidth: 0.5)
+                        )
 
                     let hasPending = message.proposedEdits.contains(where: { $0.state == .pending })
-                    Button {
+                    StudioMicroPillButton(
+                        title: isVietnamese ? "Duyệt SSH test" : "Review SSH test",
+                        icon: "terminal",
+                        tone: .accent,
+                        theme: theme,
+                        height: 26,
+                        isDisabled: hasPending || !canRunSSHTest
+                    ) {
                         onReviewSSHTest(command)
-                    } label: {
-                        Label(
-                            isVietnamese ? "Duyệt SSH test" : "Review SSH test",
-                            systemImage: "terminal"
-                        )
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color(hex: palette.accent).opacity(0.18))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(hasPending || !canRunSSHTest)
 
                     if hasPending {
                         Text(
@@ -1209,69 +1192,57 @@ struct AIChatMessageRow: View {
                                 : "Resolve pending edits before running SSH test"
                         )
                         .font(.system(size: 11))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .foregroundColor(theme.textSecondary)
                     }
                 }
                 .padding(10)
-                .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+                .background(theme.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.8)
+                        .stroke(theme.border, lineWidth: 0.5)
                 )
             }
 
             // Resume Interrupted Codex Stream
             if message.pendingCodexOperationID != nil && !message.isStreaming {
-                Button {
+                StudioMicroPillButton(
+                    title: isVietnamese ? "Tiếp tục nhận phản hồi Codex" : "Resume Codex Stream",
+                    icon: "arrow.clockwise",
+                    tone: .accent,
+                    theme: theme,
+                    height: 26,
+                    isDisabled: isBusy
+                ) {
                     onResumeCodexStream()
-                } label: {
-                    Label(
-                        isVietnamese ? "Tiếp tục nhận phản hồi Codex" : "Resume Codex Stream",
-                        systemImage: "arrow.clockwise.circle.fill"
-                    )
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color(hex: palette.accent).opacity(0.18))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .clipShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
             }
 
-            // Subtle Bottom Action Bar (Copy, Regenerate, More ...)
-            HStack(spacing: 14) {
-                Button {
+            // Crisp 26pt Bottom Micro-Action Bar (Copy, Regenerate, More ...)
+            HStack(spacing: 6) {
+                StudioMicroPillButton(
+                    title: didCopyMessage ? (isVietnamese ? "Đã chép" : "Copied") : "Copy",
+                    icon: didCopyMessage ? "checkmark" : "doc.on.doc",
+                    tone: didCopyMessage ? .positive : .neutral,
+                    theme: theme,
+                    height: 26,
+                    horizontalPadding: 8
+                ) {
                     copyMessageText()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: didCopyMessage ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12, weight: .medium))
-                        if didCopyMessage {
-                            Text(isVietnamese ? "Đã chép" : "Copied")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                    }
-                    .foregroundColor(didCopyMessage ? .green : Color(hex: palette.gutterForeground))
-                    .frame(height: 26)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isVietnamese ? "Sao chép" : "Copy")
 
-                Button {
+                StudioIconChipButton(
+                    systemImage: "arrow.clockwise",
+                    theme: theme,
+                    size: 26,
+                    iconSize: 11.5,
+                    tint: theme.textSecondary,
+                    fill: theme.elevatedChip,
+                    isDisabled: isBusy,
+                    accessibilityLabel: isVietnamese ? "Tạo lại phản hồi" : "Regenerate Response"
+                ) {
                     onRegenerate()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-                .accessibilityLabel(isVietnamese ? "Tạo lại phản hồi" : "Regenerate Response")
 
                 Menu {
                     Button {
@@ -1306,10 +1277,13 @@ struct AIChatMessageRow: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 28, height: 26)
-                        .contentShape(Rectangle())
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(theme.elevatedChip)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.border, lineWidth: 0.5))
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel(isVietnamese ? "Tùy chọn khác" : "More Options")
 
@@ -1353,24 +1327,24 @@ struct AIChatMessageRow: View {
         switch block.kind {
         case .paragraph(let text):
             Text(AIInlineMarkdownCache.rendered(cacheKey: keyPrefix, text: text))
-                .font(.system(size: 15))
-                .foregroundColor(Color(hex: palette.foreground))
-                .lineSpacing(4)
+                .font(.system(size: 14.5))
+                .foregroundColor(theme.textPrimary)
+                .lineSpacing(4.5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
 
         case .heading(let level, let text):
             let fontSize: CGFloat = {
                 switch level {
-                case 1: return 19
-                case 2: return 17
-                case 3: return 15.5
-                default: return 14.5
+                case 1: return 18
+                case 2: return 16.5
+                case 3: return 15
+                default: return 14
                 }
             }()
             Text(AIInlineMarkdownCache.rendered(cacheKey: keyPrefix, text: text))
                 .font(.system(size: fontSize, weight: .bold))
-                .foregroundColor(Color(hex: palette.foreground))
+                .foregroundColor(theme.textPrimary)
                 .padding(.top, level <= 2 ? 4 : 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -1379,7 +1353,7 @@ struct AIChatMessageRow: View {
             AIChatCodeBlockView(
                 language: language,
                 code: code,
-                palette: palette,
+                theme: theme,
                 isVietnamese: isVietnamese,
                 onInsertCodeInEditor: onInsertCodeInEditor
             )
@@ -1389,12 +1363,12 @@ struct AIChatMessageRow: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     HStack(alignment: .top, spacing: 8) {
                         Text("•")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundColor(theme.textSecondary)
                         Text(AIInlineMarkdownCache.rendered(cacheKey: "\(keyPrefix)-\(idx)", text: item))
-                            .font(.system(size: 15))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .lineSpacing(3.5)
+                            .font(.system(size: 14.5))
+                            .foregroundColor(theme.textPrimary)
+                            .lineSpacing(4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
@@ -1404,25 +1378,30 @@ struct AIChatMessageRow: View {
         case .quote(let text):
             HStack(alignment: .top, spacing: 10) {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(Color(hex: palette.accent).opacity(0.75))
-                    .frame(width: 3)
+                    .fill(theme.accent.opacity(0.75))
+                    .frame(width: 2.5)
 
                 Text(AIInlineMarkdownCache.rendered(cacheKey: keyPrefix, text: text))
-                    .font(.system(size: 14.5))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                    .lineSpacing(3.5)
+                    .font(.system(size: 14))
+                    .foregroundColor(theme.textSecondary)
+                    .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
+            .background(theme.surface)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(theme.border, lineWidth: 0.5)
+            )
 
         case .horizontalRule:
-            Divider()
-                .overlay(AIChatBrandingHelper.subtleHairlineColor(palette))
-                .padding(.vertical, 2)
+            Rectangle()
+                .fill(theme.border)
+                .frame(height: 0.5)
+                .padding(.vertical, 3)
         }
     }
 
@@ -1431,126 +1410,125 @@ struct AIChatMessageRow: View {
     private func executionPlanCard(plan: AgentExecutionPlan) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
-                Image(systemName: "list.bullet.rectangle.fill")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.orange)
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.warning)
                 Text(plan.title)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
                 Spacer()
                 if plan.isApproved {
                     Label(isVietnamese ? "Đã duyệt" : "Approved", systemImage: "checkmark.seal.fill")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(.green)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(theme.positive)
                 }
             }
 
             if !plan.targetFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         ForEach(plan.targetFiles, id: \.self) { file in
                             Text(file)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(hex: palette.accent).opacity(0.16))
-                                .foregroundColor(Color(hex: palette.accent))
+                                .padding(.vertical, 2.5)
+                                .background(theme.accent.opacity(theme.isDark ? 0.14 : 0.10))
+                                .foregroundColor(theme.accent)
                                 .clipShape(Capsule())
+                                .overlay(Capsule().stroke(theme.accent.opacity(0.28), lineWidth: 0.5))
                         }
                     }
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(plan.steps.enumerated()), id: \.element.id) { idx, step in
                     HStack(alignment: .top, spacing: 7) {
                         Text("\(idx + 1).")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(.orange)
-                        VStack(alignment: .leading, spacing: 2) {
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(theme.warning)
+                        VStack(alignment: .leading, spacing: 1.5) {
                             Text(step.title)
                                 .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(Color(hex: palette.foreground))
+                                .foregroundColor(theme.textPrimary)
                             if !step.detail.isEmpty {
                                 Text(step.detail)
                                     .font(.system(size: 11.5))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .foregroundColor(theme.textSecondary)
                             }
                         }
                     }
                 }
             }
 
-            Button {
-                onExecutePlan(plan)
-            } label: {
-                Label(
-                    isVietnamese ? "Thực thi Plan (Agent)" : "Execute Plan (Agent)",
-                    systemImage: "play.fill"
-                )
-                .font(.system(size: 12.5, weight: .bold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(isBusy ? Color.secondary.opacity(0.22) : Color.orange)
-                .foregroundColor(isBusy ? .secondary : .white)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            HStack {
+                StudioMicroPillButton(
+                    title: isVietnamese ? "Thực thi Plan" : "Execute Plan",
+                    icon: "play.fill",
+                    tone: .warning,
+                    theme: theme,
+                    height: 28,
+                    horizontalPadding: 12,
+                    isDisabled: isBusy
+                ) {
+                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    onExecutePlan(plan)
+                }
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .disabled(isBusy)
         }
-        .padding(12)
-        .background(Color.orange.opacity(palette.isDark ? 0.10 : 0.07))
+        .padding(11)
+        .background(theme.surface)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.orange.opacity(0.36), lineWidth: 1)
+                .stroke(theme.warning.opacity(0.32), lineWidth: 0.5)
         )
     }
 
-    // MARK: Per-File Diff Card
+    // MARK: Per-File Diff Card (Slim 26pt Micro-Pills)
 
     private func diffCard(edit: AgentProposedEdit) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: edit.existedBeforeEdit ? "doc.text.fill" : "doc.badge.plus")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: palette.accent))
+                Image(systemName: edit.existedBeforeEdit ? "doc.text" : "doc.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(theme.accent)
                 Text(edit.relativePath)
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text("+\(edit.addedCount) -\(edit.removedCount)")
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .foregroundColor(theme.textSecondary)
                 Spacer(minLength: 4)
 
                 switch edit.state {
                 case .applied:
                     HStack(spacing: 6) {
                         Label(isVietnamese ? "Đã áp dụng" : "Applied", systemImage: "checkmark")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(.green)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(theme.positive)
                         if edit.checkpointID != nil || edit.previousContent != nil || !edit.existedBeforeEdit {
-                            Button {
+                            StudioMicroPillButton(
+                                title: isVietnamese ? "Hoàn tác" : "Undo",
+                                icon: "arrow.uturn.backward",
+                                tone: .warning,
+                                theme: theme,
+                                height: 24,
+                                horizontalPadding: 8,
+                                isDisabled: isApplyingEdits
+                            ) {
+                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
                                 onUndoEdit(edit)
-                            } label: {
-                                Text(isVietnamese ? "Hoàn tác" : "Undo")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange.opacity(0.20))
-                                    .foregroundColor(.orange)
-                                    .clipShape(Capsule())
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isApplyingEdits)
                         }
                     }
                 case .rejected:
                     Label(isVietnamese ? "Đã bỏ qua" : "Rejected", systemImage: "xmark")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
                 case .pending:
                     EmptyView()
                 }
@@ -1562,82 +1540,70 @@ struct AIChatMessageRow: View {
                         Text(line)
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundColor(
-                                line.hasPrefix("+") ? Color.green :
-                                (line.hasPrefix("-") ? Color.red : Color(hex: palette.gutterForeground))
+                                line.hasPrefix("+") ? theme.positive :
+                                (line.hasPrefix("-") ? theme.destructive : theme.textSecondary)
                             )
                     }
                 }
                 .padding(8)
             }
-            .frame(maxHeight: 160)
-            .background(Color(hex: palette.sidebarBackground))
+            .frame(maxHeight: 156)
+            .background(theme.codeBody)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(theme.border, lineWidth: 0.5)
+            )
 
             if edit.state == .pending {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Button {
+                    HStack(spacing: 6) {
+                        StudioMicroPillButton(
+                            title: "Diff",
+                            icon: "text.magnifyingglass",
+                            tone: .accent,
+                            theme: theme,
+                            height: 26
+                        ) {
                             onReviewHunks([edit])
-                        } label: {
-                            Label(
-                                isVietnamese ? "Duyệt Hunk" : "Review Hunks",
-                                systemImage: "text.magnifyingglass"
-                            )
-                            .font(.system(size: 11.5, weight: .bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color(hex: palette.accent).opacity(0.18))
-                            .foregroundColor(Color(hex: palette.accent))
-                            .clipShape(Capsule())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Áp dụng" : "Accept",
+                            icon: "checkmark",
+                            tone: .solidPositive,
+                            theme: theme,
+                            height: 26
+                        ) {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
                             onAcceptEdits([edit])
-                        } label: {
-                            Label(
-                                isVietnamese ? "Áp dụng" : "Accept",
-                                systemImage: "checkmark.circle.fill"
-                            )
-                            .font(.system(size: 11.5, weight: .bold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.green)
-                            .foregroundColor(.white)
-                            .clipShape(Capsule())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        StudioMicroPillButton(
+                            title: isVietnamese ? "Bỏ qua" : "Reject",
+                            icon: "xmark",
+                            tone: .destructive,
+                            theme: theme,
+                            height: 26
+                        ) {
                             onRejectSingleEdit(edit.id)
-                        } label: {
-                            Label(
-                                isVietnamese ? "Bỏ qua" : "Reject",
-                                systemImage: "xmark"
-                            )
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.red.opacity(0.16))
-                            .foregroundColor(.red)
-                            .clipShape(Capsule())
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
         }
-        .padding(11)
-        .background(AIChatBrandingHelper.elevatedSurfaceColor(palette))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(10)
+        .background(theme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(AIChatBrandingHelper.subtleHairlineColor(palette), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(theme.border, lineWidth: 0.5)
         )
         .disabled(isApplyingEdits)
     }
 
     private func copyMessageText() {
+        AgentBackgroundCoordinator.shared.triggerLightHaptic()
         UIPasteboard.general.string = message.text
         didCopyMessage = true
         Task { @MainActor in

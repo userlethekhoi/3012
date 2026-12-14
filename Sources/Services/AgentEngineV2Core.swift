@@ -60,9 +60,9 @@ public enum AgentChatMode: String, Codable, CaseIterable, Identifiable, Sendable
         switch self {
         case .ask:
             return """
-            MODE: ASK (Read-Only Q&A).
-            Answer the user's question concisely and accurately. You may use read-only workspace inspection tools if needed, \
-            but DO NOT modify, create, rename, or delete files, and DO NOT run shell mutations.
+            MODE: ASK (Direct Read-Only Q&A).
+            Answer the user's question concisely and accurately using the provided conversation and workspace context. \
+            Do NOT invoke workspace tools, do NOT emit file-edit blocks, and DO NOT modify, create, rename, or delete files.
             """
         case .plan:
             return """
@@ -159,7 +159,11 @@ public struct AgentNativeToolCall: Identifiable, Codable, Equatable, Sendable {
 
         let rawBody = args["content"]
             ?? args["patch"]
+            ?? args["diff"]
             ?? args["edits"]
+            ?? args["todos"]
+            ?? args["custom_content"]
+            ?? args["body"]
             ?? args["code"]
             ?? args["sql"]
             ?? args["command"]
@@ -249,6 +253,10 @@ public enum AgentToolSchemaBuilder {
             ["type": "integer", "description": description]
         }
 
+        func boolProp(_ description: String) -> [String: Any] {
+            ["type": "boolean", "description": description]
+        }
+
         switch tool {
         case .listFiles:
             return (
@@ -267,6 +275,21 @@ public enum AgentToolSchemaBuilder {
                     required: ["path"]
                 )
             )
+        case .readMultipleFiles:
+            return (
+                "Read up to 5 workspace files in one call (supports 'path:start-end' line ranges).",
+                schema(
+                    properties: [
+                        "paths": [
+                            "type": "array",
+                            "description": "Up to 5 workspace-relative paths (optional ':start-end' suffix).",
+                            "items": ["type": "string"]
+                        ],
+                        "max_lines_per_file": intProp("Max lines per file when range omitted (default 120).")
+                    ],
+                    required: ["paths"]
+                )
+            )
         case .searchCode:
             return (
                 "Search for an exact or case-insensitive text substring across workspace files.",
@@ -276,6 +299,20 @@ public enum AgentToolSchemaBuilder {
                         "directory": strProp("Optional subdirectory prefix to scope search.")
                     ],
                     required: ["query"]
+                )
+            )
+        case .grepRegex:
+            return (
+                "Regex search across workspace files with optional glob filter and context lines.",
+                schema(
+                    properties: [
+                        "pattern": strProp("Regular expression pattern."),
+                        "glob": strProp("Optional glob filter (e.g. '*.swift', 'Sources/**/*.ts')."),
+                        "case_sensitive": boolProp("Case-sensitive match (default false)."),
+                        "context_lines": intProp("Context lines around each match (0-3, default 1)."),
+                        "max_matches": intProp("Max matches to return (default 40).")
+                    ],
+                    required: ["pattern"]
                 )
             )
         case .semanticSearch:
@@ -299,6 +336,16 @@ public enum AgentToolSchemaBuilder {
                     required: ["symbol"]
                 )
             )
+        case .getFileOutline:
+            return (
+                "Extract functions, classes, structs, enums, and line ranges from a file.",
+                schema(
+                    properties: [
+                        "path": strProp("Workspace-relative file path.")
+                    ],
+                    required: ["path"]
+                )
+            )
         case .getDiagnostics:
             return (
                 "Run offline syntax and lint diagnostics for a specific file or currently active/edited files.",
@@ -307,6 +354,16 @@ public enum AgentToolSchemaBuilder {
         case .getConsoleLogs:
             return (
                 "Read the most recent code runner / build console output.",
+                schema(properties: [:])
+            )
+        case .inspectLivePreview:
+            return (
+                "Inspect Live Server URL/status and recent Web F12 JS console & failed network errors.",
+                schema(properties: [:])
+            )
+        case .inspectBuildErrors:
+            return (
+                "Inspect latest compiler/Theos build errors, console tail, and syntax diagnostics.",
                 schema(properties: [:])
             )
         case .gitStatus:
@@ -324,6 +381,33 @@ public enum AgentToolSchemaBuilder {
                 "Show recent local Git commit history.",
                 schema(properties: ["limit": intProp("Maximum commits to return (default 15).")])
             )
+        case .gitLogAndBranch:
+            return (
+                "Show active Git branch, recent commits, and scan workspace files for merge conflicts.",
+                schema(properties: ["limit": intProp("Max commits to return (default 10).")])
+            )
+        case .updateAgentTodo:
+            return (
+                "Update the live Agent task checklist shown in the UI.",
+                schema(
+                    properties: [
+                        "todos": [
+                            "type": "array",
+                            "description": "Checklist items with title and status ('pending'|'in_progress'|'done').",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "id": strProp("Optional stable item ID."),
+                                    "title": strProp("Short task title."),
+                                    "status": strProp("pending, in_progress, or done.")
+                                ],
+                                "required": ["title", "status"]
+                            ]
+                        ]
+                    ],
+                    required: ["todos"]
+                )
+            )
         case .patchFile:
             return (
                 "Apply surgical SEARCH/REPLACE patch blocks (<<<<<<< SEARCH / ======= / >>>>>>> REPLACE) to an existing file with automatic Checkpoint.",
@@ -333,6 +417,17 @@ public enum AgentToolSchemaBuilder {
                         "patch": strProp("One or more <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.")
                     ],
                     required: ["path", "patch"]
+                )
+            )
+        case .applyUnifiedDiff:
+            return (
+                "Apply a unified diff (@@ -a,b +c,d @@) to an existing file with automatic Checkpoint.",
+                schema(
+                    properties: [
+                        "path": strProp("Workspace-relative file path."),
+                        "diff": strProp("Unified diff text containing @@ hunks.")
+                    ],
+                    required: ["path", "diff"]
                 )
             )
         case .multiEdit:
@@ -355,6 +450,22 @@ public enum AgentToolSchemaBuilder {
                         ]
                     ],
                     required: ["edits"]
+                )
+            )
+        case .batchReplaceInProject:
+            return (
+                "Find and replace text/regex across workspace files in one atomic Checkpoint (supports dry_run).",
+                schema(
+                    properties: [
+                        "search": strProp("Exact text or regex pattern to find."),
+                        "replacement": strProp("Replacement string."),
+                        "is_regex": boolProp("Treat search as regex (default false)."),
+                        "glob": strProp("Optional file glob filter (e.g. 'Sources/**/*.swift')."),
+                        "case_sensitive": boolProp("Case-sensitive match (default true)."),
+                        "dry_run": boolProp("Preview matches without modifying files (default false)."),
+                        "max_files": intProp("Max files to modify (default 25).")
+                    ],
+                    required: ["search", "replacement"]
                 )
             )
         case .writeFile:
@@ -384,6 +495,25 @@ public enum AgentToolSchemaBuilder {
                 "Delete a file inside the workspace (checkpointed for 1-tap restore; requires approval).",
                 schema(
                     properties: ["path": strProp("Workspace-relative path to delete.")],
+                    required: ["path"]
+                )
+            )
+        case .undoLastCheckpoint:
+            return (
+                "Restore the most recent workspace Checkpoint to undo the last agent file edit.",
+                schema(properties: [:])
+            )
+        case .resolveMergeConflict:
+            return (
+                "Inspect or resolve Git merge conflict markers in a workspace file with automatic Checkpoint.",
+                schema(
+                    properties: [
+                        "path": strProp("Workspace-relative file path."),
+                        "mode": strProp("'inspect' to list conflicts, or 'resolve' to apply a choice."),
+                        "choice": strProp("keep_current, keep_incoming, keep_both, or custom."),
+                        "conflict_index": intProp("Optional 0-based conflict index (resolves all if omitted)."),
+                        "custom_content": strProp("Replacement text when choice is 'custom'.")
+                    ],
                     required: ["path"]
                 )
             )
@@ -417,6 +547,14 @@ public enum AgentToolSchemaBuilder {
                 "Run workspace automated tests (auto-detects test command if omitted).",
                 schema(properties: ["command": strProp("Optional test command override (e.g. 'pytest -q', 'npm test').")])
             )
+        case .runProjectTests:
+            return (
+                "Run local QuickJS/SQLite test file or SSH VPS test suite (pytest, npm test, swift test, cargo test, go test).",
+                schema(properties: [
+                    "command": strProp("Optional test command override (auto-detects if omitted)."),
+                    "path": strProp("Optional local .js or .sql test file path.")
+                ])
+            )
         case .triggerTheosBuild:
             return (
                 "Trigger a Theos iOS tweak (.dylib/.deb) build and return build status and compiler diagnostics.",
@@ -438,6 +576,19 @@ public enum AgentToolSchemaBuilder {
                 "Fetch public HTTPS documentation page (SSRF-guarded, 12s timeout, plain text stripped).",
                 schema(
                     properties: ["url": strProp("Public https:// URL to fetch.")],
+                    required: ["url"]
+                )
+            )
+        case .runHTTPRequest:
+            return (
+                "Send an HTTP/HTTPS request to public HTTPS APIs or the local Live Server (SSRF-guarded, 12s timeout).",
+                schema(
+                    properties: [
+                        "url": strProp("Public https:// URL or active local Live Server URL."),
+                        "method": strProp("GET, POST, PUT, PATCH, DELETE, or HEAD (default GET)."),
+                        "headers": strProp("Optional JSON object of request headers."),
+                        "body": strProp("Optional request body string.")
+                    ],
                     required: ["url"]
                 )
             )

@@ -73,6 +73,7 @@ public struct SyncOutboxItem: Codable, Identifiable, Equatable {
 @MainActor
 public final class PCSyncService: NSObject, ObservableObject {
     nonisolated public static let defaultRelayBaseURL = "https://build.kaydus.xyz"
+    private static let autoSyncPausedByDismissKey = "3012.pcsync.autoSyncPausedByDismiss"
 
     @Published public var relayServerURL: String {
         didSet { UserDefaults.standard.set(relayServerURL, forKey: "3012.pcsync.relay") }
@@ -101,7 +102,12 @@ public final class PCSyncService: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(autoReconnect, forKey: "3012.pcsync.autoReconnect") }
     }
     @Published public var autoSyncEdits: Bool {
-        didSet { UserDefaults.standard.set(autoSyncEdits, forKey: "3012.pcsync.autoSync") }
+        didSet {
+            UserDefaults.standard.set(autoSyncEdits, forKey: "3012.pcsync.autoSync")
+            if !isDismissingOutbox {
+                UserDefaults.standard.set(false, forKey: Self.autoSyncPausedByDismissKey)
+            }
+        }
     }
 
     @Published public private(set) var transportMode: PCSyncTransportMode = .disconnected
@@ -120,6 +126,20 @@ public final class PCSyncService: NSObject, ObservableObject {
     @Published public private(set) var isEndToEndEncrypted: Bool = false
 
     public var isConnected: Bool { transportMode != .disconnected }
+
+    /// Returns `true` only when a real PC pairing credential or active sync session exists
+    /// (never from the built-in default relay server URL alone).
+    public var hasActivePairedPC: Bool {
+        if isConnected || isRelayRoomActive {
+            return true
+        }
+        let hasPerm = !permanentSyncKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasLAN = !lanWebSocketURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasWAN = !internetWebSocketURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasPerm || hasLAN || hasWAN
+    }
+
+    private var isDismissingOutbox = false
 
     private weak var workspaceManager: WorkspaceManager?
     private let pathMonitor = NWPathMonitor()
@@ -173,6 +193,10 @@ public final class PCSyncService: NSObject, ObservableObject {
         self.autoSyncEdits = UserDefaults.standard.object(forKey: "3012.pcsync.autoSync") as? Bool ?? true
         super.init()
         loadOutboxFromDisk()
+        if !hasActivePairedPC && !isConnected && !outbox.isEmpty {
+            outbox.removeAll()
+            pendingOutboxCount = 0
+        }
         startNetworkMonitor()
     }
 
@@ -189,7 +213,9 @@ public final class PCSyncService: NSObject, ObservableObject {
         let newCanon = WorkspaceManager.canonicalPath(newRoot)
         let previous = boundWorkspaceCanonicalPath
         guard previous != newCanon else { return }
-        if boundWorkspaceStorageKey != nil { saveOutboxToDisk() }
+        if boundWorkspaceStorageKey != nil && (isConnected || hasActivePairedPC || !outbox.isEmpty) {
+            saveOutboxToDisk()
+        }
         boundWorkspaceCanonicalPath = newCanon
         boundWorkspaceStorageKey = workspaceManager?.editorSessionStorageKey
         for (_, task) in debounceTasks { task.cancel() }
@@ -962,6 +988,9 @@ public final class PCSyncService: NSObject, ObservableObject {
             }
 
             transportMode = modeForWelcome
+            if UserDefaults.standard.bool(forKey: Self.autoSyncPausedByDismissKey) {
+                autoSyncEdits = true
+            }
             reviewProtocolAvailable = (obj["reviewProtocol"] as? Int) == 1
             remoteWorkspaceIdentity = obj["rootDir"] as? String
             remoteReviewPeerID = obj["reviewPeerID"] as? String
@@ -1063,14 +1092,14 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     // MARK: - Outbound Sync (Mobile -> PC with 250ms debounce & offline Outbox)
     public func handleWorkspaceMutation(_ event: WorkspaceMutationEvent) {
-        guard autoSyncEdits else { return }
+        guard autoSyncEdits, (isConnected || hasActivePairedPC) else { return }
         switch event {
         case .upsertFile(let rel, let content):
             let key = "upsert::\(rel)"
             debounceTasks[key]?.cancel()
             debounceTasks[key] = Task { [weak self] () -> Void in
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.autoSyncEdits, (self.isConnected || self.hasActivePairedPC) else { return }
                 let item = SyncOutboxItem(
                     kind: "upsert",
                     path: rel,
@@ -1206,8 +1235,32 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func clearOutbox() {
+        for (_, task) in debounceTasks { task.cancel() }
+        debounceTasks.removeAll()
         outbox.removeAll()
+        outboxPreview = []
+        previewOutboxID = nil
+        pendingOutboxCount = 0
         saveOutboxToDisk()
+    }
+
+    public func clearOutboxAndDismiss() {
+        for (_, task) in debounceTasks { task.cancel() }
+        debounceTasks.removeAll()
+        outbox.removeAll()
+        pendingOutboxCount = 0
+        outboxPreview = []
+        previewOutboxID = nil
+        outboxNeedsPreservation = false
+        if boundWorkspaceStorageKey != nil {
+            try? FileManager.default.removeItem(at: outboxFileURL)
+        }
+        if !isConnected {
+            isDismissingOutbox = true
+            autoSyncEdits = false
+            isDismissingOutbox = false
+            UserDefaults.standard.set(true, forKey: Self.autoSyncPausedByDismissKey)
+        }
     }
 
     var hasLegacyOutbox: Bool {
@@ -1408,6 +1461,14 @@ public final class PCSyncService: NSObject, ObservableObject {
     private func loadOutboxFromDisk() {
         guard boundWorkspaceStorageKey != nil else { return }
         outboxNeedsPreservation = false
+        if !hasActivePairedPC && !isConnected {
+            outbox.removeAll()
+            pendingOutboxCount = 0
+            outboxPreview = []
+            previewOutboxID = nil
+            try? FileManager.default.removeItem(at: outboxFileURL)
+            return
+        }
         if let handle = try? FileHandle(forReadingFrom: outboxFileURL) {
             defer { try? handle.close() }
             if let data = try? handle.read(upToCount: 16 * 1024 * 1024 + 1), data.count <= 16 * 1024 * 1024,
