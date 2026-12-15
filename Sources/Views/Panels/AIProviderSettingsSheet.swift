@@ -610,7 +610,7 @@ public struct AIProviderSettingsSheet: View {
                         IDEPillButton(prominence: .secondary, tint: .blue) {
                             Task { await aiService.refreshFreeLLMDirectory(force: true) }
                         } label: {
-                            if aiService.isRefreshingFreeLLMDirectory {
+                            if aiService.isRefreshingFreeLLMDirectory || aiService.isCheckingCloudBootstrap {
                                 ProgressView()
                                     .scaleEffect(0.7)
                             } else {
@@ -618,7 +618,7 @@ public struct AIProviderSettingsSheet: View {
                             }
                             Text(L10n.tr("Làm mới", "Refresh"))
                         }
-                        .disabled(aiService.isRefreshingFreeLLMDirectory)
+                        .disabled(aiService.isRefreshingFreeLLMDirectory || aiService.isCheckingCloudBootstrap)
                     }
 
                     if let dirErr = aiService.freeLLMDirectoryError, !dirErr.isEmpty {

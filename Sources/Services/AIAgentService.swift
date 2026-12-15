@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 #if canImport(CoreFoundation)
 import CoreFoundation
 #endif
@@ -366,6 +367,183 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
 }
 
 private final class FreeLLMDirectoryRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let stateLock = NSLock()
+    private var _unsafeRemoteIP: String? = nil
+    private var _didFinishMetrics: Bool = false
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
+
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
+    var unsafeRemoteIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _unsafeRemoteIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func markUnsafeRemoteIP(_ ip: String) {
+        stateLock.lock()
+        if _unsafeRemoteIP == nil {
+            _unsafeRemoteIP = ip
+        }
+        stateLock.unlock()
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return .alreadyFinished
+        }
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
+        stateLock.unlock()
+        return .installed
+    }
+
+    private func markMetricsFinished() {
+        stateLock.lock()
+        _didFinishMetrics = true
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func drainMetricsWaiters() {
+        stateLock.lock()
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters()
+        }
+    }
+
+    private static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(String(cString: buffer))/")
+        }
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(String(cString: buffer))]/")
+        }
+
+        return false
+    }
+
+    static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -374,6 +552,53 @@ private final class FreeLLMDirectoryRedirectBlocker: NSObject, URLSessionTaskDel
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        defer { markMetricsFinished() }
+        var verifiedPeerCount = 0
+        for tx in metrics.transactionMetrics {
+            if tx.resourceFetchType == .localCache {
+                markUnsafeRemoteIP("local-cache")
+                task.cancel()
+                return
+            }
+            let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if remoteIP.isEmpty {
+                let isSyntheticUnconnected = (tx.resourceFetchType == .unknown)
+                    && tx.connectStartDate == nil
+                    && tx.domainLookupStartDate == nil
+                    && tx.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                markUnsafeRemoteIP("unverified-peer")
+                task.cancel()
+                return
+            }
+            if !Self.isPublicRemoteIPAddress(remoteIP) {
+                markUnsafeRemoteIP(remoteIP)
+                task.cancel()
+                return
+            }
+            verifiedPeerCount += 1
+        }
+        if verifiedPeerCount == 0 {
+            markUnsafeRemoteIP("unverified-peer")
+            task.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        drainMetricsWaiters()
     }
 }
 
@@ -525,6 +750,8 @@ public final class AIAgentService: ObservableObject {
     private static let modelRefreshInterval: TimeInterval = 6 * 3600
     /// How often the remote `nejib1/Free-LLM` daily directory is refreshed.
     private static let freeLLMDirectoryRefreshInterval: TimeInterval = 12 * 3600
+    /// How often the 3012 Cloud bootstrap (remote AI catalog + app updates) is polled automatically.
+    private static let cloudBootstrapRefreshInterval: TimeInterval = 4 * 3600
 
     @Published public private(set) var profiles: [AIProviderProfile] = []
     @Published public var activeProfileID: UUID? {
@@ -566,6 +793,15 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var freeLLMUpdatedAt: String = ""
     @Published public private(set) var isRefreshingFreeLLMDirectory: Bool = false
     @Published public private(set) var freeLLMDirectoryError: String? = nil
+    @Published public private(set) var cloudAppUpdate: CloudAppUpdateInfo? = nil
+    @Published public private(set) var cloudUpdateRequired: Bool = false
+    @Published public private(set) var cloudAnnouncement: CloudAnnouncement? = nil
+    @Published public private(set) var cloudFeatureFlags: [String: String] = [:]
+    @Published public private(set) var isCheckingCloudBootstrap: Bool = false
+    @Published public private(set) var cloudBootstrapSourceLabel: String = ""
+    @Published public private(set) var cloudBootstrapStatusMessage: String? = nil
+    @Published public private(set) var cloudBootstrapBaseURL: String = CloudBootstrapCore.defaultBaseURL
+    private var cachedCloudBootstrapSnapshot: CloudBootstrapSnapshot? = nil
     @Published public var quotaFallbackRecommendation: AIQuotaFallbackRecommendation? = nil
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
     @Published public private(set) var streamRevision: Int = 0
@@ -644,7 +880,11 @@ public final class AIAgentService: ObservableObject {
             _ = ensureBuiltInBackupAIHordeProfile(activate: false)
             activeProfileID = primaryID
         }
+        self.cloudBootstrapBaseURL = CloudBootstrapCore.normalizedBaseURL(
+            defaults.string(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+        )
         loadCachedFreeLLMDirectory()
+        loadCachedCloudBootstrap()
         loadCustomSkills()
         loadSessions()
         localAuth.onAccountAuthenticated = { [weak self] record in
@@ -2552,8 +2792,353 @@ public final class AIAgentService: ObservableObject {
         freeLLMUpdatedAt = snapshot.updatedAt
     }
 
+    private func currentAppVersionAndBuild() -> (version: String, build: Int) {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "9.15.0"
+        let buildStr = (info?["CFBundleVersion"] as? String) ?? "57"
+        return (version, Int(buildStr) ?? 57)
+    }
+
+    private func loadCachedCloudBootstrap() {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: CloudBootstrapCore.cachedBootstrapSnapshotDefaultsKey),
+              let snapshot = try? JSONDecoder().decode(CloudBootstrapSnapshot.self, from: data) else {
+            return
+        }
+        cachedCloudBootstrapSnapshot = snapshot
+        applyCloudBootstrapSnapshot(snapshot, applyProviders: !snapshot.providers.isEmpty)
+    }
+
+    private func applyCloudBootstrapSnapshot(
+        _ snapshot: CloudBootstrapSnapshot,
+        applyProviders: Bool,
+        ignoreDismissedUpdate: Bool = false
+    ) {
+        cachedCloudBootstrapSnapshot = snapshot
+        cloudFeatureFlags = snapshot.featureFlags
+        if applyProviders && !snapshot.providers.isEmpty {
+            freeLLMDirectory = snapshot.providers
+            if !snapshot.updatedAt.isEmpty {
+                freeLLMUpdatedAt = snapshot.updatedAt
+            }
+            freeLLMDirectoryError = nil
+            cloudBootstrapSourceLabel = "3012 Cloud"
+            syncManagedFreeProfiles(with: snapshot.providers)
+        }
+
+        let defaults = UserDefaults.standard
+        let (ver, build) = currentAppVersionAndBuild()
+        let dismissedBuildVal = defaults.integer(forKey: CloudBootstrapCore.dismissedUpdateBuildDefaultsKey)
+        let dismissedBuild: Int? = (!ignoreDismissedUpdate && dismissedBuildVal > 0) ? dismissedBuildVal : nil
+        switch CloudBootstrapCore.evaluateUpdate(
+            snapshot: snapshot,
+            currentVersion: ver,
+            currentBuild: build,
+            dismissedBuild: dismissedBuild
+        ) {
+        case .upToDate:
+            cloudAppUpdate = nil
+            cloudUpdateRequired = false
+        case .optional(let info):
+            cloudAppUpdate = info
+            cloudUpdateRequired = false
+        case .required(let info):
+            cloudAppUpdate = info
+            cloudUpdateRequired = true
+        }
+
+        if let notice = snapshot.announcement {
+            let dismissedID = defaults.string(forKey: CloudBootstrapCore.dismissedAnnouncementIDDefaultsKey)
+            if dismissedID == notice.id && notice.level != "critical" {
+                cloudAnnouncement = nil
+            } else {
+                cloudAnnouncement = notice
+            }
+        } else {
+            cloudAnnouncement = nil
+        }
+    }
+
+    private func syncManagedFreeProfiles(with remoteProviders: [FreeLLMProviderEntry]) {
+        let bySlug = Dictionary(remoteProviders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var didMutate = false
+        for index in profiles.indices {
+            let presetID = profiles[index].presetID
+            let slug: String
+            if presetID == "builtin_free_ai" {
+                slug = "kilo-gateway"
+            } else if presetID == "ai_horde_free" {
+                slug = "ai-horde"
+            } else if presetID.hasPrefix("freellm_") {
+                slug = String(presetID.dropFirst("freellm_".count))
+            } else {
+                continue
+            }
+            guard let entry = bySlug[slug],
+                  !entry.models.isEmpty,
+                  !entry.hasTemplatePlaceholder,
+                  CloudBootstrapCore.isStrictPublicHTTPSURL(entry.baseURL) else {
+                continue
+            }
+            let newModels = entry.models.map { AIModelInfo(id: $0) }
+            if profiles[index].cachedModels.map(\.id) != entry.models {
+                profiles[index].cachedModels = newModels
+                didMutate = true
+            }
+            if profiles[index].baseURL != entry.baseURL {
+                profiles[index].baseURL = entry.baseURL
+                didMutate = true
+            }
+            if !profiles[index].fixedModelID.isEmpty && !entry.models.contains(profiles[index].fixedModelID) {
+                profiles[index].fixedModelID = entry.defaultModelID
+                didMutate = true
+            }
+        }
+        if didMutate {
+            persistProfiles()
+        }
+    }
+
+    public func dismissOptionalCloudUpdate() {
+        guard !cloudUpdateRequired, let info = cloudAppUpdate else { return }
+        UserDefaults.standard.set(info.buildNumber, forKey: CloudBootstrapCore.dismissedUpdateBuildDefaultsKey)
+        cloudAppUpdate = nil
+    }
+
+    public func dismissCloudAnnouncement() {
+        guard let notice = cloudAnnouncement else { return }
+        UserDefaults.standard.set(notice.id, forKey: CloudBootstrapCore.dismissedAnnouncementIDDefaultsKey)
+        cloudAnnouncement = nil
+    }
+
+    private func clearCachedCloudBootstrapState() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey)
+        defaults.removeObject(forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
+        defaults.removeObject(forKey: CloudBootstrapCore.cachedBootstrapSnapshotDefaultsKey)
+        cachedCloudBootstrapSnapshot = nil
+        cloudAppUpdate = nil
+        cloudUpdateRequired = false
+        cloudAnnouncement = nil
+        cloudFeatureFlags = [:]
+        cloudBootstrapStatusMessage = nil
+    }
+
+    @discardableResult
+    public func updateCloudBootstrapBaseURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaults = UserDefaults.standard
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+            clearCachedCloudBootstrapState()
+            cloudBootstrapBaseURL = CloudBootstrapCore.defaultBaseURL
+            return true
+        }
+        guard CloudBootstrapCore.isValidCustomBaseURL(trimmed) else {
+            return false
+        }
+        let normalized = CloudBootstrapCore.normalizedBaseURL(trimmed)
+        defaults.set(normalized, forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+        clearCachedCloudBootstrapState()
+        cloudBootstrapBaseURL = normalized
+        return true
+    }
+
+    /// Syncs remote AI models, in-app update notices, announcements, and feature flags from 3012 Cloud.
+    /// Returns `true` when 3012 Cloud responded cleanly (HTTP 200 or 304) and delivered providers.
+    @discardableResult
+    public func refreshCloudBootstrap(force: Bool = false) async -> Bool {
+        guard !isCheckingCloudBootstrap else { return false }
+        let defaults = UserDefaults.standard
+        if !force {
+            let lastFetched = defaults.double(forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
+            let isFresh = lastFetched > 0 && (Date().timeIntervalSince1970 - lastFetched) < Self.cloudBootstrapRefreshInterval
+            if isFresh, let cached = cachedCloudBootstrapSnapshot {
+                applyCloudBootstrapSnapshot(cached, applyProviders: !cached.providers.isEmpty)
+                return !cached.providers.isEmpty
+            }
+        }
+
+        let (ver, build) = currentAppVersionAndBuild()
+        guard let url = CloudBootstrapCore.bootstrapURL(
+            baseURL: cloudBootstrapBaseURL,
+            currentVersion: ver,
+            currentBuild: build,
+            distribution: CloudBootstrapCore.defaultDistribution
+        ),
+        let host = url.host,
+        !host.isEmpty else {
+            if force {
+                cloudBootstrapStatusMessage = L10n.tr(
+                    "URL 3012 Cloud không hợp lệ (chỉ chấp nhận HTTPS công khai).",
+                    "Invalid 3012 Cloud URL (public HTTPS only)."
+                )
+            }
+            return false
+        }
+
+        isCheckingCloudBootstrap = true
+        defer { isCheckingCloudBootstrap = false }
+
+        let hostIsPublic = await Task.detached(priority: .userInitiated) {
+            FreeLLMDirectoryRedirectBlocker.resolveAndValidatePublicHost(host)
+        }.value
+        guard hostIsPublic else {
+            if force {
+                cloudBootstrapStatusMessage = L10n.tr(
+                    "Chưa kết nối được 3012 Cloud hoặc máy chủ không hợp lệ (đang dùng nguồn dự phòng).",
+                    "3012 Cloud unreachable or non-public host (using fallback catalog)."
+                )
+            }
+            return false
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 15
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        let redirectBlocker = FreeLLMDirectoryRedirectBlocker()
+        let session = URLSession(configuration: config, delegate: redirectBlocker, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
+        if cachedCloudBootstrapSnapshot != nil,
+           let cachedETag = defaults.string(forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey),
+           !cachedETag.isEmpty {
+            request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let maxBytes = 2 * 1024 * 1024
+        do {
+            let (bytes, response) = try await session.bytes(for: request, delegate: redirectBlocker)
+            guard let http = response as? HTTPURLResponse else { return false }
+
+            if http.statusCode == 304 {
+                for try await _ in bytes { break }
+                let metricsDone = await redirectBlocker.waitForMetricsIfNeeded()
+                guard metricsDone, redirectBlocker.unsafeRemoteIP == nil else { return false }
+                defaults.set(Date().timeIntervalSince1970, forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
+                if let cached = cachedCloudBootstrapSnapshot {
+                    applyCloudBootstrapSnapshot(
+                        cached,
+                        applyProviders: !cached.providers.isEmpty,
+                        ignoreDismissedUpdate: force
+                    )
+                    if force {
+                        if let update = cloudAppUpdate {
+                            cloudBootstrapStatusMessage = L10n.tr(
+                                "Có bản mới v\(update.version) (Build \(update.buildNumber)).",
+                                "New version v\(update.version) (Build \(update.buildNumber)) available."
+                            )
+                        } else {
+                            cloudBootstrapStatusMessage = L10n.tr(
+                                "Bạn đang dùng bản mới nhất (v\(ver) • Build \(build)).",
+                                "You are up to date (v\(ver) • Build \(build))."
+                            )
+                        }
+                    }
+                    return !cached.providers.isEmpty
+                }
+                return false
+            }
+
+            guard (200...299).contains(http.statusCode) else {
+                if force {
+                    cloudBootstrapStatusMessage = L10n.tr(
+                        "3012 Cloud tạm chưa phản hồi (HTTP \(http.statusCode)). Đang dùng nguồn dự phòng.",
+                        "3012 Cloud unavailable (HTTP \(http.statusCode)). Using fallback catalog."
+                    )
+                }
+                return false
+            }
+
+            if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                return false
+            }
+
+            var data = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                if data.count >= maxBytes {
+                    return false
+                }
+                data.append(byte)
+            }
+
+            let metricsDone = await redirectBlocker.waitForMetricsIfNeeded()
+            guard metricsDone, redirectBlocker.unsafeRemoteIP == nil else {
+                return false
+            }
+
+            guard let snapshot = CloudBootstrapCore.parseBootstrapJSON(data) else {
+                if force {
+                    cloudBootstrapStatusMessage = L10n.tr(
+                        "Phản hồi 3012 Cloud không đúng định dạng.",
+                        "Unexpected 3012 Cloud payload format."
+                    )
+                }
+                return false
+            }
+
+            if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                defaults.set(etag, forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey)
+            }
+            if let encoded = try? JSONEncoder().encode(snapshot), encoded.count <= 512 * 1024 {
+                defaults.set(encoded, forKey: CloudBootstrapCore.cachedBootstrapSnapshotDefaultsKey)
+            }
+            defaults.set(Date().timeIntervalSince1970, forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
+
+            applyCloudBootstrapSnapshot(
+                snapshot,
+                applyProviders: !snapshot.providers.isEmpty,
+                ignoreDismissedUpdate: force
+            )
+
+            if force {
+                if let update = cloudAppUpdate {
+                    cloudBootstrapStatusMessage = L10n.tr(
+                        "Có bản mới v\(update.version) (Build \(update.buildNumber)).",
+                        "New version v\(update.version) (Build \(update.buildNumber)) available."
+                    )
+                } else {
+                    cloudBootstrapStatusMessage = L10n.tr(
+                        "Đã đồng bộ 3012 Cloud • Bản hiện tại v\(ver) (Build \(build)) là mới nhất.",
+                        "Synced 3012 Cloud • Current v\(ver) (Build \(build)) is up to date."
+                    )
+                }
+            }
+            return !snapshot.providers.isEmpty
+        } catch {
+            if force {
+                cloudBootstrapStatusMessage = L10n.tr(
+                    "Chưa kết nối được 3012 Cloud (đang dùng danh mục dự phòng cục bộ).",
+                    "3012 Cloud unreachable right now (using fallback catalog)."
+                )
+            }
+            return false
+        }
+    }
+
     public func refreshFreeLLMDirectory(force: Bool = false) async {
         guard !isRefreshingFreeLLMDirectory else { return }
+        isRefreshingFreeLLMDirectory = true
+        defer { isRefreshingFreeLLMDirectory = false }
+
+        // 1. Prefer 3012 Cloud Control Plane first (instant remote model edits + in-app update notices).
+        let cloudDeliveredProviders = await refreshCloudBootstrap(force: force)
+        if cloudDeliveredProviders {
+            return
+        }
+
         let defaults = UserDefaults.standard
         if !force {
             let lastFetched = defaults.double(forKey: Self.freeLLMDirectoryFetchedAtKey)
@@ -2564,12 +3149,22 @@ public final class AIAgentService: ObservableObject {
         }
         guard let url = URL(string: FreeLLMDirectoryCore.feedURLString),
               url.scheme?.lowercased() == "https",
+              let feedHost = url.host,
+              !feedHost.isEmpty,
               AgentToolkitV3Core.isAllowedAgentHTTPURL(url.absoluteString, allowedLiveServerPort: nil) else {
             return
         }
 
-        isRefreshingFreeLLMDirectory = true
-        defer { isRefreshingFreeLLMDirectory = false }
+        let feedHostPublic = await Task.detached(priority: .userInitiated) {
+            FreeLLMDirectoryRedirectBlocker.resolveAndValidatePublicHost(feedHost)
+        }.value
+        guard feedHostPublic else {
+            freeLLMDirectoryError = L10n.tr(
+                "Kết nối tới nguồn Free-LLM không hợp lệ. Đang dùng danh sách cục bộ.",
+                "Blocked non-public Free-LLM endpoint. Using built-in list."
+            )
+            return
+        }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
@@ -2592,7 +3187,7 @@ public final class AIAgentService: ObservableObject {
 
         let maxBytes = 2 * 1024 * 1024
         do {
-            let (bytes, response) = try await session.bytes(for: request)
+            let (bytes, response) = try await session.bytes(for: request, delegate: redirectBlocker)
             if let http = response as? HTTPURLResponse {
                 if !(200...299).contains(http.statusCode) {
                     freeLLMDirectoryError = L10n.tr(
@@ -2621,6 +3216,14 @@ public final class AIAgentService: ObservableObject {
                 }
                 data.append(byte)
             }
+            let metricsDone = await redirectBlocker.waitForMetricsIfNeeded()
+            guard metricsDone, redirectBlocker.unsafeRemoteIP == nil else {
+                freeLLMDirectoryError = L10n.tr(
+                    "Kết nối tới nguồn Free-LLM không hợp lệ. Đang dùng danh sách cục bộ.",
+                    "Blocked non-public Free-LLM endpoint. Using built-in list."
+                )
+                return
+            }
             guard let snapshot = FreeLLMDirectoryCore.parseDirectoryJSON(data) else {
                 freeLLMDirectoryError = L10n.tr(
                     "Dữ liệu danh mục Free-LLM không hợp lệ. Đang dùng danh sách cục bộ.",
@@ -2632,6 +3235,7 @@ public final class AIAgentService: ObservableObject {
             freeLLMDirectory = merged
             freeLLMUpdatedAt = snapshot.updatedAt
             freeLLMDirectoryError = nil
+            cloudBootstrapSourceLabel = "Free-LLM Fallback"
 
             let persistedSnapshot = FreeLLMDirectorySnapshot(
                 updatedAt: snapshot.updatedAt,

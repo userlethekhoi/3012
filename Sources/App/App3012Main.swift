@@ -623,6 +623,8 @@ public struct MainIDEWorkspaceView: View {
     @State private var rootDropStatusToast: String? = nil
     @State private var rootDropToastDismissTask: Task<Void, Never>? = nil
     @State private var rootDropToastID: UInt64 = 0
+    @State private var cloudBootstrapLaunchTask: Task<Void, Never>? = nil
+    @State private var hasTriggeredCloudBootstrapLaunch: Bool = false
 
     @State private var isFullScreenZenMode: Bool = false
     @State private var isEditorKeyboardActive: Bool = false
@@ -950,6 +952,7 @@ public struct MainIDEWorkspaceView: View {
             }
 
             rootDropFeedbackOverlays(palette: palette)
+            cloudUpdateAndAnnouncementOverlays(palette: palette)
         }
     }
 
@@ -1007,12 +1010,21 @@ public struct MainIDEWorkspaceView: View {
                 pendingSaveSideEffectTask?.cancel()
                 pendingSaveSideEffectTask = nil
                 pendingSavedTabs.removeAll()
+                cloudBootstrapLaunchTask?.cancel()
+                cloudBootstrapLaunchTask = nil
             }
             .onAppear {
                 PerformanceWatchdogService.shared.start()
                 PerformanceWatchdogService.shared.setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
                 aiService.codexAccount.attach(sshService)
                 aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
+                if !hasTriggeredCloudBootstrapLaunch {
+                    hasTriggeredCloudBootstrapLaunch = true
+                    cloudBootstrapLaunchTask?.cancel()
+                    cloudBootstrapLaunchTask = Task { @MainActor () -> Void in
+                        await aiService.refreshFreeLLMDirectory(force: false)
+                    }
+                }
                 scheduleProjectAgentActivation(for: workspace.rootURL)
                 workspace.onFileSavedOrChanged = { [weak liveServer] in
                     liveServer?.notifyFileChanged()
@@ -1469,6 +1481,7 @@ public struct MainIDEWorkspaceView: View {
                 liveServer: liveServer,
                 runner: runner,
                 daemonService: daemonService,
+                aiService: aiService,
                 onOpenDaemonManager: {
                     presentRootSheet(.daemonManager)
                 }
@@ -5893,6 +5906,213 @@ public struct MainIDEWorkspaceView: View {
             }
             .transition(.move(edge: .top).combined(with: .opacity))
             .zIndex(16)
+        }
+    }
+
+    @ViewBuilder
+    private func cloudUpdateAndAnnouncementOverlays(palette: IDEColorPalette) -> some View {
+        let isVI = (preferences.appLanguage == .vietnamese)
+        if !vaultService.isLocked {
+            if aiService.cloudUpdateRequired, let update = aiService.cloudAppUpdate {
+                ZStack {
+                    Color.black.opacity(0.62)
+                        .ignoresSafeArea()
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(Color(hex: palette.accent))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preferences.tr("Cần cập nhật 3012", "Update Required for 3012"))
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                Text("v\(update.version) • Build \(update.buildNumber)")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        let changelog = update.localizedChangelog(isVietnamese: isVI)
+                        if !changelog.isEmpty {
+                            ScrollView {
+                                Text(changelog)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Color(hex: palette.foreground).opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 160)
+                        }
+
+                        if let actionURL = update.primaryActionURL {
+                            Button {
+                                guard !vaultService.isLocked else { return }
+                                UIApplication.shared.open(actionURL)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.down.to.line")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(preferences.tr("Tải phiên bản mới", "Download Update"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color(hex: palette.accent))
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: 360)
+                    .background(Color(hex: palette.headerBackground))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(Color(hex: palette.accent).opacity(0.55), lineWidth: 1)
+                    )
+                    .cornerRadius(14)
+                    .shadow(color: .black.opacity(0.42), radius: 18, x: 0, y: 8)
+                    .padding(.horizontal, 24)
+                }
+                .zIndex(22)
+            } else if let update = aiService.cloudAppUpdate, !showRightAIPanel, !showLeftExplorer, !isFullScreenZenMode {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(preferences.tr(
+                                "Có bản mới 3012 v\(update.version) (Build \(update.buildNumber))",
+                                "3012 v\(update.version) (Build \(update.buildNumber)) available"
+                            ))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .lineLimit(1)
+                            let changelog = update.localizedChangelog(isVietnamese: isVI)
+                            if !changelog.isEmpty {
+                                Text(changelog)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if let actionURL = update.primaryActionURL {
+                            Button {
+                                guard !vaultService.isLocked else { return }
+                                UIApplication.shared.open(actionURL)
+                            } label: {
+                                Text(preferences.tr("Tải", "Get"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(7)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                aiService.dismissOptionalCloudUpdate()
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(hex: palette.headerBackground).opacity(0.97))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11)
+                            .stroke(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255).opacity(0.45), lineWidth: 1)
+                    )
+                    .cornerRadius(11)
+                    .shadow(color: .black.opacity(0.26), radius: 8, x: 0, y: 3)
+                    .padding(.horizontal, 14)
+                    .padding(.top, rootDropStatusToast == nil ? 46 : 96)
+
+                    Spacer(minLength: 0)
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(17)
+            } else if let notice = aiService.cloudAnnouncement, !showRightAIPanel, !showLeftExplorer, !isFullScreenZenMode {
+                let tint: Color = notice.level == "critical"
+                    ? .red
+                    : (notice.level == "warning"
+                        ? .orange
+                        : (notice.level == "update"
+                            ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+                            : Color(hex: palette.accent)))
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: notice.level == "critical" ? "exclamationmark.triangle.fill" : (notice.level == "update" ? "arrow.down.circle" : "megaphone"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(tint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(notice.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .lineLimit(1)
+                            if !notice.body.isEmpty {
+                                Text(notice.body)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if let actionURL = notice.primaryActionURL {
+                            Button {
+                                guard !vaultService.isLocked else { return }
+                                UIApplication.shared.open(actionURL)
+                            } label: {
+                                Text(notice.actionLabel.isEmpty ? preferences.tr("Xem", "Open") : notice.actionLabel)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(tint.opacity(0.18))
+                                    .foregroundColor(tint)
+                                    .cornerRadius(7)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                aiService.dismissCloudAnnouncement()
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(hex: palette.headerBackground).opacity(0.97))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11)
+                            .stroke(tint.opacity(0.45), lineWidth: 1)
+                    )
+                    .cornerRadius(11)
+                    .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
+                    .padding(.horizontal, 14)
+                    .padding(.top, rootDropStatusToast == nil ? 46 : 96)
+
+                    Spacer(minLength: 0)
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(17)
+            }
         }
     }
 

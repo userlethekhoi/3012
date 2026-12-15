@@ -52,10 +52,11 @@ enum CoreRegressionTests {
         try testV911Pass6HardeningRegressions()
         try testV912Pass7HardeningRegressions()
         try testV913Pass8HardeningRegressions()
+        testV915CloudBootstrapRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, CloudBootstrapCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, V915CloudBootstrapRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8429,5 +8430,294 @@ enum CoreRegressionTests {
         precondition(parsedPRs[0].isDraft == false, "PR draft: 1 must not coerce to true")
         precondition(parsedPRs[1].id == 1003 && parsedPRs[1].number == 1)
         precondition(parsedPRs[1].isDraft == true, "PR draft: true must parse as true")
+    }
+
+    static func testV915CloudBootstrapRegressions() {
+        // 1. Base URL normalization & SSRF rejection
+        precondition(CloudBootstrapCore.normalizedBaseURL(nil) == CloudBootstrapCore.defaultBaseURL)
+        precondition(CloudBootstrapCore.normalizedBaseURL("   ") == CloudBootstrapCore.defaultBaseURL)
+        precondition(CloudBootstrapCore.normalizedBaseURL("http://api.3012.kaydus.xyz") == CloudBootstrapCore.defaultBaseURL)
+        precondition(CloudBootstrapCore.normalizedBaseURL("https://127.0.0.1:8788") == CloudBootstrapCore.defaultBaseURL)
+        precondition(CloudBootstrapCore.normalizedBaseURL("https://10.0.0.5/api") == CloudBootstrapCore.defaultBaseURL)
+        precondition(CloudBootstrapCore.normalizedBaseURL("https://api.3012.dev///") == "https://api.3012.dev")
+        precondition(!CloudBootstrapCore.isValidCustomBaseURL("https://api.3012.dev?x=1"))
+        precondition(CloudBootstrapCore.isValidCustomBaseURL("https://api.3012.dev"))
+
+        guard let bootURL = CloudBootstrapCore.bootstrapURL(
+            baseURL: "https://api.3012.dev/",
+            currentVersion: "9.15.0",
+            currentBuild: 57,
+            distribution: "sideload"
+        ) else {
+            fatalError("Expected valid bootstrapURL")
+        }
+        precondition(bootURL.absoluteString.hasPrefix("https://api.3012.dev/v1/bootstrap?"))
+        precondition(bootURL.absoluteString.contains("v=9.15.0"))
+        precondition(bootURL.absoluteString.contains("build=57"))
+        precondition(bootURL.absoluteString.contains("dist=sideload"))
+
+        // 2. Full 3012 Cloud bootstrap payload parsing (strict Darwin/Linux JSON types + SSRF filter)
+        let validJSON = #"""
+        {
+          "schema_version": 1,
+          "source": "3012-cloud",
+          "updated_at": "2026-12-16T00:00:00Z",
+          "providers": [
+            {
+              "id": "kilo-gateway",
+              "name": "Kilo AI Gateway (Free)",
+              "base_url": "https://ai-gateway.kilo.ai/api/v1",
+              "signup": "no",
+              "signup_requirement": "no",
+              "keyless_anonymous": true,
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "rate_limit": "200 req/hr",
+              "daily_limit": "200 req/hr",
+              "models": ["kilo-auto/free", "nvidia/nemotron-3.5-lightning:free"],
+              "website": "https://kilo.ai",
+              "key_url": "https://kilo.ai"
+            },
+            {
+              "id": "byok-explicit-false",
+              "name": "BYOK Explicit False",
+              "base_url": "https://api.byok.example/v1",
+              "signup": "registration",
+              "keyless_anonymous": false,
+              "anonymous_key": "",
+              "verified": true,
+              "openai_compatible": true,
+              "models": ["byok/model-1"],
+              "website": "https://byok.example",
+              "key_url": "https://byok.example/keys"
+            },
+            {
+              "id": "ssrf-bad",
+              "name": "Internal Loopback",
+              "base_url": "https://127.0.0.1/v1",
+              "keyless_anonymous": true,
+              "verified": true,
+              "openai_compatible": true,
+              "models": ["evil/model"]
+            }
+          ],
+          "app_update": {
+            "version": "9.16.0",
+            "build_number": 58,
+            "min_supported_build": 55,
+            "force_update": false,
+            "update_available": true,
+            "changelog_vi": "Cập nhật mới tiếng Việt",
+            "changelog_en": "New English release",
+            "download_url": "https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa",
+            "release_page_url": "https://github.com/userlethekhoi/3012/releases/latest",
+            "sha256": "abc123",
+            "published_at": "2026-12-16T00:00:00Z"
+          },
+          "announcement": {
+            "id": "notice-1",
+            "title": "Bảo trì ngắn",
+            "body": "Hệ thống nâng cấp 5 phút",
+            "level": "info",
+            "action_label": "Chi tiết",
+            "action_url": "https://3012.kaydus.xyz/models"
+          },
+          "feature_flags": {
+            "show_pricing_in_app": false,
+            "free_tier_rpm": 20
+          }
+        }
+        """#
+        guard let snap = CloudBootstrapCore.parseBootstrapJSON(Data(validJSON.utf8)) else {
+            fatalError("Expected CloudBootstrapCore.parseBootstrapJSON to succeed")
+        }
+        precondition(snap.source == "3012-cloud")
+        precondition(snap.providers.count == 2, "SSRF provider must be dropped")
+        precondition(snap.providers[0].id == "kilo-gateway" && snap.providers[0].requiresNoKeyOrSignup)
+        precondition(snap.providers[1].id == "byok-explicit-false" && !snap.providers[1].isKeylessAnonymous)
+        precondition(snap.featureFlags["show_pricing_in_app"] == "false")
+        precondition(snap.featureFlags["free_tier_rpm"] == "20")
+        precondition(snap.announcement?.id == "notice-1")
+        precondition(snap.announcement?.primaryActionURL?.absoluteString == "https://3012.kaydus.xyz/models")
+
+        // 3. Soft update, dismissed build, mandatory min_supported_build, and already-updated checks
+        let softDecision = CloudBootstrapCore.evaluateUpdate(
+            snapshot: snap,
+            currentVersion: "9.15.0",
+            currentBuild: 57,
+            dismissedBuild: nil
+        )
+        if case .optional(let info) = softDecision {
+            precondition(info.version == "9.16.0" && info.buildNumber == 58)
+            precondition(info.localizedChangelog(isVietnamese: true) == "Cập nhật mới tiếng Việt")
+            precondition(info.localizedChangelog(isVietnamese: false) == "New English release")
+        } else {
+            fatalError("Expected optional update for build 57 -> 58")
+        }
+
+        let dismissedDecision = CloudBootstrapCore.evaluateUpdate(
+            snapshot: snap,
+            currentVersion: "9.15.0",
+            currentBuild: 57,
+            dismissedBuild: 58
+        )
+        precondition(dismissedDecision == .upToDate, "Dismissed optional build must stay quiet")
+
+        let belowMinDecision = CloudBootstrapCore.evaluateUpdate(
+            snapshot: snap,
+            currentVersion: "9.12.0",
+            currentBuild: 54,
+            dismissedBuild: 58
+        )
+        if case .required(let reqInfo) = belowMinDecision {
+            precondition(reqInfo.buildNumber == 58)
+        } else {
+            fatalError("Expected required update when currentBuild < minSupportedBuild even if dismissed")
+        }
+
+        let upToDateDecision = CloudBootstrapCore.evaluateUpdate(
+            snapshot: snap,
+            currentVersion: "9.16.0",
+            currentBuild: 58,
+            dismissedBuild: nil
+        )
+        precondition(upToDateDecision == .upToDate)
+
+        // 4. Darwin NSNumber/CFBoolean strictness + unsafe download URL rejection
+        let coercedBadJSON = #"""
+        {
+          "schema_version": 1,
+          "source": "3012-cloud",
+          "providers": [],
+          "app_update": {
+            "version": "9.17.0",
+            "build_number": true,
+            "min_supported_build": 0,
+            "force_update": 1,
+            "update_available": 1,
+            "download_url": "https://github.com/userlethekhoi/3012/releases/latest",
+            "release_page_url": "https://github.com/userlethekhoi/3012/releases/latest"
+          }
+        }
+        """#
+        guard let coercedSnap = CloudBootstrapCore.parseBootstrapJSON(Data(coercedBadJSON.utf8)) else {
+            fatalError("Expected bootstrap container to parse with rejected app_update")
+        }
+        precondition(coercedSnap.appUpdate == nil, "build_number: true must NOT coerce to 1 on Darwin")
+
+        let ssrfUpdateJSON = #"""
+        {
+          "schema_version": 1,
+          "source": "3012-cloud",
+          "providers": [],
+          "app_update": {
+            "version": "9.17.0",
+            "build_number": 59,
+            "min_supported_build": 0,
+            "force_update": false,
+            "update_available": true,
+            "download_url": "http://127.0.0.1/evil.ipa",
+            "release_page_url": "javascript:alert(1)"
+          }
+        }
+        """#
+        guard let ssrfSnap = CloudBootstrapCore.parseBootstrapJSON(Data(ssrfUpdateJSON.utf8)) else {
+            fatalError("Expected bootstrap container to parse with rejected unsafe URL app_update")
+        }
+        precondition(ssrfSnap.appUpdate == nil, "Update with only unsafe/non-HTTPS URLs must be dropped")
+
+        // 5. Additional hardening: stale forceUpdate / minSupportedBuild > buildNumber / NSNumber bools / template & metadata URLs / invalid schema_version
+        let staleForceUpdate = CloudAppUpdateInfo(
+            version: "9.15.0",
+            buildNumber: 57,
+            minSupportedBuild: 60,
+            forceUpdate: true,
+            updateAvailable: true,
+            changelogVI: "Đã cài",
+            changelogEN: "Already installed",
+            downloadURL: "https://github.com/userlethekhoi/3012/releases/latest",
+            releasePageURL: "https://github.com/userlethekhoi/3012/releases/latest",
+            sha256: "",
+            publishedAt: ""
+        )
+        let staleForceSnap = CloudBootstrapSnapshot(
+            schemaVersion: 1,
+            source: "3012-cloud",
+            updatedAt: "",
+            providers: [],
+            appUpdate: staleForceUpdate,
+            announcement: nil,
+            featureFlags: [:]
+        )
+        precondition(
+            CloudBootstrapCore.evaluateUpdate(
+                snapshot: staleForceSnap,
+                currentVersion: "9.15.0",
+                currentBuild: 57,
+                dismissedBuild: nil
+            ) == .upToDate,
+            "Force update or misconfigured minSupportedBuild > buildNumber must never lock out a user already on buildNumber"
+        )
+
+        let coercedFlagsJSON = #"""
+        {
+          "schema_version": 1,
+          "source": "3012-cloud",
+          "providers": [],
+          "app_update": {
+            "version": "9.16.0",
+            "build_number": 58,
+            "min_supported_build": 0,
+            "force_update": 1,
+            "update_available": 1,
+            "download_url": "https://github.com/userlethekhoi/3012/releases/latest",
+            "release_page_url": "https://github.com/userlethekhoi/3012/releases/latest"
+          },
+          "announcement": {
+            "id": "ann-update",
+            "title": "Bản mới",
+            "body": "Chi tiết",
+            "level": "update",
+            "action_label": "Mở",
+            "action_url": "https://metadata.goog/computeMetadata/v1/"
+          }
+        }
+        """#
+        guard let coercedFlagsSnap = CloudBootstrapCore.parseBootstrapJSON(Data(coercedFlagsJSON.utf8)),
+              let coercedUpdate = coercedFlagsSnap.appUpdate else {
+            fatalError("Expected valid integer build_number update to parse")
+        }
+        precondition(coercedUpdate.forceUpdate == false, "force_update: 1 must not coerce to true")
+        precondition(coercedUpdate.updateAvailable == false, "update_available: 1 must not coerce to true")
+        precondition(coercedFlagsSnap.announcement?.level == "update")
+        precondition(coercedFlagsSnap.announcement?.actionURL.isEmpty == true, "metadata.goog SSRF URL must be stripped")
+
+        let templateURLUpdateJSON = #"""
+        {
+          "schema_version": 1,
+          "source": "3012-cloud",
+          "providers": [],
+          "app_update": {
+            "version": "9.17.0",
+            "build_number": 59,
+            "min_supported_build": 0,
+            "force_update": true,
+            "update_available": true,
+            "download_url": "https://example.com/{placeholder}/app.ipa",
+            "release_page_url": "https://metadata.goog/releases"
+          }
+        }
+        """#
+        guard let templateURLSnap = CloudBootstrapCore.parseBootstrapJSON(Data(templateURLUpdateJSON.utf8)) else {
+            fatalError("Expected bootstrap container to parse with rejected template URL update")
+        }
+        precondition(templateURLSnap.appUpdate == nil, "Template brace URL & metadata.goog URL must be rejected")
+
+        let invalidSchemaVersionJSON = #"{"schema_version": true, "source": "3012-cloud", "providers": []}"#
+        precondition(
+            CloudBootstrapCore.parseBootstrapJSON(Data(invalidSchemaVersionJSON.utf8)) == nil,
+            "Boolean schema_version must be rejected"
+        )
     }
 }

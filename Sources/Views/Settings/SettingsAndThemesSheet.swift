@@ -8,6 +8,7 @@ public struct SettingsAndThemesSheet: View {
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var daemonService: LocalDaemonService
+    @ObservedObject var aiService: AIAgentService
     @ObservedObject private var watchdog = PerformanceWatchdogService.shared
     var onOpenDaemonManager: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
@@ -17,18 +18,23 @@ public struct SettingsAndThemesSheet: View {
     @State private var copiedTelegram: Bool = false
     @State private var copiedWatchdogReport: Bool = false
     @State private var themeImportMessage: String? = nil
+    @State private var showCloudEndpointEditor: Bool = false
+    @State private var cloudEndpointDraft: String = ""
+    @State private var cloudEndpointFeedback: String? = nil
 
     public init(
         preferences: EditorPreferences,
         liveServer: LiveServerService,
         runner: CodeRunnerService,
         daemonService: LocalDaemonService,
+        aiService: AIAgentService,
         onOpenDaemonManager: @escaping () -> Void = {}
     ) {
         self.preferences = preferences
         self.liveServer = liveServer
         self.runner = runner
         self.daemonService = daemonService
+        self.aiService = aiService
         self.onOpenDaemonManager = onOpenDaemonManager
     }
 
@@ -42,7 +48,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.14.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.15.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -194,6 +200,157 @@ public struct SettingsAndThemesSheet: View {
                         ko: "개인정보 보호 및 백그라운드 AI",
                         ru: "Конфиденциальность и фоновый ИИ",
                         es: "Privacidad e IA en Segundo Plano"
+                    ))
+                }
+
+                // MARK: - 1c. 3012 Cloud Remote Catalog & App Updates
+                Section {
+                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.15.0"
+                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "57"
+                    let sourceText = aiService.cloudBootstrapSourceLabel.isEmpty
+                        ? preferences.tr("Dự phòng cục bộ", "Built-in Fallback")
+                        : aiService.cloudBootstrapSourceLabel
+                    let freeModelCount = aiService.freeLLMDirectory.reduce(0) { $0 + $1.models.count }
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(preferences.tr("Phiên bản đang cài", "Installed Version"))
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text("\(sourceText) • \(aiService.freeLLMDirectory.count) providers • \(freeModelCount) models")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text("v\(currentVer) (\(currentBuild))")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+
+                    Button {
+                        Task { @MainActor () -> Void in
+                            await aiService.refreshFreeLLMDirectory(force: true)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if aiService.isCheckingCloudBootstrap || aiService.isRefreshingFreeLLMDirectory {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.clockwise.icloud")
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                            Text(preferences.tr(
+                                "Kiểm tra cập nhật & Đồng bộ AI Free",
+                                "Check for Updates & Sync Free AI"
+                            ))
+                            .font(.system(size: 14, weight: .semibold))
+                        }
+                    }
+                    .disabled(aiService.isCheckingCloudBootstrap || aiService.isRefreshingFreeLLMDirectory)
+
+                    if let update = aiService.cloudAppUpdate {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label(
+                                    preferences.tr(
+                                        "Có bản mới v\(update.version) (Build \(update.buildNumber))",
+                                        "New Version v\(update.version) (Build \(update.buildNumber))"
+                                    ),
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                                Spacer()
+                            }
+                            let changelog = update.localizedChangelog(isVietnamese: preferences.appLanguage == .vietnamese)
+                            if !changelog.isEmpty {
+                                Text(changelog)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            if let url = update.primaryActionURL {
+                                Button {
+                                    guard !BiometricVaultService.shared.isLocked else { return }
+                                    UIApplication.shared.open(url)
+                                } label: {
+                                    Label(
+                                        preferences.tr("Tải 3012-Unsigned.ipa mới", "Download New Release"),
+                                        systemImage: "arrow.down.to.line"
+                                    )
+                                    .font(.system(size: 13, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if let statusMsg = aiService.cloudBootstrapStatusMessage, !statusMsg.isEmpty {
+                        Text(statusMsg)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
+                    DisclosureGroup(
+                        preferences.tr("Máy chủ 3012 Cloud (Tùy chọn)", "3012 Cloud Endpoint (Optional)"),
+                        isExpanded: $showCloudEndpointEditor
+                    ) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField(CloudBootstrapCore.defaultBaseURL, text: $cloudEndpointDraft)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .keyboardType(.URL)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .onAppear {
+                                    if cloudEndpointDraft.isEmpty {
+                                        cloudEndpointDraft = aiService.cloudBootstrapBaseURL
+                                    }
+                                }
+
+                            HStack(spacing: 12) {
+                                Button(preferences.tr("Lưu URL", "Save URL")) {
+                                    if aiService.updateCloudBootstrapBaseURL(cloudEndpointDraft) {
+                                        cloudEndpointDraft = aiService.cloudBootstrapBaseURL
+                                        cloudEndpointFeedback = preferences.tr(
+                                            "Đã lưu máy chủ: \(aiService.cloudBootstrapBaseURL)",
+                                            "Saved endpoint: \(aiService.cloudBootstrapBaseURL)"
+                                        )
+                                    } else {
+                                        cloudEndpointFeedback = preferences.tr(
+                                            "URL không hợp lệ — chỉ chấp nhận HTTPS công khai.",
+                                            "Invalid URL — public HTTPS origin required."
+                                        )
+                                    }
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .buttonStyle(.borderless)
+
+                                Button(preferences.tr("Mặc định", "Reset")) {
+                                    _ = aiService.updateCloudBootstrapBaseURL("")
+                                    cloudEndpointDraft = aiService.cloudBootstrapBaseURL
+                                    cloudEndpointFeedback = preferences.tr(
+                                        "Đã khôi phục mặc định (\(CloudBootstrapCore.defaultBaseURL)).",
+                                        "Restored default (\(CloudBootstrapCore.defaultBaseURL))."
+                                    )
+                                }
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                                .buttonStyle(.borderless)
+                            }
+
+                            if let fb = cloudEndpointFeedback {
+                                Text(fb)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                } header: {
+                    Text(preferences.tr(
+                        "3012 Cloud & Cập Nhật Ứng Dụng",
+                        "3012 Cloud & App Updates"
                     ))
                 }
 

@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.14.0-2563eb?style=flat-square" alt="Version v9.14.0" />
+    <img src="https://img.shields.io/badge/Version-v9.15.0-2563eb?style=flat-square" alt="Version v9.15.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,13 @@
 
 ## Tổng quan
 
-**3012 v9.14.0** (Build `56`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.15.0** (Build `57`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.14.0 (Build 56) — iOS 26/27 Liquid Glass Keyboard & Composer Layout Fix
+### Điểm mới nổi bật trên v9.15.0 (Build 57) — 3012 Cloud Remote AI Catalog & In-App Update Notifications
+- **Đồng bộ Danh mục AI Free Từ Xa (`CloudBootstrapCore` + `AIAgentService`):** Tự động đồng bộ danh mục AI Free, thêm/bớt model theo thời gian thực từ `3012 Cloud` (`GET /v1/bootstrap` kèm ETag `304 Not Modified` tiết kiệm băng thông, xác thực IP công khai fail-closed, và tự động dự phòng mượt sang `nejib1/Free-LLM` cùng danh sách ngoại tuyến khi không có mạng).
+- **Thông Báo Cập Nhật Ứng Dụng Trong App (Soft & Force Update):** Hiển thị banner cập nhật gọn nhẹ khi có phiên bản/build mới kèm ghi chú thay đổi tiếng Việt/Anh, hỗ trợ nút bỏ qua phiên bản hiện tại (với cập nhật tùy chọn), chế độ yêu cầu cập nhật tối thiểu (`min_supported_build`) khi cần vá lỗi nghiêm trọng, và mục **Kiểm tra cập nhật & Máy chủ 3012 Cloud** ngay trong `Cài đặt`.
+
+### Điểm nổi bật từ v9.14.0 (Build 56) — iOS 26/27 Liquid Glass Keyboard & Composer Layout Fix
 - **Khắc phục triệt để lỗi đè khung nhập AI Chat trên iOS 26/27 (Liquid Glass):** Gỡ bỏ thanh `ToolbarItemGroup(placement: .keyboard)` động gây nổi viên nang kính đè lên khung chat và tạo khoảng trống thừa trên bàn phím (`AIChatComposerView`, `LeftExplorerDrawer`), thay bằng nút hạ bàn phím tích hợp gọn ngay trong hàng nút của khung nhập khi đang gõ kết hợp chạm khoảng trống (`UITextInput`) và vuốt xuống tương tác.
 - **Tránh bàn phím native không trễ/lệch khung:** Loại bỏ 2 lớp `GeometryReader` và khung chiều cao cứng bọc quanh `AIAgentSidePanel` (`App3012Main`, `AIAgentSidePanel`), đồng thời hoàn thiện vùng an toàn đáy cho chế độ AI chia đôi màn hình trên iPad.
 
