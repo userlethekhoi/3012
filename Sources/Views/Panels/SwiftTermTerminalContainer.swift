@@ -1009,7 +1009,17 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 guard paths.count >= 2 else { emit("usage: \(cmd) <source> <dest>\n"); return }
                 let src = resolvePath(paths[0], cwd: cwd)
                 var dst = resolvePath(paths[1], cwd: cwd)
-                if !Self.isSymbolicLinkPath(dst.path), Self.isDirectoryPathNoFollow(dst.path) {
+                let isCopy = (cmd == "cp" || cmd == "copy" || cmd == "xcopy")
+                let initialSameParent = WorkspaceManager.canonicalPath(src.deletingLastPathComponent())
+                    == WorkspaceManager.canonicalPath(dst.deletingLastPathComponent())
+                let initialCaseOnlyAlias = !isCopy
+                    && initialSameParent
+                    && src.lastPathComponent != dst.lastPathComponent
+                    && src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
+                    && Self.isSameFilesystemItem(src.path, dst.path)
+                if !initialCaseOnlyAlias,
+                   !Self.isSymbolicLinkPath(dst.path),
+                   Self.isDirectoryPathNoFollow(dst.path) {
                     dst = dst.appendingPathComponent(src.lastPathComponent)
                 }
                 guard isWithinWorkspace(src, allowRoot: false),
@@ -1026,13 +1036,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 let srcCanon = WorkspaceManager.canonicalPath(src)
                 let dstCanon = WorkspaceManager.canonicalPath(dst)
-                let isCopy = (cmd == "cp" || cmd == "copy" || cmd == "xcopy")
                 let sameParent = WorkspaceManager.canonicalPath(src.deletingLastPathComponent())
                     == WorkspaceManager.canonicalPath(dst.deletingLastPathComponent())
+                let dstExists = fm.fileExists(atPath: dst.path)
                 let isCaseOnlyRename = !isCopy
                     && sameParent
                     && src.lastPathComponent != dst.lastPathComponent
                     && src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
+                    && (!dstExists || Self.isSameFilesystemItem(src.path, dst.path))
                 guard isCaseOnlyRename || srcCanon != dstCanon else {
                     emit("\u{001B}[31m\(cmd): source and destination are identical\u{001B}[0m\n")
                     return
@@ -1043,7 +1054,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 if !isCopy {
-                    if sameParent && (isCaseOnlyRename || !fm.fileExists(atPath: dst.path)) {
+                    if sameParent && (isCaseOnlyRename || !dstExists) {
                         parent.workspace.renameItem(at: src, to: dst.lastPathComponent)
                         if !fm.fileExists(atPath: dst.path) {
                             emit("\u{001B}[31m\(cmd): failed to rename '\(paths[0])' to '\(paths[1])'\u{001B}[0m\n")
@@ -2941,6 +2952,16 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             var st = Darwin.stat()
             guard Darwin.lstat(path, &st) == 0 else { return false }
             return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+        }
+
+        private static func isSameFilesystemItem(_ lhsPath: String, _ rhsPath: String) -> Bool {
+            var lhsStat = Darwin.stat()
+            var rhsStat = Darwin.stat()
+            guard Darwin.lstat(lhsPath, &lhsStat) == 0,
+                  Darwin.lstat(rhsPath, &rhsStat) == 0 else {
+                return false
+            }
+            return lhsStat.st_dev == rhsStat.st_dev && lhsStat.st_ino == rhsStat.st_ino
         }
 
         private static func normalizeLexicalPath(_ url: URL) -> String {

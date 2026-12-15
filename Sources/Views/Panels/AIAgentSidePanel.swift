@@ -77,7 +77,8 @@ private enum AgentPanelAlert: Identifiable {
     case confirmTimeTravel(
         messageID: UUID,
         checkpointIDs: [UUID],
-        preview: String
+        preview: String,
+        originSessionID: UUID?
     )
     case notice(title: String, message: String)
 
@@ -89,8 +90,8 @@ private enum AgentPanelAlert: Identifiable {
             return "ws-codex-\(target.id)"
         case .confirmQuotaFallbackCrossBoundary(let rec):
             return "quota-fallback-cross-\(rec.targetProfileID.uuidString)"
-        case .confirmTimeTravel(let messageID, _, _):
-            return "timetravel-\(messageID.uuidString)"
+        case .confirmTimeTravel(let messageID, _, _, let originSessionID):
+            return "timetravel-\(messageID.uuidString)-\(originSessionID?.uuidString ?? "none")"
         case .notice(let title, let message):
             return "notice-\(title)-\(message.prefix(24))"
         }
@@ -1469,9 +1470,13 @@ public struct AIAgentSidePanel: View {
                 }
                 Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
 
-            case .confirmTimeTravel(let messageID, let checkpointIDs, _):
+            case .confirmTimeTravel(let messageID, let checkpointIDs, _, let originSessionID):
                 Button(preferences.tr("Quay lại mốc này", "Restore & Truncate"), role: .destructive) {
-                    performTimeTravel(toMessageID: messageID, checkpointIDs: checkpointIDs)
+                    performTimeTravel(
+                        toMessageID: messageID,
+                        checkpointIDs: checkpointIDs,
+                        originSessionID: originSessionID
+                    )
                 }
                 Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
 
@@ -1504,7 +1509,7 @@ public struct AIAgentSidePanel: View {
                     "\(rec.reason)\n\nThis switch crosses the Personal ↔ Business boundary. A fresh isolated chat thread will start so code and context never cross-leak."
                 ))
 
-            case .confirmTimeTravel(_, let checkpointIDs, let preview):
+            case .confirmTimeTravel(_, let checkpointIDs, let preview, _):
                 if checkpointIDs.isEmpty {
                     Text(preferences.tr(
                         "Xóa toàn bộ tin nhắn sau mốc \"\(preview)\" để tiếp tục từ đây.",
@@ -1668,7 +1673,8 @@ public struct AIAgentSidePanel: View {
     // MARK: - 1. Minimal 44pt Studio Top Bar
 
     private func topNavigationBar(theme: StudioAIChatTheme) -> some View {
-        HStack(spacing: 6) {
+        let isApplyingCheckpoint = projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
+        return HStack(spacing: 6) {
             // Left: Sidebar / History Drawer (28x28pt)
             StudioIconChipButton(
                 systemImage: "line.3.horizontal",
@@ -1678,8 +1684,10 @@ public struct AIAgentSidePanel: View {
                 weight: .medium,
                 tint: theme.textPrimary,
                 fill: theme.surface,
+                isDisabled: isApplyingCheckpoint,
                 accessibilityLabel: preferences.tr("Lịch sử đoạn chat", "Chat History")
             ) {
+                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                 AgentBackgroundCoordinator.shared.triggerLightHaptic()
                 dismissKeyboard()
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
@@ -1704,8 +1712,10 @@ public struct AIAgentSidePanel: View {
                     weight: .medium,
                     tint: theme.textPrimary,
                     fill: theme.surface,
+                    isDisabled: isApplyingCheckpoint,
                     accessibilityLabel: preferences.tr("Đoạn chat mới", "New Chat")
                 ) {
+                    guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                     AgentBackgroundCoordinator.shared.triggerLightHaptic()
                     startFreshChat()
                 }
@@ -4395,13 +4405,19 @@ public struct AIAgentSidePanel: View {
             activeAlert = .confirmTimeTravel(
                 messageID: msg.id,
                 checkpointIDs: checkpointsToRestore,
-                preview: preview.isEmpty ? "…" : preview
+                preview: preview.isEmpty ? "…" : preview,
+                originSessionID: originSessionID
             )
         }
     }
 
-    private func performTimeTravel(toMessageID messageID: UUID, checkpointIDs: [UUID]) {
+    private func performTimeTravel(
+        toMessageID messageID: UUID,
+        checkpointIDs: [UUID],
+        originSessionID: UUID?
+    ) {
         guard !BiometricVaultService.shared.isLocked else { return }
+        guard aiService.activeSessionID == originSessionID else { return }
         guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
             statusNotice = preferences.tr(
                 "Đang có thao tác checkpoint khác — vui lòng đợi xong rồi thử lại.",
@@ -4414,6 +4430,11 @@ public struct AIAgentSidePanel: View {
         let originRoot = workspace.rootURL
         let originCanon = WorkspaceManager.canonicalPath(originRoot)
         Task {
+            guard !BiometricVaultService.shared.isLocked,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon,
+                  aiService.activeSessionID == originSessionID else {
+                return
+            }
             var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
                 guard !BiometricVaultService.shared.isLocked,
@@ -4437,7 +4458,9 @@ public struct AIAgentSidePanel: View {
                             "Time-Travel aborted to protect chat history and files:\n\(err)"
                         )
                     )
-                    statusNotice = err
+                    if aiService.activeSessionID == originSessionID {
+                        statusNotice = err
+                    }
                     return
                 }
                 if projectAgent.checkpoints.first(where: { $0.id == cpID })?.state == .applied {
@@ -4453,7 +4476,9 @@ public struct AIAgentSidePanel: View {
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: msg
                     )
-                    statusNotice = msg
+                    if aiService.activeSessionID == originSessionID {
+                        statusNotice = msg
+                    }
                     return
                 }
                 restoredIDs.append(cpID)
@@ -4465,15 +4490,21 @@ public struct AIAgentSidePanel: View {
                 }
                 return
             }
-            aiService.truncateMessages(toIncluding: messageID)
+            if let targetSessionID = originSessionID {
+                aiService.truncateMessages(toIncluding: messageID, inSession: targetSessionID)
+            } else if aiService.activeSessionID == nil {
+                aiService.truncateMessages(toIncluding: messageID)
+            }
             if !restoredIDs.isEmpty {
                 reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
             }
-            refreshContextBudget()
-            statusNotice = preferences.tr(
-                "Đã quay lại mốc hội thoại đã chọn.",
-                "Restored conversation to the selected checkpoint."
-            )
+            if aiService.activeSessionID == originSessionID {
+                refreshContextBudget()
+                statusNotice = preferences.tr(
+                    "Đã quay lại mốc hội thoại đã chọn.",
+                    "Restored conversation to the selected checkpoint."
+                )
+            }
         }
     }
 

@@ -481,6 +481,22 @@ class BuildQueue:
                 self.ws_locks[ws_key] = lk
             return lk
 
+    def try_acquire_workspace_lock(self, ws_key: str):
+        with self.cond:
+            if ws_key in self.active_ws_keys:
+                return None
+            for j in self.pending:
+                if j.workspace_key == ws_key:
+                    return None
+            for jid in self.running:
+                j = self.jobs.get(jid)
+                if j is not None and j.workspace_key == ws_key:
+                    return None
+            lk = self.ws_locks.setdefault(ws_key, threading.Lock())
+            if not lk.acquire(blocking=False):
+                return None
+            return lk
+
     def submit(
         self,
         job_id: str,
@@ -752,12 +768,10 @@ def prune_storage(force: bool = False, extra_protected_blobs: set[str] | None = 
             is_expired = (now - mtime) > CFG["workspace_ttl"]
             if not is_expired and total_ws <= limit_ws:
                 continue
-            ws_lock = QUEUE.workspace_lock(name)
-            if not ws_lock.acquire(blocking=False):
+            ws_lock = QUEUE.try_acquire_workspace_lock(name)
+            if ws_lock is None:
                 continue
             try:
-                if name in QUEUE.protected_state()[0]:
-                    continue
                 marker = os.path.join(wpath, ".last_used")
                 try:
                     fresh_mtime = os.path.getmtime(marker if os.path.exists(marker) else wpath)
@@ -2596,7 +2610,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
 }
 
 try {
-  fs.watch(ROOT, { recursive: true }, (_event, filename) => {
+  const watcher = fs.watch(ROOT, { recursive: true }, (_event, filename) => {
     if (!filename) return;
     const rel = String(filename).split(path.sep).join("/");
     if (rel.split("/").some((p) => IGNORED.has(p) || p.startsWith(".3012"))) return;
@@ -2617,6 +2631,11 @@ try {
       } catch {}
     }, 90);
   });
+  if (watcher && typeof watcher.on === "function") {
+    watcher.on("error", (err) => {
+      console.warn("[3012] Recursive fs.watch error:", err && err.message ? err.message : err);
+    });
+  }
 } catch (err) {
   console.warn("[3012] Recursive fs.watch khong kha dung:", err.message);
 }

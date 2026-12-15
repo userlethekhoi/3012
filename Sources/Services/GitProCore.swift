@@ -210,7 +210,9 @@ public enum GitGraphCore {
     }
 
     private static func formatRelativeAge(from date: Date, now: Date) -> String {
-        let delta = max(0, Int(now.timeIntervalSince(date)))
+        let rawDelta = now.timeIntervalSince(date)
+        guard rawDelta.isFinite, rawDelta > 0 else { return "just now" }
+        let delta = Int(min(rawDelta, Double(365 * 100 * 86_400)))
         if delta < 60 { return "just now" }
         if delta < 3600 { return "\(delta / 60)m ago" }
         if delta < 86_400 { return "\(delta / 3600)h ago" }

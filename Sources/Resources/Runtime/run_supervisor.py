@@ -1,5 +1,4 @@
 """3012 foreground runner. No shell PID guessing or killing by program name."""
-import ctypes
 import fcntl
 import json
 import os
@@ -72,6 +71,7 @@ def run(root):
             try:
                 # A child escaping its process group is adopted here on Linux, not by init.
                 if sys.platform.startswith('linux'):
+                    import ctypes
                     libc = ctypes.CDLL(None, use_errno=True)
                     libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
                     libc.prctl.restype = ctypes.c_int
@@ -137,12 +137,24 @@ def run(root):
             finally:
                 if process is not None:
                     # Always clean children, including a background child of a successful shell.
+                    pgid_gone = False
+                    def pgid_alive():
+                        nonlocal pgid_gone
+                        if pgid_gone:
+                            return False
+                        try:
+                            os.killpg(process.pid, 0)
+                            return True
+                        except (ProcessLookupError, PermissionError):
+                            pgid_gone = True
+                            return False
                     def terminate(sig):
-                        if process.returncode is None:
+                        nonlocal pgid_gone
+                        if not pgid_gone:
                             try:
                                 os.killpg(process.pid, sig)
                             except (ProcessLookupError, PermissionError):
-                                pass
+                                pgid_gone = True
                         for pid in descendants():
                             try:
                                 os.kill(pid, sig)
@@ -159,25 +171,27 @@ def run(root):
                                     pass
                             except ChildProcessError:
                                 pass
-                            if not descendants():
+                            if not descendants() and not pgid_alive():
                                 break
                         time.sleep(0.02)
-                    if process.returncode is None or descendants():
+                    if process.returncode is None or descendants() or pgid_alive():
                         terminate(signal.SIGKILL)
                     if process.returncode is None:
                         process.wait()
-                    # Reap adopted orphans. Keep the acknowledgment pending until none remain.
+                    # Reap adopted orphans and wait for process group teardown before acknowledgment.
                     reap_deadline = time.monotonic() + 5.0
                     while time.monotonic() < reap_deadline:
+                        has_children = True
                         try:
                             pid, _ = os.waitpid(-1, os.WNOHANG)
-                            if pid == 0:
-                                terminate(signal.SIGKILL)
-                                time.sleep(0.02)
-                            else:
+                            if pid > 0:
                                 continue
                         except ChildProcessError:
+                            has_children = False
+                        if not has_children and not descendants() and not pgid_alive():
                             break
+                        terminate(signal.SIGKILL)
+                        time.sleep(0.02)
                 selector.close()
                 if process is not None and process.stdout is not None:
                     process.stdout.close()

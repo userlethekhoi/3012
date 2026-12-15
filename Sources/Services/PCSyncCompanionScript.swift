@@ -375,7 +375,7 @@ enum PCSyncCompanionScript {
             const MAX_CMD_BYTES = 512 * 1024;
             const isPosix = process.platform !== "win32";
             let settled = false;
-            let exited = false;
+            let pgidGone = false;
             let t = null;
             let killTimer = null;
             const finish = (code, stdoutStr, stderrStr) => {
@@ -398,21 +398,38 @@ enum PCSyncCompanionScript {
               errStr: Buffer.concat(errChunks).toString("utf8") + (errTrunc ? "\\n[truncated at 512 KiB]" : "")
             });
             const clearKillTimer = () => {
-              exited = true;
               if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+            };
+            const checkPgidGone = () => {
+              const pid = ch && ch.pid;
+              if (!isPosix || !pid) {
+                pgidGone = true;
+                clearKillTimer();
+                return;
+              }
+              try {
+                process.kill(-pid, 0);
+              } catch (e) {
+                if (e && (e.code === "ESRCH" || e.code === "EPERM")) {
+                  pgidGone = true;
+                  clearKillTimer();
+                }
+              }
             };
             t = setTimeout(() => {
               const pid = ch && ch.pid;
               if (isPosix) {
                 if (pid) {
-                  try { process.kill(-pid, "SIGTERM"); } catch { try { ch.kill("SIGTERM"); } catch {} }
-                  killTimer = setTimeout(() => {
-                    killTimer = null;
-                    if (!exited) {
-                      try { process.kill(-pid, "SIGKILL"); } catch { try { ch.kill("SIGKILL"); } catch {} }
-                    }
-                  }, 1500);
-                  if (typeof killTimer.unref === "function") killTimer.unref();
+                  if (!pgidGone) {
+                    try { process.kill(-pid, "SIGTERM"); } catch { try { ch.kill("SIGTERM"); } catch {} }
+                    killTimer = setTimeout(() => {
+                      killTimer = null;
+                      if (!pgidGone) {
+                        try { process.kill(-pid, "SIGKILL"); } catch { try { ch.kill("SIGKILL"); } catch {} }
+                      }
+                    }, 1500);
+                    if (typeof killTimer.unref === "function") killTimer.unref();
+                  }
                 } else {
                   try { ch.kill("SIGTERM"); } catch {}
                 }
@@ -442,15 +459,20 @@ enum PCSyncCompanionScript {
             };
             if (ch.stdout) ch.stdout.on("data", (d) => { const r = appendBounded(outChunks, d, outBytes, outTrunc); outBytes = r.bytes; outTrunc = r.trunc; });
             if (ch.stderr) ch.stderr.on("data", (d) => { const r = appendBounded(errChunks, d, errBytes, errTrunc); errBytes = r.bytes; errTrunc = r.trunc; });
-            ch.on("exit", clearKillTimer);
+            ch.on("exit", checkPgidGone);
             ch.on("error", (e) => {
-              clearKillTimer();
+              if (!ch.pid) {
+                pgidGone = true;
+                clearKillTimer();
+              } else {
+                checkPgidGone();
+              }
               const { outStr } = collectOutput();
               const errStr = Buffer.concat(errChunks).toString("utf8") + (errChunks.length ? "\\n" : "") + String((e && e.message) || e);
               finish(-1, outStr, errStr);
             });
             ch.on("close", (code) => {
-              clearKillTimer();
+              checkPgidGone();
               const { outStr, errStr } = collectOutput();
               finish(code ?? 0, outStr, errStr);
             });

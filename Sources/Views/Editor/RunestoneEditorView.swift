@@ -548,9 +548,17 @@ public struct RunestoneEditorView: UIViewRepresentable {
                             }
                         }
                     }
+                } else if incomingTextChanged {
+                    // `willReloadState` below will load `text` (which already equals `comp.replacement`).
+                    // Never replay `comp` on top of the freshly loaded text; preserve only cursor placement.
+                    context.coordinator.pendingCompletionRequest = nil
+                    if let cursorOffset = comp.cursorOffset {
+                        context.coordinator.pendingJumpLine = nil
+                        context.coordinator.pendingSelectRange = NSRange(location: max(0, cursorOffset), length: 0)
+                    }
+                    appliedMatchingCompletion = true
                 } else {
                     context.coordinator.pendingCompletionRequest = comp
-                    appliedMatchingCompletion = incomingTextChanged
                 }
             }
         }
@@ -676,6 +684,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 context.coordinator.pendingToggleComment = false
             } else if externalTextChanged {
                 context.coordinator.pendingLocalSync = nil
+                context.coordinator.pendingCompletionRequest = nil
             }
             context.coordinator.loadState(
                 into: textView,

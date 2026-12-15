@@ -1341,7 +1341,8 @@ public final class SSHWorkspaceService: ObservableObject {
         }
         let marker = "__3012_EXIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: "")):"
         let wrapped = "(\n\(bodyCommand)\n); printf '\\n\(marker)%d__' $?"
-        let clampedSeconds = max(1, Int(ceil(timeoutSeconds)))
+        let safeTimeout = timeoutSeconds.isFinite ? min(max(timeoutSeconds, 1.0), 3600.0) : 30.0
+        let clampedSeconds = max(1, Int(ceil(safeTimeout)))
         do {
             let buffer = try await executeSSHExecWithTimeout(
                 client: client,

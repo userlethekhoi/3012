@@ -772,7 +772,14 @@ public enum VPSOpsParser {
                 continue
             }
             let pctDigits = fields[4].replacingOccurrences(of: "%", with: "")
-            let pct = Int(pctDigits) ?? (total > 0 ? Int((Double(used) / Double(total)) * 100.0) : 0)
+            let fallbackPct: Int
+            if total > 0 {
+                let ratio = (Double(used) / Double(total)) * 100.0
+                fallbackPct = ratio.isFinite ? Int(min(100.0, max(0.0, ratio))) : 0
+            } else {
+                fallbackPct = 0
+            }
+            let pct = Int(pctDigits) ?? fallbackPct
             result.append(VPSDiskUsage(
                 filesystem: fields[0],
                 totalKilobytes: total,

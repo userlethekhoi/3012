@@ -50,10 +50,11 @@ enum CoreRegressionTests {
         try testV990Pass4HardeningRegressions()
         testV910Pass5HardeningRegressions()
         try testV911Pass6HardeningRegressions()
+        try testV912Pass7HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8117,6 +8118,146 @@ enum CoreRegressionTests {
                     && companionSource.contains("taskkill")
                     && companionSource.contains("finish(124,"),
                 "PCSyncCompanionScript exec_cmd must use process-group timeout cleanup and exit 124"
+            )
+        }
+    }
+
+    static func testV912Pass7HardeningRegressions() throws {
+        // 1. OnDeviceAgentToolParser.extract: CRLF single-character handling (zero trap/corruption)
+        let crlfOnlyStatus = OnDeviceAgentToolParser.extract(from: "<agent_tool name=\"git_status\">\r\n</agent_tool>")
+        precondition(crlfOnlyStatus.invocations.count == 1)
+        precondition(crlfOnlyStatus.invocations[0].tool == .gitStatus)
+        precondition(crlfOnlyStatus.invocations[0].rawBody == "")
+
+        let lfCrlfStatus = OnDeviceAgentToolParser.extract(from: "<agent_tool name=\"git_status\">\n\r\n</agent_tool>")
+        precondition(lfCrlfStatus.invocations.count == 1)
+        precondition(lfCrlfStatus.invocations[0].tool == .gitStatus)
+        precondition(lfCrlfStatus.invocations[0].rawBody == "")
+
+        let crlfWrite = OnDeviceAgentToolParser.extract(
+            from: "<agent_tool name=\"write_file\" path=\"a.py\">\r\nprint(1)\r\n</agent_tool>"
+        )
+        precondition(crlfWrite.invocations.count == 1)
+        precondition(crlfWrite.invocations[0].tool == .writeFile)
+        precondition(crlfWrite.invocations[0].arguments["path"] == "a.py")
+        precondition(crlfWrite.invocations[0].arguments["content"] == "print(1)")
+        precondition(crlfWrite.invocations[0].rawBody == "print(1)")
+
+        // 2. VPSOpsParser.parseSnapshot: extreme disk used/total ratio clamped to 100 without Int(Double) trap
+        let hugeDiskRaw = """
+        ===3012_OPS_DF===
+        Filesystem     1024-blocks      Used Available Capacity Mounted on
+        /dev/sda1 1 18446744073709551615 0 - /
+        ===3012_OPS_END===
+        """
+        let hugeDiskSnap = VPSOpsParser.parseSnapshot(hugeDiskRaw)
+        precondition(hugeDiskSnap.disks.count == 1)
+        precondition(hugeDiskSnap.disks[0].filesystem == "/dev/sda1")
+        precondition(hugeDiskSnap.disks[0].mountPoint == "/")
+        precondition(hugeDiskSnap.disks[0].usedPercent == 100)
+
+        // 3. GitGraphCore.buildFallbackFromLocalSnapshots: extreme timestamps never trap
+        let extremeSnapshots: [(id: String, timestamp: Date, label: String)] = [
+            (id: "snap-future", timestamp: Date(timeIntervalSince1970: 1e20), label: "Far future"),
+            (id: "snap-past", timestamp: Date(timeIntervalSince1970: -1e20), label: "Far past")
+        ]
+        let extremeCommits = GitGraphCore.buildFallbackFromLocalSnapshots(entries: extremeSnapshots)
+        precondition(extremeCommits.count == 2)
+        precondition(extremeCommits[0].sha == "snap-future" && extremeCommits[0].relativeDate == "just now")
+        precondition(extremeCommits[1].sha == "snap-past" && extremeCommits[1].relativeDate.hasSuffix("d ago"))
+
+        // 4. Darwin NSNumber/Bool JSON bridge parity in JupyterNotebookCore and FreeLLMDirectoryCore
+        let notebookJSON = #"""
+        {
+          "nbformat": 4,
+          "nbformat_minor": 5,
+          "metadata": { "kernelspec": { "language": "python" } },
+          "cells": [
+            { "id": "c1", "cell_type": "code", "execution_count": 1, "source": ["print(1)"], "outputs": [] },
+            { "id": "c2", "cell_type": "code", "execution_count": 0, "source": ["print(0)"], "outputs": [] },
+            { "id": "c3", "cell_type": "code", "execution_count": true, "source": ["print(2)"], "outputs": [] }
+          ]
+        }
+        """#
+        let parsedNotebook = try JupyterNotebookCore.parse(data: Data(notebookJSON.utf8))
+        precondition(parsedNotebook.cells.count == 3)
+        precondition(parsedNotebook.cells[0].executionCount == 1, "execution_count: 1 must parse as 1, not nil")
+        precondition(parsedNotebook.cells[1].executionCount == 0, "execution_count: 0 must parse as 0, not nil")
+        precondition(parsedNotebook.cells[2].executionCount == nil, "execution_count: true must parse as nil")
+
+        let modelCountOneJSON = #"""
+        {
+          "updated_at": "2026-12-15T00:00:00Z",
+          "model_count": 1,
+          "providers": [
+            {
+              "slug": "count-one-provider",
+              "name": "Count One Provider",
+              "openai_base_url": "https://api.example.com/v1",
+              "signup_requirement": "registration",
+              "verified": true,
+              "openai_compatible": true,
+              "models": []
+            }
+          ]
+        }
+        """#
+        guard let modelCountOneSnap = FreeLLMDirectoryCore.parseDirectoryJSON(Data(modelCountOneJSON.utf8)) else {
+            fatalError("FreeLLMDirectoryCore.parseDirectoryJSON failed for model_count: 1")
+        }
+        precondition(modelCountOneSnap.modelCount == 1, "model_count: 1 must parse as 1 on both Darwin and Linux")
+
+        let modelCountBoolJSON = #"""
+        {
+          "updated_at": "2026-12-15T00:00:00Z",
+          "model_count": true,
+          "providers": [
+            {
+              "slug": "count-bool-provider",
+              "name": "Count Bool Provider",
+              "openai_base_url": "https://api.example.com/v1",
+              "signup_requirement": "registration",
+              "verified": true,
+              "openai_compatible": true,
+              "models": []
+            }
+          ]
+        }
+        """#
+        guard let modelCountBoolSnap = FreeLLMDirectoryCore.parseDirectoryJSON(Data(modelCountBoolJSON.utf8)) else {
+            fatalError("FreeLLMDirectoryCore.parseDirectoryJSON failed for model_count: true")
+        }
+        precondition(modelCountBoolSnap.modelCount == 0, "model_count: true must not parse as 1")
+
+        // 5. SQLiteRunnerCore.execute: 2,500 statements hit statement cap cleanly without hang or unbounded output
+        #if canImport(SQLite3)
+        let manySelects = String(repeating: "SELECT 1;\n", count: 2_500)
+        let limitResult = SQLiteRunnerCore.execute(sql: manySelects)
+        precondition(limitResult.failed, "2,500 SELECT statements must fail cleanly at statement limit")
+        precondition(limitResult.statementsExecuted == 2_000, "SQLiteRunnerCore must stop at 2,000 statements")
+        precondition(limitResult.output.contains("[SQLite Limit]"), "Expected [SQLite Limit] marker in output")
+        precondition(limitResult.output.utf8.count <= 512 * 1024 + 256, "Output size must stay bounded")
+        #endif
+
+        // 6. PCSyncCompanionScript.swift exec_cmd: pgidGone / process.kill(-pid, 0) guard before clearing killTimer
+        let fm = FileManager.default
+        let repoRootURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let companionScriptURL = repoRootURL.appendingPathComponent("Sources/Services/PCSyncCompanionScript.swift")
+        if fm.fileExists(atPath: companionScriptURL.path) {
+            let companionSource = try String(contentsOf: companionScriptURL, encoding: .utf8)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+            precondition(
+                companionSource.contains("let pgidGone = false;")
+                    && companionSource.contains("process.kill(-pid, 0)")
+                    && companionSource.contains("if (!pgidGone)")
+                    && companionSource.contains("ch.on(\"exit\", checkPgidGone);"),
+                "PCSyncCompanionScript exec_cmd must guard killTimer teardown with pgidGone / process.kill(-pid, 0)"
+            )
+            precondition(
+                !companionSource.contains("ch.on(\"exit\", clearKillTimer);"),
+                "PCSyncCompanionScript exec_cmd must not unconditionally clear killTimer on shell exit"
             )
         }
     }

@@ -1283,7 +1283,7 @@ public enum JupyterNotebookCore {
             let source = flattenTextField(cellDict["source"])
 
             let execCount: Int?
-            if let rawExec = cellDict["execution_count"], !(rawExec is Bool), let intVal = rawExec as? Int {
+            if let rawExec = cellDict["execution_count"], !Self.isJSONBool(rawExec), let intVal = rawExec as? Int {
                 execCount = intVal
             } else {
                 execCount = nil
@@ -1378,6 +1378,17 @@ public enum JupyterNotebookCore {
         ]
 
         return try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
     }
 
     private static func flattenTextField(_ raw: Any?) -> String {

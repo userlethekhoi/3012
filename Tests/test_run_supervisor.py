@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,15 +29,19 @@ def exercise(command, *, files=None, stop=False, timeout=30, lease=20, abandon=F
         quoted = "'" + tmp.replace("'", "'\\''") + "'"
         original = "'" + report['directory'].replace("'", "'\\''") + "'"
         def ctl(name):
-            return json.loads(subprocess.check_output(['/bin/sh', '-c', report[name].replace(original, quoted)], timeout=5))
-        subprocess.run(['/bin/sh', '-c', report['launch'].replace(original, quoted)], check=True, timeout=5)
+            return json.loads(subprocess.check_output(['/bin/sh', '-c', report[name].replace(original, quoted)], timeout=15))
+        subprocess.run(['/bin/sh', '-c', report['launch'].replace(original, quoted)], check=True, timeout=15)
         started = time.monotonic()
         if ready:
             until = started + 45
+            last_poll = 0.0
             while not (root / 'project' / 'ready').exists():
-                assert time.monotonic() < until, ('runtime never reached infinite loop', command)
-                observed = ctl('poll')
-                assert observed['state'] != 'finished', ('unexpected early exit', command, observed)
+                now = time.monotonic()
+                assert now < until, ('runtime never reached infinite loop', command)
+                if now - last_poll >= 0.5:
+                    observed = ctl('poll')
+                    last_poll = time.monotonic()
+                    assert observed['state'] != 'finished', ('unexpected early exit', command, observed)
                 time.sleep(0.05)
         pids = []
         if (root / 'project' / 'pids').exists():
@@ -86,6 +91,23 @@ assert exercise('printf fail; exit 7')['exitCode'] == 7
 fast_large = exercise("python3 -c 'import sys; sys.stdout.write(\"a\"*150000 + \"END_MARKER_150K\\n\")'")
 assert fast_large['exitCode'] == 0 and fast_large['output'].endswith('END_MARKER_150K\n'), fast_large['output'][-80:]
 assert exercise("python3 -c 'print(\"x\"*600000)' ")['output'].endswith('[Output truncated at 256 KiB]')
+# Cross-platform (macOS + Linux): kill TERM-resistant child and detached background child in the same process group.
+pgid_child = (
+    "import os,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+    "open('pids','w').write(str(os.getpid())); open('ready','w').close(); time.sleep(90)"
+)
+pgid_parent = (
+    "import subprocess,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+    "subprocess.Popen(['python3','-c'," + repr(pgid_child) + "]); time.sleep(90)"
+)
+exercise('python3 main.py', files={'main.py': pgid_parent}, stop=True, ready=True)
+# Normal shell exit must also clean a detached background child left in the same process group.
+pgid_bg_status = exercise(
+    "python3 -c " + shlex.quote(pgid_child) + " >/dev/null 2>&1 & "
+    "while [ ! -f ready ]; do sleep 0.02; done; sleep 0.2",
+    ready=True,
+)
+assert pgid_bg_status['exitCode'] == 0
 # Kill TERM-resistant descendants and a child that escapes the session (Linux subreaper).
 if sys.platform.startswith('linux'):
     child = "import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM,signal.SIG_IGN); open('pids','w').write(str(os.getpid())); open('ready','w').close(); time.sleep(90)"

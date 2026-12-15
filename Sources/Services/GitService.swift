@@ -352,13 +352,16 @@ private enum GitSecretScanHelper {
             guard fileCanon.hasPrefix(rootPrefix) else { continue }
 
             if st.st_size <= Int64(maxFileBytes),
-               let handle = try? FileHandle(forReadingFrom: fileURL) {
-                defer { try? handle.close() }
-                if let data = try? (handle.read(upToCount: maxFileBytes + 1) ?? Data()),
-                   data.count <= maxFileBytes,
-                   let text = String(data: data, encoding: .utf8) {
-                    collected.append((relativePath: rel, content: text))
-                    continue
+               let (fd, size) = GitService.openRegularFileDescriptor(fileURL) {
+                defer { _ = Darwin.close(fd) }
+                if size <= Int64(maxFileBytes) {
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    if let data = try? (handle.read(upToCount: maxFileBytes + 1) ?? Data()),
+                       data.count <= maxFileBytes,
+                       let text = String(data: data, encoding: .utf8) {
+                        collected.append((relativePath: rel, content: text))
+                        continue
+                    }
                 }
             }
             if isSensitive {
@@ -445,6 +448,23 @@ public struct GitCommitRecord: Codable, Identifiable, Equatable {
     public let author: String
     public let timestamp: Date
     public let snapshotFiles: [String: String]
+    public var snapshotBinaryHashes: [String: String]? = nil
+
+    public init(
+        id: String,
+        message: String,
+        author: String,
+        timestamp: Date,
+        snapshotFiles: [String: String],
+        snapshotBinaryHashes: [String: String]? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.author = author
+        self.timestamp = timestamp
+        self.snapshotFiles = snapshotFiles
+        self.snapshotBinaryHashes = snapshotBinaryHashes
+    }
 }
 
 public struct UnifiedDiffLine: Identifiable, Equatable {
@@ -631,6 +651,19 @@ public final class GitService: ObservableObject {
         return (tempURL, response)
     }
 
+    fileprivate nonisolated static func openRegularFileDescriptor(_ url: URL) -> (fd: Int32, size: Int64)? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            _ = Darwin.close(fd)
+            return nil
+        }
+        return (fd, st.st_size)
+    }
+
     private static func readBoundedRegularWorkspaceFile(
         relativePath: String,
         workspaceRoot: URL,
@@ -641,23 +674,19 @@ public final class GitService: ObservableObject {
             return (nil, false)
         }
         let fileURL = workspaceRoot.appendingPathComponent(relativePath)
-        var st = Darwin.stat()
-        guard Darwin.lstat(fileURL.path, &st) == 0,
-              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
-            return (nil, false)
-        }
         let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         guard WorkspaceManager.canonicalPath(fileURL).hasPrefix(rootPrefix) else {
             return (nil, false)
         }
-        if st.st_size > Int64(maxBytes) {
-            return (nil, true)
-        }
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+        guard let (fd, size) = openRegularFileDescriptor(fileURL) else {
             return (nil, false)
         }
-        defer { try? handle.close() }
+        defer { _ = Darwin.close(fd) }
+        if size > Int64(maxBytes) {
+            return (nil, true)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()) else {
             return (nil, false)
         }
@@ -1021,12 +1050,46 @@ public final class GitService: ObservableObject {
 
         let shortSHA = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7))
         let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
+        let snapshotKeys = Set(snapshot.keys)
+        let binaryHashes: [String: String]
+        if let activeFilter {
+            let previousBinaryHashes = commits.first?.snapshotBinaryHashes ?? [:]
+            binaryHashes = await Task.detached(priority: .utility) {
+                var partial = previousBinaryHashes
+                let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+                let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+                for path in activeFilter {
+                    if snapshotKeys.contains(path) {
+                        partial.removeValue(forKey: path)
+                    } else if AgentFilePatchEngine.isSafeRelativePath(path),
+                              !ProjectFileAccess.hasProtectedSegment(path),
+                              !AgentContextSecretGuard.isSensitivePath(path),
+                              !GitSecretScanHelper.hasSymlinkInRelativeChain(path, under: workspaceRoot) {
+                        let url = workspaceRoot.appendingPathComponent(path)
+                        if WorkspaceManager.canonicalPath(url).hasPrefix(rootPrefix),
+                           let hashed = GitService.computeFileSHA256Streaming(at: url) {
+                            if partial.count < GitService.maxBinaryBaselineFiles || partial[path] != nil {
+                                partial[path] = hashed.hash
+                            }
+                        } else {
+                            partial.removeValue(forKey: path)
+                        }
+                    }
+                }
+                return partial
+            }.value
+        } else {
+            binaryHashes = await Task.detached(priority: .utility) {
+                GitService.collectWorkspaceBinaryHashes(at: workspaceRoot, excludingTextPaths: snapshotKeys)
+            }.value
+        }
         let record = GitCommitRecord(
             id: shortSHA,
             message: msg,
             author: authorName,
             timestamp: Date(),
-            snapshotFiles: snapshot
+            snapshotFiles: snapshot,
+            snapshotBinaryHashes: binaryHashes.isEmpty ? nil : binaryHashes
         )
         commits.insert(record, at: 0)
         if commits.count > 30 {
@@ -1422,13 +1485,18 @@ public final class GitService: ObservableObject {
             self.lastLoadedMetaWorkspacePath = WorkspaceManager.canonicalPath(destination)
 
             let initialFiles = collectWorkspaceTextFiles(at: destination)
+            let initialTextKeys = Set(initialFiles.keys)
+            let initialBinaryHashes = await Task.detached(priority: .utility) {
+                GitService.collectWorkspaceBinaryHashes(at: destination, excludingTextPaths: initialTextKeys)
+            }.value
             self.commits = [
                 GitCommitRecord(
                     id: remoteHeadSHA.isEmpty ? "initial" : String(remoteHeadSHA.prefix(7)),
                     message: "Cloned \(owner)/\(repo) (\(targetBranch))",
                     author: owner,
                     timestamp: Date(),
-                    snapshotFiles: initialFiles
+                    snapshotFiles: initialFiles,
+                    snapshotBinaryHashes: initialBinaryHashes.isEmpty ? nil : initialBinaryHashes
                 )
             ]
             saveLocalRepoMeta(workspaceRoot: destination)
@@ -1532,7 +1600,7 @@ public final class GitService: ObservableObject {
             }
 
             if let bootstrappedFirstPath, upsertPaths.count == 1 && deletePaths.isEmpty && upsertPaths[0] == bootstrappedFirstPath {
-                return finalizeSuccessfulPush(
+                let ok = await finalizeSuccessfulPush(
                     commitSHA: initialCommitSHA,
                     commitMessage: commitMessage,
                     workspaceRoot: workspaceRoot,
@@ -1541,6 +1609,8 @@ public final class GitService: ObservableObject {
                     uploadedCount: 1,
                     deletedCount: 0
                 )
+                await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
+                return ok
             }
 
             // 1. Read commit object -> base tree SHA
@@ -1649,7 +1719,7 @@ public final class GitService: ObservableObject {
 
             if treeEntries.isEmpty {
                 if bootstrappedFirstPath != nil {
-                    let ok = finalizeSuccessfulPush(
+                    let ok = await finalizeSuccessfulPush(
                         commitSHA: initialCommitSHA,
                         commitMessage: commitMessage,
                         workspaceRoot: workspaceRoot,
@@ -1661,6 +1731,13 @@ public final class GitService: ObservableObject {
                     )
                     await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
                     return ok
+                }
+                if skippedLargeCount > 0 {
+                    statusBanner = L10n.tr(
+                        "Không thể Push qua GitHub REST API: \(skippedLargeCount) file thay đổi vượt quá giới hạn 2 MB. Hãy dùng Git SSH hoặc loại trừ file lớn.",
+                        "Cannot push via GitHub REST API: \(skippedLargeCount) changed file(s) exceed the 2 MiB REST push limit. Use SSH Git or exclude large files."
+                    )
+                    return false
                 }
                 aheadCount = 0
                 pendingPushDeletePaths = []
@@ -1749,7 +1826,7 @@ public final class GitService: ObservableObject {
                 return false
             }
 
-            let ok = finalizeSuccessfulPush(
+            let ok = await finalizeSuccessfulPush(
                 commitSHA: newCommitSHA,
                 commitMessage: finalMessage,
                 workspaceRoot: workspaceRoot,
@@ -1776,17 +1853,23 @@ public final class GitService: ObservableObject {
         uploadedCount: Int,
         deletedCount: Int,
         skippedLargeCount: Int = 0
-    ) -> Bool {
+    ) async -> Bool {
         let finalMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Sync from 3012 Mobile IDE"
             : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
+        let snapshotFiles = collectWorkspaceTextFiles(at: workspaceRoot)
+        let textKeys = Set(snapshotFiles.keys)
+        let binaryHashes = await Task.detached(priority: .utility) {
+            GitService.collectWorkspaceBinaryHashes(at: workspaceRoot, excludingTextPaths: textKeys)
+        }.value
         let record = GitCommitRecord(
             id: String(commitSHA.prefix(7)),
             message: finalMsg,
             author: authorName,
             timestamp: Date(),
-            snapshotFiles: collectWorkspaceTextFiles(at: workspaceRoot)
+            snapshotFiles: snapshotFiles,
+            snapshotBinaryHashes: binaryHashes.isEmpty ? nil : binaryHashes
         )
         commits.insert(record, at: 0)
         if commits.count > 30 {
@@ -1942,6 +2025,7 @@ public final class GitService: ObservableObject {
             return false
         }
         let previousBaseline = commits.first?.snapshotFiles ?? [:]
+        let previousBinaryBaseline = commits.first?.snapshotBinaryHashes ?? [:]
         let originalCommit = commits.first?.id
         let originalRemote = remoteOriginURL
         guard let (owner, repo) = parseGitHubOwnerRepo(remoteOriginURL) else {
@@ -2032,7 +2116,13 @@ public final class GitService: ObservableObject {
                     return false
                 }
             }
-            let (updatedCount, archiveRelPaths) = try await copyAllPulledFiles(from: extractedRoot, into: workspaceRoot, baseline: previousBaseline, workspace: workspace)
+            let (updatedCount, archiveRelPaths) = try await copyAllPulledFiles(
+                from: extractedRoot,
+                into: workspaceRoot,
+                baseline: previousBaseline,
+                baselineBinaryHashes: previousBinaryBaseline,
+                workspace: workspace
+            )
 
             // Remove tracked files that were deleted upstream ONLY when they have no local uncommitted edits
             let workspaceRootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
@@ -2067,12 +2157,18 @@ public final class GitService: ObservableObject {
             self.pendingPushDeletePaths = []
             self.lastPushRejectedNonFastForward = false
 
+            let pulledTextFiles = collectWorkspaceTextFiles(at: extractedRoot)
+            let pulledTextKeys = Set(pulledTextFiles.keys)
+            let pulledBinaryHashes = await Task.detached(priority: .utility) {
+                GitService.collectWorkspaceBinaryHashes(at: extractedRoot, excludingTextPaths: pulledTextKeys)
+            }.value
             let latestCommit = GitCommitRecord(
                 id: remoteHeadSHA.isEmpty ? String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7)) : String(remoteHeadSHA.prefix(7)),
                 message: "Pulled \(owner)/\(repo) (\(targetBranch))",
                 author: owner,
                 timestamp: Date(),
-                snapshotFiles: collectWorkspaceTextFiles(at: extractedRoot)
+                snapshotFiles: pulledTextFiles,
+                snapshotBinaryHashes: pulledBinaryHashes.isEmpty ? nil : pulledBinaryHashes
             )
             commits.insert(latestCommit, at: 0)
             if commits.count > 30 { commits = Array(commits.prefix(30)) }
@@ -2252,28 +2348,115 @@ public final class GitService: ObservableObject {
 
     private nonisolated static let maxPulledFileBytes: Int64 = 20 * 1024 * 1024
     private nonisolated static let pullCompareChunkBytes = 64 * 1024
+    private nonisolated static let maxBinaryBaselineFiles = 200
+    private nonisolated static let maxBinaryBaselineTotalBytes: Int64 = 100 * 1024 * 1024
+
+    private nonisolated static func computeFileSHA256Streaming(
+        at url: URL,
+        maxBytes: Int64 = maxPulledFileBytes
+    ) -> (hash: String, bytesRead: Int64)? {
+        guard let (fd, size) = openRegularFileDescriptor(url) else {
+            return nil
+        }
+        defer { _ = Darwin.close(fd) }
+        guard size <= maxBytes else {
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var hasher = SHA256()
+        var totalRead: Int64 = 0
+        do {
+            while true {
+                guard let chunk = try handle.read(upToCount: pullCompareChunkBytes), !chunk.isEmpty else {
+                    break
+                }
+                totalRead += Int64(chunk.count)
+                if totalRead > maxBytes {
+                    return nil
+                }
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
+        }
+        let digest = hasher.finalize()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return (hex, totalRead)
+    }
+
+    private nonisolated static func collectWorkspaceBinaryHashes(
+        at root: URL,
+        excludingTextPaths textPaths: Set<String>
+    ) -> [String: String] {
+        var hashes: [String: String] = [:]
+        var totalBytesHashed: Int64 = 0
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else { return hashes }
+
+        let rootCanon = WorkspaceManager.canonicalPath(root)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        for case let fileURL as URL in enumerator {
+            if hashes.count >= maxBinaryBaselineFiles || totalBytesHashed >= maxBinaryBaselineTotalBytes {
+                break
+            }
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+            if fileType == UInt32(S_IFLNK) { continue }
+            let isRealDir = fileType == UInt32(S_IFDIR)
+            let name = fileURL.lastPathComponent
+            if ignoredWorkspaceEntries.contains(name) || name.hasPrefix(".3012") {
+                if isRealDir { enumerator.skipDescendants() }
+                continue
+            }
+            if isRealDir { continue }
+            guard fileType == UInt32(S_IFREG),
+                  st.st_size >= 0,
+                  st.st_size <= maxPulledFileBytes else {
+                continue
+            }
+            let remainingBudget = maxBinaryBaselineTotalBytes - totalBytesHashed
+            guard st.st_size <= remainingBudget else { continue }
+
+            let fileCanon = WorkspaceManager.canonicalPath(fileURL)
+            guard fileCanon.hasPrefix(rootPrefix) else { continue }
+            let rel = String(fileCanon.dropFirst(rootPrefix.count))
+            guard !textPaths.contains(rel),
+                  AgentFilePatchEngine.isSafeRelativePath(rel),
+                  !ProjectFileAccess.hasProtectedSegment(rel),
+                  !AgentContextSecretGuard.isSensitivePath(rel),
+                  !GitSecretScanHelper.hasSymlinkInRelativeChain(rel, under: root) else {
+                continue
+            }
+            let perFileCap = min(maxPulledFileBytes, remainingBudget)
+            if let result = computeFileSHA256Streaming(at: fileURL, maxBytes: perFileCap) {
+                hashes[rel] = result.hash
+                totalBytesHashed += result.bytesRead
+            }
+        }
+        return hashes
+    }
 
     private nonisolated static func filesAreEqualChunked(urlA: URL, urlB: URL) -> Bool {
-        var stA = Darwin.stat()
-        var stB = Darwin.stat()
-        guard Darwin.lstat(urlA.path, &stA) == 0,
-              Darwin.lstat(urlB.path, &stB) == 0,
-              (UInt32(stA.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
-              (UInt32(stB.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
-              stA.st_size == stB.st_size else {
+        guard let (fdA, sizeA) = openRegularFileDescriptor(urlA) else {
             return false
         }
-        if stA.st_size == 0 {
+        defer { _ = Darwin.close(fdA) }
+        guard let (fdB, sizeB) = openRegularFileDescriptor(urlB) else {
+            return false
+        }
+        defer { _ = Darwin.close(fdB) }
+        guard sizeA == sizeB else {
+            return false
+        }
+        if sizeA == 0 {
             return true
         }
-        guard let handleA = try? FileHandle(forReadingFrom: urlA),
-              let handleB = try? FileHandle(forReadingFrom: urlB) else {
-            return false
-        }
-        defer {
-            try? handleA.close()
-            try? handleB.close()
-        }
+        let handleA = FileHandle(fileDescriptor: fdA, closeOnDealloc: false)
+        let handleB = FileHandle(fileDescriptor: fdB, closeOnDealloc: false)
         do {
             while true {
                 let chunkA = try handleA.read(upToCount: pullCompareChunkBytes) ?? Data()
@@ -2292,19 +2475,17 @@ public final class GitService: ObservableObject {
 
     private nonisolated static func fileMatchesUTF8TextChunked(at url: URL, expectedText: String) -> Bool {
         let expectedData = Data(expectedText.utf8)
-        var st = Darwin.stat()
-        guard Darwin.lstat(url.path, &st) == 0,
-              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
-              st.st_size == Int64(expectedData.count) else {
+        guard let (fd, size) = openRegularFileDescriptor(url) else {
+            return false
+        }
+        defer { _ = Darwin.close(fd) }
+        guard size == Int64(expectedData.count) else {
             return false
         }
         if expectedData.isEmpty {
             return true
         }
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return false
-        }
-        defer { try? handle.close() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         do {
             var offset = 0
             while offset < expectedData.count {
@@ -2333,8 +2514,11 @@ public final class GitService: ObservableObject {
         try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
         let tmpURL = parentDir.appendingPathComponent(".3012_pull_tmp_\(UUID().uuidString)")
-        let inHandle = try FileHandle(forReadingFrom: srcURL)
-        defer { try? inHandle.close() }
+        guard let (inFD, _) = openRegularFileDescriptor(srcURL) else {
+            throw ProjectAgentFailure.recovery("Could not open source file for \(dstURL.lastPathComponent).")
+        }
+        defer { _ = Darwin.close(inFD) }
+        let inHandle = FileHandle(fileDescriptor: inFD, closeOnDealloc: false)
 
         let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
         guard fd >= 0 else {
@@ -2378,7 +2562,8 @@ public final class GitService: ObservableObject {
     private nonisolated static func preflightPulledArchive(
         from extractedRoot: URL,
         into workspaceRoot: URL,
-        baseline: [String: String]
+        baseline: [String: String],
+        baselineBinaryHashes: [String: String]
     ) throws -> PullPreflightOutput {
         let fm = FileManager.default
         let rootPath = WorkspaceManager.canonicalPath(extractedRoot)
@@ -2433,16 +2618,22 @@ public final class GitService: ObservableObject {
                 if filesAreEqualChunked(urlA: srcURL, urlB: dstURL) {
                     continue
                 }
-                let matchesBaseline = baseline[rel].map {
-                    fileMatchesUTF8TextChunked(at: dstURL, expectedText: $0)
-                } ?? false
+                let matchesBaseline: Bool
+                if let expectedText = baseline[rel] {
+                    matchesBaseline = fileMatchesUTF8TextChunked(at: dstURL, expectedText: expectedText)
+                } else if let expectedHash = baselineBinaryHashes[rel],
+                          let localDigest = computeFileSHA256Streaming(at: dstURL) {
+                    matchesBaseline = (localDigest.hash == expectedHash)
+                } else {
+                    matchesBaseline = false
+                }
                 if matchesBaseline {
                     updates.append(PullPreflightOutput.PendingUpdate(source: srcURL, destination: dstURL, relativePath: rel))
                 } else {
                     let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
                     conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
                 }
-            } else if baseline[rel] != nil {
+            } else if baseline[rel] != nil || baselineBinaryHashes[rel] != nil {
                 // Tracked file was deleted locally -> conflict
                 let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
                 conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
@@ -2477,6 +2668,7 @@ public final class GitService: ObservableObject {
         from extractedRoot: URL,
         into workspaceRoot: URL,
         baseline: [String: String],
+        baselineBinaryHashes: [String: String],
         workspace: WorkspaceManager?
     ) async throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {
         guard workspace?.isApplyingAgentCheckpoint != true else {
@@ -2487,21 +2679,36 @@ public final class GitService: ObservableObject {
             try GitService.preflightPulledArchive(
                 from: extractedRoot,
                 into: workspaceRoot,
-                baseline: baseline
+                baseline: baseline,
+                baselineBinaryHashes: baselineBinaryHashes
             )
         }.value
 
         if !preflight.conflicts.isEmpty {
+            var binaryConflictPaths: [String] = []
             for item in preflight.conflicts {
                 if item.operation == .upsert {
                     if let text = item.content {
                         workspace?.stageSyncReview(operation: .upsert, path: item.path, content: text, source: "Git Pull")
+                    } else {
+                        binaryConflictPaths.append(item.path)
                     }
                 } else {
                     workspace?.stageSyncReview(operation: item.operation, path: item.path, content: item.content, source: "Git Pull")
                 }
             }
             workspace?.flushEditorSession()
+            if !binaryConflictPaths.isEmpty {
+                let preview = binaryConflictPaths.prefix(3).joined(separator: ", ")
+                let extra = binaryConflictPaths.count > 3 ? " (+\(binaryConflictPaths.count - 3))" : ""
+                let detail = L10n.tr(
+                    "Xung đột file nhị phân/lớn không thể trộn trong khung duyệt văn bản: \(preview)\(extra). Hãy sao lưu hoặc xóa file cục bộ rồi Pull lại.",
+                    "Binary/large file conflict cannot be staged for text review: \(preview)\(extra). Back up or remove the local file and pull again."
+                )
+                throw NSError(domain: "GitService", code: -1005, userInfo: [
+                    NSLocalizedDescriptionKey: detail
+                ])
+            }
             throw ProjectAgentFailure.conflict(preflight.conflicts[0].path)
         }
 
@@ -2629,7 +2836,7 @@ public final class GitService: ObservableObject {
         return (owner, repo)
     }
 
-    private static let ignoredWorkspaceEntries: Set<String> = [
+    private nonisolated static let ignoredWorkspaceEntries: Set<String> = [
         ".git", ".3012", ".3012meta", ".ExternalMirror",
         ".3012git.json", ".3012baseline.json", ".3012deleted.json",
         ".DS_Store", "__MACOSX", "node_modules", ".build", "DerivedData", "packages"

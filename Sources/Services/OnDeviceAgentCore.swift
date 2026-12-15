@@ -1193,7 +1193,7 @@ public enum OnDeviceAgentToolParser {
             let afterTagName = openRange.upperBound
             if afterTagName < text.endIndex {
                 let boundary = text[afterTagName]
-                let isValidBoundary = boundary == ">" || boundary == " " || boundary == "\t" || boundary == "\n" || boundary == "\r" || boundary == "/"
+                let isValidBoundary = boundary == ">" || boundary == " " || boundary == "\t" || boundary == "\n" || boundary == "\r" || boundary == "\r\n" || boundary == "/"
                 if !isValidBoundary {
                     cursor = afterTagName
                     continue
@@ -1332,11 +1332,9 @@ public enum OnDeviceAgentToolParser {
         var body = raw
 
         // Strip a single outer leading line break (with optional trailing spaces on the opening tag line)
-        if body.hasPrefix("\r\n") {
-            body.removeFirst(2)
-        } else if body.hasPrefix("\n") {
-            body.removeFirst(1)
-        } else if let firstNL = body.firstIndex(of: "\n") {
+        if body.hasPrefix("\r\n") || body.hasPrefix("\n") {
+            body.removeFirst()
+        } else if let firstNL = body.firstIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
             let beforeNL = body[..<firstNL]
             if beforeNL.allSatisfy({ $0 == " " || $0 == "\t" || $0 == "\r" }) {
                 body = String(body[body.index(after: firstNL)...])
@@ -1344,11 +1342,9 @@ public enum OnDeviceAgentToolParser {
         }
 
         // Strip a single outer trailing line break (and horizontal spaces on the closing tag line if blank)
-        if body.hasSuffix("\r\n") {
-            body.removeLast(2)
-        } else if body.hasSuffix("\n") {
-            body.removeLast(1)
-        } else if let lastNL = body.lastIndex(of: "\n") {
+        if body.hasSuffix("\r\n") || body.hasSuffix("\n") {
+            body.removeLast()
+        } else if let lastNL = body.lastIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
             let afterNL = body[body.index(after: lastNL)...]
             if afterNL.allSatisfy({ $0 == " " || $0 == "\t" || $0 == "\r" }) {
                 var prefix = String(body[..<lastNL])

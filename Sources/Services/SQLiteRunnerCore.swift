@@ -117,8 +117,9 @@ public enum SQLiteRunnerCore {
                 self.isCancelled = isCancelled
             }
         }
+        let effectiveTimeout = timeoutSeconds.isFinite ? max(0.5, min(timeoutSeconds, 3600.0)) : 5.0
         let controlBox = ExecutionControlBox(
-            deadline: Date().timeIntervalSinceReferenceDate + max(0.5, timeoutSeconds),
+            deadline: Date().timeIntervalSinceReferenceDate + effectiveTimeout,
             isCancelled: isCancelled
         )
         let rawBox = Unmanaged.passRetained(controlBox)
@@ -135,10 +136,42 @@ public enum SQLiteRunnerCore {
         }, rawBox.toOpaque())
         defer { sqlite3_progress_handler(handle, 0, nil, nil) }
 
+        let maxStatements = 2_000
+        let maxCumulativeOutputBytes = 512 * 1024
         var sections: [String] = []
+        var cumulativeOutputBytes = 0
+        var statementCount = 0
         var totalStatements = 0
         var totalRows = 0
         var executionFailed = false
+
+        func appendBoundedSection(_ text: String) -> Bool {
+            let separatorBytes = sections.isEmpty ? 0 : 2
+            let additionBytes = text.utf8.count + separatorBytes
+            if cumulativeOutputBytes + additionBytes > maxCumulativeOutputBytes {
+                if sections.isEmpty {
+                    let remaining = max(0, maxCumulativeOutputBytes)
+                    var endIdx = text.startIndex
+                    var byteCount = 0
+                    while endIdx < text.endIndex {
+                        let nextIdx = text.index(after: endIdx)
+                        let stepBytes = text[endIdx..<nextIdx].utf8.count
+                        if byteCount + stepBytes > remaining { break }
+                        byteCount += stepBytes
+                        endIdx = nextIdx
+                    }
+                    if endIdx > text.startIndex {
+                        sections.append(String(text[..<endIdx]))
+                        cumulativeOutputBytes += byteCount
+                    }
+                }
+                sections.append("[SQLite Output Truncated] Output exceeded \(maxCumulativeOutputBytes / 1024) KB limit.")
+                return false
+            }
+            sections.append(text)
+            cumulativeOutputBytes += additionBytes
+            return true
+        }
 
         trimmed.utf8CString.withUnsafeBufferPointer { buffer in
             var currentPtr: UnsafePointer<CChar>? = buffer.baseAddress
@@ -147,6 +180,11 @@ public enum SQLiteRunnerCore {
                 if controlBox.isCancelled?() == true {
                     controlBox.wasCancelled = true
                     sections.append("[SQLite Cancelled] Execution stopped.")
+                    executionFailed = true
+                    break
+                }
+                if Date().timeIntervalSinceReferenceDate > controlBox.deadline {
+                    sections.append("[SQLite Timeout] Script exceeded \(Int(effectiveTimeout))s limit.")
                     executionFailed = true
                     break
                 }
@@ -161,8 +199,17 @@ public enum SQLiteRunnerCore {
                 }
 
                 currentPtr = tail
-                guard let statement = stmt else { continue }
+                guard let statement = stmt else {
+                    if tail == ptr { break }
+                    continue
+                }
                 defer { sqlite3_finalize(statement) }
+                statementCount += 1
+                if statementCount > maxStatements {
+                    sections.append("[SQLite Limit] Script exceeded \(maxStatements) statements limit.")
+                    executionFailed = true
+                    break
+                }
                 totalStatements += 1
 
                 let colCount = Int(sqlite3_column_count(statement))
@@ -202,7 +249,7 @@ public enum SQLiteRunnerCore {
                             if controlBox.wasCancelled || controlBox.isCancelled?() == true {
                                 sections.append("[SQLite Cancelled] Execution stopped.")
                             } else {
-                                sections.append("[SQLite Timeout] Query exceeded \(Int(timeoutSeconds))s limit.")
+                                sections.append("[SQLite Timeout] Query exceeded \(Int(effectiveTimeout))s limit.")
                             }
                             executionFailed = true
                             break
@@ -218,7 +265,9 @@ public enum SQLiteRunnerCore {
                         if truncated {
                             formatted += "\n... (truncated at \(maxRowsPerQuery) rows)"
                         }
-                        sections.append(formatted)
+                        if !appendBoundedSection(formatted) {
+                            break
+                        }
                     } else {
                         break
                     }
@@ -227,13 +276,15 @@ public enum SQLiteRunnerCore {
                     if stepRC == SQLITE_DONE {
                         let changed = sqlite3_changes(handle)
                         if changed > 0 {
-                            sections.append("OK (\(changed) row\(changed == 1 ? "" : "s") affected)")
+                            if !appendBoundedSection("OK (\(changed) row\(changed == 1 ? "" : "s") affected)") {
+                                break
+                            }
                         }
                     } else if stepRC == SQLITE_INTERRUPT {
                         if controlBox.wasCancelled || controlBox.isCancelled?() == true {
                             sections.append("[SQLite Cancelled] Execution stopped.")
                         } else {
-                            sections.append("[SQLite Timeout] Statement exceeded \(Int(timeoutSeconds))s limit.")
+                            sections.append("[SQLite Timeout] Statement exceeded \(Int(effectiveTimeout))s limit.")
                         }
                         executionFailed = true
                         break

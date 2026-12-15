@@ -101,7 +101,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         webView.backgroundColor = UIColor(hexString: palette.editorBackground)
         webView.scrollView.backgroundColor = UIColor(hexString: palette.editorBackground)
         context.coordinator.lastMarkdown = markdown
-        context.coordinator.lastPaletteID = palette.id
+        context.coordinator.lastPalette = palette
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
         context.coordinator.isStartingLoad = true
@@ -134,10 +134,10 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     @MainActor
     public final class Coordinator: NSObject, WKNavigationDelegate {
         var lastMarkdown: String? = nil
-        var lastPaletteID: String? = nil
+        var lastPalette: IDEColorPalette? = nil
         var lastBaseURL: URL? = nil
         var pendingMarkdown: String? = nil
-        var pendingPaletteID: String? = nil
+        var pendingPalette: IDEColorPalette? = nil
         var pendingBaseURL: URL? = nil
         var pendingUpdateTask: Task<Void, Never>? = nil
         var pendingInitialLoads: Int = 0
@@ -153,7 +153,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             pendingUpdateTask?.cancel()
             pendingUpdateTask = nil
             pendingMarkdown = nil
-            pendingPaletteID = nil
+            pendingPalette = nil
             pendingBaseURL = nil
         }
 
@@ -164,27 +164,27 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             in webView: WKWebView
         ) {
             if lastMarkdown == markdown,
-               lastPaletteID == palette.id,
+               lastPalette == palette,
                lastBaseURL == baseDirectoryURL {
                 cancelPendingUpdate()
                 return
             }
             if pendingUpdateTask != nil,
                pendingMarkdown == markdown,
-               pendingPaletteID == palette.id,
+               pendingPalette == palette,
                pendingBaseURL == baseDirectoryURL {
                 return
             }
             cancelPendingUpdate()
             pendingMarkdown = markdown
-            pendingPaletteID = palette.id
+            pendingPalette = palette
             pendingBaseURL = baseDirectoryURL
             pendingUpdateTask = Task { @MainActor [weak self, weak webView] in
                 try? await Task.sleep(nanoseconds: 110_000_000)
                 guard !Task.isCancelled, let self, let webView else { return }
                 self.pendingUpdateTask = nil
                 self.pendingMarkdown = nil
-                self.pendingPaletteID = nil
+                self.pendingPalette = nil
                 self.pendingBaseURL = nil
                 self.loadImmediately(
                     markdown: markdown,
@@ -208,7 +208,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             )
             webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = built.hasMermaid
             lastMarkdown = markdown
-            lastPaletteID = palette.id
+            lastPalette = palette
             lastBaseURL = baseDirectoryURL
             allowsJavaScriptForCurrentDocument = built.hasMermaid
             isStartingLoad = true

@@ -1524,10 +1524,15 @@ public final class TheosBuildService: ObservableObject {
 
         let fm = FileManager.default
         for entry in files {
-            let dest = root.appendingPathComponent(entry.relPath)
-            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard Self.isSafeNonSymlinkWriteTarget(dest) else {
-                buildStatusText = "Từ chối ghi đè symlink không hợp lệ: \(entry.relPath)"
+            let components = entry.relPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard let fileName = components.last else { continue }
+            let parentDirs = Array(components.dropLast())
+            guard let dest = Self.prepareSafeWorkspaceWriteTarget(
+                workspaceRoot: root,
+                relativeDirectories: parentDirs,
+                fileName: fileName
+            ) else {
+                buildStatusText = "Từ chối ghi đè symlink hoặc đường dẫn không hợp lệ: \(entry.relPath)"
                 continue
             }
             do {
@@ -3568,7 +3573,8 @@ public final class TheosBuildService: ObservableObject {
 
             let mtimeMs: Int64
             if let mdate = rv?.contentModificationDate {
-                mtimeMs = Int64((mdate.timeIntervalSince1970 * 1000.0).rounded())
+                let rawMs = (mdate.timeIntervalSince1970 * 1000.0).rounded()
+                mtimeMs = (rawMs.isFinite && rawMs >= -9.0e18 && rawMs <= 9.0e18) ? Int64(rawMs) : 0
             } else {
                 mtimeMs = 0
             }

@@ -597,10 +597,24 @@ public final class WorkspaceManager: ObservableObject {
                 return
             }
         }
-        let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-        let isDir = resourceValues?.isDirectory ?? false
-        if isDir {
+        var entryStat = Darwin.stat()
+        guard Darwin.lstat(url.path, &entryStat) == 0 else {
+            statusBannerMessage = L10n.tr(
+                "Không thể mở \(url.lastPathComponent): tệp không tồn tại hoặc không truy cập được.",
+                "Could not open \(url.lastPathComponent): file missing or inaccessible."
+            )
+            return
+        }
+        let entryType = UInt32(entryStat.st_mode) & UInt32(S_IFMT)
+        if entryType == UInt32(S_IFDIR) {
             switchWorkspaceFolder(to: url)
+            return
+        }
+        guard entryType == UInt32(S_IFREG) else {
+            statusBannerMessage = L10n.tr(
+                "Không thể mở \(url.lastPathComponent): chỉ hỗ trợ tệp thông thường.",
+                "Cannot open \(url.lastPathComponent): only regular files are supported."
+            )
             return
         }
         if let existing = openTabs.first(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }) {
@@ -608,20 +622,40 @@ public final class WorkspaceManager: ObservableObject {
             return
         }
         let maxEditableBytes = Self.maxEditableFileBytes
-        let fileSize = resourceValues?.fileSize ?? 0
+        let largePreviewBytes = 256 * 1024
+        let fileSize = entryStat.st_size > 0 ? Int(min(entryStat.st_size, Int64(Int.max))) : 0
         let text: String
         var isReadOnlyLarge = false
         if isArchiveOrBinaryExtension(ext) {
             text = "// [Binary / Archive File: \(url.lastPathComponent)]\n// Không thể hiển thị trực tiếp dưới dạng văn bản."
-        } else if fileSize > maxEditableBytes {
+        } else if entryStat.st_size > Int64(maxEditableBytes) {
             isReadOnlyLarge = true
-            text = readLargeFilePreview(from: url, byteLimit: 256 * 1024, totalBytes: fileSize)
+            text = readLargeFilePreview(from: url, byteLimit: largePreviewBytes, totalBytes: fileSize)
             statusBannerMessage = L10n.tr(
                 "Đã mở \(url.lastPathComponent) ở chế độ chỉ đọc (file lớn > 2 MiB)",
                 "Opened \(url.lastPathComponent) in read-only preview (> 2 MiB)"
             )
+        } else if let loadedText = readTextWithEncodingFallback(from: url) {
+            text = loadedText
         } else {
-            text = readTextWithEncodingFallback(from: url) ?? ""
+            var retryStat = Darwin.stat()
+            if Darwin.lstat(url.path, &retryStat) == 0,
+               (UInt32(retryStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+               retryStat.st_size > Int64(maxEditableBytes) {
+                isReadOnlyLarge = true
+                let retrySize = Int(min(retryStat.st_size, Int64(Int.max)))
+                text = readLargeFilePreview(from: url, byteLimit: largePreviewBytes, totalBytes: retrySize)
+                statusBannerMessage = L10n.tr(
+                    "Đã mở \(url.lastPathComponent) ở chế độ chỉ đọc (file lớn > 2 MiB)",
+                    "Opened \(url.lastPathComponent) in read-only preview (> 2 MiB)"
+                )
+            } else {
+                statusBannerMessage = L10n.tr(
+                    "Không thể đọc nội dung \(url.lastPathComponent).",
+                    "Could not read \(url.lastPathComponent)."
+                )
+                return
+            }
         }
         recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == url.standardizedFileURL }
         var tab = OpenTab(fileURL: url, content: text)
@@ -3274,7 +3308,7 @@ extension WorkspaceManager {
                 try item.validate(disk: EditorDiskSnapshot.capture(url), destination: nil,
                     buffers: reviewBuffers(path: item.path, url: url, recovery: true))
                 try continuityStore.backup(item)
-                if let index = openTabs.firstIndex(where: { $0.fileURL == url }) {
+                if let index = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }) {
                     openTabs[index].requiresDiskReview = false
                     openTabs[index].recoveryDiskBaseline = item.disk.text
                     openTabs[index].savedContent = item.disk.text ?? ""
@@ -3310,15 +3344,16 @@ extension WorkspaceManager {
             defer { applyingReviewedSync = false }
             switch item.operation {
             case .recovery:
-                if let index = openTabs.firstIndex(where: { $0.fileURL == url }) {
+                if let index = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }) {
                     if let text = item.incoming {
                         openTabs[index].content = text
                         openTabs[index].savedContent = text
                         openTabs[index].isRecoveredDraft = false
                         openTabs[index].requiresDiskReview = false
                     } else {
+                        let closedID = openTabs[index].id
                         openTabs.remove(at: index)
-                        if activeTabID == url { activeTabID = openTabs.first?.id }
+                        if activeTabID == closedID { activeTabID = openTabs.first?.id }
                     }
                 }
             case .upsert:

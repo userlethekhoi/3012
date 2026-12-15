@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.11.0-2563eb?style=flat-square" alt="Version v9.11.0" />
+    <img src="https://img.shields.io/badge/Version-v9.12.0-2563eb?style=flat-square" alt="Version v9.12.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.11.0** (Build `53`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.12.0** (Build `54`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.11.0 (Build 53) — Pass 6 Deep Hardening, BuildServer & Runtime Resilience
+### Điểm mới nổi bật trên v9.12.0 (Build 54) — Pass 7 Deep Hardening, Process Lifecycle & Parser Safety
+- **An toàn Core Parser, `NSNumber`/`Bool` trên Darwin & Giới hạn SQLite:** Khắc phục lỗi cắt chuỗi `\r\n` trên `OnDeviceAgentToolParser`, chống tràn `Int(Double)` trên `VPSOpsParser` (kẹp tỷ lệ dung lượng ổ đĩa tối đa `100%`) và `GitGraphCore` với mốc ngày cực trị, sửa nhận diện `NSNumber`/`Bool` cho `execution_count` (`JupyterNotebookCore`) và `model_count` (`FreeLLMDirectoryCore`), đồng thời bổ sung giới hạn câu lệnh trong `SQLiteRunnerCore` chống treo hoặc tăng bộ nhớ không giới hạn.
+- **Dọn dẹp Tiến trình Con/Cháu Đa Nền tảng (`run_supervisor.py` & PC Sync Companion):** Tải lười `ctypes` trong nhánh Linux và theo dõi nhóm tiến trình (`pgid_gone` / `pgid_alive`) trong `run_supervisor.py` để bảo đảm tiến trình con chống `SIGTERM` hoặc chạy nền trên macOS/BSD & Linux đều được kết thúc trước khi xác nhận hoàn tất; đồng bộ kiểm tra `process.kill(-pid, 0)` cho `exec_cmd` trên `PCSyncCompanionScript`.
+- **Khóa Workspace Nguyên tử & Bảo vệ `fs.watch` trên BuildServer:** Bổ sung `BuildQueue.try_acquire_workspace_lock()` khóa nguyên tử dưới `self.cond` loại bỏ tranh chấp TOCTOU giữa `prune_storage()` và `prune_workspace_locks()`, đồng thời gắn bộ lắng nghe `watcher.on("error", ...)` cho `fs.watch` trong mẫu `/sync.mjs`.
+- **Mở rộng Kiểm thử Hồi quy Đa Nền tảng:** Bổ sung `testV912Pass7HardeningRegressions()` trong `Tests/CoreRegressionTests.swift`, kiểm thử dọn dẹp nhóm tiến trình đa nền tảng (macOS + Linux) trong `Tests/test_run_supervisor.py` và kiểm thử khóa workspace nguyên tử / `fs.watch` trong `BuildServer/tests/test_build_server.py`.
+
+### Điểm nổi bật từ v9.11.0 — Pass 6 Deep Hardening, BuildServer & Runtime Resilience
 - **PC Sync Companion (`/sync.mjs`) & VS Code Extension:** Xử lý trọn vẹn gói `hello` lần hai sau khi nâng cấp LAN, chuẩn hóa đường dẫn Relay gốc (`https://build.kaydus.xyz` → `/v1/sync`), và chạy `exec_cmd` trong nhóm tiến trình tách biệt (`detached: true` / `taskkill /t /f`) kèm trả về mã thoát `124` ngay khi quá hạn 30 giây tránh rò rỉ tiến trình cháu.
 - **Gia cố BuildServer & Sandbox Container Theos:** Đóng FD 3 (`3>&-`) cho lệnh `unzip` và `make` trong `entrypoint.sh` chống giả mạo khung tar vào luồng artifact, giới hạn tối đa `64` tệp artifact duy nhất trong `extract_artifacts_stream()`, tự sửa quyền thư mục `chmod 000` sau khi container kết thúc và trước khi dọn `prune_storage()`, cùng xử lý an toàn `EMPTY_SHA256` trong manifest CAS.
 - **VPS Agent Worker, Codex Bridge & QuickJS CommonJS:** Áp dụng `O_NOFOLLOW | O_NONBLOCK` + `fstat` trên `agent_worker.py`, tránh ngắt sớm tác vụ vừa `queued` nhờ đánh dấu PID trong `worker.lock`, đồng bộ khóa đọc `challenge`/`login_error` và bảo vệ trạng thái job trên `codex_bridge.py`, đồng thời loại bỏ ký tự tách dòng Unicode (`\u2028`/`\u2029`) khỏi `sourceURL` trên `commonjs_loader.js`.

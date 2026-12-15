@@ -124,11 +124,18 @@ public final class AudioKeepAliveCoordinator {
         if !deferSessionSync {
             isAudioInterrupted = false
             syncAudioState()
+        } else if shouldBeActive {
+            registerObserversIfNeeded()
+            isAudioInterrupted = true
         }
     }
 
+    private var anyServiceRequested: Bool {
+        liveServerRequested || daemonRequested || aiAgentRequested || sshTunnelRequested
+    }
+
     private var shouldBeActive: Bool {
-        !pausedForMicrophone && (liveServerRequested || daemonRequested || aiAgentRequested || sshTunnelRequested)
+        !pausedForMicrophone && anyServiceRequested
     }
 
     private func syncAudioState() {
@@ -195,7 +202,9 @@ public final class AudioKeepAliveCoordinator {
             isAudioInterrupted = false
             silentAudioPlayer?.stop()
             silentAudioPlayer = nil
-            removeObservers()
+            if !anyServiceRequested {
+                removeObservers()
+            }
             let wasActive = isActive
             isActive = false
             if wasActive && !speechPlaybackActive && !pausedForMicrophone {

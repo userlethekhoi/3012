@@ -1344,8 +1344,37 @@ public final class AIAgentService: ObservableObject {
         queuedPrompts.removeAll()
     }
 
+    /// Truncates a specific chat session up to and including `messageID` (Time-Travel restore),
+    /// without mutating a different active (e.g. forked) session.
+    public func truncateMessages(toIncluding messageID: UUID, inSession sessionID: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        if activeSessionID == sessionID {
+            stopGenerating()
+            sessionCheckpointTask?.cancel()
+            sessionCheckpointTask = nil
+            guard let msgIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+            let kept = Array(messages.prefix(msgIdx + 1))
+            setMessagesWithoutSync(kept)
+            if let currentIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                sessions[currentIdx].messages = kept
+                sessions[currentIdx].updatedAt = Date()
+            }
+            persistSessions()
+            streamRevision &+= 1
+        } else {
+            guard let msgIdx = sessions[idx].messages.firstIndex(where: { $0.id == messageID }) else { return }
+            sessions[idx].messages = Array(sessions[idx].messages.prefix(msgIdx + 1))
+            sessions[idx].updatedAt = Date()
+            persistSessions()
+        }
+    }
+
     /// Truncates the active chat thread up to and including `messageID` (Time-Travel restore).
     public func truncateMessages(toIncluding messageID: UUID) {
+        if let activeSessionID {
+            truncateMessages(toIncluding: messageID, inSession: activeSessionID)
+            return
+        }
         stopGenerating()
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
         let kept = Array(messages.prefix(idx + 1))

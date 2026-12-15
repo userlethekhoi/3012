@@ -244,6 +244,63 @@ class BuildServerPass6HardeningTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(os.stat(created_locked).st_mode & 0o700, 0o700)
 
+    def test_try_acquire_workspace_lock_rejects_protected_and_prevents_prune_race(self):
+        # 1) Rejects workspace present in active_ws_keys
+        self.queue.active_ws_keys.add("ws_active_only")
+        self.assertIsNone(self.queue.try_acquire_workspace_lock("ws_active_only"))
+        self.queue.active_ws_keys.discard("ws_active_only")
+
+        # 2) Rejects workspace referenced by a pending job
+        pending_job, err = self.queue.submit(
+            uuid.uuid4().hex,
+            "device-lock-pending",
+            "127.0.0.1",
+            "rootless",
+            manifest={"projectName": "PendingWS", "files": []},
+            project_slug="PendingWS",
+        )
+        self.assertIsNone(err)
+        self.assertIsNone(self.queue.try_acquire_workspace_lock(pending_job.workspace_key))
+
+        # 3) Rejects workspace referenced by a running job (even independently of active_ws_keys)
+        running_job = server.Job(
+            uuid.uuid4().hex,
+            "device-lock-running",
+            "127.0.0.1",
+            "rootless",
+            manifest={"projectName": "RunningWS", "files": []},
+            project_slug="RunningWS",
+        )
+        self.queue.jobs[running_job.id] = running_job
+        self.queue.running.add(running_job.id)
+        self.assertIsNone(self.queue.try_acquire_workspace_lock(running_job.workspace_key))
+        self.queue.running.discard(running_job.id)
+
+        # 4) Acquires idle workspace lock atomically and prevents prune_workspace_locks() TOCTOU eviction while held
+        lk = self.queue.try_acquire_workspace_lock("ws_idle_atomic")
+        self.assertIsNotNone(lk)
+        try:
+            self.assertTrue(lk.locked())
+            self.assertIsNone(self.queue.try_acquire_workspace_lock("ws_idle_atomic"))
+            removed_while_held = self.queue.prune_workspace_locks(keys=["ws_idle_atomic"])
+            self.assertEqual(removed_while_held, 0)
+            self.assertIs(self.queue.ws_locks.get("ws_idle_atomic"), lk)
+            self.assertIs(self.queue.workspace_lock("ws_idle_atomic"), lk)
+        finally:
+            lk.release()
+
+        removed_after_release = self.queue.prune_workspace_locks(keys=["ws_idle_atomic"])
+        self.assertEqual(removed_after_release, 1)
+        self.assertNotIn("ws_idle_atomic", self.queue.ws_locks)
+
+    def test_sync_mjs_template_attaches_fs_watch_error_handler(self):
+        template = server.SYNC_MJS_TEMPLATE
+        watch_idx = template.find("const watcher = fs.watch(ROOT")
+        self.assertNotEqual(watch_idx, -1, "SYNC_MJS_TEMPLATE must assign fs.watch(ROOT, ...) to watcher")
+        err_idx = template.find('watcher.on("error",', watch_idx)
+        self.assertNotEqual(err_idx, -1, "SYNC_MJS_TEMPLATE must attach watcher.on(\"error\", ...)")
+        self.assertIn("typeof watcher.on === \"function\"", template[watch_idx:err_idx])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -654,10 +654,15 @@ public final class XtoolBuildService: ObservableObject {
 
         let fm = FileManager.default
         for entry in files {
-            let dest = root.appendingPathComponent(entry.relPath)
-            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard Self.isSafeNonSymlinkWriteTarget(dest) else {
-                buildStatusText = "Từ chối ghi đè symlink không hợp lệ: \(entry.relPath)"
+            let components = entry.relPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard let fileName = components.last else { continue }
+            let parentDirs = Array(components.dropLast())
+            guard let dest = Self.prepareSafeWorkspaceWriteTarget(
+                workspaceRoot: root,
+                relativeDirectories: parentDirs,
+                fileName: fileName
+            ) else {
+                buildStatusText = "Từ chối ghi đè symlink hoặc đường dẫn không hợp lệ: \(entry.relPath)"
                 continue
             }
             do {
@@ -990,13 +995,16 @@ public final class XtoolBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         guard !Task.isCancelled else { return }
-        let fm = FileManager.default
         let summary = inspectWorkspace(workspaceRoot)
         let product = summary.productName.isEmpty ? workspaceRoot.lastPathComponent : summary.productName
-        let workflowPath = workspaceRoot.appendingPathComponent(".github/workflows/build-xtool-ipa.yml")
-        try? fm.createDirectory(at: workflowPath.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if Self.isSafeNonSymlinkWriteTarget(workflowPath) {
+        if let workflowPath = Self.prepareSafeWorkspaceWriteTarget(
+            workspaceRoot: workspaceRoot,
+            relativeDirectories: [".github", "workflows"],
+            fileName: "build-xtool-ipa.yml"
+        ) {
             try? Self.githubWorkflowTemplate(productName: product).write(to: workflowPath, atomically: true, encoding: .utf8)
+        } else {
+            appendLog("[3012 xtool] Từ chối ghi .github/workflows/build-xtool-ipa.yml vì chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
         }
 
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
@@ -1596,6 +1604,61 @@ public final class XtoolBuildService: ObservableObject {
         canonicalRoot: String
     ) -> Bool {
         isSafeNonSymlinkWriteTarget(url) && isContained(url: url, inside: canonicalRoot)
+    }
+
+    private nonisolated static func isSafeSinglePathComponent(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0") else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func prepareSafeWorkspaceWriteTarget(
+        workspaceRoot: URL,
+        relativeDirectories: [String],
+        fileName: String
+    ) -> URL? {
+        guard isSafeSinglePathComponent(fileName) else { return nil }
+        let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        let fm = FileManager.default
+        var currentDir = workspaceRoot
+        for comp in relativeDirectories {
+            guard isSafeSinglePathComponent(comp) else { return nil }
+            currentDir = currentDir.appendingPathComponent(comp, isDirectory: true)
+            var st = Darwin.stat()
+            if Darwin.lstat(currentDir.path, &st) == 0 {
+                guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                    return nil
+                }
+            } else if errno == ENOENT {
+                do {
+                    try fm.createDirectory(at: currentDir, withIntermediateDirectories: false)
+                } catch {
+                    return nil
+                }
+                var postSt = Darwin.stat()
+                guard Darwin.lstat(currentDir.path, &postSt) == 0,
+                      (UInt32(postSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+            guard isContained(url: currentDir, inside: canonRoot) else {
+                return nil
+            }
+        }
+        let targetURL = currentDir.appendingPathComponent(fileName)
+        guard isSafeNonSymlinkWriteTarget(targetURL),
+              isContained(url: targetURL, inside: canonRoot) else {
+            return nil
+        }
+        return targetURL
     }
 
     private nonisolated static func isSensitiveXtoolPackagingPath(

@@ -206,7 +206,7 @@ public enum FreeLLMDirectoryCore {
             if let str = rawAnon as? String {
                 hasAnonymousKeyField = true
                 anonymousKey = str
-            } else if let flag = rawAnon as? Bool {
+            } else if let unwrappedAnon = rawAnon, isJSONBool(unwrappedAnon), let flag = unwrappedAnon as? Bool {
                 hasAnonymousKeyField = flag
                 anonymousKey = flag ? "" : nil
             } else if let nonNull = rawAnon, !(nonNull is NSNull) {
@@ -523,12 +523,23 @@ public enum FreeLLMDirectoryCore {
         candidates.first(where: { !$0.isEmpty }) ?? ""
     }
 
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
+    }
+
     private static func stringValue(_ value: Any?) -> String {
         guard let unwrapped = value else { return "" }
         if let str = unwrapped as? String {
             return str.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if unwrapped is Bool {
+        if isJSONBool(unwrapped) {
             return ""
         }
         if let intVal = unwrapped as? Int {
@@ -542,7 +553,7 @@ public enum FreeLLMDirectoryCore {
 
     private static func boolValue(_ value: Any?) -> Bool? {
         guard let unwrapped = value else { return nil }
-        if let b = unwrapped as? Bool { return b }
+        if isJSONBool(unwrapped), let b = unwrapped as? Bool { return b }
         if let s = unwrapped as? String {
             let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if low == "true" || low == "1" { return true }
@@ -553,7 +564,7 @@ public enum FreeLLMDirectoryCore {
 
     private static func intValue(_ value: Any?) -> Int? {
         guard let unwrapped = value else { return nil }
-        if unwrapped is Bool { return nil }
+        if isJSONBool(unwrapped) { return nil }
         if let i = unwrapped as? Int { return i }
         if let d = unwrapped as? Double, d.isFinite, abs(d) <= 1e15 { return Int(d) }
         if let s = unwrapped as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
