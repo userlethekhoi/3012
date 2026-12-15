@@ -121,18 +121,38 @@ enum ProjectFileAccess {
         return false
     }
 
+    static func isAllowedUserDot3012Path(rawSegments: [Substring]) -> Bool {
+        guard let dotIdx = rawSegments.firstIndex(where: { normalizedSegment($0) == ".3012" }) else {
+            return false
+        }
+        guard rawSegments[dotIdx] == ".3012" else { return false }
+        let suffix = Array(rawSegments[dotIdx...])
+        if suffix.dropFirst().contains(where: { normalizedSegment($0) == ".3012" }) {
+            return false
+        }
+        if suffix.count == 2, suffix[1] == "walkthrough.json" {
+            return true
+        }
+        if suffix.count == 3, suffix[1] == "skills" {
+            let name = String(suffix[2])
+            let lower = name.lowercased()
+            return lower.hasSuffix(".md") && !name.hasPrefix(".") && name.count > 3
+        }
+        return false
+    }
+
     static func isSensitivePath(_ rawPath: String) -> Bool {
         let normalized = rawPath
             .replacingOccurrences(of: "\\", with: "/")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !normalized.isEmpty else { return false }
 
-        let components = normalized
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map { normalizedSegment($0) }
+        let rawSegments = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        let components = rawSegments.map { normalizedSegment($0) }
         guard let fileName = components.last, !fileName.isEmpty else { return false }
 
-        if components.contains(where: { protectedSegments.contains($0) }) {
+        let allowDot3012 = isAllowedUserDot3012Path(rawSegments: rawSegments)
+        if components.contains(where: { protectedSegments.contains($0) && !($0 == ".3012" && allowDot3012) }) {
             return true
         }
         if safeEnvSuffixes.contains(fileName) {
@@ -271,8 +291,7 @@ actor ProjectAgentRepository {
         guard Set(changes.map(\.path)).count == changes.count else { throw ProjectAgentFailure.invalidPath("Duplicate file") }
         var bytes = 0
         for change in changes {
-            guard !ProjectFileAccess.isSensitivePath(change.path),
-                  !ProjectFileAccess.hasProtectedSegment(change.path) else {
+            guard !ProjectFileAccess.isSensitivePath(change.path) else {
                 throw ProjectAgentFailure.invalidPath(change.path)
             }
             guard (change.before?.utf8.count ?? 0) <= 2 * 1024 * 1024,
@@ -288,8 +307,7 @@ actor ProjectAgentRepository {
 
     func apply(changes: [ProjectFileChange], label: String, messageID: UUID?, editIDs: [UUID]) throws -> ProjectCheckpoint {
         for change in changes {
-            guard !ProjectFileAccess.isSensitivePath(change.path),
-                  !ProjectFileAccess.hasProtectedSegment(change.path) else {
+            guard !ProjectFileAccess.isSensitivePath(change.path) else {
                 throw ProjectAgentFailure.invalidPath(change.path)
             }
         }

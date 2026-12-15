@@ -7710,11 +7710,16 @@ enum CoreRegressionTests {
             ".git./config",
             ".3012meta/agent/memory.json",
             ".3012/sync-backups/x",
+            ".3012./skills/foo.md",
+            ".3012/skills/.env.md",
+            ".3012/skills/sub/foo.md",
             ".3012vault/k"
         ]
         let allowedPaths = [
             "Sources/App.swift",
-            "README.md"
+            "README.md",
+            ".3012/skills/swiftui-helper.md",
+            ".3012/walkthrough.json"
         ]
         for path in blockedPaths {
             precondition(AgentContextSecretGuard.isSensitivePath(path), "AgentContextSecretGuard must block: \(path)")
@@ -7726,6 +7731,8 @@ enum CoreRegressionTests {
             precondition(AgentFilePatchEngine.isSafeRelativePath(path), "AgentFilePatchEngine must allow: \(path)")
             precondition(!ProjectFileAccess.isSensitivePath(path), "ProjectFileAccess must allow: \(path)")
         }
+        precondition(ProjectFileAccess.hasProtectedSegment(".3012/skills/swiftui-helper.md"), "Strict hasProtectedSegment must still block .3012/ for untrusted VPS/JS bridges")
+        precondition(ProjectFileAccess.hasProtectedSegment(".3012/walkthrough.json"), "Strict hasProtectedSegment must still block .3012/ for untrusted VPS/JS bridges")
 
         let cjsRoot = try fixture()
         defer { try? fm.removeItem(at: cjsRoot) }

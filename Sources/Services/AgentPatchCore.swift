@@ -49,18 +49,43 @@ public enum AgentContextSecretGuard {
         return false
     }
 
+    /// Exact user-facing IDE config paths inside `.3012/` that are legitimately
+    /// created/edited through Marketplace Skills and Code Walkthrough checkpoints:
+    /// `.3012/walkthrough.json` and `.3012/skills/<non-hidden>.md`.
+    /// All other `.3012/` paths (e.g. `.3012/sync-backups/...`, trailing-dot `.3012./...`,
+    /// nested subdirs, or non-`.md` files) remain strictly blocked.
+    public static func isAllowedUserDot3012Path(rawSegments: [Substring]) -> Bool {
+        guard let dotIdx = rawSegments.firstIndex(where: { normalizedSegment($0) == ".3012" }) else {
+            return false
+        }
+        guard rawSegments[dotIdx] == ".3012" else { return false }
+        let suffix = Array(rawSegments[dotIdx...])
+        if suffix.dropFirst().contains(where: { normalizedSegment($0) == ".3012" }) {
+            return false
+        }
+        if suffix.count == 2, suffix[1] == "walkthrough.json" {
+            return true
+        }
+        if suffix.count == 3, suffix[1] == "skills" {
+            let name = String(suffix[2])
+            let lower = name.lowercased()
+            return lower.hasSuffix(".md") && !name.hasPrefix(".") && name.count > 3
+        }
+        return false
+    }
+
     public static func isSensitivePath(_ rawPath: String) -> Bool {
         let normalized = rawPath
             .replacingOccurrences(of: "\\", with: "/")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !normalized.isEmpty else { return false }
 
-        let components = normalized
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map { normalizedSegment($0) }
+        let rawSegments = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        let components = rawSegments.map { normalizedSegment($0) }
         guard let fileName = components.last, !fileName.isEmpty else { return false }
 
-        if components.contains(where: { protectedSegments.contains($0) }) {
+        let allowDot3012 = isAllowedUserDot3012Path(rawSegments: rawSegments)
+        if components.contains(where: { protectedSegments.contains($0) && !($0 == ".3012" && allowDot3012) }) {
             return true
         }
         if safeEnvSuffixes.contains(fileName) {
@@ -143,12 +168,13 @@ public enum AgentFilePatchEngine {
         let cleaned = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
         let parts = cleaned.split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.isEmpty else { return false }
+        let allowDot3012 = AgentContextSecretGuard.isAllowedUserDot3012Path(rawSegments: parts)
         for part in parts {
             if part.isEmpty || part == "." || part == ".." {
                 return false
             }
             let norm = AgentContextSecretGuard.normalizedSegment(part)
-            if norm.isEmpty || AgentContextSecretGuard.isProtectedSegment(norm) {
+            if norm.isEmpty || (AgentContextSecretGuard.isProtectedSegment(norm) && !(norm == ".3012" && allowDot3012)) {
                 return false
             }
         }
