@@ -242,7 +242,7 @@ enum ProjectFileAccess {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let err = Darwin.errno
-            if err == ENOENT { return nil }
+            if err == ENOENT || err == ENOTDIR { return nil }
             throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
         }
         defer { _ = Darwin.close(fd) }
@@ -261,7 +261,7 @@ enum ProjectFileAccess {
         let fd = Glibc.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let err = Glibc.errno
-            if err == ENOENT { return nil }
+            if err == ENOENT || err == ENOTDIR { return nil }
             throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
         }
         defer { _ = Glibc.close(fd) }
