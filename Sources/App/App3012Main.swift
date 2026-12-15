@@ -998,6 +998,7 @@ public struct MainIDEWorkspaceView: View {
                     try await pcSyncService.verifyIncomingReview(item)
                 }
                 theosService.onOpenTerminalForLiveMake = {
+                    guard !vaultService.isLocked else { return }
                     bottomTab = .terminal
                     withAnimation { showBottomPanel = true }
                 }

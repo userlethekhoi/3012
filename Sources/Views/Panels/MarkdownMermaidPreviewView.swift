@@ -105,7 +105,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
         context.coordinator.isStartingLoad = true
-        context.coordinator.pendingInitialLoads = min(context.coordinator.pendingInitialLoads + 1, 2)
+        context.coordinator.pendingInitialLoads += 1
         context.coordinator.activeNavigation = webView.loadHTMLString(built.html, baseURL: nil)
         context.coordinator.isStartingLoad = false
         return webView
@@ -114,24 +114,16 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     public func updateUIView(_ webView: WKWebView, context: Context) {
         webView.backgroundColor = UIColor(hexString: palette.editorBackground)
         webView.scrollView.backgroundColor = UIColor(hexString: palette.editorBackground)
-        if context.coordinator.lastMarkdown == markdown,
-           context.coordinator.lastPaletteID == palette.id,
-           context.coordinator.lastBaseURL == baseDirectoryURL {
-            return
-        }
-        let built = Self.buildHTML(markdown: markdown, palette: palette, baseDirectoryURL: baseDirectoryURL)
-        webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = built.hasMermaid
-        context.coordinator.lastMarkdown = markdown
-        context.coordinator.lastPaletteID = palette.id
-        context.coordinator.lastBaseURL = baseDirectoryURL
-        context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
-        context.coordinator.isStartingLoad = true
-        context.coordinator.pendingInitialLoads = min(context.coordinator.pendingInitialLoads + 1, 2)
-        context.coordinator.activeNavigation = webView.loadHTMLString(built.html, baseURL: nil)
-        context.coordinator.isStartingLoad = false
+        context.coordinator.scheduleUpdate(
+            markdown: markdown,
+            palette: palette,
+            baseDirectoryURL: baseDirectoryURL,
+            in: webView
+        )
     }
 
     public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelPendingUpdate()
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         coordinator.pendingInitialLoads = 0
@@ -139,14 +131,91 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         coordinator.isStartingLoad = false
     }
 
+    @MainActor
     public final class Coordinator: NSObject, WKNavigationDelegate {
         var lastMarkdown: String? = nil
         var lastPaletteID: String? = nil
         var lastBaseURL: URL? = nil
+        var pendingMarkdown: String? = nil
+        var pendingPaletteID: String? = nil
+        var pendingBaseURL: URL? = nil
+        var pendingUpdateTask: Task<Void, Never>? = nil
         var pendingInitialLoads: Int = 0
         var allowsJavaScriptForCurrentDocument: Bool = false
         weak var activeNavigation: WKNavigation? = nil
         var isStartingLoad: Bool = false
+
+        public override init() {
+            super.init()
+        }
+
+        func cancelPendingUpdate() {
+            pendingUpdateTask?.cancel()
+            pendingUpdateTask = nil
+            pendingMarkdown = nil
+            pendingPaletteID = nil
+            pendingBaseURL = nil
+        }
+
+        func scheduleUpdate(
+            markdown: String,
+            palette: IDEColorPalette,
+            baseDirectoryURL: URL?,
+            in webView: WKWebView
+        ) {
+            if lastMarkdown == markdown,
+               lastPaletteID == palette.id,
+               lastBaseURL == baseDirectoryURL {
+                cancelPendingUpdate()
+                return
+            }
+            if pendingUpdateTask != nil,
+               pendingMarkdown == markdown,
+               pendingPaletteID == palette.id,
+               pendingBaseURL == baseDirectoryURL {
+                return
+            }
+            cancelPendingUpdate()
+            pendingMarkdown = markdown
+            pendingPaletteID = palette.id
+            pendingBaseURL = baseDirectoryURL
+            pendingUpdateTask = Task { @MainActor [weak self, weak webView] in
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, let self, let webView else { return }
+                self.pendingUpdateTask = nil
+                self.pendingMarkdown = nil
+                self.pendingPaletteID = nil
+                self.pendingBaseURL = nil
+                self.loadImmediately(
+                    markdown: markdown,
+                    palette: palette,
+                    baseDirectoryURL: baseDirectoryURL,
+                    in: webView
+                )
+            }
+        }
+
+        func loadImmediately(
+            markdown: String,
+            palette: IDEColorPalette,
+            baseDirectoryURL: URL?,
+            in webView: WKWebView
+        ) {
+            let built = MarkdownMermaidPreviewView.buildHTML(
+                markdown: markdown,
+                palette: palette,
+                baseDirectoryURL: baseDirectoryURL
+            )
+            webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = built.hasMermaid
+            lastMarkdown = markdown
+            lastPaletteID = palette.id
+            lastBaseURL = baseDirectoryURL
+            allowsJavaScriptForCurrentDocument = built.hasMermaid
+            isStartingLoad = true
+            pendingInitialLoads += 1
+            activeNavigation = webView.loadHTMLString(built.html, baseURL: nil)
+            isStartingLoad = false
+        }
 
         public func webView(
             _ webView: WKWebView,
@@ -480,18 +549,50 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             return cached
         }
 
-        guard let handle = try? FileHandle(forReadingFrom: candidate) else {
+        let fd = Darwin.open(candidate.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             return nil
         }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maxInlinedImageBytes + 1),
-              !data.isEmpty,
+        defer { _ = Darwin.close(fd) }
+
+        var fdStat = Darwin.stat()
+        guard Darwin.fstat(fd, &fdStat) == 0,
+              (UInt32(fdStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              fdStat.st_size > 0,
+              fdStat.st_size <= Int64(maxInlinedImageBytes) else {
+            return nil
+        }
+
+        let maxReadBytes = maxInlinedImageBytes + 1
+        var data = Data()
+        data.reserveCapacity(Int(min(fdStat.st_size, Int64(maxInlinedImageBytes))))
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while data.count < maxReadBytes {
+            let toRead = min(buffer.count, maxReadBytes - data.count)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead > 0 {
+                data.append(contentsOf: buffer[..<bytesRead])
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        guard !data.isEmpty,
               data.count <= maxInlinedImageBytes else {
             return nil
         }
 
         let dataURI = "data:\(mimeType);base64,\(data.base64EncodedString())"
-        if UInt64(data.count) == fileSize {
+        if UInt64(data.count) == fileSize,
+           fdStat.st_ino == st.st_ino,
+           fdStat.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
+           fdStat.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec {
             InlinedImageDataURICache.shared.insert(dataURI, for: cacheKey)
         }
         inlinedImageCount += 1

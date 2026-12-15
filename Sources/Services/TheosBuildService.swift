@@ -364,6 +364,13 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
         let isCrossOrigin = (origOrigin != nil && origOrigin != targetOrigin)
             || (prevOrigin != nil && prevOrigin != targetOrigin)
         if isCrossOrigin {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                completionHandler(nil)
+                return
+            }
             let sensitive: Set<String> = ["x-device-id", "authorization", "cookie"]
             if let headers = sanitized.allHTTPHeaderFields {
                 for key in headers.keys where sensitive.contains(key.lowercased()) {
@@ -471,11 +478,13 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
         return false
     }
 
-    private static func isAllowedRedirectHost(_ rawHost: String) -> Bool {
+    static func isAllowedRedirectHost(_ rawHost: String) -> Bool {
         let host = cleanHostLiteral(rawHost)
         guard !host.isEmpty else { return false }
         if host == "metadata.google.internal"
             || host == "metadata.goog"
+            || host.hasSuffix(".metadata.google.internal")
+            || host.hasSuffix(".metadata.goog")
             || host == "metadata"
             || host == "instance-data" {
             return false
@@ -1667,8 +1676,24 @@ public final class TheosBuildService: ObservableObject {
             let deleteURL = base.appendingPathComponent("v1/builds/\(jobID)")
             let dev = deviceID
             Task.detached {
-                let session = Self.makeEphemeralTheosSession(requestTimeout: 10, resourceTimeout: 15)
-                defer { session.finishTasksAndInvalidate() }
+                guard let baseHost = base.host, !baseHost.isEmpty,
+                      TheosRedirectValidatingDelegate.isAllowedRedirectHost(baseHost) else {
+                    return
+                }
+                let redirectDelegate = TheosRedirectValidatingDelegate()
+                let session = Self.makeEphemeralTheosSession(
+                    requestTimeout: 10,
+                    resourceTimeout: 15,
+                    delegate: redirectDelegate
+                )
+                var didBlockPeer = false
+                defer {
+                    if didBlockPeer {
+                        session.invalidateAndCancel()
+                    } else {
+                        session.finishTasksAndInvalidate()
+                    }
+                }
                 var req = URLRequest(url: deleteURL)
                 req.httpMethod = "DELETE"
                 req.timeoutInterval = 10
@@ -1676,6 +1701,10 @@ public final class TheosBuildService: ObservableObject {
                 req.setValue(dev, forHTTPHeaderField: "X-Device-ID")
                 req.setValue("close", forHTTPHeaderField: "Connection")
                 _ = try? await session.data(for: req)
+                let metricsVerified = await redirectDelegate.waitForMetricsIfNeeded()
+                if !metricsVerified || redirectDelegate.didConnectToBlockedPeerIP {
+                    didBlockPeer = true
+                }
             }
         }
     }
@@ -2172,20 +2201,25 @@ public final class TheosBuildService: ObservableObject {
 
             if job.state == "succeeded", let files = job.files, !files.isEmpty {
                 buildStatusText = "Đang tải \(files.count) file kết quả về máy..."
-                let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
-                try? FileManager.default.createDirectory(at: packagesDir, withIntermediateDirectories: true)
 
                 var savedNames: [String] = []
                 for f in files {
                     if Task.isCancelled { return }
                     let dlBase = activeBuildBaseURL ?? primaryBase
-                    guard Self.isSafeSingleArtifactFileName(f.name) else { continue }
-                    let outURL = packagesDir.appendingPathComponent(f.name)
+                    guard let outURL = Self.prepareSafeWorkspaceWriteTarget(
+                        workspaceRoot: workspaceRoot,
+                        relativeDirectories: ["packages"],
+                        fileName: f.name
+                    ) else {
+                        appendLog("\n[3012] Từ chối ghi \(f.name): đường dẫn packages/ chứa symlink hoặc không hợp lệ.\n", runner: runner)
+                        continue
+                    }
                     let ok = try await downloadTheosArtifactToFile(
                         baseURL: dlBase,
                         jobID: validatedJobID,
                         fileName: f.name,
                         destinationURL: outURL,
+                        workspaceRoot: workspaceRoot,
                         runner: runner
                     )
                     if ok {
@@ -2601,18 +2635,23 @@ public final class TheosBuildService: ObservableObject {
             return
         }
 
-        let packagesDir = localWorkspaceRoot.appendingPathComponent("packages", isDirectory: true)
-        try? FileManager.default.createDirectory(at: packagesDir, withIntermediateDirectories: true)
-
         var fetched: [String] = []
         for path in remoteArtifacts {
             if Task.isCancelled { return }
             let fileName = (path as NSString).lastPathComponent
-            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
+            guard Self.isSafeSingleArtifactFileName(fileName) else { continue }
             if let decoded = try? await sshService.downloadDataViaSFTP(remotePath: path) {
                 if Task.isCancelled { return }
+                guard let outURL = Self.prepareSafeWorkspaceWriteTarget(
+                    workspaceRoot: localWorkspaceRoot,
+                    relativeDirectories: ["packages"],
+                    fileName: fileName
+                ) else {
+                    appendLog("[3012] Từ chối ghi \(fileName): đường dẫn packages/ chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+                    continue
+                }
                 do {
-                    try decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
+                    try decoded.write(to: outURL, options: .atomic)
                     fetched.append(fileName)
                 } catch {
                     appendLog("[3012] Không ghi được \(fileName): \(error.localizedDescription)\n", runner: runner)
@@ -2639,10 +2678,15 @@ public final class TheosBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         guard !Task.isCancelled else { return }
-        let fm = FileManager.default
-        let workflowPath = workspaceRoot.appendingPathComponent(".github/workflows/theos-build.yml")
-        try? fm.createDirectory(at: workflowPath.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Self.githubWorkflowTemplate(scheme: packageScheme).write(to: workflowPath, atomically: true, encoding: .utf8)
+        if let workflowPath = Self.prepareSafeWorkspaceWriteTarget(
+            workspaceRoot: workspaceRoot,
+            relativeDirectories: [".github", "workflows"],
+            fileName: "theos-build.yml"
+        ) {
+            try? Self.githubWorkflowTemplate(scheme: packageScheme).write(to: workflowPath, atomically: true, encoding: .utf8)
+        } else {
+            appendLog("[3012] Từ chối ghi .github/workflows/theos-build.yml vì chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+        }
 
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanTheosZipData(workspaceRoot: workspaceRoot)
@@ -2655,10 +2699,16 @@ public final class TheosBuildService: ObservableObject {
         }
         guard !Task.isCancelled else { return }
 
-        let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
-        try? fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
         let archiveName = "\(workspaceRoot.lastPathComponent)-Theos.zip"
-        let outURL = packagesDir.appendingPathComponent(archiveName)
+        guard let outURL = Self.prepareSafeWorkspaceWriteTarget(
+            workspaceRoot: workspaceRoot,
+            relativeDirectories: ["packages"],
+            fileName: archiveName
+        ) else {
+            appendLog("[3012] Từ chối ghi file .zip vì đường dẫn packages/ chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+            buildStatusText = "Lỗi ghi file"
+            return
+        }
         do {
             try zipData.write(to: outURL, options: .atomic)
             appendLog("[3012] Đã tạo .github/workflows/theos-build.yml và đóng gói sẵn sàng tại packages/\(archiveName).\n", runner: runner)
@@ -2958,6 +3008,20 @@ public final class TheosBuildService: ObservableObject {
         for attempt in 1...totalAttempts {
             try Task.checkCancellation()
             let base = candidates[(attempt - 1) % candidates.count]
+            guard let baseHost = base.host, !baseHost.isEmpty else {
+                throw URLError(.badURL)
+            }
+            let hostAllowed = await Task.detached(priority: .userInitiated) {
+                TheosRedirectValidatingDelegate.isAllowedRedirectHost(baseHost)
+            }.value
+            try Task.checkCancellation()
+            guard hostAllowed else {
+                throw NSError(
+                    domain: "TheosBuildService",
+                    code: -1003,
+                    userInfo: [NSLocalizedDescriptionKey: "Blocked connection to link-local or cloud metadata address."]
+                )
+            }
             var rawBase = base.absoluteString
             while rawBase.hasSuffix("/") { rawBase.removeLast() }
             let cleanPath = escapedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -3121,6 +3185,7 @@ public final class TheosBuildService: ObservableObject {
         jobID: String,
         fileName: String,
         destinationURL: URL,
+        workspaceRoot: URL,
         runner: CodeRunnerService
     ) async throws -> Bool {
         guard Self.isValidJobID(jobID),
@@ -3134,8 +3199,21 @@ public final class TheosBuildService: ObservableObject {
         }
         var rawBase = baseURL.absoluteString
         while rawBase.hasSuffix("/") { rawBase.removeLast() }
-        guard let url = URL(string: "\(rawBase)/v1/builds/\(jobID)/files/\(encodedFile)") else {
+        guard let url = URL(string: "\(rawBase)/v1/builds/\(jobID)/files/\(encodedFile)"),
+              let baseHost = url.host,
+              !baseHost.isEmpty else {
             return false
+        }
+        let hostAllowed = await Task.detached(priority: .userInitiated) {
+            TheosRedirectValidatingDelegate.isAllowedRedirectHost(baseHost)
+        }.value
+        try Task.checkCancellation()
+        guard hostAllowed else {
+            throw NSError(
+                domain: "TheosBuildService",
+                code: -1003,
+                userInfo: [NSLocalizedDescriptionKey: "Blocked connection to link-local or cloud metadata address."]
+            )
         }
 
         let maxAttempts = 4
@@ -3222,6 +3300,17 @@ public final class TheosBuildService: ObservableObject {
                     }
 
                     let fm = FileManager.default
+                    let targetParent = destinationURL.deletingLastPathComponent()
+                    let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+                    var parentStat = Darwin.stat()
+                    guard Darwin.lstat(targetParent.path, &parentStat) == 0,
+                          (UInt32(parentStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR),
+                          Self.isCanonicalPathInside(targetParent, canonicalRoot: canonRoot),
+                          Self.isSafeExistingFileOrAbsent(destinationURL),
+                          Self.isCanonicalPathInside(destinationURL, canonicalRoot: canonRoot) else {
+                        appendLog("\n[3012] Từ chối ghi \(fileName): đường dẫn đích chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+                        return false
+                    }
                     if fm.fileExists(atPath: destinationURL.path) {
                         try? fm.removeItem(at: destinationURL)
                     }
@@ -3257,6 +3346,63 @@ public final class TheosBuildService: ObservableObject {
             return false
         }
         return true
+    }
+
+    nonisolated private static func isSafeExistingFileOrAbsent(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+        }
+        return errno == ENOENT
+    }
+
+    nonisolated private static func isCanonicalPathInside(_ url: URL, canonicalRoot: String) -> Bool {
+        let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+        let canon = WorkspaceManager.canonicalPath(url)
+        return canon.hasPrefix(rootPrefix)
+    }
+
+    nonisolated private static func prepareSafeWorkspaceWriteTarget(
+        workspaceRoot: URL,
+        relativeDirectories: [String],
+        fileName: String
+    ) -> URL? {
+        guard isSafeSingleArtifactFileName(fileName) else { return nil }
+        let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        let fm = FileManager.default
+        var currentDir = workspaceRoot
+        for comp in relativeDirectories {
+            guard isSafeSingleArtifactFileName(comp) else { return nil }
+            currentDir = currentDir.appendingPathComponent(comp, isDirectory: true)
+            var st = Darwin.stat()
+            if Darwin.lstat(currentDir.path, &st) == 0 {
+                guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                    return nil
+                }
+            } else if errno == ENOENT {
+                do {
+                    try fm.createDirectory(at: currentDir, withIntermediateDirectories: false)
+                } catch {
+                    return nil
+                }
+                var postSt = Darwin.stat()
+                guard Darwin.lstat(currentDir.path, &postSt) == 0,
+                      (UInt32(postSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+            guard isCanonicalPathInside(currentDir, canonicalRoot: canonRoot) else {
+                return nil
+            }
+        }
+        let targetURL = currentDir.appendingPathComponent(fileName)
+        guard isSafeExistingFileOrAbsent(targetURL),
+              isCanonicalPathInside(targetURL, canonicalRoot: canonRoot) else {
+            return nil
+        }
+        return targetURL
     }
 
     nonisolated private static func isValidJobID(_ raw: String) -> Bool {
@@ -3386,6 +3532,11 @@ public final class TheosBuildService: ObservableObject {
                 continue
             }
             if isRealDir { continue }
+            var itemStat = Darwin.stat()
+            guard Darwin.lstat(url.path, &itemStat) == 0,
+                  (UInt32(itemStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                continue
+            }
             let rv = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
 
             let ext = url.pathExtension.lowercased()
@@ -3466,8 +3617,15 @@ public final class TheosBuildService: ObservableObject {
 
             if !usedCache && fileSize > 0 {
                 do {
-                    let fh = try FileHandle(forReadingFrom: url)
-                    defer { try? fh.close() }
+                    let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                    guard fd >= 0 else { continue }
+                    defer { _ = Darwin.close(fd) }
+                    var fSt = Darwin.stat()
+                    guard Darwin.fstat(fd, &fSt) == 0,
+                          (UInt32(fSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                        continue
+                    }
+                    let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
                     var offset: UInt64 = 0
                     while offset < UInt64(fileSize) {
                         let chunkStart = offset
@@ -3565,8 +3723,19 @@ public final class TheosBuildService: ObservableObject {
                 try outHandle.write(contentsOf: meta)
 
                 if loc.length > 0 {
-                    let inHandle = try FileHandle(forReadingFrom: loc.fileURL)
-                    defer { try? inHandle.close() }
+                    let fd = Darwin.open(loc.fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                    guard fd >= 0 else {
+                        try? fm.removeItem(at: batchURL)
+                        return nil
+                    }
+                    defer { _ = Darwin.close(fd) }
+                    var fSt = Darwin.stat()
+                    guard Darwin.fstat(fd, &fSt) == 0,
+                          (UInt32(fSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                        try? fm.removeItem(at: batchURL)
+                        return nil
+                    }
+                    let inHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
                     try inHandle.seek(toOffset: loc.offset)
                     var left = loc.length
                     while left > 0 {

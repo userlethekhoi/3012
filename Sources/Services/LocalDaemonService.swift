@@ -1029,10 +1029,21 @@ public final class LocalDaemonService: ObservableObject {
             let targetPort = Self.effectivePort(for: targetURL)
             var sanitized = request
             if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
-                let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
+                let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+                let nextMethod = (request.httpMethod ?? "GET").uppercased()
+                let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+                if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                    markBlockedRedirect()
+                    completionHandler(nil)
+                    return
+                }
+                let sensitiveSubstrings = ["auth", "token", "key", "secret", "cookie"]
                 if let existing = sanitized.allHTTPHeaderFields {
-                    for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
-                        sanitized.setValue(nil, forHTTPHeaderField: key)
+                    for key in existing.keys {
+                        let lowered = key.lowercased()
+                        if sensitiveSubstrings.contains(where: { lowered.contains($0) }) {
+                            sanitized.setValue(nil, forHTTPHeaderField: key)
+                        }
                     }
                 }
                 sanitized.setValue(nil, forHTTPHeaderField: "Authorization")

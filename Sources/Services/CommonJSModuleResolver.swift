@@ -85,8 +85,12 @@ final class CommonJSModuleResolver {
             }
         guard let fileName = components.last, !fileName.isEmpty else { return false }
 
-        let blockedDirs: Set<String> = [".ssh", ".aws", ".git", ".3012vault", ".3012meta", ".3012"]
-        if components.contains(where: { blockedDirs.contains($0) }) {
+        let blockedSegments: Set<String> = [
+            ".ssh", ".aws", ".git", ".git-credentials",
+            ".3012vault", ".3012meta", ".3012",
+            ".3012baseline.json", ".3012deleted.json", ".3012git.json"
+        ]
+        if components.contains(where: { blockedSegments.contains($0) }) {
             return true
         }
 

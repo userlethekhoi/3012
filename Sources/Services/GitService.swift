@@ -180,7 +180,22 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
             return
         }
         var sanitized = request
-        if newURL.host?.lowercased() != "api.github.com" {
+        let targetHostLower = newURL.host?.lowercased() ?? ""
+        let origHostLower = task.originalRequest?.url?.host?.lowercased() ?? ""
+        let prevHostLower = response.url?.host?.lowercased() ?? ""
+        let isCrossOrigin = (targetHostLower != "api.github.com")
+            || (!origHostLower.isEmpty && targetHostLower != origHostLower)
+            || (!prevHostLower.isEmpty && targetHostLower != prevHostLower)
+        if isCrossOrigin {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                completionHandler(nil)
+                return
+            }
+        }
+        if targetHostLower != "api.github.com" {
             let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
             if let existing = sanitized.allHTTPHeaderFields {
                 for key in existing.keys where sensitiveLower.contains(key.lowercased()) {
@@ -716,6 +731,25 @@ public final class GitService: ObservableObject {
         workspaceMetaDirectory(for: workspaceRoot).appendingPathComponent("git.json")
     }
 
+    private func readBoundedRegularFileData(at url: URL, maxBytes: Int = 8 * 1024 * 1024) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            return nil
+        }
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? (fh.read(upToCount: maxBytes + 1) ?? Data()),
+              data.count <= maxBytes else {
+            return nil
+        }
+        return data
+    }
+
     private struct StoredRepoMeta: Codable {
         var branch: String
         var remoteURL: String
@@ -796,7 +830,7 @@ public final class GitService: ObservableObject {
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
         let fallbackBaseline: [String: String] = {
             if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
+                ?? readBoundedRegularFileData(at: workspaceRoot.appendingPathComponent(".3012baseline.json")),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -804,7 +838,7 @@ public final class GitService: ObservableObject {
         }()
         let deletedGhosts: [String: String] = {
             if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("deleted.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012deleted.json"))),
+                ?? readBoundedRegularFileData(at: workspaceRoot.appendingPathComponent(".3012deleted.json")),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -955,7 +989,7 @@ public final class GitService: ObservableObject {
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
         let fallbackBaseline: [String: String] = {
             if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
+                ?? readBoundedRegularFileData(at: workspaceRoot.appendingPathComponent(".3012baseline.json")),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -1027,7 +1061,7 @@ public final class GitService: ObservableObject {
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
         let fallbackBaseline: [String: String] = {
             if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
+                ?? readBoundedRegularFileData(at: workspaceRoot.appendingPathComponent(".3012baseline.json")),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -1037,7 +1071,7 @@ public final class GitService: ObservableObject {
         let legacyDeletedURL = workspaceRoot.appendingPathComponent(".3012deleted.json")
         var deletedGhosts: [String: String] = {
             if let data = (try? Data(contentsOf: deletedMetaURL))
-                ?? (try? Data(contentsOf: legacyDeletedURL)),
+                ?? readBoundedRegularFileData(at: legacyDeletedURL),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -1059,10 +1093,6 @@ public final class GitService: ObservableObject {
                 try? FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
                 if let encoded = try? JSONEncoder().encode(deletedGhosts) {
                     try? encoded.write(to: deletedMetaURL, options: .atomic)
-                }
-                if FileManager.default.fileExists(atPath: legacyDeletedURL.path),
-                   let encoded = try? JSONEncoder().encode(deletedGhosts) {
-                    try? encoded.write(to: legacyDeletedURL, options: .atomic)
                 }
             }
         } else {
@@ -1096,7 +1126,7 @@ public final class GitService: ObservableObject {
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
         let fallbackBaseline: [String: String] = {
             if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
+                ?? readBoundedRegularFileData(at: workspaceRoot.appendingPathComponent(".3012baseline.json")),
                let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
                 return decoded
             }
@@ -2527,7 +2557,8 @@ public final class GitService: ObservableObject {
         ) else {
             throw ProjectAgentFailure.invalidPath(extractedRoot.lastPathComponent)
         }
-        var symlinksToRemove: [URL] = []
+        let legacyMetaNames: Set<String> = [".3012git.json", ".3012baseline.json", ".3012deleted.json"]
+        var itemsToRemove: [URL] = []
         for case let itemURL as URL in enumerator {
             var st = Darwin.stat()
             guard Darwin.lstat(itemURL.path, &st) == 0 else {
@@ -2535,7 +2566,7 @@ public final class GitService: ObservableObject {
             }
             let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
             if fileType == UInt32(S_IFLNK) {
-                symlinksToRemove.append(itemURL)
+                itemsToRemove.append(itemURL)
                 continue
             }
             guard fileType == UInt32(S_IFREG) || fileType == UInt32(S_IFDIR) else {
@@ -2545,9 +2576,15 @@ public final class GitService: ObservableObject {
             guard itemCanon.hasPrefix(rootPrefix) else {
                 throw ProjectAgentFailure.invalidPath(itemURL.lastPathComponent)
             }
+            if legacyMetaNames.contains(itemURL.lastPathComponent) {
+                if fileType == UInt32(S_IFDIR) {
+                    enumerator.skipDescendants()
+                }
+                itemsToRemove.append(itemURL)
+            }
         }
-        for symlinkURL in symlinksToRemove {
-            try fm.removeItem(at: symlinkURL)
+        for removeURL in itemsToRemove {
+            try fm.removeItem(at: removeURL)
         }
     }
 
@@ -2713,14 +2750,19 @@ public final class GitService: ObservableObject {
 
         let metaURL = metaFileURL(for: workspaceRoot)
         let legacyURL = workspaceRoot.appendingPathComponent(".3012git.json")
-        if let data = (try? Data(contentsOf: metaURL)) ?? (try? Data(contentsOf: legacyURL)),
+        let hasAppSupportMeta = FileManager.default.fileExists(atPath: metaURL.path)
+        let loadedFromLegacy = !hasAppSupportMeta
+        let metaData: Data? = hasAppSupportMeta
+            ? (try? Data(contentsOf: metaURL))
+            : readBoundedRegularFileData(at: legacyURL)
+        if let data = metaData,
            let decoded = try? JSONDecoder().decode(StoredRepoMeta.self, from: data) {
             self.currentBranch = decoded.branch
-            self.remoteOriginURL = decoded.remoteURL
+            self.remoteOriginURL = loadedFromLegacy ? "" : decoded.remoteURL
             self.commits = decoded.commits
-            self.lastSyncedRemoteCommitSHA = decoded.lastSyncedRemoteCommitSHA ?? ""
-            self.aheadCount = decoded.localAheadCount ?? 0
-            self.pendingPushDeletePaths = decoded.pendingPushDeletePaths ?? []
+            self.lastSyncedRemoteCommitSHA = loadedFromLegacy ? "" : (decoded.lastSyncedRemoteCommitSHA ?? "")
+            self.aheadCount = loadedFromLegacy ? 0 : (decoded.localAheadCount ?? 0)
+            self.pendingPushDeletePaths = loadedFromLegacy ? [] : (decoded.pendingPushDeletePaths ?? [])
             if isWorkspaceSwitch {
                 self.changedFiles = []
                 self.behindCount = 0

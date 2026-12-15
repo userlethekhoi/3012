@@ -585,9 +585,10 @@ class SyncController {
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: "Chưa mở thư mục nào trong VS Code." });
         return;
       }
+      const isPosix = process.platform !== "win32";
       let child;
       try {
-        child = spawn(msg.command, { cwd: root, shell: true });
+        child = spawn(msg.command, { cwd: root, shell: true, detached: isPosix });
       } catch (err) {
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
         return;
@@ -611,18 +612,48 @@ class SyncController {
         chunks.push(Buffer.from(buf.subarray(0, remaining)));
         return { bytes: MAX_OUT, capped: true };
       };
-      const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
+      const killProcessTree = () => {
+        const pid = child.pid;
+        if (!pid) {
+          try { child.kill("SIGTERM"); } catch {}
+          return;
+        }
+        if (isPosix) {
+          try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch {} }
+          const forceKill = setTimeout(() => {
+            try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+          }, 1500);
+          if (forceKill && typeof forceKill.unref === "function") forceKill.unref();
+        } else {
+          try {
+            const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+            killer.on("error", () => { try { child.kill(); } catch {} });
+            if (typeof killer.unref === "function") killer.unref();
+          } catch {
+            try { child.kill(); } catch {}
+          }
+        }
+      };
+      let timer = null;
       const finish = (exitCode, extraErr = "") => {
         if (replied) return;
         replied = true;
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         const stdout = decodeCappedUtf8(outChunks, outCapped);
         const stderr = decodeCappedUtf8(errChunks, errCapped);
         const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
         replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
       };
+      timer = setTimeout(() => {
+        killProcessTree();
+        finish(124, "Command timed out after 30s");
+      }, 30000);
       if (child.stdout) {
         child.stdout.on("data", (d) => {
+          if (replied) return;
           if (outBytes < MAX_OUT) {
             const r = appendCapped(outChunks, d, outBytes);
             outBytes = r.bytes;
@@ -634,6 +665,7 @@ class SyncController {
       }
       if (child.stderr) {
         child.stderr.on("data", (d) => {
+          if (replied) return;
           if (errBytes < MAX_OUT) {
             const r = appendCapped(errChunks, d, errBytes);
             errBytes = r.bytes;
@@ -862,7 +894,8 @@ class SyncController {
     }
     const isTLS = u.protocol === "wss:" || u.protocol === "https:";
     const port = Number(u.port || (isTLS ? 443 : 80));
-    const pathWithQuery = (u.pathname || "/v1/sync") + (u.search || "");
+    const wsPath = !u.pathname || u.pathname === "/" ? "/v1/sync" : u.pathname;
+    const pathWithQuery = wsPath + (u.search || "");
     const room = deriveRoomID(secret);
     const aesKey = deriveAESKey(secret);
     const worker = { ready: false, peerOnline: false, isPinRoom: Boolean(isPinRoom), closed: false, sock: null, retryMs: 1500, sendApp: () => {} };

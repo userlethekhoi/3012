@@ -766,6 +766,7 @@ def prune_storage(force: bool = False, extra_protected_blobs: set[str] | None = 
                 fresh_expired = (time.time() - fresh_mtime) > CFG["workspace_ttl"]
                 if not fresh_expired and (total_ws <= limit_ws or fresh_mtime > mtime):
                     continue
+                _purge_symlinks_in_tree(wpath)
                 shutil.rmtree(wpath, ignore_errors=True)
                 total_ws = max(0, total_ws - sz)
             finally:
@@ -1249,6 +1250,8 @@ def prepare_incremental_workspace(job: Job):
         with os.fdopen(tfd, "wb") as out_fh:
             if size > 0 and chunks:
                 for sha in chunks:
+                    if sha == EMPTY_SHA256:
+                        continue
                     bpath = CAS_STORE.blob_path(sha)
                     with open(bpath, "rb") as in_fh:
                         shutil.copyfileobj(in_fh, out_fh, length=65536)
@@ -1339,18 +1342,26 @@ def docker_command(job: Job, ws_root=None, uid: int = 1000, gid: int = 1000, pas
     return cmd
 
 
+MAX_ARTIFACT_FILES = 64
+
+
 def extract_artifacts_stream(job: Job, stream):
     target = artifact_dir(job.id)
     os.makedirs(target, exist_ok=True)
     files = []
+    seen_names = set()
     total_written = 0
     try:
         with tarfile.open(fileobj=stream, mode="r|") as tar:
             for member in tar:
+                if len(files) >= MAX_ARTIFACT_FILES:
+                    break
                 if not member.isfile():
                     continue
                 name = os.path.basename(member.name)
                 if not FILE_RE.match(name) or not name.endswith(ALLOWED_EXT):
+                    continue
+                if name in seen_names:
                     continue
                 if member.size < 0 or member.size > CFG["max_artifact_bytes"] or total_written + member.size > CFG["max_artifact_bytes"]:
                     continue
@@ -1376,8 +1387,11 @@ def extract_artifacts_stream(job: Job, stream):
                     except OSError:
                         pass
                     continue
+                seen_names.add(name)
                 total_written += written
                 files.append({"name": name, "size": written})
+                if len(files) >= MAX_ARTIFACT_FILES:
+                    break
     except (tarfile.TarError, EOFError, OSError):
         pass
     return files
@@ -1400,6 +1414,7 @@ def run_job(job: Job) -> None:
 
     is_cas = job.manifest is not None
     ws_lock = QUEUE.workspace_lock(job.workspace_key) if is_cas else None
+    ws_root = None
     stg_root = None
 
     try:
@@ -1596,6 +1611,11 @@ def run_job(job: Job) -> None:
         with QUEUE.cond:
             job.proc = None
         if ws_lock is not None:
+            if ws_root:
+                try:
+                    _purge_symlinks_in_tree(ws_root)
+                except OSError:
+                    pass
             ws_lock.release()
         if stg_root:
             shutil.rmtree(stg_root, ignore_errors=True)
@@ -2134,7 +2154,17 @@ function recordLanAuthFailure(ip) {
 
 function handleProtocolMessage(msg, replyFn, broadcastFn) {
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "ping") {
+  if (msg.type === "hello") {
+    replyFn({
+      type: "welcome",
+      reviewProtocol: 1,
+      reviewPeerID: CLIENT_ID,
+      projectName: path.basename(ROOT),
+      rootDir: syncReview.root,
+      lanUrl: `ws://${getLanIP()}:${PORT}`,
+      lanToken: PERMANENT_KEY
+    });
+  } else if (msg.type === "ping") {
     replyFn({ type: "pong", ts: msg.ts });
   } else if (msg.type === "request_snapshot") {
     replyFn({ type: "snapshot", files: collectSnapshot() });
@@ -2216,9 +2246,10 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
       }
     }
   } else if (msg.type === "exec_cmd" && msg.command) {
+    const isPosix = process.platform !== "win32";
     let child;
     try {
-      child = spawn(msg.command, { cwd: ROOT, shell: true });
+      child = spawn(msg.command, { cwd: ROOT, shell: true, detached: isPosix });
     } catch (err) {
       replyFn({ type: "cmd_result", id: msg.id || "", exitCode: -1, stdout: "", stderr: String(err && err.message ? err.message : err) });
       return;
@@ -2242,18 +2273,48 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
       chunks.push(Buffer.from(buf.subarray(0, remaining)));
       return { bytes: MAX_OUT, capped: true };
     };
-    const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 30000);
+    const killProcessTree = () => {
+      const pid = child.pid;
+      if (!pid) {
+        try { child.kill("SIGTERM"); } catch {}
+        return;
+      }
+      if (isPosix) {
+        try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch {} }
+        const forceKill = setTimeout(() => {
+          try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+        }, 1500);
+        if (forceKill && typeof forceKill.unref === "function") forceKill.unref();
+      } else {
+        try {
+          const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+          killer.on("error", () => { try { child.kill(); } catch {} });
+          if (typeof killer.unref === "function") killer.unref();
+        } catch {
+          try { child.kill(); } catch {}
+        }
+      }
+    };
+    let timer = null;
     const finish = (exitCode, extraErr = "") => {
       if (replied) return;
       replied = true;
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       const stdout = decodeCappedUtf8(outChunks, outCapped);
       const stderr = decodeCappedUtf8(errChunks, errCapped);
       const errOut = extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr;
       replyFn({ type: "cmd_result", id: msg.id || "", exitCode, stdout, stderr: errOut });
     };
+    timer = setTimeout(() => {
+      killProcessTree();
+      finish(124, "Command timed out after 30s");
+    }, 30000);
     if (child.stdout) {
       child.stdout.on("data", (d) => {
+        if (replied) return;
         if (outBytes < MAX_OUT) {
           const r = appendCapped(outChunks, d, outBytes);
           outBytes = r.bytes;
@@ -2265,6 +2326,7 @@ function handleProtocolMessage(msg, replyFn, broadcastFn) {
     }
     if (child.stderr) {
       child.stderr.on("data", (d) => {
+        if (replied) return;
         if (errBytes < MAX_OUT) {
           const r = appendCapped(errChunks, d, errBytes);
           errBytes = r.bytes;
@@ -2403,7 +2465,8 @@ function connectRelayRoom(secret, isPinRoom = false) {
   const u = new URL(RELAY_URL);
   const isTLS = u.protocol === "wss:" || u.protocol === "https:";
   const port = Number(u.port || (isTLS ? 443 : 80));
-  const pathWithQuery = (u.pathname || "/v1/sync") + (u.search || "");
+  const wsPath = !u.pathname || u.pathname === "/" ? "/v1/sync" : u.pathname;
+  const pathWithQuery = wsPath + (u.search || "");
   const room = deriveRoomID(secret);
   const aesKey = deriveAESKey(secret);
   const rc = { socket: null, ready: false, closed: false, isPinRoom: Boolean(isPinRoom), sendApp: () => {}, close: () => { rc.closed = true; rc.ready = false; try { rc.socket && rc.socket.destroy(); } catch {} } };
@@ -3141,8 +3204,8 @@ class Handler(BaseHTTPRequestHandler):
                     low = c.strip().lower()
                     if not SHA256_RE.match(low):
                         return self.error(400, "bad_chunks", f"Hash chunk không hợp lệ trong {rel}.")
-                    norm_chunks.append(low)
                     if low != EMPTY_SHA256:
+                        norm_chunks.append(low)
                         referenced_hashes.append(low)
 
             total_size += fsize

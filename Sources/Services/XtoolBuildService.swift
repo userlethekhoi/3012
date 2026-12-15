@@ -934,17 +934,36 @@ public final class XtoolBuildService: ObservableObject {
             return
         }
 
-        let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
-        try? FileManager.default.createDirectory(at: packagesDir, withIntermediateDirectories: true)
+        let canonWorkspaceRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        guard Self.prepareSafePackagesDirectory(in: workspaceRoot) != nil else {
+            appendLog("[3012 xtool] Từ chối ghi artifact vì thư mục packages/ chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+            _ = await sshService.executeCommandOnVPS("rm -rf '\(remoteDir)'")
+            buildStatusText = "Lỗi thư mục packages/"
+            return
+        }
         var fetched: [String] = []
         for path in remoteArtifacts {
             if Task.isCancelled { return }
             let fileName = (path as NSString).lastPathComponent
-            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
+            guard !fileName.isEmpty,
+                  fileName != ".",
+                  fileName != "..",
+                  !fileName.contains("/"),
+                  !fileName.contains("\\"),
+                  !fileName.contains("\0") else { continue }
             if let decoded = try? await sshService.downloadDataViaSFTP(remotePath: path) {
                 if Task.isCancelled { return }
+                guard let safePackagesDir = Self.prepareSafePackagesDirectory(in: workspaceRoot) else {
+                    appendLog("[3012 xtool] Từ chối ghi \(fileName): thư mục packages/ không hợp lệ.\n", runner: runner)
+                    continue
+                }
+                let outURL = safePackagesDir.appendingPathComponent(fileName)
+                guard Self.isSafeTargetInDirectory(outURL, canonicalRoot: canonWorkspaceRoot) else {
+                    appendLog("[3012 xtool] Từ chối ghi \(fileName): đích chứa symlink hoặc thoát khỏi workspace.\n", runner: runner)
+                    continue
+                }
                 do {
-                    try decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
+                    try decoded.write(to: outURL, options: .atomic)
                     fetched.append(fileName)
                 } catch {
                     appendLog("[3012 xtool] Không ghi được \(fileName): \(error.localizedDescription)\n", runner: runner)
@@ -991,11 +1010,15 @@ public final class XtoolBuildService: ObservableObject {
         }
         guard !Task.isCancelled else { return }
 
-        let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
-        try? fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
+        let canonWorkspaceRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        guard let packagesDir = Self.prepareSafePackagesDirectory(in: workspaceRoot) else {
+            appendLog("[3012 xtool] Từ chối ghi .zip vì thư mục packages/ là symlink hoặc thoát khỏi workspace.\n", runner: runner)
+            buildStatusText = "Lỗi ghi file"
+            return
+        }
         let archiveName = "\(workspaceRoot.lastPathComponent)-xtool.zip"
         let outURL = packagesDir.appendingPathComponent(archiveName)
-        guard Self.isSafeNonSymlinkWriteTarget(outURL) else {
+        guard Self.isSafeTargetInDirectory(outURL, canonicalRoot: canonWorkspaceRoot) else {
             appendLog("[3012 xtool] Từ chối ghi .zip vì đích là symlink không hợp lệ.\n", runner: runner)
             buildStatusText = "Lỗi ghi file"
             return
@@ -1174,6 +1197,11 @@ public final class XtoolBuildService: ObservableObject {
         if fm.fileExists(atPath: destDylibURL.path) {
             try fm.removeItem(at: destDylibURL)
         }
+        var dylibStat = Darwin.stat()
+        guard Darwin.lstat(dylibURL.path, &dylibStat) == 0,
+              (UInt32(dylibStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            throw XtoolInjectionError.dylibNotFound("Từ chối sao chép .dylib vì là symlink hoặc không phải tệp thường.")
+        }
         try fm.copyItem(at: dylibURL, to: destDylibURL)
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destDylibURL.path)
 
@@ -1215,11 +1243,21 @@ public final class XtoolBuildService: ObservableObject {
             try? fm.removeItem(at: macOSXDir)
         }
 
-        let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
-        try fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
+        let canonWorkspaceRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        guard let packagesDir = prepareSafePackagesDirectory(in: workspaceRoot) else {
+            throw XtoolInjectionError.packagingFailed("Thư mục packages/ chứa symlink hoặc thoát khỏi workspace.")
+        }
         let baseAppName = ipaURL.deletingPathExtension().lastPathComponent
-        let outputURL = packagesDir.appendingPathComponent("\(baseAppName)-Injected.ipa")
+        let outputName = "\(baseAppName)-Injected.ipa"
+        guard !outputName.contains("/"), !outputName.contains("\\"), !outputName.contains("\0") else {
+            throw XtoolInjectionError.packagingFailed("Tên file .ipa đầu ra không hợp lệ.")
+        }
+        let outputURL = packagesDir.appendingPathComponent(outputName)
         let stagingZipURL = packagesDir.appendingPathComponent(".3012_ipa_stage_\(UUID().uuidString).ipa")
+        guard isSafeTargetInDirectory(outputURL, canonicalRoot: canonWorkspaceRoot),
+              isSafeTargetInDirectory(stagingZipURL, canonicalRoot: canonWorkspaceRoot) else {
+            throw XtoolInjectionError.packagingFailed("Đường dẫn đích .ipa trong packages/ chứa symlink hoặc thoát khỏi workspace.")
+        }
         var didCommitStagingZip = false
         defer {
             if !didCommitStagingZip {
@@ -1230,6 +1268,11 @@ public final class XtoolBuildService: ObservableObject {
         onProgress("• Đang đóng gói lại thành \(outputURL.lastPathComponent)...")
         do {
             try fm.zipItem(at: workRoot, to: stagingZipURL, shouldKeepParent: false)
+            guard !isSymbolicLinkViaLstat(packagesDir),
+                  isContained(url: packagesDir, inside: canonWorkspaceRoot),
+                  isSafeTargetInDirectory(outputURL, canonicalRoot: canonWorkspaceRoot) else {
+                throw XtoolInjectionError.packagingFailed("Đường dẫn đích .ipa trong packages/ đã thay đổi hoặc là symlink.")
+            }
             if fm.fileExists(atPath: outputURL.path) {
                 _ = try fm.replaceItemAt(outputURL, withItemAt: stagingZipURL)
             } else {
@@ -1517,6 +1560,42 @@ public final class XtoolBuildService: ObservableObject {
         let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
         let canon = WorkspaceManager.canonicalPath(url)
         return canon.hasPrefix(rootPrefix)
+    }
+
+    private nonisolated static func prepareSafePackagesDirectory(in workspaceRoot: URL) -> URL? {
+        let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
+        let fm = FileManager.default
+        var st = Darwin.stat()
+        if Darwin.lstat(packagesDir.path, &st) == 0 {
+            guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                return nil
+            }
+        } else if errno == ENOENT {
+            do {
+                try fm.createDirectory(at: packagesDir, withIntermediateDirectories: false)
+            } catch {
+                return nil
+            }
+            var postSt = Darwin.stat()
+            guard Darwin.lstat(packagesDir.path, &postSt) == 0,
+                  (UInt32(postSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                return nil
+            }
+        } else {
+            return nil
+        }
+        guard isContained(url: packagesDir, inside: canonRoot) else {
+            return nil
+        }
+        return packagesDir
+    }
+
+    private nonisolated static func isSafeTargetInDirectory(
+        _ url: URL,
+        canonicalRoot: String
+    ) -> Bool {
+        isSafeNonSymlinkWriteTarget(url) && isContained(url: url, inside: canonicalRoot)
     }
 
     private nonisolated static func isSensitiveXtoolPackagingPath(

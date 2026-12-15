@@ -4,6 +4,244 @@ import Foundation
 import UIKit
 
 private final class GitHubAccountRedirectSanitizer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct TaskKey: Hashable, Sendable {
+        let objectID: ObjectIdentifier
+        let taskIdentifier: Int
+
+        init(_ task: URLSessionTask) {
+            self.objectID = ObjectIdentifier(task)
+            self.taskIdentifier = task.taskIdentifier
+        }
+    }
+
+    private struct TaskPeerState {
+        var didFinishMetrics: Bool = false
+        var didComplete: Bool = false
+        var isTrackedByCaller: Bool = false
+        var removeOnComplete: Bool = false
+        var blockedPeerIP: String? = nil
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var completedAt: TimeInterval? = nil
+    }
+
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished(Bool)
+        case cancelled
+    }
+
+    private let stateLock = NSLock()
+    private var taskStates: [TaskKey: TaskPeerState] = [:]
+
+    func registerTask(_ task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        state.isTrackedByCaller = true
+        state.removeOnComplete = false
+        taskStates[key] = state
+        stateLock.unlock()
+    }
+
+    func clearTaskState(for task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.didComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.isTrackedByCaller = false
+                state.removeOnComplete = true
+                taskStates[key] = state
+            }
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    func didConnectToBlockedPeerIP(for task: URLSessionTask) -> Bool {
+        let key = TaskKey(task)
+        stateLock.lock()
+        let blocked = taskStates[key]?.blockedPeerIP != nil
+        stateLock.unlock()
+        return blocked
+    }
+
+    private func hasFinishedMetrics(for key: TaskKey) -> Bool {
+        stateLock.lock()
+        let finished = taskStates[key]?.didFinishMetrics ?? false
+        stateLock.unlock()
+        return finished
+    }
+
+    private func installMetricsWaiter(
+        _ continuation: CheckedContinuation<Bool, Never>,
+        for key: TaskKey
+    ) -> WaiterInstallResult {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var state = taskStates[key] ?? TaskPeerState()
+        if state.didFinishMetrics {
+            return .alreadyFinished(true)
+        }
+        if state.didComplete {
+            return .alreadyFinished(false)
+        }
+        if Task.isCancelled {
+            return .cancelled
+        }
+        state.waiters.append(continuation)
+        taskStates[key] = state
+        return .installed
+    }
+
+    private func drainMetricsWaiters(for key: TaskKey) {
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finished = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finished = state.didFinishMetrics
+            taskStates[key] = state
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    private func recordMetricsPeerIPCheck(for key: TaskKey, blockedIP: String?) {
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        if let blockedIP, state.blockedPeerIP == nil {
+            state.blockedPeerIP = blockedIP
+        }
+        state.didFinishMetrics = true
+        let waiters = state.waiters
+        state.waiters.removeAll()
+        taskStates[key] = state
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func markTaskCompleted(for key: TaskKey) {
+        let now = Date().timeIntervalSinceReferenceDate
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.removeOnComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.didComplete = true
+                state.completedAt = now
+                taskStates[key] = state
+            }
+        } else {
+            var state = TaskPeerState()
+            state.didComplete = true
+            state.completedAt = now
+            taskStates[key] = state
+        }
+        pruneCompletedStatesLocked(now: now)
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    private func pruneCompletedStatesLocked(now: TimeInterval) {
+        let ttl: TimeInterval = 15.0
+        if taskStates.count > 16 {
+            taskStates = taskStates.filter { _, state in
+                if state.isTrackedByCaller || !state.didComplete {
+                    return true
+                }
+                if let completedAt = state.completedAt {
+                    return (now - completedAt) < ttl
+                }
+                return false
+            }
+        }
+        if taskStates.count > 128 {
+            let staleKeys = taskStates
+                .filter { !$0.value.isTrackedByCaller && $0.value.didComplete }
+                .sorted { ($0.value.completedAt ?? 0) < ($1.value.completedAt ?? 0) }
+                .prefix(taskStates.count - 64)
+                .map(\.key)
+            for staleKey in staleKeys {
+                taskStates.removeValue(forKey: staleKey)
+            }
+        }
+    }
+
+    func waitForMetricsIfNeeded(
+        for task: URLSessionTask,
+        timeoutNanoseconds: UInt64 = 500_000_000
+    ) async -> Bool {
+        let key = TaskKey(task)
+        if hasFinishedMetrics(for: key) { return true }
+        if Task.isCancelled { return hasFinishedMetrics(for: key) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation, for: key) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters(for: key)
+                    }
+                case .alreadyFinished(let finished):
+                    continuation.resume(returning: finished)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters(for: key)
+        }
+    }
+
+    private static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(String(cString: buffer))/")
+        }
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(String(cString: buffer))]/")
+        }
+        return false
+    }
+
     private static func resolveAndValidatePublicHost(_ host: String) -> Bool {
         var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
@@ -80,7 +318,21 @@ private final class GitHubAccountRedirectSanitizer: NSObject, URLSessionTaskDele
         }
         var sanitized = request
         let host = targetURL.host?.lowercased() ?? ""
+        let origHost = task.originalRequest?.url?.host?.lowercased() ?? ""
+        let prevHost = response.url?.host?.lowercased() ?? ""
         let isTrustedGitHubHost = (host == "api.github.com" || host == "github.com")
+        let isCrossOrigin = !isTrustedGitHubHost
+            || (!origHost.isEmpty && host != origHost)
+            || (!prevHost.isEmpty && host != prevHost)
+        if isCrossOrigin {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                completionHandler(nil)
+                return
+            }
+        }
         if !isTrustedGitHubHost {
             let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
             if let existing = sanitized.allHTTPHeaderFields {
@@ -94,33 +346,79 @@ private final class GitHubAccountRedirectSanitizer: NSObject, URLSessionTaskDele
         }
         completionHandler(sanitized)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blockedIP: String? = nil
+        var verifiedPublicPeerCount = 0
+        for transaction in metrics.transactionMetrics {
+            if transaction.resourceFetchType == .localCache {
+                blockedIP = "local-cache"
+                break
+            }
+            if let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAddress.isEmpty {
+                if !Self.isPublicRemoteIPAddress(rawAddress) {
+                    blockedIP = rawAddress
+                    break
+                }
+                verifiedPublicPeerCount += 1
+            } else {
+                blockedIP = "unverified-peer"
+                break
+            }
+        }
+        if blockedIP == nil && verifiedPublicPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
+        }
+        recordMetricsPeerIPCheck(for: TaskKey(task), blockedIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        markTaskCompleted(for: TaskKey(task))
+    }
 }
 
 private final class GitHubAccountSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var session: URLSession?
+    private var delegate: GitHubAccountRedirectSanitizer?
 
-    func getOrCreate() -> URLSession {
+    func getOrCreate() -> (session: URLSession, delegate: GitHubAccountRedirectSanitizer) {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = session {
-            return existing
+        if let existing = session, let existingDelegate = delegate {
+            return (existing, existingDelegate)
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 60
         cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false
-        let created = URLSession(configuration: cfg, delegate: GitHubAccountRedirectSanitizer(), delegateQueue: nil)
+        let sanitizer = GitHubAccountRedirectSanitizer()
+        let created = URLSession(configuration: cfg, delegate: sanitizer, delegateQueue: nil)
         session = created
-        return created
+        delegate = sanitizer
+        return (created, sanitizer)
     }
 
     func invalidateAndCancel() {
         lock.lock()
         let existing = session
         session = nil
+        delegate = nil
         lock.unlock()
         existing?.invalidateAndCancel()
     }
@@ -298,17 +596,20 @@ public final class GitHubAccountService: ObservableObject {
         _ request: URLRequest,
         maxBytes: Int = 10 * 1024 * 1024
     ) async throws -> (Data, URLResponse) {
-        let session = apiSessionBox.getOrCreate()
+        let (session, delegate) = apiSessionBox.getOrCreate()
         let (asyncBytes, response) = try await session.bytes(for: request)
+        let task = asyncBytes.task
+        delegate.registerTask(task)
+        defer { delegate.clearTaskState(for: task) }
         if let finalURL = response.url,
            !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
-            asyncBytes.task.cancel()
+            task.cancel()
             throw NSError(domain: "GitHubAccountService", code: -1003, userInfo: [
                 NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
             ])
         }
         if response.expectedContentLength > Int64(maxBytes) {
-            asyncBytes.task.cancel()
+            task.cancel()
             throw NSError(domain: "GitHubAccountService", code: -1004, userInfo: [
                 NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
             ])
@@ -320,12 +621,20 @@ public final class GitHubAccountService: ObservableObject {
         for try await byte in asyncBytes {
             try Task.checkCancellation()
             if data.count >= maxBytes {
-                asyncBytes.task.cancel()
+                task.cancel()
                 throw NSError(domain: "GitHubAccountService", code: -1004, userInfo: [
                     NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
                 ])
             }
             data.append(byte)
+        }
+        try Task.checkCancellation()
+        let metricsVerified = await delegate.waitForMetricsIfNeeded(for: task)
+        try Task.checkCancellation()
+        if !metricsVerified || delegate.didConnectToBlockedPeerIP(for: task) {
+            throw NSError(domain: "GitHubAccountService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked connection to disallowed or unverified peer IP address."
+            ])
         }
         return (data, response)
     }

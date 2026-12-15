@@ -421,6 +421,12 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
                 self.activePresentedController = nil
                 self.isPickerPresentationInFlight = false
             }
+            guard !BiometricVaultService.shared.isLocked else {
+                for item in scopedEntries where item.acquired {
+                    item.url.stopAccessingSecurityScopedResource()
+                }
+                return
+            }
 
             if entry.isCopy {
                 // In asCopy mode the URLs point to temporary inbox copies; release temporary FileProvider scopes safely.

@@ -25,7 +25,7 @@ if [ "${BUILD_MODE:-zip}" = "incremental" ]; then
     rm -rf /work/out/* 2>/dev/null || true
 else
     cat > /work/project.zip
-    if ! unzip -qq -o /work/project.zip -d /work/src -x '__MACOSX/*' '*/.DS_Store' '.DS_Store' 2>/dev/null; then
+    if ! unzip -qq -o /work/project.zip -d /work/src -x '__MACOSX/*' '*/.DS_Store' '.DS_Store' 3>&- 2>/dev/null; then
         say "Không giải nén được project (.zip bị lỗi)."
         exit 2
     fi
@@ -199,7 +199,7 @@ esac
 
 run_make_clean_log() {
     rm -f /tmp/make.log
-    make "$@" 2>&1 | sed -u -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tee /tmp/make.log >&2
+    make "$@" 3>&- 2>&1 | sed -u -E 's/\x1b\[[0-9;?]*[A-Za-z]//g' | tee /tmp/make.log >&2
     code=${PIPESTATUS[0]}
 }
 

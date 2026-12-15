@@ -470,7 +470,11 @@ public struct TheosBuilderSheet: View {
             .onDisappear {
                 guard let action = pendingDismissAction else { return }
                 pendingDismissAction = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
+                guard !BiometricVaultService.shared.isLocked else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard !BiometricVaultService.shared.isLocked else { return }
+                    action()
+                }
             }
             .alert(preferences.tr("Quyền Riêng Tư Khi Build Từ Xa", "Remote Build Privacy Notice"), isPresented: $showPrivacyAlert) {
                 Button(preferences.tr("Đồng ý & Build", "Agree & Build")) {

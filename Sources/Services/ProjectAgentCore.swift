@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct ProjectMemoryEvent: Codable, Equatable, Sendable {
     var date = Date()
@@ -232,11 +237,52 @@ enum ProjectFileAccess {
     }
 
     static func text(at url: URL) throws -> String? {
+        let maxBytes = 2 * 1024 * 1024
+        #if canImport(Darwin)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            let err = Darwin.errno
+            if err == ENOENT { return nil }
+            throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
+        }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
+        }
+        guard Int64(st.st_size) <= Int64(maxBytes) else {
+            throw ProjectAgentFailure.limit("Text file exceeds 2 MiB or is binary: \(url.lastPathComponent)")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        #elseif canImport(Glibc)
+        let fd = Glibc.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            let err = Glibc.errno
+            if err == ENOENT { return nil }
+            throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
+        }
+        defer { _ = Glibc.close(fd) }
+        var st = Glibc.stat()
+        guard Glibc.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            throw ProjectAgentFailure.invalidPath(url.lastPathComponent)
+        }
+        guard Int64(st.st_size) <= Int64(maxBytes) else {
+            throw ProjectAgentFailure.limit("Text file exceeds 2 MiB or is binary: \(url.lastPathComponent)")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        #else
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let data = try handle.read(upToCount: 2 * 1024 * 1024 + 1) ?? Data()
-        guard data.count <= 2 * 1024 * 1024, let text = String(data: data, encoding: .utf8), !data.contains(0) else {
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        #endif
+        guard data.count <= maxBytes, let text = String(data: data, encoding: .utf8), !data.contains(0) else {
             throw ProjectAgentFailure.limit("Text file exceeds 2 MiB or is binary: \(url.lastPathComponent)")
         }
         return text

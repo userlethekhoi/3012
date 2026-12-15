@@ -576,9 +576,29 @@ public final class AIAgentService: ObservableObject {
     private var activeGenerationID = UUID()
     private var isLoadingSession = false
     public private(set) var currentProjectPath: String?
+
+    private nonisolated static func canonicalizeProjectPath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var normalized = WorkspaceManager.canonicalPath(URL(fileURLWithPath: trimmed))
+        if normalized.hasPrefix("/private/var/") || normalized.hasPrefix("/private/tmp/") {
+            normalized = String(normalized.dropFirst("/private".count))
+        }
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    private func sessionMatchesCurrentProject(_ session: AIChatSession) -> Bool {
+        guard let wsPath = session.workspacePath else { return true }
+        guard let currentProjectPath else { return false }
+        return Self.canonicalizeProjectPath(wsPath) == Self.canonicalizeProjectPath(currentProjectPath)
+    }
+
     public var projectSessions: [AIChatSession] {
         sessions.filter {
-            ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+            sessionMatchesCurrentProject($0)
                 && isSessionCompatibleWithActiveBoundary($0)
         }
     }
@@ -758,7 +778,7 @@ public final class AIAgentService: ObservableObject {
         session.hasExplicitIsolation = true
     }
 
-    private func ensureActiveSessionMatchesBoundary(for profile: AIProviderProfile? = nil) {
+    public func ensureActiveSessionMatchesBoundary(for profile: AIProviderProfile? = nil) {
         let effectiveProfile = profile ?? activeProfile
         let isBiz = effectiveProfile.map { isProfileBusinessIsolated($0) } ?? false
         let boundaryID = effectiveProfile.flatMap { isolationBoundaryID(for: $0, isBusiness: isBiz) }
@@ -920,7 +940,7 @@ public final class AIAgentService: ObservableObject {
         var perProjectCounts: [String: Int] = [:]
         var kept: [AIChatSession] = []
         for session in sorted {
-            let bucket = session.workspacePath ?? "__global__"
+            let bucket = session.workspacePath.map { Self.canonicalizeProjectPath($0) } ?? "__global__"
             let count = perProjectCounts[bucket, default: 0]
             let isActive = (session.id == keepingActiveID)
             if isActive || session.isPinned || (count < 15 && kept.count < 60) {
@@ -953,18 +973,44 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func activateProject(_ path: String) {
-        guard path != currentProjectPath else { return }
+        let canonical = Self.canonicalizeProjectPath(path)
+        let currentCanonical = currentProjectPath.map { Self.canonicalizeProjectPath($0) }
+        guard canonical != currentCanonical else {
+            if currentProjectPath != canonical {
+                currentProjectPath = canonical
+            }
+            return
+        }
         stopGenerating()
         clearPromptQueue()
         flushHistoryToDisk()
-        currentProjectPath = path
+        currentProjectPath = canonical
+        var didNormalizePath = false
+        for idx in sessions.indices {
+            if let wsPath = sessions[idx].workspacePath,
+               Self.canonicalizeProjectPath(wsPath) == canonical,
+               sessions[idx].workspacePath != canonical {
+                sessions[idx].workspacePath = canonical
+                didNormalizePath = true
+            }
+        }
         if let session = sessions
-            .filter({ $0.workspacePath == path && isSessionCompatibleWithActiveBoundary($0) })
+            .filter({ session in
+                guard let wsPath = session.workspacePath else { return false }
+                return Self.canonicalizeProjectPath(wsPath) == canonical
+                    && isSessionCompatibleWithActiveBoundary(session)
+            })
             .sorted(by: { $0.updatedAt > $1.updatedAt })
             .first {
+            if didNormalizePath {
+                persistSessions()
+            }
             activeSessionID = session.id
             setMessagesWithoutSync(session.messages)
         } else {
+            if didNormalizePath {
+                persistSessions()
+            }
             createNewSession()
         }
     }
@@ -986,7 +1032,7 @@ public final class AIAgentService: ObservableObject {
         stopGenerating()
         let removedIDs = sessions
             .filter {
-                ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                sessionMatchesCurrentProject($0)
                     && isSessionCompatibleWithActiveBoundary($0)
             }
             .map(\.id)
@@ -994,7 +1040,7 @@ public final class AIAgentService: ObservableObject {
             clearDraft(for: id)
         }
         sessions.removeAll {
-            ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+            sessionMatchesCurrentProject($0)
                 && isSessionCompatibleWithActiveBoundary($0)
         }
         createNewSession()
@@ -1048,9 +1094,12 @@ public final class AIAgentService: ObservableObject {
     public func filteredSessions(projectPath: String?, query: String) -> [AIChatSession] {
         let scoped: [AIChatSession]
         if let projectPath, !projectPath.isEmpty {
-            scoped = sessions.filter {
-                ($0.workspacePath == projectPath || $0.workspacePath == nil)
-                    && isSessionCompatibleWithActiveBoundary($0)
+            let canonicalTarget = Self.canonicalizeProjectPath(projectPath)
+            scoped = sessions.filter { session in
+                let matchesProject = session.workspacePath.map {
+                    Self.canonicalizeProjectPath($0) == canonicalTarget
+                } ?? true
+                return matchesProject && isSessionCompatibleWithActiveBoundary(session)
             }
         } else {
             scoped = sessions.filter { isSessionCompatibleWithActiveBoundary($0) }
@@ -1228,12 +1277,12 @@ public final class AIAgentService: ObservableObject {
     public func switchSession(to id: UUID) {
         guard activeSessionID != id else { return }
         guard let preIndex = sessions.firstIndex(where: { $0.id == id }),
-              (sessions[preIndex].workspacePath == nil || sessions[preIndex].workspacePath == currentProjectPath),
+              sessionMatchesCurrentProject(sessions[preIndex]),
               isSessionCompatibleWithActiveBoundary(sessions[preIndex]) else { return }
         stopGenerating()
         flushHistoryToDisk()
         guard let index = sessions.firstIndex(where: { $0.id == id }),
-              (sessions[index].workspacePath == nil || sessions[index].workspacePath == currentProjectPath),
+              sessionMatchesCurrentProject(sessions[index]),
               isSessionCompatibleWithActiveBoundary(sessions[index]) else { return }
         let boundPathChanged = (sessions[index].workspacePath != currentProjectPath)
         sessions[index].workspacePath = currentProjectPath
@@ -1258,7 +1307,7 @@ public final class AIAgentService: ObservableObject {
         } else if deletingActive {
             if let target = sessions
                 .filter({
-                    ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                    sessionMatchesCurrentProject($0)
                         && isSessionCompatibleWithActiveBoundary($0)
                 })
                 .sorted(by: { $0.updatedAt > $1.updatedAt })

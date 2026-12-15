@@ -191,6 +191,14 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         var sanitized = request
         let targetPort = Self.effectivePort(for: targetURL)
         if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                markBlocked()
+                completionHandler(nil)
+                return
+            }
             let sensitiveLower: Set<String> = ["authorization", "proxy-authorization", "cookie"]
             if let headers = sanitized.allHTTPHeaderFields {
                 for key in headers.keys where sensitiveLower.contains(key.lowercased()) {
@@ -539,21 +547,32 @@ public final class CodeRunnerService: ObservableObject {
             && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0x02 && bytes[15] == 0x54 {
             return true
         }
-        // IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d, and NAT64 64:ff9b::/96
+        // NAT64 local-use 64:ff9b:1::/48 (RFC 8215)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
+            && bytes[4] == 0x00 && bytes[5] == 0x01 {
+            return true
+        }
+        // IPv4-mapped ::ffff:a.b.c.d, SIIT ::ffff:0:0:0/96, IPv4-compatible ::a.b.c.d, and NAT64 64:ff9b::/96
         let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
+        let isSIIT = bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xff && bytes[9] == 0xff
+            && bytes[10] == 0 && bytes[11] == 0
         let isV4Compat = bytes[0..<12].allSatisfy({ $0 == 0 })
         let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
             && bytes[4..<12].allSatisfy({ $0 == 0 })
-        if isV4Mapped || isV4Compat || isNAT64 {
+        if isV4Mapped || isSIIT || isV4Compat || isNAT64 {
             let a = bytes[12]
             let b = bytes[13]
-            if a == 0 || (a == 169 && b == 254) { return true }
+            let c = bytes[14]
+            let d = bytes[15]
+            if a == 0 || (a == 169 && b == 254) || (a == 100 && b == 100 && c == 100 && d == 200) { return true }
         }
         // 6to4 2002::/16 (embedded IPv4 in bytes 2...5)
         if bytes[0] == 0x20 && bytes[1] == 0x02 {
             let a = bytes[2]
             let b = bytes[3]
-            if a == 0 || (a == 169 && b == 254) { return true }
+            let c = bytes[4]
+            let d = bytes[5]
+            if a == 0 || (a == 169 && b == 254) || (a == 100 && b == 100 && c == 100 && d == 200) { return true }
         }
         return false
     }
@@ -577,9 +596,10 @@ public final class CodeRunnerService: ObservableObject {
             "metadata.goog",
             "instance-data",
             "169.254.169.254",
+            "100.100.100.200",
             "fd00:ec2::254"
         ]
-        if blockedExact.contains(host) || host.hasSuffix(".metadata.google.internal") {
+        if blockedExact.contains(host) || host.hasSuffix(".metadata.google.internal") || host.hasSuffix(".metadata.goog") {
             return true
         }
         if host.contains(":") {
@@ -608,7 +628,9 @@ public final class CodeRunnerService: ObservableObject {
                 guard let val = UInt8(p) else { return true }
                 octets.append(val)
             }
-            return octets[0] == 0 || (octets[0] == 169 && octets[1] == 254)
+            return octets[0] == 0
+                || (octets[0] == 169 && octets[1] == 254)
+                || (octets[0] == 100 && octets[1] == 100 && octets[2] == 100 && octets[3] == 200)
         }
         return false
     }
@@ -642,7 +664,10 @@ public final class CodeRunnerService: ObservableObject {
                 Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
                 var addr = sin.sin_addr
                 let bytes = withUnsafeBytes(of: &addr) { Array($0) }
-                if bytes.count == 4 && (bytes[0] == 0 || (bytes[0] == 169 && bytes[1] == 254)) {
+                if bytes.count == 4
+                    && (bytes[0] == 0
+                        || (bytes[0] == 169 && bytes[1] == 254)
+                        || (bytes[0] == 100 && bytes[1] == 100 && bytes[2] == 100 && bytes[3] == 200)) {
                     return false
                 }
             } else if current.pointee.ai_family == AF_INET6,
@@ -685,6 +710,11 @@ public final class CodeRunnerService: ObservableObject {
         if bytes.allSatisfy({ $0 == 0 }) { return false } // ::
         if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return false } // ::1
         if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0 {
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }

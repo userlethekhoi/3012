@@ -827,6 +827,7 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
             let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false } // Teredo 2001::/32
         if (bytes[0] & 0xFE) == 0xFC { return false }
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false }
@@ -4163,10 +4164,7 @@ public enum AIProviderClient {
         }
 
         do {
-            if let host = built.request.url?.host,
-               AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
-                throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
-            }
+            try await validateRequestHostPreflight(built.request)
             let (bytes, response) = try await streamingSession.bytes(for: built.request)
             let task = bytes.task
             redirectGuardDelegate.registerTask(task)
@@ -4296,16 +4294,33 @@ public enum AIProviderClient {
 
     // MARK: Networking Helpers
 
+    private static func validateRequestHostPreflight(_ request: URLRequest) async throws {
+        guard let host = request.url?.host, !host.isEmpty else { return }
+        let isMetadata = await Task.detached(priority: .userInitiated) {
+            AIProviderRedirectGuardDelegate.isCloudMetadataHost(host)
+        }.value
+        try Task.checkCancellation()
+        if isMetadata {
+            throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
+        }
+        if !AIProviderRedirectGuardDelegate.isNonPublicOrLocalHostLiteral(host) {
+            let safe = await Task.detached(priority: .userInitiated) {
+                AIProviderRedirectGuardDelegate.isSafePublicHost(host)
+            }.value
+            try Task.checkCancellation()
+            guard safe else {
+                throw AIProviderError.unavailable("Blocked connection to disallowed or non-public host.")
+            }
+        }
+    }
+
     /// Reads a Server-Sent-Events stream line by line in realtime using strict LF splitting
     /// (preserving multi-byte UTF-8 sequences that contain 0x85). Returns any non-SSE body text.
     private static func consumeSSE(
         _ request: URLRequest,
         onEvent: ([String: Any]) throws -> Void
     ) async throws -> String {
-        if let host = request.url?.host,
-           AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
-            throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
-        }
+        try await validateRequestHostPreflight(request)
         let (bytes, response) = try await streamingSession.bytes(for: request)
         let task = bytes.task
         redirectGuardDelegate.registerTask(task)
@@ -4489,10 +4504,7 @@ public enum AIProviderClient {
         for request: URLRequest,
         maxBytes: Int
     ) async throws -> (Data, URLResponse) {
-        if let host = request.url?.host,
-           AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
-            throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
-        }
+        try await validateRequestHostPreflight(request)
         let (bytes, response) = try await targetSession.bytes(for: request)
         let task = bytes.task
         redirectGuardDelegate.registerTask(task)

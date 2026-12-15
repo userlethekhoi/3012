@@ -5,6 +5,16 @@ import Foundation
 enum FileProviderSyncIO {
     private static func location(_ file: URL) throws -> (url: URL, suffix: String?) {
         if FileManager.default.fileExists(atPath: file.path) { return (file, nil) }
+        let name = file.lastPathComponent
+        if !name.isEmpty, name != "/", name != ".", name != ".." {
+            let placeholder = file.deletingLastPathComponent().appendingPathComponent(".\(name).icloud")
+            if FileManager.default.fileExists(atPath: placeholder.path) {
+                return (file, nil)
+            }
+        }
+        if (try? file.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true {
+            return (file, nil)
+        }
         var ancestor = file.deletingLastPathComponent()
         var names = [file.lastPathComponent]
         while !FileManager.default.fileExists(atPath: ancestor.path) {

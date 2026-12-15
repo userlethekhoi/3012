@@ -1894,16 +1894,41 @@ public struct EditorProToolsSheet: View {
 
     private func loadSmallThumbnail(at url: URL) -> UIImage? {
         let maxThumbBytes = 6 * 1024 * 1024
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let size = values.fileSize, size <= maxThumbBytes,
-              let handle = try? FileHandle(forReadingFrom: url) else {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             return nil
         }
-        defer { try? handle.close() }
-        guard let data = try? (handle.read(upToCount: maxThumbBytes + 1) ?? Data()),
-              data.count <= maxThumbBytes else {
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size > 0,
+              st.st_size <= Int64(maxThumbBytes) else {
+            return nil
+        }
+
+        let maxReadBytes = maxThumbBytes + 1
+        var data = Data()
+        data.reserveCapacity(Int(min(st.st_size, Int64(maxThumbBytes))))
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while data.count < maxReadBytes {
+            let toRead = min(buffer.count, maxReadBytes - data.count)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead > 0 {
+                data.append(contentsOf: buffer[..<bytesRead])
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        guard !data.isEmpty, data.count <= maxThumbBytes else {
             return nil
         }
         return UIImage(data: data)

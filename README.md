@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.10.0-2563eb?style=flat-square" alt="Version v9.10.0" />
+    <img src="https://img.shields.io/badge/Version-v9.11.0-2563eb?style=flat-square" alt="Version v9.11.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.10.0** (Build `52`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.11.0** (Build `53`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.10.0 (Build 52) — Pass 5 Deep Security, SSRF Parity & Reliability Hardening
+### Điểm mới nổi bật trên v9.11.0 (Build 53) — Pass 6 Deep Hardening, BuildServer & Runtime Resilience
+- **PC Sync Companion (`/sync.mjs`) & VS Code Extension:** Xử lý trọn vẹn gói `hello` lần hai sau khi nâng cấp LAN, chuẩn hóa đường dẫn Relay gốc (`https://build.kaydus.xyz` → `/v1/sync`), và chạy `exec_cmd` trong nhóm tiến trình tách biệt (`detached: true` / `taskkill /t /f`) kèm trả về mã thoát `124` ngay khi quá hạn 30 giây tránh rò rỉ tiến trình cháu.
+- **Gia cố BuildServer & Sandbox Container Theos:** Đóng FD 3 (`3>&-`) cho lệnh `unzip` và `make` trong `entrypoint.sh` chống giả mạo khung tar vào luồng artifact, giới hạn tối đa `64` tệp artifact duy nhất trong `extract_artifacts_stream()`, tự sửa quyền thư mục `chmod 000` sau khi container kết thúc và trước khi dọn `prune_storage()`, cùng xử lý an toàn `EMPTY_SHA256` trong manifest CAS.
+- **VPS Agent Worker, Codex Bridge & QuickJS CommonJS:** Áp dụng `O_NOFOLLOW | O_NONBLOCK` + `fstat` trên `agent_worker.py`, tránh ngắt sớm tác vụ vừa `queued` nhờ đánh dấu PID trong `worker.lock`, đồng bộ khóa đọc `challenge`/`login_error` và bảo vệ trạng thái job trên `codex_bridge.py`, đồng thời loại bỏ ký tự tách dòng Unicode (`\u2028`/`\u2029`) khỏi `sourceURL` trên `commonjs_loader.js`.
+- **An toàn Core Parser, Đường dẫn Nhạy cảm & Kiểm thử Hồi quy:** Chống tràn số nguyên/lỗi chuyển đổi `Int(Double)` trên `TestExplorerCore` và `StructuredLogParserCore`, đồng bộ chặn `.3012baseline.json`/`.3012deleted.json`/`.3012git.json` trên `CommonJSModuleResolver` & `ProjectFileAccess`, cùng bộ kiểm thử hồi quy mở rộng cho Swift Core, PC Sync và BuildServer.
+
+### Điểm nổi bật từ v9.10.0 — Pass 5 Deep Security, SSRF Parity & Reliability Hardening
 - **PC Sync 4G/5G Quick PIN Relay & Khóa VS Code `k3012_`:** Nâng cấp chuyển phòng mượt mà từ **Quick PIN** sang khóa cố định trên Relay 4G/5G kèm hỗ trợ chính thức định dạng khóa `k3012_` của tiện ích **VS Code Sync**, đồng thời chặn tiêm ký tự xuống dòng/Unicode separator trong script đồng bộ cục bộ (`PCSyncCompanionScript`).
 - **Privacy Blur đa cửa sổ iPadOS, Face ID & Điều phối Sheet (`ActiveRootSheet`):** Nâng cấp **Privacy Blur Window Shield** theo từng `UIWindowScene` trên iPadOS kèm khắc phục điều kiện tranh chấp khi mở khóa **Face ID**; làm mới bộ định tuyến `ActiveRootSheet` tránh kẹt modal và mở rộng `LiveServerWebView` hỗ trợ an toàn khung nội dung `srcdoc`/`blob:`.
 - **Bảo vệ Tập tin FIFO/Symlink (`O_NONBLOCK | O_NOFOLLOW`), `.3012/` & Trình sửa `.env`:** Áp dụng mở tệp với cờ `O_NONBLOCK | O_NOFOLLOW` chống treo FIFO và đánh tráo symlink, khóa chặt đường dẫn `.3012/` lồng nhau hoặc tên tệp kỹ năng không hợp lệ, và đảm bảo bảo toàn chuỗi khóa PEM chứa `\n` khi đọc/lưu khứ hồi trên **Visual `.env` Editor**.

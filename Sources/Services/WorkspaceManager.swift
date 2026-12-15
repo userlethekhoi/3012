@@ -586,8 +586,16 @@ public final class WorkspaceManager: ObservableObject {
         }
         let ext = url.pathExtension.lowercased()
         if ext == "zip" {
-            extractZipAtURL(url)
-            return
+            var zipStat = Darwin.stat()
+            guard Darwin.lstat(url.path, &zipStat) == 0 else { return }
+            let zipType = UInt32(zipStat.st_mode) & UInt32(S_IFMT)
+            if zipType == UInt32(S_IFREG) {
+                extractZipAtURL(url)
+                return
+            }
+            if zipType != UInt32(S_IFDIR) {
+                return
+            }
         }
         let resourceValues = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
         let isDir = resourceValues?.isDirectory ?? false
@@ -630,10 +638,17 @@ public final class WorkspaceManager: ObservableObject {
                 "File lớn hơn 2 MiB nên mở chỉ đọc (hiển thị \(byteLimit / 1024) KiB đầu) để bảo vệ RAM.",
                 "File exceeds 2 MiB and opened in read-only preview (first \(byteLimit / 1024) KiB) to protect memory."
             ) + "\n\n"
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             return header + "// (Could not open file)"
         }
-        defer { try? handle.close() }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            return header + "// (Could not open file)"
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         let data = (try? handle.read(upToCount: byteLimit)) ?? Data()
         let decoded = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .utf16)
@@ -1038,7 +1053,7 @@ public final class WorkspaceManager: ObservableObject {
                 try TextFileTransaction.validate(at: targetURL, expected: expectedContent,
                                                  buffer: tab?.content, savedBuffer: tab?.savedContent)
             }
-            if let existing = tab?.content ?? (try? String(contentsOf: targetURL, encoding: .utf8)), existing != newContent {
+            if let existing = tab?.content ?? readTextWithEncodingFallback(from: targetURL), existing != newContent {
                 FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: existing, label: "AI Agent")
             }
             try syncFileChangeBackToExternalMirror(localFileURL: targetURL, content: newContent)
@@ -1209,8 +1224,7 @@ public final class WorkspaceManager: ObservableObject {
         func capture(_ file: URL) {
             if let buffer = openTabs.first(where: { $0.fileURL.standardizedFileURL == file.standardizedFileURL })?.content {
                 ghosts[relativePath(for: file)] = buffer
-            } else if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 512_000,
-                      let text = try? String(contentsOf: file, encoding: .utf8) {
+            } else if let text = readTextWithEncodingFallback(from: file, maxBytes: 511_999) {
                 ghosts[relativePath(for: file)] = text
             }
         }
@@ -1228,7 +1242,7 @@ public final class WorkspaceManager: ObservableObject {
                 if childType == UInt32(S_IFREG) { capture(child) }
                 if ghosts.count >= 50 { break }
             }
-        } else if !isRootSymlink {
+        } else if rootFileType == UInt32(S_IFREG) {
             capture(url)
         }
         do {
@@ -1255,25 +1269,28 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func restoreDeletedFile(at url: URL) {
-        let rel = relativePath(for: url)
+        guard let rel = relativePathIfInsideRoot(url),
+              let safeURL = try? ProjectFileAccess.target(rel, root: rootURL) else {
+            return
+        }
         guard let restoredBody = deletedGhostContents[rel] ?? baselineSnapshots[rel] else {
             saveErrorMessage = "Không có bản sao nội dung để khôi phục file này. / No content snapshot is available to restore this file."
             return
         }
         do {
-            guard !FileManager.default.fileExists(atPath: url.path) else { throw TextFileTransaction.Failure.conflict }
-            try syncFileChangeBackToExternalMirror(localFileURL: url, content: restoredBody)
-            try TextFileTransaction.restoreDeleted(restoredBody, to: url)
+            guard !FileManager.default.fileExists(atPath: safeURL.path) else { throw TextFileTransaction.Failure.conflict }
+            try syncFileChangeBackToExternalMirror(localFileURL: safeURL, content: restoredBody)
+            try TextFileTransaction.restoreDeleted(restoredBody, to: safeURL)
         } catch {
-            reportSaveError(error, at: url)
+            reportSaveError(error, at: safeURL)
             return
         }
         deletedGhostContents.removeValue(forKey: rel)
         saveDeletedGhostsMeta()
         reloadTree()
-        openFile(at: url)
+        openFile(at: safeURL)
         onFileSavedOrChanged?()
-        if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(url) {
+        if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(safeURL) {
             onWorkspaceMutation?(.upsertFile(relativePath: insideRel, content: restoredBody))
         }
     }
@@ -1605,15 +1622,45 @@ public final class WorkspaceManager: ObservableObject {
             let ok = importAndOpenZip(from: resources[0].url, hasSecurityScope: resources[0].hasSecurityScope)
             return ok ? self.rootURL : nil
         }
+        let fallbackName = "Imported_\(Int(Date().timeIntervalSince1970) % 10000)"
         let clean = rawName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: "\\", with: "-")
-        let baseName = clean.isEmpty ? "Imported_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
-        let target = documentsDirectory.appendingPathComponent(baseName, isDirectory: true)
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = (clean.isEmpty || clean == "." || clean == ".." || clean.hasPrefix("."))
+            ? fallbackName
+            : clean
         let fm = FileManager.default
-        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: documentsDirectory, withIntermediateDirectories: true)
+        let docsCanon = Self.canonicalPath(documentsDirectory)
+        let docsPrefix = docsCanon == "/" ? "/" : (docsCanon + "/")
 
+        var target = documentsDirectory.appendingPathComponent(baseName, isDirectory: true)
+        var suffixCounter = 0
+        while Self.lstatFileType(atPath: target.path) != nil {
+            suffixCounter += 1
+            let shortTag = String(UUID().uuidString.prefix(6)).lowercased()
+            target = documentsDirectory.appendingPathComponent("\(baseName)-\(suffixCounter)-\(shortTag)", isDirectory: true)
+        }
+        guard Self.canonicalPath(target).hasPrefix(docsPrefix) else {
+            for res in resources where res.hasSecurityScope {
+                res.url.stopAccessingSecurityScopedResource()
+            }
+            return nil
+        }
+        do {
+            try fm.createDirectory(at: target, withIntermediateDirectories: false)
+        } catch {
+            for res in resources where res.hasSecurityScope {
+                res.url.stopAccessingSecurityScopedResource()
+            }
+            return nil
+        }
+
+        let targetCanon = Self.canonicalPath(target)
+        let targetPrefix = targetCanon == "/" ? "/" : (targetCanon + "/")
         var importedCount = 0
         for res in resources {
             defer {
@@ -1622,8 +1669,16 @@ public final class WorkspaceManager: ObservableObject {
                 }
             }
             let fileName = res.url.lastPathComponent
-            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
+            guard !fileName.isEmpty,
+                  fileName != ".",
+                  fileName != "..",
+                  !fileName.contains("/"),
+                  !fileName.contains("\\"),
+                  !fileName.contains("\0"),
+                  AgentFilePatchEngine.isSafeRelativePath(fileName),
+                  !ProjectFileAccess.hasProtectedSegment(fileName) else { continue }
             let dst = target.appendingPathComponent(fileName)
+            guard Self.canonicalPath(dst).hasPrefix(targetPrefix) else { continue }
             var readResult = Self.readBoundedExternalFileData(at: res.url)
             if readResult.data == nil && !readResult.exceededLimit {
                 let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -1642,6 +1697,7 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         guard importedCount > 0 else {
+            try? fm.removeItem(at: target)
             let msg = L10n.tr(
                 "Không thể đọc nội dung các file đã chọn.",
                 "Could not read the selected files."
@@ -1898,32 +1954,95 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
+    private struct MirrorCopyBudget {
+        static let maxFileCount: Int = 10_000
+        static let maxTotalBytes: Int64 = 512 * 1024 * 1024
+        var fileCount: Int = 0
+        var totalBytes: Int64 = 0
+    }
+
     private func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL, preserveExisting: Bool = false) throws {
+        var budget = MirrorCopyBudget()
+        try copyDirectoryContentsRecursively(from: srcDir, to: dstDir, preserveExisting: preserveExisting, budget: &budget)
+    }
+
+    private func copyDirectoryContentsRecursively(
+        from srcDir: URL,
+        to dstDir: URL,
+        preserveExisting: Bool,
+        budget: inout MirrorCopyBudget
+    ) throws {
         let fm = FileManager.default
-        let items = try fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+        guard Self.lstatFileType(atPath: srcDir.path) == UInt32(S_IFDIR) else { return }
+        let items = try fm.contentsOfDirectory(
+            at: srcDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey],
+            options: []
+        )
         for item in items {
+            if budget.fileCount >= MirrorCopyBudget.maxFileCount || budget.totalBytes >= MirrorCopyBudget.maxTotalBytes {
+                break
+            }
             let name = item.lastPathComponent
             if name == ".DS_Store" || name == "__MACOSX" { continue }
-            let dstItem = dstDir.appendingPathComponent(name)
-            let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-            if vals?.isSymbolicLink == true { continue }
-            if (try? dstItem.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
-            if preserveExisting, fm.fileExists(atPath: dstItem.path) {
-                if vals?.isDirectory == true,
-                   (try? dstItem.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-                    try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: true)
+
+            var srcStat = Darwin.stat()
+            guard Darwin.lstat(item.path, &srcStat) == 0 else { continue }
+            let srcType = UInt32(srcStat.st_mode) & UInt32(S_IFMT)
+            if srcType == UInt32(S_IFLNK) { continue }
+            guard srcType == UInt32(S_IFDIR) || srcType == UInt32(S_IFREG) else { continue }
+
+            let isICloudPlaceholder = name.hasPrefix(".") && name.hasSuffix(".icloud") && name.count > 8
+            if isICloudPlaceholder {
+                let realName = String(name.dropFirst().dropLast(".icloud".count))
+                if !realName.isEmpty, realName != ".", realName != ".." {
+                    try? fm.startDownloadingUbiquitousItem(at: srcDir.appendingPathComponent(realName))
                 }
+                try? fm.startDownloadingUbiquitousItem(at: item)
                 continue
             }
-            let isDir = vals?.isDirectory ?? false
-            if vals?.isUbiquitousItem == true && vals?.ubiquitousItemDownloadingStatus != .current {
-                try? fm.startDownloadingUbiquitousItem(at: item)
+
+            let vals = try? item.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            if vals?.isUbiquitousItem == true {
+                let status = vals?.ubiquitousItemDownloadingStatus
+                if status == .notDownloaded {
+                    try? fm.startDownloadingUbiquitousItem(at: item)
+                    continue
+                }
+                if status != .current {
+                    try? fm.startDownloadingUbiquitousItem(at: item)
+                }
             }
-            if isDir {
+
+            let dstItem = dstDir.appendingPathComponent(name)
+            if let dstType = Self.lstatFileType(atPath: dstItem.path) {
+                if dstType == UInt32(S_IFLNK) { continue }
+                if preserveExisting {
+                    if srcType == UInt32(S_IFDIR), dstType == UInt32(S_IFDIR) {
+                        try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: true, budget: &budget)
+                    }
+                    continue
+                }
+            }
+
+            if srcType == UInt32(S_IFDIR) {
                 try fm.createDirectory(at: dstItem, withIntermediateDirectories: true)
-                try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: preserveExisting)
+                try copyDirectoryContentsRecursively(from: item, to: dstItem, preserveExisting: preserveExisting, budget: &budget)
             } else {
-                try fm.copyItem(at: item, to: dstItem)
+                let itemSize = max(0, Int64(srcStat.st_size))
+                guard budget.fileCount + 1 <= MirrorCopyBudget.maxFileCount else { break }
+                guard budget.totalBytes <= MirrorCopyBudget.maxTotalBytes - itemSize else { continue }
+                if vals?.isUbiquitousItem == true && vals?.ubiquitousItemDownloadingStatus != .current {
+                    do {
+                        try fm.copyItem(at: item, to: dstItem)
+                    } catch {
+                        continue
+                    }
+                } else {
+                    try fm.copyItem(at: item, to: dstItem)
+                }
+                budget.fileCount += 1
+                budget.totalBytes += itemSize
             }
         }
     }
@@ -1986,17 +2105,35 @@ public final class WorkspaceManager: ObservableObject {
         let newGhostURL = metaDir.appendingPathComponent("deleted.json")
         let legacyGhostURL = root.appendingPathComponent(".3012deleted.json")
 
-        if let ghostData = (try? Data(contentsOf: newGhostURL)) ?? (try? Data(contentsOf: legacyGhostURL)),
+        if let ghostData = (try? Data(contentsOf: newGhostURL))
+            ?? Self.readBoundedExternalFileData(at: legacyGhostURL, maxBytes: 8 * 1024 * 1024).data,
            let decodedGhosts = try? JSONDecoder().decode([String: String].self, from: ghostData) {
-            deletedGhostContents = decodedGhosts.filter { tracksStatus(for: $0.key) }
+            var filteredGhosts: [String: String] = [:]
+            for (rawKey, value) in decodedGhosts {
+                guard !rawKey.hasPrefix("/"),
+                      !rawKey.contains("\0"),
+                      let safeKey = sanitizedSafeRelativePath(rawKey),
+                      tracksStatus(for: safeKey) else { continue }
+                filteredGhosts[safeKey] = value
+            }
+            deletedGhostContents = filteredGhosts
         }
 
         let newBaselineURL = metaDir.appendingPathComponent("baseline.json")
         let legacyBaselineURL = root.appendingPathComponent(".3012baseline.json")
 
-        if let data = (try? Data(contentsOf: newBaselineURL)) ?? (try? Data(contentsOf: legacyBaselineURL)),
+        if let data = (try? Data(contentsOf: newBaselineURL))
+            ?? Self.readBoundedExternalFileData(at: legacyBaselineURL, maxBytes: 8 * 1024 * 1024).data,
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-            baselineSnapshots = decoded.filter { tracksStatus(for: $0.key) }
+            var filteredBaseline: [String: String] = [:]
+            for (rawKey, value) in decoded {
+                guard !rawKey.hasPrefix("/"),
+                      !rawKey.contains("\0"),
+                      let safeKey = sanitizedSafeRelativePath(rawKey),
+                      tracksStatus(for: safeKey) else { continue }
+                filteredBaseline[safeKey] = value
+            }
+            baselineSnapshots = filteredBaseline
             return
         }
 
@@ -2264,6 +2401,10 @@ public final class WorkspaceManager: ObservableObject {
 
     // MARK: - Two-Way PC Sync Inbound Operations (Zero Echo)
     public static func isSafeRelativeSyncPath(_ rel: String) -> Bool {
+        guard AgentFilePatchEngine.isSafeRelativePath(rel),
+              !ProjectFileAccess.hasProtectedSegment(rel) else {
+            return false
+        }
         let trimmed = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !trimmed.isEmpty else { return false }
         let parts = trimmed.split(separator: "/").map(String.init)
@@ -3078,6 +3219,18 @@ extension WorkspaceManager {
 
     func stageSyncReview(operation: EditorSyncReview.Operation, path: String, newPath: String? = nil,
                          content: String? = nil, source: String = "PC Sync") {
+        guard AgentFilePatchEngine.isSafeRelativePath(path),
+              !ProjectFileAccess.hasProtectedSegment(path) else {
+            syncReviewError = ProjectAgentFailure.invalidPath(path).localizedDescription
+            return
+        }
+        if let newPath {
+            guard AgentFilePatchEngine.isSafeRelativePath(newPath),
+                  !ProjectFileAccess.hasProtectedSegment(newPath) else {
+                syncReviewError = ProjectAgentFailure.invalidPath(newPath).localizedDescription
+                return
+            }
+        }
         do {
             let url = try ProjectFileAccess.target(path, root: rootURL)
             let disk = try EditorDiskSnapshot.capture(url)

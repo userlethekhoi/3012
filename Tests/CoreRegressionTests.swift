@@ -49,10 +49,11 @@ enum CoreRegressionTests {
         testV980Pass3HardeningRegressions()
         try testV990Pass4HardeningRegressions()
         testV910Pass5HardeningRegressions()
+        try testV911Pass6HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8009,5 +8010,114 @@ enum CoreRegressionTests {
             !AgentFilePatchEngine.isSafeRelativePath(allowedAbsoluteSkillPath),
             "AgentFilePatchEngine.isSafeRelativePath must still reject absolute paths"
         )
+    }
+
+    static func testV911Pass6HardeningRegressions() throws {
+        // 1. TestExplorerCore & StructuredLogParserCore: absurd numeric durations / JSON levels must never trap or overflow
+        let hugeJestOut = """
+        PASS src/huge.test.ts
+          ✓ handles huge ms (99999999999999999999 ms)
+          ✓ handles huge seconds (99999999999999999999.0s)
+        """
+        let hugeJest = TestExplorerCore.parseTestOutput(hugeJestOut, framework: .jest)
+        precondition(hugeJest.passedCount == 2 && hugeJest.cases.count == 2)
+        precondition(hugeJest.cases[0].durationMs == 86_400_000)
+        precondition(hugeJest.cases[1].durationMs == 86_400_000)
+        precondition(hugeJest.totalDurationMs == 172_800_000)
+
+        let hugeGoOut = """
+        === RUN   TestHugeA
+        --- PASS: TestHugeA (99999999999999999999.0s)
+        === RUN   TestHugeB
+        --- PASS: TestHugeB (99999999999999999999.0s)
+        """
+        let hugeGo = TestExplorerCore.parseTestOutput(hugeGoOut, framework: .goTest)
+        precondition(hugeGo.passedCount == 2 && hugeGo.cases.count == 2)
+        precondition(hugeGo.cases[0].durationMs == 86_400_000 && hugeGo.cases[1].durationMs == 86_400_000)
+        precondition(hugeGo.totalDurationMs == 172_800_000)
+
+        let hugeSwiftOut = """
+        Test Case '-[AppTests.HugeTests testHugeXC]' passed (99999999999999999999.0 seconds).
+        ✔ Test "testHugeSwiftTesting" passed after 99999999999999999999.0 seconds
+        """
+        let hugeSwift = TestExplorerCore.parseTestOutput(hugeSwiftOut, framework: .swiftTest)
+        precondition(hugeSwift.passedCount == 2 && hugeSwift.cases.count == 2)
+        precondition(hugeSwift.cases[0].durationMs == 86_400_000 && hugeSwift.cases[1].durationMs == 86_400_000)
+
+        let hugeLevelEntry = StructuredLogParserCore.parseLine(#"{"level": 1e30, "msg": "hi"}"#, lineIndex: 0)
+        precondition(hugeLevelEntry.isJSON)
+        precondition(hugeLevelEntry.level == .fatal)
+        precondition(hugeLevelEntry.message == "hi")
+
+        let negHugeLevelEntry = StructuredLogParserCore.parseLine(#"{"level": -1e30, "msg": "low"}"#, lineIndex: 1)
+        precondition(negHugeLevelEntry.isJSON)
+        precondition(negHugeLevelEntry.level == .trace)
+        precondition(negHugeLevelEntry.message == "low")
+
+        // 2. CommonJSModuleResolver rejects internal 3012 metadata JSON files
+        let fm = FileManager.default
+        let cjsRoot = try fixture()
+        defer { try? fm.removeItem(at: cjsRoot) }
+        let cjsResolver = CommonJSModuleResolver(root: cjsRoot)
+        for internalMeta in [".3012baseline.json", ".3012deleted.json", ".3012git.json"] {
+            let fileURL = cjsRoot.appendingPathComponent(internalMeta)
+            try #"{"internal":true}"#.write(to: fileURL, atomically: true, encoding: .utf8)
+            do {
+                _ = try cjsResolver.resolve("./" + internalMeta, from: "main.js")
+                fatalError("CommonJSModuleResolver must reject \(internalMeta)")
+            } catch ProjectAgentFailure.invalidPath(_) {
+                // Expected security rejection
+            }
+        }
+
+        // 3. ProjectFileAccess.hasProtectedSegment enforces inbound sync parity
+        for protectedPath in [
+            ".git/config",
+            ".3012meta/x",
+            ".3012/skills/x.md",
+            ".3012baseline.json",
+            ".3012deleted.json"
+        ] {
+            precondition(
+                ProjectFileAccess.hasProtectedSegment(protectedPath),
+                "ProjectFileAccess.hasProtectedSegment must reject \(protectedPath)"
+            )
+        }
+        precondition(!ProjectFileAccess.hasProtectedSegment("Sources/App.swift"))
+
+        // 4. PCSyncCompanionScript wraps fs.watch in try { ... } and uses detached / process-group timeout cleanup
+        let repoRootURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let companionScriptURL = repoRootURL.appendingPathComponent("Sources/Services/PCSyncCompanionScript.swift")
+        if fm.fileExists(atPath: companionScriptURL.path) {
+            let companionSource = try String(contentsOf: companionScriptURL, encoding: .utf8)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+            if let watchRange = companionSource.range(of: "fs.watch(ROOT") {
+                let prefixStart = companionSource.index(
+                    watchRange.lowerBound,
+                    offsetBy: -120,
+                    limitedBy: companionSource.startIndex
+                ) ?? companionSource.startIndex
+                let prefixWindow = String(companionSource[prefixStart..<watchRange.lowerBound])
+                precondition(
+                    prefixWindow.contains("try {"),
+                    "PCSyncCompanionScript must wrap fs.watch(ROOT, ...) in try { ... }"
+                )
+            } else {
+                fatalError("PCSyncCompanionScript missing fs.watch(ROOT, ...)")
+            }
+            precondition(
+                companionSource.contains("detached: isPosix"),
+                "PCSyncCompanionScript exec_cmd must spawn with detached: isPosix"
+            )
+            precondition(
+                companionSource.contains("process.kill(-pid, \"SIGTERM\")")
+                    && companionSource.contains("process.kill(-pid, \"SIGKILL\")")
+                    && companionSource.contains("taskkill")
+                    && companionSource.contains("finish(124,"),
+                "PCSyncCompanionScript exec_cmd must use process-group timeout cleanup and exit 124"
+            )
+        }
     }
 }

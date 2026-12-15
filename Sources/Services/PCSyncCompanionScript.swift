@@ -373,24 +373,62 @@ enum PCSyncCompanionScript {
             }
           } else if (msg.type === "exec_cmd" && msg.command) {
             const MAX_CMD_BYTES = 512 * 1024;
+            const isPosix = process.platform !== "win32";
             let settled = false;
+            let exited = false;
             let t = null;
+            let killTimer = null;
             const finish = (code, stdoutStr, stderrStr) => {
               if (settled) return;
               settled = true;
-              if (t) clearTimeout(t);
+              if (t) { clearTimeout(t); t = null; }
               replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code, stdout: stdoutStr, stderr: stderrStr });
             };
             let ch;
             try {
-              ch = spawn(msg.command, { cwd: ROOT, shell: true });
+              ch = spawn(msg.command, { cwd: ROOT, shell: true, detached: isPosix });
             } catch (e) {
               finish(-1, "", String((e && e.message) || e));
               return;
             }
             const outChunks = [], errChunks = [];
             let outBytes = 0, errBytes = 0, outTrunc = false, errTrunc = false;
-            t = setTimeout(() => { try { ch.kill("SIGTERM"); } catch {} }, 30000);
+            const collectOutput = () => ({
+              outStr: Buffer.concat(outChunks).toString("utf8") + (outTrunc ? "\\n[truncated at 512 KiB]" : ""),
+              errStr: Buffer.concat(errChunks).toString("utf8") + (errTrunc ? "\\n[truncated at 512 KiB]" : "")
+            });
+            const clearKillTimer = () => {
+              exited = true;
+              if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+            };
+            t = setTimeout(() => {
+              const pid = ch && ch.pid;
+              if (isPosix) {
+                if (pid) {
+                  try { process.kill(-pid, "SIGTERM"); } catch { try { ch.kill("SIGTERM"); } catch {} }
+                  killTimer = setTimeout(() => {
+                    killTimer = null;
+                    if (!exited) {
+                      try { process.kill(-pid, "SIGKILL"); } catch { try { ch.kill("SIGKILL"); } catch {} }
+                    }
+                  }, 1500);
+                  if (typeof killTimer.unref === "function") killTimer.unref();
+                } else {
+                  try { ch.kill("SIGTERM"); } catch {}
+                }
+              } else if (pid) {
+                try {
+                  const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+                  killer.on("error", () => { try { ch.kill("SIGTERM"); } catch {} });
+                } catch {
+                  try { ch.kill("SIGTERM"); } catch {}
+                }
+              } else {
+                try { ch.kill("SIGTERM"); } catch {}
+              }
+              const { outStr, errStr } = collectOutput();
+              finish(124, outStr, errStr + "\\n[3012] Command timed out after 30s");
+            }, 30000);
             const appendBounded = (chunks, chunk, curBytes, isTrunc) => {
               const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
               if (curBytes >= MAX_CMD_BYTES) return { bytes: curBytes, trunc: true };
@@ -404,14 +442,16 @@ enum PCSyncCompanionScript {
             };
             if (ch.stdout) ch.stdout.on("data", (d) => { const r = appendBounded(outChunks, d, outBytes, outTrunc); outBytes = r.bytes; outTrunc = r.trunc; });
             if (ch.stderr) ch.stderr.on("data", (d) => { const r = appendBounded(errChunks, d, errBytes, errTrunc); errBytes = r.bytes; errTrunc = r.trunc; });
+            ch.on("exit", clearKillTimer);
             ch.on("error", (e) => {
-              const outStr = Buffer.concat(outChunks).toString("utf8") + (outTrunc ? "\\n[truncated at 512 KiB]" : "");
+              clearKillTimer();
+              const { outStr } = collectOutput();
               const errStr = Buffer.concat(errChunks).toString("utf8") + (errChunks.length ? "\\n" : "") + String((e && e.message) || e);
               finish(-1, outStr, errStr);
             });
             ch.on("close", (code) => {
-              const outStr = Buffer.concat(outChunks).toString("utf8") + (outTrunc ? "\\n[truncated at 512 KiB]" : "");
-              const errStr = Buffer.concat(errChunks).toString("utf8") + (errTrunc ? "\\n[truncated at 512 KiB]" : "");
+              clearKillTimer();
+              const { outStr, errStr } = collectOutput();
               finish(code ?? 0, outStr, errStr);
             });
           }
@@ -565,25 +605,34 @@ enum PCSyncCompanionScript {
           connectOnce();
           return rw;
         }
-        fs.watch(ROOT, { recursive: true }, (_, filename) => {
-          if (!filename) return;
-          const rel = String(filename).split(path.sep).join("/");
-          if (rel.split("/").some((p) => isIgnoredSegment(p)) || isSuppressed(rel)) return;
-          const abs = safeResolve(rel);
-          if (!abs) return;
-          setTimeout(() => {
-            try {
-              if (!fs.existsSync(abs)) broadcastAll({ type: "delete", path: rel, isDir: false });
-              else {
-                const st = fs.lstatSync(abs);
-                if (!st.isSymbolicLink() && st.isFile() && st.size <= 512 * 1024) {
-                  const b = fs.readFileSync(abs);
-                  if (isTextBuffer(b)) broadcastAll({ type: "upsert", path: rel, content: b.toString("utf8") });
+        try {
+          const watcher = fs.watch(ROOT, { recursive: true }, (_, filename) => {
+            if (!filename) return;
+            const rel = String(filename).split(path.sep).join("/");
+            if (rel.split("/").some((p) => isIgnoredSegment(p)) || isSuppressed(rel)) return;
+            const abs = safeResolve(rel);
+            if (!abs) return;
+            setTimeout(() => {
+              try {
+                if (!fs.existsSync(abs)) broadcastAll({ type: "delete", path: rel, isDir: false });
+                else {
+                  const st = fs.lstatSync(abs);
+                  if (!st.isSymbolicLink() && st.isFile() && st.size <= 512 * 1024) {
+                    const b = fs.readFileSync(abs);
+                    if (isTextBuffer(b)) broadcastAll({ type: "upsert", path: rel, content: b.toString("utf8") });
+                  }
                 }
-              }
-            } catch {}
-          }, 120);
-        });
+              } catch {}
+            }, 120);
+          });
+          if (watcher && typeof watcher.on === "function") {
+            watcher.on("error", (err) => {
+              console.warn("[3012] Recursive fs.watch error:", err && err.message ? err.message : err);
+            });
+          }
+        } catch (err) {
+          console.warn("[3012] Recursive fs.watch unavailable:", err && err.message ? err.message : err);
+        }
         server.listen(PORT, "0.0.0.0", () => {
           console.log("\\n[3012 PC SYNC E2EE READY] ->", RELAY_BASE);
           console.log("Key :", PERMANENT_KEY);

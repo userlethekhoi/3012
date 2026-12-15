@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // MARK: - #1 Local Codebase Semantic Index & Call Graph
 
@@ -1269,10 +1274,9 @@ public enum WorkspaceRulesLoader {
                 continue
             }
 
-            guard let handle = try? FileHandle(forReadingFrom: candidateURL) else { continue }
-            defer { try? handle.close() }
-            let data = (try? handle.read(upToCount: 128 * 1024)) ?? Data()
-            guard !data.isEmpty, !data.contains(0) else {
+            guard let data = readBoundedRegularRuleFile(at: candidateURL, maxBytes: 128 * 1024),
+                  !data.isEmpty,
+                  !data.contains(0) else {
                 continue
             }
             let rawText = String(decoding: data, as: UTF8.self)
@@ -1293,6 +1297,38 @@ public enum WorkspaceRulesLoader {
             "--- \(doc.fileName) ---\n\(doc.content)"
         }
         return "Workspace Coding Rules (auto-loaded from repository):\n" + blocks.joined(separator: "\n\n")
+    }
+
+    private static func readBoundedRegularRuleFile(at url: URL, maxBytes: Int) -> Data? {
+        #if canImport(Darwin)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return (try? handle.read(upToCount: maxBytes)) ?? Data()
+        #elseif canImport(Glibc)
+        let fd = Glibc.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Glibc.close(fd) }
+        var st = Glibc.stat()
+        guard Glibc.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return (try? handle.read(upToCount: maxBytes)) ?? Data()
+        #else
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: maxBytes)) ?? Data()
+        #endif
     }
 
     private static func canonicalPath(_ url: URL) -> String {

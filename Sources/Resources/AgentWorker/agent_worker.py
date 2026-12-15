@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -184,10 +185,33 @@ class Worker:
 
     def read(self, relative):
         path = self.target(relative)
-        if path.stat().st_size > MAX_FILE:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('Not a regular file')
+        if st.st_size > MAX_FILE:
             raise ValueError('File exceeds 2 MiB')
-        with path.open(encoding='utf-8', newline='') as stream:
-            return stream.read()
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise ValueError('Not a regular file')
+            if fst.st_size > MAX_FILE:
+                raise ValueError('File exceeds 2 MiB')
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            data = stream.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            raise ValueError('File exceeds 2 MiB')
+        if b'\x00' in data:
+            raise ValueError('Binary file cannot be read as UTF-8 text')
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ValueError('File is not valid UTF-8 text') from exc
 
     def test(self):
         self.check()
@@ -224,13 +248,22 @@ class Worker:
                         break
                     time.sleep(0.1)
         finally:
-            selector.close()
+            try:
+                selector.close()
+            except OSError:
+                pass
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
-            process.wait()
-            process.stdout.close()
+            try:
+                process.wait()
+            finally:
+                try:
+                    if process.stdout is not None:
+                        process.stdout.close()
+                except OSError:
+                    pass
         code = 124 if timed_out else process.returncode
         result = dict(exitCode=code, output=output.decode('utf-8', errors='replace'), command=command)
         self.tests.append(result)
@@ -381,7 +414,7 @@ You cannot choose arbitrary shell commands: run_test runs only the user's approv
 def main():
     job = Path(sys.argv[1]).resolve()
     os.umask(0o077)
-    with open(job / 'worker.lock', 'a') as lock:
+    with open(job / 'worker.lock', 'a+') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -415,7 +448,16 @@ def main():
                     raise ValueError('Invalid status payload')
             except (OSError, ValueError):
                 status = dict(state='running', detail='', events=[], tests=[], updated=time.time())
-            if status.get('state') in ('queued', 'uploading', 'running'):
+            state = status.get('state')
+            if state in ('queued', 'uploading', 'running'):
+                if state == 'queued':
+                    lock_started = os.fstat(lock.fileno()).st_size > 0
+                    try:
+                        updated = float(status.get('updated', 0))
+                    except (TypeError, ValueError):
+                        updated = 0.0
+                    if not lock_started and (time.time() - updated) <= 15:
+                        return
                 status.update(
                     state='interrupted',
                     detail='Worker stopped (host reboot or process termination). Source retained; start a new task after review.',
@@ -427,6 +469,10 @@ def main():
             return
         if (job / 'result.json').exists() or (job / 'finished').exists():
             return
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f'{os.getpid()} {time.time():.3f}\n')
+        lock.flush()
         def handle_sigterm(*_):
             raise InterruptedError('Worker terminated by SIGTERM')
         signal.signal(signal.SIGTERM, handle_sigterm)

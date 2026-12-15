@@ -179,6 +179,13 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         let targetPort = targetURLObj.port ?? 443
         let isCrossOrigin = (targetHost.lowercased() != originalHost) || (targetPort != originalPort)
         if isCrossOrigin {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                completionHandler(nil)
+                return
+            }
             var blockedLower: Set<String> = [
                 "authorization",
                 "proxy-authorization",

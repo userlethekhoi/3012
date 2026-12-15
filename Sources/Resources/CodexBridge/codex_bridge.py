@@ -334,7 +334,11 @@ class CodexRPC:
         self.last_activity = time.monotonic()
         action = request.get('action')
         if action == 'status':
-            return dict(protocol=PROTOCOL, bridgeRevision=BRIDGE_REVISION, version=VERSION, ready=True, account=self.account(), challenge=self.challenge, loginError=self.login_error)
+            account = self.account()
+            with self.lock:
+                challenge = self.challenge
+                login_error = self.login_error
+            return dict(protocol=PROTOCOL, bridgeRevision=BRIDGE_REVISION, version=VERSION, ready=True, account=account, challenge=challenge, loginError=login_error)
         if action == 'workspaces':
             return self.workspaces(refresh=True)
         if action == 'switchWorkspace':
@@ -362,17 +366,27 @@ class CodexRPC:
                 raise ValueError('Workspace switch was not confirmed; refresh the account')
             return verified
         if action == 'login':
-            if not self.challenge:
-                self.login_error = None
-                reply = self.request('account/login/start', dict(type='chatgptDeviceCode'))
-                if reply.get('type') != 'chatgptDeviceCode':
-                    raise ValueError('Codex did not return a device-code challenge')
-                self.challenge = {k: reply[k] for k in ['loginId', 'verificationUrl', 'userCode']}
-            return dict(challenge=self.challenge)
+            with self.lock:
+                existing_challenge = self.challenge
+                if not existing_challenge:
+                    self.login_error = None
+            if existing_challenge:
+                return dict(challenge=existing_challenge)
+            reply = self.request('account/login/start', dict(type='chatgptDeviceCode'))
+            if reply.get('type') != 'chatgptDeviceCode':
+                raise ValueError('Codex did not return a device-code challenge')
+            new_challenge = {k: reply[k] for k in ['loginId', 'verificationUrl', 'userCode']}
+            with self.lock:
+                self.challenge = new_challenge
+                return dict(challenge=self.challenge)
         if action == 'cancelLogin':
-            if self.challenge:
-                self.request('account/login/cancel', dict(loginId=self.challenge['loginId']))
-                self.challenge = None
+            with self.lock:
+                challenge = self.challenge
+            if challenge:
+                self.request('account/login/cancel', dict(loginId=challenge['loginId']))
+                with self.lock:
+                    if self.challenge and self.challenge.get('loginId') == challenge.get('loginId'):
+                        self.challenge = None
             return dict(cancelled=True)
         if action == 'logout':
             with self.lock:
@@ -465,7 +479,10 @@ class CodexRPC:
                 self.save_job(job)
                 cancel = job.get('_cancel')
             if cancel:
-                self.interrupt(job['id'])
+                try:
+                    self.interrupt(job['id'])
+                except Exception:
+                    pass
             deadline = time.monotonic() + 1200
             while True:
                 with self.lock:
@@ -486,8 +503,9 @@ class CodexRPC:
                         self.save_job(job)
         except Exception as error:
             with self.lock:
-                job.update(state='failed', detail=str(error)[:1200])
-                self.save_job(job)
+                if job['state'] in ('queued', 'running'):
+                    job.update(state='failed', detail=str(error)[:1200])
+                    self.save_job(job)
         finally:
             with self.lock:
                 thread_id = job.get('threadId')

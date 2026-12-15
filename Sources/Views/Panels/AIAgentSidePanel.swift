@@ -1242,7 +1242,11 @@ public struct AIAgentSidePanel: View {
         .sheet(item: $activeSheet, onDismiss: {
             guard let action = pendingPostSheetAction else { return }
             pendingPostSheetAction = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
+            guard !BiometricVaultService.shared.isLocked else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                guard !BiometricVaultService.shared.isLocked else { return }
+                action()
+            }
         }) { sheet in
             switch sheet {
             case .projectTools(let initialCommand):
@@ -3781,6 +3785,7 @@ public struct AIAgentSidePanel: View {
     // MARK: - 10. Smart Apply, Code Snippet Runner & Markdown Export
 
     private func handleSmartApplyCode(language: String, code: String) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -3902,6 +3907,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private func handleRunCodeSnippet(language: String, code: String) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !isRunningCodeSnippet else {
@@ -3923,6 +3929,7 @@ public struct AIAgentSidePanel: View {
                 }.value
                 let cleanOut = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 let previewLine = cleanOut.components(separatedBy: .newlines).first ?? cleanOut
+                guard !BiometricVaultService.shared.isLocked else { return }
                 statusNotice = "SQLite: \(String(previewLine.prefix(120)))"
                 activeAlert = .notice(
                     title: result.failed
@@ -3983,6 +3990,7 @@ public struct AIAgentSidePanel: View {
                 ? preferences.tr("(Không có đầu ra)", "(No output)")
                 : cleanOut
             let firstLine = displayOutput.components(separatedBy: .newlines).first ?? displayOutput
+            guard !BiometricVaultService.shared.isLocked else { return }
             statusNotice = "\(resolvedLang.shortBadgeName) (\(result.durationMs)ms): \(String(firstLine.prefix(110)))"
             activeAlert = .notice(
                 title: "\(resolvedLang.shortBadgeName) · \(result.backend) (\(result.durationMs)ms)",
@@ -4393,6 +4401,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private func performTimeTravel(toMessageID messageID: UUID, checkpointIDs: [UUID]) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
             statusNotice = preferences.tr(
                 "Đang có thao tác checkpoint khác — vui lòng đợi xong rồi thử lại.",
@@ -4403,15 +4412,24 @@ public struct AIAgentSidePanel: View {
         stopActiveGeneration()
         onDeviceAgent.activePlan = nil
         let originRoot = workspace.rootURL
+        let originCanon = WorkspaceManager.canonicalPath(originRoot)
         Task {
             var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
+                guard !BiometricVaultService.shared.isLocked,
+                      WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
+                    return
+                }
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
                 if let err = projectAgent.errorMessage, !err.isEmpty {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
                     }
+                    guard !BiometricVaultService.shared.isLocked else { return }
                     queueOrPresentNoticeAlert(
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: preferences.tr(
@@ -4426,6 +4444,7 @@ public struct AIAgentSidePanel: View {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
                     }
+                    guard !BiometricVaultService.shared.isLocked else { return }
                     let msg = preferences.tr(
                         "Không thể khôi phục một checkpoint (chưa lưu được tab hoặc dự án đang bận). Đã hủy Time-Travel để giữ nguyên lịch sử.",
                         "Could not restore a checkpoint (unsaved tab or project busy). Time-Travel aborted to preserve chat history."
@@ -4438,6 +4457,13 @@ public struct AIAgentSidePanel: View {
                     return
                 }
                 restoredIDs.append(cpID)
+            }
+            guard !BiometricVaultService.shared.isLocked,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
+                if !restoredIDs.isEmpty {
+                    reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                }
+                return
             }
             aiService.truncateMessages(toIncluding: messageID)
             if !restoredIDs.isEmpty {

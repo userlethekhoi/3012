@@ -1412,6 +1412,13 @@ public enum TestExplorerCore {
         return exts.contains(where: { lower.hasSuffix($0) })
     }
 
+    private static func safeDurationMs(_ raw: Double, multiplier: Double) -> Int? {
+        guard raw.isFinite && raw >= 0 && multiplier.isFinite && multiplier > 0 else { return nil }
+        let scaled = (raw * multiplier).rounded()
+        guard scaled.isFinite && scaled >= 0 else { return nil }
+        return Int(min(scaled, 86_400_000.0))
+    }
+
     public static func parseTestOutput(_ output: String, framework: TestFrameworkKind) -> TestSuiteSummary {
         let cleaned = debugCoreStripANSI(output).replacingOccurrences(of: "\r\n", with: "\n")
         let lines = cleaned.components(separatedBy: "\n")
@@ -1434,7 +1441,10 @@ public enum TestExplorerCore {
         let failed = cases.filter { $0.outcome == .failed }.count
         let skipped = cases.filter { $0.outcome == .skipped }.count
         let knownDurations = cases.compactMap(\.durationMs)
-        let totalDuration: Int? = knownDurations.isEmpty ? nil : knownDurations.reduce(0, +)
+        let totalDuration: Int? = knownDurations.isEmpty ? nil : knownDurations.reduce(0) { acc, item in
+            let (sum, overflow) = acc.addingReportingOverflow(item)
+            return overflow ? Int.max : sum
+        }
 
         return TestSuiteSummary(
             framework: framework,
@@ -1561,14 +1571,14 @@ public enum TestExplorerCore {
                 }
 
                 var durationMs: Int? = nil
-                if match.range(at: 3).location != NSNotFound, match.range(at: 4).location != NSNotFound {
-                    let val = Double(nsLine.substring(with: match.range(at: 3))) ?? 0
+                if match.range(at: 3).location != NSNotFound, match.range(at: 4).location != NSNotFound,
+                   let val = Double(nsLine.substring(with: match.range(at: 3))) {
                     let unit = nsLine.substring(with: match.range(at: 4))
-                    durationMs = unit == "s" ? Int((val * 1000.0).rounded()) : Int(val.rounded())
-                } else if match.range(at: 5).location != NSNotFound, match.range(at: 6).location != NSNotFound {
-                    let val = Double(nsLine.substring(with: match.range(at: 5))) ?? 0
+                    durationMs = safeDurationMs(val, multiplier: unit == "s" ? 1000.0 : 1.0)
+                } else if match.range(at: 5).location != NSNotFound, match.range(at: 6).location != NSNotFound,
+                          let val = Double(nsLine.substring(with: match.range(at: 5))) {
                     let unit = nsLine.substring(with: match.range(at: 6))
-                    durationMs = unit == "s" ? Int((val * 1000.0).rounded()) : Int(val.rounded())
+                    durationMs = safeDurationMs(val, multiplier: unit == "s" ? 1000.0 : 1.0)
                 }
 
                 var suiteName = currentSuite
@@ -1657,8 +1667,7 @@ public enum TestExplorerCore {
                let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) {
                 let identifier = ns.substring(with: match.range(at: 1))
                 let statusStr = ns.substring(with: match.range(at: 2))
-                let secs = Double(ns.substring(with: match.range(at: 3))) ?? 0
-                let ms = Int((secs * 1000.0).rounded())
+                let ms = Double(ns.substring(with: match.range(at: 3))).flatMap { safeDurationMs($0, multiplier: 1000.0) }
 
                 let suite: String
                 let name: String
@@ -1703,7 +1712,7 @@ public enum TestExplorerCore {
                 let statusStr = ns.substring(with: match.range(at: 2))
                 let ms: Int?
                 if match.range(at: 3).location != NSNotFound, let secs = Double(ns.substring(with: match.range(at: 3))) {
-                    ms = Int((secs * 1000.0).rounded())
+                    ms = safeDurationMs(secs, multiplier: 1000.0)
                 } else {
                     ms = nil
                 }
@@ -1748,8 +1757,7 @@ public enum TestExplorerCore {
                let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) {
                 let status = ns.substring(with: match.range(at: 1))
                 let name = ns.substring(with: match.range(at: 2))
-                let secs = Double(ns.substring(with: match.range(at: 3))) ?? 0
-                let ms = Int((secs * 1000.0).rounded())
+                let ms = Double(ns.substring(with: match.range(at: 3))).flatMap { safeDurationMs($0, multiplier: 1000.0) }
 
                 let outcome: TestOutcome
                 switch status {
@@ -2264,13 +2272,18 @@ public enum StructuredLogParserCore {
             return .unknown
         }
         if let num = value as? NSNumber {
-            return mapNumericLevel(num.intValue)
+            let dbl = num.doubleValue
+            guard dbl.isFinite else { return .unknown }
+            let clamped = min(max(dbl, 0.0), 100.0)
+            return mapNumericLevel(Int(clamped))
         }
         if let intVal = value as? Int {
             return mapNumericLevel(intVal)
         }
         if let dblVal = value as? Double {
-            return mapNumericLevel(Int(dblVal))
+            guard dblVal.isFinite else { return .unknown }
+            let clamped = min(max(dblVal, 0.0), 100.0)
+            return mapNumericLevel(Int(clamped))
         }
         return .unknown
     }

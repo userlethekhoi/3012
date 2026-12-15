@@ -835,7 +835,12 @@ public final class OnDeviceAgentService: ObservableObject {
         currentTurn = 0
 
         let boundRoot = workspace.rootURL
-        aiService.activateProject(boundRoot.path)
+        let canonicalRoot = WorkspaceManager.canonicalPath(boundRoot)
+        let routeIntent: SmartModelRouter.RouteIntent = (mode == .ask) ? .fastLookupOrCompact : .deepCoding
+        let resolvedInitialProfile = aiService.resolvedProfileForIntent(routeIntent) ?? aiService.activeProfile
+
+        aiService.activateProject(canonicalRoot)
+        aiService.ensureActiveSessionMatchesBoundary(for: resolvedInitialProfile)
         aiService.appendMessage(AIChatMessage(
             role: .user,
             text: userText,
@@ -843,8 +848,7 @@ public final class OnDeviceAgentService: ObservableObject {
             modeRaw: mode.rawValue
         ))
 
-        let routeIntent: SmartModelRouter.RouteIntent = (mode == .ask) ? .fastLookupOrCompact : .deepCoding
-        guard let initialProfile = aiService.resolvedProfileForIntent(routeIntent) ?? aiService.activeProfile else {
+        guard let initialProfile = resolvedInitialProfile else {
             let msg = L10n.tr(
                 "Chưa có nhà cung cấp AI nào. Mở **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter hoặc Ollama.",
                 "No AI provider configured. Open **AI Settings** to add OpenAI, Claude, Gemini, DeepSeek, OpenRouter, or Ollama."
@@ -887,7 +891,7 @@ public final class OnDeviceAgentService: ObservableObject {
         )
         placeholder.providerBrandID = initialProfile.chatBrand?.rawValue
         placeholder.providerLabel = initialProfile.name
-        placeholder.workspacePath = boundRoot.path
+        placeholder.workspacePath = canonicalRoot
         aiService.appendMessage(placeholder)
         let assistantMessageID = placeholder.id
         activeAssistantMessageID = assistantMessageID

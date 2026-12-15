@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -145,16 +146,42 @@ private enum InspectorFileSecurity {
     }
 
     static func readBoundedData(at url: URL, maxBytes: Int) -> (data: Data, totalBytes: Int)? {
-        guard maxBytes > 0,
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let handle = try? FileHandle(forReadingFrom: url) else {
+        guard maxBytes > 0 else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             return nil
         }
-        defer { try? handle.close() }
-        let chunk = (try? handle.read(upToCount: maxBytes)) ?? Data()
-        let totalBytes = max(values.fileSize ?? chunk.count, chunk.count)
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            return nil
+        }
+
+        var chunk = Data()
+        if st.st_size > 0 {
+            chunk.reserveCapacity(Int(min(st.st_size, Int64(maxBytes))))
+        }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while chunk.count < maxBytes {
+            let toRead = min(buffer.count, maxBytes - chunk.count)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead > 0 {
+                chunk.append(contentsOf: buffer[..<bytesRead])
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        let totalBytes = max(Int(clamping: st.st_size), chunk.count)
         return (chunk, totalBytes)
     }
 
@@ -2087,6 +2114,7 @@ public struct HexAndAssetStudioSheet: View {
                     } label: {
                         Label(preferences.tr("Kết xuất SVG → PNG", "Rasterize SVG → PNG"), systemImage: "photo")
                     }
+                    .disabled(isExportingAsset)
 
                     IDEActionButton(prominence: .secondary, tint: .purple, compact: true) {
                         UIPasteboard.general.string = svgMarkup
@@ -2419,6 +2447,14 @@ public struct HexAndAssetStudioSheet: View {
     }
 
     private func rasterizeSVGToPNG() {
+        guard !BiometricVaultService.shared.isLocked,
+              !isExportingAsset,
+              !workspace.isApplyingAgentCheckpoint else {
+            if !BiometricVaultService.shared.isLocked && workspace.isApplyingAgentCheckpoint {
+                errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
+            }
+            return
+        }
         guard !selectedRelativePath.isEmpty else { return }
         let capturedRoot = capturedWorkspaceRoot.isEmpty
             ? WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -2429,7 +2465,10 @@ public struct HexAndAssetStudioSheet: View {
             return
         }
 
+        isExportingAsset = true
         svgSnapshotBox.capturePNG { image in
+            defer { isExportingAsset = false }
+            guard !BiometricVaultService.shared.isLocked else { return }
             guard !workspace.isApplyingAgentCheckpoint else {
                 errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
                 return

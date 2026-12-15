@@ -727,6 +727,38 @@ public final class FileTimelineAndArchiveService: ObservableObject {
                     throw SafeZipExtractor.ExtractionError.pathEscapesDestination(name)
                 }
                 let relPath = String(itemCanon.dropFirst(srcPrefix.count))
+                let trimmedRel = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedRel.isEmpty,
+                      !trimmedRel.hasPrefix("/"),
+                      !trimmedRel.contains("\\"),
+                      !trimmedRel.contains("\0") else {
+                    throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
+                }
+                let rawSegments = relPath.split(separator: "/", omittingEmptySubsequences: false)
+                guard !rawSegments.isEmpty,
+                      !rawSegments.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                    throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
+                }
+
+                let normalizedSegments = rawSegments.map { AgentContextSecretGuard.normalizedSegment($0) }
+                let skippedProtectedMetadata: Set<String> = [
+                    ".git", ".3012meta", ".3012vault", ".3012baseline.json", ".3012deleted.json", ".git-credentials"
+                ]
+                if normalizedSegments.contains(where: { skippedProtectedMetadata.contains($0) }) {
+                    if isDir { enumerator.skipDescendants() }
+                    continue
+                }
+                if normalizedSegments.contains(".3012") {
+                    if isDir && ((rawSegments.count == 1 && rawSegments[0] == ".3012")
+                        || (rawSegments.count == 2 && rawSegments[0] == ".3012" && rawSegments[1] == "skills")) {
+                        continue
+                    }
+                    if isDir || !AgentFilePatchEngine.isSafeRelativePath(relPath) {
+                        if isDir { enumerator.skipDescendants() }
+                        continue
+                    }
+                }
+
                 guard AgentFilePatchEngine.isSafeRelativePath(relPath) else {
                     throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
                 }
@@ -759,14 +791,23 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         if fm.fileExists(atPath: destinationURL.path) {
             try? fm.removeItem(at: destinationURL)
         }
-        let inHandle = try FileHandle(forReadingFrom: sourceURL)
-        defer { try? inHandle.close() }
+        let inFD = Darwin.open(sourceURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard inFD >= 0 else {
+            throw SafeZipExtractor.ExtractionError.ioFailure(sourceURL.lastPathComponent)
+        }
+        defer { _ = Darwin.close(inFD) }
+        var inStat = Darwin.stat()
+        guard Darwin.fstat(inFD, &inStat) == 0,
+              (UInt32(inStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            throw SafeZipExtractor.ExtractionError.unsafeEntryPath(sourceURL.lastPathComponent)
+        }
+        let inHandle = FileHandle(fileDescriptor: inFD, closeOnDealloc: false)
 
-        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
-        guard fd >= 0 else {
+        let outFD = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard outFD >= 0 else {
             throw SafeZipExtractor.ExtractionError.ioFailure(destinationURL.lastPathComponent)
         }
-        let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: false)
         var totalBytes: Int64 = 0
         do {
             defer { try? outHandle.close() }
@@ -819,16 +860,23 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         if fm.fileExists(atPath: destinationURL.path) {
             try? fm.removeItem(at: destinationURL)
         }
-        guard let inHandle = try? FileHandle(forReadingFrom: sourceURL) else {
+        let inFD = Darwin.open(sourceURL.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard inFD >= 0 else {
             return .failed
         }
-        defer { try? inHandle.close() }
+        defer { _ = Darwin.close(inFD) }
+        var inStat = Darwin.stat()
+        guard Darwin.fstat(inFD, &inStat) == 0,
+              (UInt32(inStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            return .failed
+        }
+        let inHandle = FileHandle(fileDescriptor: inFD, closeOnDealloc: false)
 
-        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
+        let outFD = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard outFD >= 0 else {
             return .failed
         }
-        let outHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: false)
         var totalBytes: Int64 = 0
         var exceeded = false
         var failed = false

@@ -632,6 +632,7 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func disconnect() async {
         connectGeneration &+= 1
+        let gen = connectGeneration
         hostKeyPromptGate.finish(accepted: false)
         runtimeHandles.tearDownAll()
         ptyStdinWriter = nil
@@ -651,19 +652,25 @@ public final class SSHWorkspaceService: ObservableObject {
         isProvisioningTheos = false
         isInstallingCompiler = false
 
-        if let sftp = sftpClient {
-            try? await sftp.close()
-        }
+        let oldSFTP = sftpClient
         sftpClient = nil
-
-        if let client = sshClient {
-            try? await client.close()
-        }
+        let oldClient = sshClient
         sshClient = nil
         connectedProfile = nil
         remoteEntries = []
         isConnecting = false
-        statusMessage = "Đã ngắt kết nối VPS"
+
+        if let sftp = oldSFTP {
+            try? await sftp.close()
+        }
+
+        if let client = oldClient {
+            try? await client.close()
+        }
+
+        if connectGeneration == gen {
+            statusMessage = "Đã ngắt kết nối VPS"
+        }
     }
 
     private nonisolated static func readBoundedSFTPFile(

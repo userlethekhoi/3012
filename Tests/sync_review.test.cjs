@@ -141,6 +141,12 @@ function frame(value) {
   return Buffer.concat([head, mask, encoded]);
 }
 async function companionCases(script) {
+  const scriptSrc = fs.readFileSync(script, "utf8");
+  const watchIdx = scriptSrc.indexOf("fs.watch(ROOT");
+  assert(watchIdx >= 0, "Expected fs.watch(ROOT, ...) in companion script");
+  assert(scriptSrc.slice(Math.max(0, watchIdx - 120), watchIdx).includes("try {"), "Expected fs.watch(ROOT, ...) wrapped in try {");
+  assert(scriptSrc.includes("detached: isPosix"), "Expected detached: isPosix in companion script exec_cmd");
+  assert(scriptSrc.includes("finish(124,"), "Expected timeout exit 124 in companion script exec_cmd");
   const server = net.createServer();
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
@@ -198,6 +204,11 @@ async function companionCases(script) {
   assert.equal(welcome.reviewProtocol, 1);
   const peerID = welcome.reviewPeerID;
   assert(peerID);
+  // Post-LAN-upgrade second hello must also receive a valid welcome reply.
+  socket.write(frame({ type: "hello", token: "test-review" }));
+  const secondWelcome = await wait("welcome");
+  assert.equal(secondWelcome.reviewProtocol, 1);
+  assert.equal(secondWelcome.reviewPeerID, peerID);
   socket.write(frame({ type: "review_read", peerID, id: "read-1", paths: ["main.py"] }));
   const before = await wait("review_state", "read-1");
   fs.writeFileSync(path.join(folder, "main.py"), "external edit");
@@ -235,11 +246,55 @@ async function companionCases(script) {
     assert.equal(applyRes.success, false, `Expected companion review_apply to reject ${blockedPath}`);
   }
 }
+function relayAndTemplateCases() {
+  const repoRoot = path.resolve(__dirname, "..");
+  const buildServerPath = path.join(repoRoot, "BuildServer", "server", "build_server.py");
+  const buildServerSrc = fs.readFileSync(buildServerPath, "utf8");
+  const tplStart = buildServerSrc.indexOf('SYNC_MJS_TEMPLATE = r"""');
+  assert(tplStart >= 0, "Expected SYNC_MJS_TEMPLATE in build_server.py");
+  const tplBodyStart = tplStart + 'SYNC_MJS_TEMPLATE = r"""'.length;
+  const tplEnd = buildServerSrc.indexOf('"""', tplBodyStart);
+  assert(tplEnd > tplBodyStart, "Expected closing triple quote for SYNC_MJS_TEMPLATE");
+  const syncTemplate = buildServerSrc.slice(tplBodyStart, tplEnd);
+
+  const protoStart = syncTemplate.indexOf("function handleProtocolMessage(");
+  const protoEnd = syncTemplate.indexOf("function broadcastEverywhere(", protoStart);
+  assert(protoStart >= 0 && protoEnd > protoStart, "Expected handleProtocolMessage in SYNC_MJS_TEMPLATE");
+  const protoBody = syncTemplate.slice(protoStart, protoEnd);
+  assert(protoBody.includes('msg.type === "hello"'), "SYNC_MJS_TEMPLATE handleProtocolMessage must handle post-LAN-upgrade hello");
+  assert(protoBody.includes('type: "welcome"'), "SYNC_MJS_TEMPLATE handleProtocolMessage hello branch must reply with welcome");
+  assert(protoBody.includes("detached: isPosix"), "SYNC_MJS_TEMPLATE exec_cmd must spawn detached on POSIX");
+  assert(protoBody.includes("finish(124,"), "SYNC_MJS_TEMPLATE exec_cmd must return exitCode 124 immediately on timeout");
+
+  const relayPathExpr = /const wsPath = ([^;]+);\s*\r?\n\s*const pathWithQuery = ([^;]+);/;
+  const tplMatch = syncTemplate.match(relayPathExpr);
+  assert(tplMatch, "Expected wsPath / pathWithQuery normalization in SYNC_MJS_TEMPLATE");
+  const evalTplRelayPath = new Function("rawUrl", `const u = new URL(rawUrl); const wsPath = ${tplMatch[1]}; const pathWithQuery = ${tplMatch[2]}; return pathWithQuery;`);
+  assert.equal(evalTplRelayPath("https://build.kaydus.xyz"), "/v1/sync");
+  assert.equal(evalTplRelayPath("https://build.kaydus.xyz/"), "/v1/sync");
+  assert.equal(evalTplRelayPath("https://build.kaydus.xyz/?room=1"), "/v1/sync?room=1");
+  assert.equal(evalTplRelayPath("wss://build.kaydus.xyz/v1/sync"), "/v1/sync");
+  assert.equal(evalTplRelayPath("wss://relay.example.com/custom/ws?k=1"), "/custom/ws?k=1");
+
+  const extPath = path.join(repoRoot, "Tools", "vscode-3012-sync", "extension.js");
+  const extSrc = fs.readFileSync(extPath, "utf8");
+  const extMatch = extSrc.match(relayPathExpr);
+  assert(extMatch, "Expected wsPath / pathWithQuery normalization in Tools/vscode-3012-sync/extension.js");
+  const evalExtRelayPath = new Function("rawUrl", `const u = new URL(rawUrl); const wsPath = ${extMatch[1]}; const pathWithQuery = ${extMatch[2]}; return pathWithQuery;`);
+  assert.equal(evalExtRelayPath("https://build.kaydus.xyz"), "/v1/sync");
+  assert.equal(evalExtRelayPath("https://build.kaydus.xyz/"), "/v1/sync");
+  assert.equal(evalExtRelayPath("https://build.kaydus.xyz/?room=1"), "/v1/sync?room=1");
+  assert.equal(evalExtRelayPath("wss://build.kaydus.xyz/v1/sync"), "/v1/sync");
+  assert.equal(evalExtRelayPath("wss://relay.example.com/custom/ws?k=1"), "/custom/ws?k=1");
+  assert(extSrc.includes("detached: isPosix"), "extension.js exec_cmd must spawn detached on POSIX");
+  assert(extSrc.includes("finish(124,"), "extension.js exec_cmd must return exitCode 124 immediately on timeout");
+}
 (async () => {
   try {
     coreCases();
+    relayAndTemplateCases();
     if (process.argv[2]) await companionCases(path.resolve(process.argv[2]));
-    console.log("Sync review passed: stale bytes, dirty-buffer gate, root binding, backups, folders, collisions, symlinks, budgets and generated-companion WebSocket protocol.");
+    console.log("Sync review passed: stale bytes, dirty-buffer gate, root binding, backups, folders, collisions, symlinks, budgets, relay path normalization and generated-companion WebSocket protocol.");
   } finally {
     if (socket) socket.destroy();
     if (child && child.exitCode === null) {

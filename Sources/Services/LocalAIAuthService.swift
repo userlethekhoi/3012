@@ -568,6 +568,216 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
 // MARK: - HTTPS-Only Redirect-Sanitizing Session & Lifecycle Boxes
 
 private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct TaskKey: Hashable, Sendable {
+        let objectID: ObjectIdentifier
+        let taskIdentifier: Int
+
+        init(_ task: URLSessionTask) {
+            self.objectID = ObjectIdentifier(task)
+            self.taskIdentifier = task.taskIdentifier
+        }
+    }
+
+    private struct TaskPeerState {
+        var didFinishMetrics: Bool = false
+        var didComplete: Bool = false
+        var isTrackedByCaller: Bool = false
+        var removeOnComplete: Bool = false
+        var blockedPeerIP: String? = nil
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var completedAt: TimeInterval? = nil
+    }
+
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished(Bool)
+        case cancelled
+    }
+
+    private let stateLock = NSLock()
+    private var taskStates: [TaskKey: TaskPeerState] = [:]
+
+    func registerTask(_ task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        state.isTrackedByCaller = true
+        state.removeOnComplete = false
+        taskStates[key] = state
+        stateLock.unlock()
+    }
+
+    func clearTaskState(for task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.didComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.isTrackedByCaller = false
+                state.removeOnComplete = true
+                taskStates[key] = state
+            }
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    func didConnectToBlockedPeerIP(for task: URLSessionTask) -> Bool {
+        let key = TaskKey(task)
+        stateLock.lock()
+        let blocked = taskStates[key]?.blockedPeerIP != nil
+        stateLock.unlock()
+        return blocked
+    }
+
+    private func hasFinishedMetrics(for key: TaskKey) -> Bool {
+        stateLock.lock()
+        let finished = taskStates[key]?.didFinishMetrics ?? false
+        stateLock.unlock()
+        return finished
+    }
+
+    private func installMetricsWaiter(
+        _ continuation: CheckedContinuation<Bool, Never>,
+        for key: TaskKey
+    ) -> WaiterInstallResult {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var state = taskStates[key] ?? TaskPeerState()
+        if state.didFinishMetrics {
+            return .alreadyFinished(true)
+        }
+        if state.didComplete {
+            return .alreadyFinished(false)
+        }
+        if Task.isCancelled {
+            return .cancelled
+        }
+        state.waiters.append(continuation)
+        taskStates[key] = state
+        return .installed
+    }
+
+    private func drainMetricsWaiters(for key: TaskKey) {
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finished = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finished = state.didFinishMetrics
+            taskStates[key] = state
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    private func recordMetricsPeerIPCheck(for key: TaskKey, blockedIP: String?) {
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        if let blockedIP, state.blockedPeerIP == nil {
+            state.blockedPeerIP = blockedIP
+        }
+        state.didFinishMetrics = true
+        let waiters = state.waiters
+        state.waiters.removeAll()
+        taskStates[key] = state
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func markTaskCompleted(for key: TaskKey) {
+        let now = Date().timeIntervalSinceReferenceDate
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.removeOnComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.didComplete = true
+                state.completedAt = now
+                taskStates[key] = state
+            }
+        } else {
+            var state = TaskPeerState()
+            state.didComplete = true
+            state.completedAt = now
+            taskStates[key] = state
+        }
+        pruneCompletedStatesLocked(now: now)
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    private func pruneCompletedStatesLocked(now: TimeInterval) {
+        let ttl: TimeInterval = 15.0
+        if taskStates.count > 16 {
+            taskStates = taskStates.filter { _, state in
+                if state.isTrackedByCaller || !state.didComplete {
+                    return true
+                }
+                if let completedAt = state.completedAt {
+                    return (now - completedAt) < ttl
+                }
+                return false
+            }
+        }
+        if taskStates.count > 128 {
+            let staleKeys = taskStates
+                .filter { !$0.value.isTrackedByCaller && $0.value.didComplete }
+                .sorted { ($0.value.completedAt ?? 0) < ($1.value.completedAt ?? 0) }
+                .prefix(taskStates.count - 64)
+                .map(\.key)
+            for staleKey in staleKeys {
+                taskStates.removeValue(forKey: staleKey)
+            }
+        }
+    }
+
+    func waitForMetricsIfNeeded(
+        for task: URLSessionTask,
+        timeoutNanoseconds: UInt64 = 500_000_000
+    ) async -> Bool {
+        let key = TaskKey(task)
+        if hasFinishedMetrics(for: key) { return true }
+        if Task.isCancelled { return hasFinishedMetrics(for: key) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation, for: key) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters(for: key)
+                    }
+                case .alreadyFinished(let finished):
+                    continuation.resume(returning: finished)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters(for: key)
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -598,16 +808,65 @@ private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelega
             ($0.host?.lowercased() ?? "") != targetHost || ($0.port ?? 443) != targetPort
         } ?? true
         if origChanged || prevChanged {
-            let sensitive: Set<String> = ["authorization", "cookie"]
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeRead = (origMethod == "GET" || origMethod == "HEAD") && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeRead || request.httpBody != nil || request.httpBodyStream != nil {
+                completionHandler(nil)
+                return
+            }
+            let sensitive: Set<String> = ["authorization", "proxy-authorization", "cookie"]
             if let headers = sanitized.allHTTPHeaderFields {
                 for key in headers.keys where sensitive.contains(key.lowercased()) {
                     sanitized.setValue(nil, forHTTPHeaderField: key)
                 }
             }
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blockedIP: String? = nil
+        var verifiedPublicPeerCount = 0
+        for transaction in metrics.transactionMetrics {
+            if transaction.resourceFetchType == .localCache {
+                blockedIP = "local-cache"
+                break
+            }
+            if let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAddress.isEmpty {
+                if !Self.isPublicIPAddressString(rawAddress) {
+                    blockedIP = rawAddress
+                    break
+                }
+                verifiedPublicPeerCount += 1
+            } else {
+                blockedIP = "unverified-peer"
+                break
+            }
+        }
+        if blockedIP == nil && verifiedPublicPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
+        }
+        recordMetricsPeerIPCheck(for: TaskKey(task), blockedIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        markTaskCompleted(for: TaskKey(task))
     }
 
     private static func cleanHostLiteral(_ rawHost: String) -> String {
@@ -622,6 +881,20 @@ private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelega
             host.removeLast()
         }
         return host
+    }
+
+    private static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+        let host = cleanHostLiteral(rawAddress)
+        guard !host.isEmpty else { return false }
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isPublicIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isPublicIPv6(v6)
+        }
+        return false
     }
 
     private static func isPublicIPv4(_ addr: in_addr) -> Bool {
@@ -655,12 +928,28 @@ private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelega
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }
-        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false } // deprecated IPv4-compatible
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+        // SIIT IPv4-translated ::ffff:0:0:0/96
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0 {
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false } // deprecated IPv4-compatible
+        // NAT64 local-use 64:ff9b:1::/48 and well-known 64:ff9b::/96
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            if bytes[4] == 0x00 && bytes[5] == 0x01 { return false }
+            if bytes[4..<12].allSatisfy({ $0 == 0 }) {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+            }
+        }
+        // 6to4 2002::/16
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        // Teredo 2001:0000::/32
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false }
         if (bytes[0] & 0xFE) == 0xFC { return false } // fc00::/7 ULA (includes fd00:ec2::254)
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false } // fe80::/10 link-local
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false } // fec0::/10 site-local
@@ -679,6 +968,7 @@ private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelega
             || host.hasSuffix(".internal")
             || host == "metadata.google.internal"
             || host == "metadata.goog"
+            || host.hasSuffix(".metadata.goog")
             || host == "metadata"
             || host == "instance-data" {
             return false
@@ -729,13 +1019,14 @@ private final class LocalAIAuthRedirectSanitizer: NSObject, URLSessionTaskDelega
 private final class LocalAIAuthSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedSession: URLSession?
+    private var cachedDelegate: LocalAIAuthRedirectSanitizer?
     private var isInvalidated = false
 
-    func session() -> URLSession {
+    func sessionAndDelegate() -> (session: URLSession, delegate: LocalAIAuthRedirectSanitizer) {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = cachedSession, !isInvalidated {
-            return existing
+        if let existing = cachedSession, let existingDelegate = cachedDelegate, !isInvalidated {
+            return (existing, existingDelegate)
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
@@ -745,17 +1036,23 @@ private final class LocalAIAuthSessionBox: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 60
         cfg.waitsForConnectivity = false
+        let sanitizer = LocalAIAuthRedirectSanitizer()
         let created = URLSession(
             configuration: cfg,
-            delegate: LocalAIAuthRedirectSanitizer(),
+            delegate: sanitizer,
             delegateQueue: nil
         )
         if isInvalidated {
             created.invalidateAndCancel()
         } else {
             cachedSession = created
+            cachedDelegate = sanitizer
         }
-        return created
+        return (created, sanitizer)
+    }
+
+    func session() -> URLSession {
+        sessionAndDelegate().session
     }
 
     func invalidateAndCancel() {
@@ -763,6 +1060,7 @@ private final class LocalAIAuthSessionBox: @unchecked Sendable {
         isInvalidated = true
         let existing = cachedSession
         cachedSession = nil
+        cachedDelegate = nil
         lock.unlock()
         existing?.invalidateAndCancel()
     }
@@ -853,14 +1151,18 @@ public final class LocalAIAuthService: ObservableObject {
         for request: URLRequest,
         maxBytes: Int = 4 * 1024 * 1024
     ) async throws -> (Data, URLResponse) {
-        let (asyncBytes, response) = try await httpSession.bytes(for: request)
+        let (session, delegate) = httpSessionBox.sessionAndDelegate()
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        let task = asyncBytes.task
+        delegate.registerTask(task)
+        defer { delegate.clearTaskState(for: task) }
         if let finalURL = response.url,
            !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
-            asyncBytes.task.cancel()
+            task.cancel()
             throw LocalOAuthError.tokenExchangeFailed("Blocked redirect to untrusted or non-public URL.")
         }
         if response.expectedContentLength > Int64(maxBytes) {
-            asyncBytes.task.cancel()
+            task.cancel()
             throw LocalOAuthError.tokenExchangeFailed("OAuth response exceeds \(maxBytes / (1024 * 1024)) MiB limit.")
         }
         var data = Data()
@@ -870,10 +1172,16 @@ public final class LocalAIAuthService: ObservableObject {
         for try await byte in asyncBytes {
             try Task.checkCancellation()
             if data.count >= maxBytes {
-                asyncBytes.task.cancel()
+                task.cancel()
                 throw LocalOAuthError.tokenExchangeFailed("OAuth response exceeds \(maxBytes / (1024 * 1024)) MiB limit.")
             }
             data.append(byte)
+        }
+        try Task.checkCancellation()
+        let metricsVerified = await delegate.waitForMetricsIfNeeded(for: task)
+        try Task.checkCancellation()
+        if !metricsVerified || delegate.didConnectToBlockedPeerIP(for: task) {
+            throw LocalOAuthError.tokenExchangeFailed("Blocked connection to disallowed or unverified peer IP address.")
         }
         return (data, response)
     }
@@ -1294,13 +1602,18 @@ public final class LocalAIAuthService: ObservableObject {
             primary: idClaims?.organizations ?? [],
             fallback: accessClaims?.organizations ?? []
         )
-        let mergedWorkspaces = LocalChatGPTAccountsCheckParser.merge(
+        let freshWorkspaces = LocalChatGPTAccountsCheckParser.merge(
             primary: fetchedWorkspaces,
             fallback: jwtWorkspaces
         )
 
         let matchedExisting = existingAccountID.flatMap { account(id: $0) }
             ?? accounts.first(where: { $0.kind == .chatgptLocal && !email.isEmpty && $0.email.caseInsensitiveCompare(email) == .orderedSame })
+
+        let mergedWorkspaces = LocalChatGPTAccountsCheckParser.merge(
+            primary: freshWorkspaces,
+            fallback: matchedExisting?.workspaces ?? []
+        )
 
         let accountID = matchedExisting?.id ?? UUID()
 
@@ -1322,21 +1635,26 @@ public final class LocalAIAuthService: ObservableObject {
         let planLabel = activeWS?.displayTitle ?? (planRaw.isEmpty ? "ChatGPT" : "ChatGPT \(planRaw.capitalized)")
 
         // Save tokens strictly inside KeychainVault.
-        // When re-authenticating a specific workspace (SSO) and account-level credentials already exist,
-        // write ONLY to workspace-scoped keys so shared account-level tokens are never overwritten.
+        // When re-authenticating a specific workspace (SSO) or signing into a non-Personal (Business/Edu) workspace
+        // while account-level credentials already exist, write ONLY to workspace-scoped keys so shared Personal
+        // account-level tokens are never overwritten.
         let acctAccessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
         let acctRefreshKey = WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: nil)
         let cleanPreferredWorkspaceID = preferredWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasPreferredWorkspace = (cleanPreferredWorkspaceID?.isEmpty == false)
         let hasExistingAccountCreds = hasNonEmptyKeychainValue(acctAccessKey) || hasNonEmptyKeychainValue(acctRefreshKey)
         let workspaceTargetID = (hasPreferredWorkspace ? cleanPreferredWorkspaceID : nil) ?? resolvedWorkspaceID
+        let cleanWorkspaceTargetID = workspaceTargetID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNonPersonalSignIn = (activeWS.map { $0.classification != .personal } ?? false)
+            || (WorkspaceClassification.classify(planType: planRaw) != .personal)
 
-        if hasPreferredWorkspace && hasExistingAccountCreds, let workspaceTargetID {
-            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: workspaceTargetID))
+        if (hasPreferredWorkspace || isNonPersonalSignIn) && hasExistingAccountCreds,
+           let targetWS = cleanWorkspaceTargetID, !targetWS.isEmpty {
+            KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: targetWS))
             if let refreshToken, !refreshToken.isEmpty {
-                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: workspaceTargetID))
+                KeychainVault.saveString(refreshToken, forKey: WorkspaceIsolationGuard.keychainRefreshTokenKey(accountID: accountID, workspaceID: targetWS))
             }
-        } else {
+        } else if !(isNonPersonalSignIn && hasExistingAccountCreds && !(matchedExisting?.workspaces.isEmpty ?? true)) {
             KeychainVault.saveString(accessToken, forKey: acctAccessKey)
             if let resolvedWorkspaceID {
                 KeychainVault.saveString(accessToken, forKey: WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: resolvedWorkspaceID))
@@ -1366,21 +1684,24 @@ public final class LocalAIAuthService: ObservableObject {
     }
 
     public func refreshChatGPTWorkspaces(accountID: UUID) async throws {
-        guard var record = account(id: accountID), record.kind == .chatgptLocal else {
+        guard let record = account(id: accountID), record.kind == .chatgptLocal else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
         let token = try await refreshChatGPTTokenIfNeeded(accountID: accountID, workspaceID: record.selectedWorkspaceID, force: false)
         let fetched = await fetchChatGPTWorkspaces(accessToken: token)
+        guard var latest = account(id: accountID), latest.kind == .chatgptLocal else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
         if !fetched.isEmpty {
-            record.workspaces = LocalChatGPTAccountsCheckParser.merge(primary: fetched, fallback: record.workspaces)
-            if record.selectedWorkspaceID == nil || !record.workspaces.contains(where: { $0.id == record.selectedWorkspaceID }) {
-                record.selectedWorkspaceID = record.workspaces.first(where: { !$0.isDeactivated })?.id
+            latest.workspaces = LocalChatGPTAccountsCheckParser.merge(primary: fetched, fallback: latest.workspaces)
+            if latest.selectedWorkspaceID == nil || !latest.workspaces.contains(where: { $0.id == latest.selectedWorkspaceID }) {
+                latest.selectedWorkspaceID = latest.workspaces.first(where: { !$0.isDeactivated })?.id
             }
-            if let active = record.activeWorkspace {
-                record.planLabel = active.displayTitle
+            if let active = latest.activeWorkspace {
+                latest.planLabel = active.displayTitle
             }
-            record.lastRefreshedAt = Date()
-            upsertAccount(record)
+            latest.lastRefreshedAt = Date()
+            upsertAccount(latest)
         }
     }
 
@@ -1415,7 +1736,7 @@ public final class LocalAIAuthService: ObservableObject {
         workspaceID: String?,
         force: Bool
     ) async throws -> String {
-        guard var record = account(id: accountID), record.kind == .chatgptLocal else {
+        guard let record = account(id: accountID), record.kind == .chatgptLocal else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
         let cleanWorkspaceID = workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1533,6 +1854,10 @@ public final class LocalAIAuthService: ObservableObject {
         let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
 
+        guard var latest = account(id: accountID), latest.kind == .chatgptLocal else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
+
         if usedWorkspaceRefresh && effectiveWorkspaceID != nil {
             KeychainVault.saveString(newAccess, forKey: wsAccessKey)
             if let newRefresh, !newRefresh.isEmpty {
@@ -1552,11 +1877,11 @@ public final class LocalAIAuthService: ObservableObject {
             }
         }
 
-        if !usedWorkspaceRefresh || record.selectedWorkspaceID == effectiveWorkspaceID {
-            record.tokenExpiresAt = LocalJWTClaims.decodeJWT(newAccess)?.expiresAt ?? Date().addingTimeInterval(expiresIn)
+        if !usedWorkspaceRefresh || latest.selectedWorkspaceID == effectiveWorkspaceID {
+            latest.tokenExpiresAt = LocalJWTClaims.decodeJWT(newAccess)?.expiresAt ?? Date().addingTimeInterval(expiresIn)
         }
-        record.lastRefreshedAt = Date()
-        upsertAccount(record)
+        latest.lastRefreshedAt = Date()
+        upsertAccount(latest)
         return newAccess
     }
 
@@ -1926,7 +2251,7 @@ public final class LocalAIAuthService: ObservableObject {
     }
 
     private func validCopilotSessionToken(accountID: UUID) async throws -> String {
-        guard var record = account(id: accountID), record.kind == .githubCopilot else {
+        guard let record = account(id: accountID), record.kind == .githubCopilot else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
         let sessionKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
@@ -1946,11 +2271,14 @@ public final class LocalAIAuthService: ObservableObject {
         }
 
         let refreshed = try await exchangeGitHubTokenForCopilotSession(ghToken: ghToken)
+        guard var latest = account(id: accountID), latest.kind == .githubCopilot else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
         KeychainVault.saveString(refreshed.token, forKey: sessionKey)
-        record.tokenExpiresAt = refreshed.expiresAt
-        record.planLabel = refreshed.planLabel
-        record.lastRefreshedAt = Date()
-        upsertAccount(record)
+        latest.tokenExpiresAt = refreshed.expiresAt
+        latest.planLabel = refreshed.planLabel
+        latest.lastRefreshedAt = Date()
+        upsertAccount(latest)
         return refreshed.token
     }
 
@@ -2318,7 +2646,7 @@ public final class LocalAIAuthService: ObservableObject {
     }
 
     private func refreshGoogleOAuthTokenIfNeeded(accountID: UUID) async throws -> String {
-        guard var record = account(id: accountID), record.kind == .googleGemini else {
+        guard let record = account(id: accountID), record.kind == .googleGemini else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
         let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
@@ -2358,15 +2686,18 @@ public final class LocalAIAuthService: ObservableObject {
             throw LocalOAuthError.refreshFailed("Google OAuth refresh (HTTP \(status)): \(detail)")
         }
         let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+        guard var latest = account(id: accountID), latest.kind == .googleGemini else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
         KeychainVault.saveString(newAccess, forKey: accessKey)
-        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
-        record.lastRefreshedAt = Date()
-        upsertAccount(record)
+        latest.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        latest.lastRefreshedAt = Date()
+        upsertAccount(latest)
         return newAccess
     }
 
     private func refreshAnthropicOAuthTokenIfNeeded(accountID: UUID) async throws -> String {
-        guard var record = account(id: accountID), record.kind == .anthropicClaude else {
+        guard let record = account(id: accountID), record.kind == .anthropicClaude else {
             throw WorkspaceIsolationError.missingBoundAccount
         }
         let accessKey = WorkspaceIsolationGuard.keychainAccessTokenKey(accountID: accountID, workspaceID: nil)
@@ -2408,13 +2739,16 @@ public final class LocalAIAuthService: ObservableObject {
 
         let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let expiresIn = (json["expires_in"] as? Double) ?? (json["expires_in"] as? Int).map(Double.init) ?? 3600
+        guard var latest = account(id: accountID), latest.kind == .anthropicClaude else {
+            throw WorkspaceIsolationError.missingBoundAccount
+        }
         KeychainVault.saveString(newAccess, forKey: accessKey)
         if let newRefresh, !newRefresh.isEmpty {
             KeychainVault.saveString(newRefresh, forKey: refreshKey)
         }
-        record.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
-        record.lastRefreshedAt = Date()
-        upsertAccount(record)
+        latest.tokenExpiresAt = Date().addingTimeInterval(expiresIn)
+        latest.lastRefreshedAt = Date()
+        upsertAccount(latest)
         return newAccess
     }
 

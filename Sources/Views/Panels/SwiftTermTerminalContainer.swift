@@ -1026,20 +1026,23 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 let srcCanon = WorkspaceManager.canonicalPath(src)
                 let dstCanon = WorkspaceManager.canonicalPath(dst)
-                guard srcCanon != dstCanon else {
+                let isCopy = (cmd == "cp" || cmd == "copy" || cmd == "xcopy")
+                let sameParent = WorkspaceManager.canonicalPath(src.deletingLastPathComponent())
+                    == WorkspaceManager.canonicalPath(dst.deletingLastPathComponent())
+                let isCaseOnlyRename = !isCopy
+                    && sameParent
+                    && src.lastPathComponent != dst.lastPathComponent
+                    && src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
+                guard isCaseOnlyRename || srcCanon != dstCanon else {
                     emit("\u{001B}[31m\(cmd): source and destination are identical\u{001B}[0m\n")
                     return
                 }
                 let srcPrefix = srcCanon.hasSuffix("/") ? srcCanon : (srcCanon + "/")
-                guard !dstCanon.hasPrefix(srcPrefix) else {
+                guard isCaseOnlyRename || !dstCanon.hasPrefix(srcPrefix) else {
                     emit("\u{001B}[31m\(cmd): cannot copy or move a directory into itself\u{001B}[0m\n")
                     return
                 }
-                let isCopy = (cmd == "cp" || cmd == "copy" || cmd == "xcopy")
                 if !isCopy {
-                    let sameParent = WorkspaceManager.canonicalPath(src.deletingLastPathComponent())
-                        == WorkspaceManager.canonicalPath(dst.deletingLastPathComponent())
-                    let isCaseOnlyRename = src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
                     if sameParent && (isCaseOnlyRename || !fm.fileExists(atPath: dst.path)) {
                         parent.workspace.renameItem(at: src, to: dst.lastPathComponent)
                         if !fm.fileExists(atPath: dst.path) {
@@ -2191,23 +2194,44 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             at url: URL,
             maxBytes: Int = maxTerminalFileReadBytes
         ) -> TerminalFileReadResult {
+            guard maxBytes >= 0 else { return .unreadable }
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
+                return .unreadable
+            }
+            defer { _ = Darwin.close(fd) }
+
             var st = Darwin.stat()
-            guard Darwin.lstat(url.path, &st) == 0,
-                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            guard Darwin.fstat(fd, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size >= 0 else {
                 return .unreadable
             }
             if st.st_size > Int64(maxBytes) {
                 return .tooLarge(st.st_size)
             }
-            guard let handle = try? FileHandle(forReadingFrom: url) else {
-                return .unreadable
+
+            let maxReadBytes = maxBytes < Int.max ? maxBytes + 1 : Int.max
+            var data = Data()
+            if st.st_size > 0 {
+                data.reserveCapacity(Int(min(st.st_size, Int64(maxBytes))))
             }
-            defer { try? handle.close() }
-            let data: Data
-            do {
-                data = try handle.read(upToCount: maxBytes + 1) ?? Data()
-            } catch {
-                return .unreadable
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while data.count < maxReadBytes {
+                let toRead = min(buffer.count, maxReadBytes - data.count)
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.read(fd, base, toRead)
+                }
+                if bytesRead > 0 {
+                    data.append(contentsOf: buffer[..<bytesRead])
+                } else if bytesRead == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return .unreadable
+                }
             }
             if data.count > maxBytes {
                 return .tooLarge(Int64(data.count))
@@ -2222,19 +2246,42 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             at url: URL,
             maxBytes: Int = maxTerminalFileReadBytes
         ) -> Data? {
-            var st = Darwin.stat()
-            guard Darwin.lstat(url.path, &st) == 0,
-                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
-                  st.st_size <= Int64(maxBytes),
-                  let handle = try? FileHandle(forReadingFrom: url) else {
+            guard maxBytes >= 0 else { return nil }
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
                 return nil
             }
-            defer { try? handle.close() }
-            let data: Data
-            do {
-                data = try handle.read(upToCount: maxBytes + 1) ?? Data()
-            } catch {
+            defer { _ = Darwin.close(fd) }
+
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size >= 0,
+                  st.st_size <= Int64(maxBytes) else {
                 return nil
+            }
+
+            let maxReadBytes = maxBytes < Int.max ? maxBytes + 1 : Int.max
+            var data = Data()
+            if st.st_size > 0 {
+                data.reserveCapacity(Int(min(st.st_size, Int64(maxBytes))))
+            }
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while data.count < maxReadBytes {
+                let toRead = min(buffer.count, maxReadBytes - data.count)
+                let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.read(fd, base, toRead)
+                }
+                if bytesRead > 0 {
+                    data.append(contentsOf: buffer[..<bytesRead])
+                } else if bytesRead == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return nil
+                }
             }
             guard data.count <= maxBytes else { return nil }
             return data
