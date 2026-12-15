@@ -1055,8 +1055,8 @@ public enum AIProviderClient {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 await Self.$currentQuotaAccountKey.withValue(quotaAccountKey) {
+                var reasoningParser = AgentReasoningParser()
                 do {
-                    var reasoningParser = AgentReasoningParser()
                     let emitRaw: (AgentStreamChunk) -> Void = { chunk in
                         continuation.yield(chunk)
                     }

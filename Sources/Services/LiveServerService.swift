@@ -535,19 +535,25 @@ public final class LiveServerService: ObservableObject {
         }
     }
 
+    private final class SendableWorkItemBox: @unchecked Sendable {
+        let item: DispatchWorkItem
+        init(_ item: DispatchWorkItem) { self.item = item }
+        func cancel() { item.cancel() }
+    }
+
     nonisolated private func sendAndClose(
         _ response: Data,
         on connection: NWConnection,
         timeoutSeconds: TimeInterval = 20
     ) {
-        let sendTimeout = DispatchWorkItem { [weak self, weak connection] () -> Void in
+        let sendTimeoutBox = SendableWorkItemBox(DispatchWorkItem { [weak self, weak connection] () -> Void in
             guard let connection else { return }
             self?.shareBox.unregister(connection)
             connection.cancel()
-        }
-        serverQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: sendTimeout)
+        })
+        serverQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: sendTimeoutBox.item)
         connection.send(content: response, completion: .contentProcessed { [weak self] _ in
-            sendTimeout.cancel()
+            sendTimeoutBox.cancel()
             self?.shareBox.unregister(connection)
             connection.cancel()
         })
