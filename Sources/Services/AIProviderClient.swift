@@ -2,6 +2,9 @@ import Foundation
 #if canImport(CoreFoundation)
 import CoreFoundation
 #endif
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
@@ -65,16 +68,42 @@ public struct AIChatTurn: Sendable {
 // MARK: - URL Normalization (prevents duplicate /v1/v1 or endpoint suffix duplication)
 
 public enum AIURLBuilder {
+    static func isAllowedHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func validatedHTTPURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              isAllowedHTTPURL(url) else {
+            return nil
+        }
+        return url
+    }
+
     static func normalize(_ raw: String) -> (url: String, isExactEndpoint: Bool) {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isExact: Bool
         if s.hasSuffix("#") {
             s.removeLast()
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            while s.hasSuffix("/") { s.removeLast() }
-            return (s, true)
+            isExact = true
+        } else {
+            isExact = false
         }
         while s.hasSuffix("/") { s.removeLast() }
-        return (collapseDuplicateV1(in: s), false)
+        let candidate = isExact ? s : collapseDuplicateV1(in: s)
+        guard validatedHTTPURL(candidate) != nil else {
+            return ("", isExact)
+        }
+        return (candidate, isExact)
     }
 
     static func collapseDuplicateV1(in raw: String) -> String {
@@ -96,56 +125,56 @@ public enum AIURLBuilder {
         } else if clean.hasSuffix("/messages") {
             stripped = String(clean.dropLast("/messages".count))
         } else if clean.hasSuffix("/models") {
-            return URL(string: clean)
+            return validatedHTTPURL(clean)
         } else {
             stripped = clean
         }
-        return URL(string: collapseDuplicateV1(in: stripped + "/models"))
+        return validatedHTTPURL(collapseDuplicateV1(in: stripped + "/models"))
     }
 
     public static func chatCompletionsURL(base raw: String) -> URL? {
         let (clean, isExact) = normalize(raw)
         guard !clean.isEmpty else { return nil }
         if isExact || clean.hasSuffix("/chat/completions") {
-            return URL(string: clean)
+            return validatedHTTPURL(clean)
         }
         if clean.hasSuffix("/v1/chat") {
-            return URL(string: clean + "/completions")
+            return validatedHTTPURL(clean + "/completions")
         }
-        return URL(string: collapseDuplicateV1(in: clean + "/chat/completions"))
+        return validatedHTTPURL(collapseDuplicateV1(in: clean + "/chat/completions"))
     }
 
     public static func responsesURL(base raw: String) -> URL? {
         let (clean, isExact) = normalize(raw)
         guard !clean.isEmpty else { return nil }
         if isExact || clean.hasSuffix("/responses") {
-            return URL(string: clean)
+            return validatedHTTPURL(clean)
         }
         if clean.hasSuffix("/chat/completions") {
             let root = String(clean.dropLast("/chat/completions".count))
-            return URL(string: collapseDuplicateV1(in: root + "/responses"))
+            return validatedHTTPURL(collapseDuplicateV1(in: root + "/responses"))
         }
-        return URL(string: collapseDuplicateV1(in: clean + "/responses"))
+        return validatedHTTPURL(collapseDuplicateV1(in: clean + "/responses"))
     }
 
     public static func anthropicMessagesURL(base raw: String) -> URL? {
         let (clean, isExact) = normalize(raw)
         guard !clean.isEmpty else { return nil }
         if isExact || clean.hasSuffix("/messages") {
-            return URL(string: clean)
+            return validatedHTTPURL(clean)
         }
-        return URL(string: collapseDuplicateV1(in: clean + "/messages"))
+        return validatedHTTPURL(collapseDuplicateV1(in: clean + "/messages"))
     }
 
     public static func geminiStreamURL(base raw: String, model: String) -> URL? {
         let (clean, isExact) = normalize(raw)
         guard !clean.isEmpty else { return nil }
         if isExact || clean.contains(":streamGenerateContent") {
-            return URL(string: clean)
+            return validatedHTTPURL(clean)
         }
         let modelPath = model.hasPrefix("models/") ? String(model.dropFirst(7)) : model
         let encodedModelPath = modelPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelPath
-        return URL(string: "\(clean)/models/\(encodedModelPath):streamGenerateContent?alt=sse")
+        return validatedHTTPURL("\(clean)/models/\(encodedModelPath):streamGenerateContent?alt=sse")
     }
 }
 
@@ -202,33 +231,308 @@ public struct AICustomPostInspectionResult: Identifiable, Sendable {
     }
 }
 
+// MARK: - Hardened Redirect Guard Delegate
+
+private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let origMethod = task.originalRequest?.httpMethod?.uppercased()
+        let nextMethod = request.httpMethod?.uppercased()
+        if origMethod == "HEAD" || nextMethod == "HEAD" {
+            completionHandler(nil)
+            return
+        }
+
+        guard let targetURL = request.url,
+              let targetScheme = targetURL.scheme?.lowercased(),
+              (targetScheme == "http" || targetScheme == "https"),
+              targetURL.user == nil,
+              targetURL.password == nil,
+              let rawTargetHost = targetURL.host,
+              !rawTargetHost.isEmpty else {
+            completionHandler(nil)
+            return
+        }
+
+        let origURL = task.originalRequest?.url
+        let prevURL = response.url
+        let origScheme = origURL?.scheme?.lowercased()
+        let prevScheme = prevURL?.scheme?.lowercased()
+        if (origScheme == "https" || prevScheme == "https") && targetScheme != "https" {
+            completionHandler(nil)
+            return
+        }
+
+        if Self.isCloudMetadataHost(rawTargetHost) {
+            completionHandler(nil)
+            return
+        }
+
+        let origHost = origURL?.host ?? prevURL?.host ?? ""
+        let originalWasPublic = !origHost.isEmpty && !Self.isNonPublicOrLocalHostLiteral(origHost)
+        if originalWasPublic && !Self.isSafePublicHost(rawTargetHost) {
+            completionHandler(nil)
+            return
+        }
+
+        let targetHostNorm = Self.cleanHostLiteral(rawTargetHost)
+        let targetPort = Self.effectivePort(for: targetURL)
+        let origCrossOrigin = origURL.map {
+            ($0.scheme?.lowercased() ?? "") != targetScheme
+                || Self.cleanHostLiteral($0.host ?? "") != targetHostNorm
+                || Self.effectivePort(for: $0) != targetPort
+        } ?? true
+        let prevCrossOrigin = prevURL.map {
+            ($0.scheme?.lowercased() ?? "") != targetScheme
+                || Self.cleanHostLiteral($0.host ?? "") != targetHostNorm
+                || Self.effectivePort(for: $0) != targetPort
+        } ?? true
+
+        if origCrossOrigin || prevCrossOrigin {
+            let isMutatingOrHasBody = (origMethod != "GET" && origMethod != nil)
+                || (nextMethod != "GET" && nextMethod != nil)
+                || request.httpBody != nil
+                || request.httpBodyStream != nil
+            if isMutatingOrHasBody {
+                completionHandler(nil)
+                return
+            }
+
+            var sanitized = request
+            let blockedExact: Set<String> = [
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "x-api-key",
+                "x-goog-api-key",
+                "chatgpt-account-id"
+            ]
+            let sensitiveSubstrings = ["auth", "token", "key", "secret", "cookie"]
+            if let existing = sanitized.allHTTPHeaderFields {
+                for headerName in existing.keys {
+                    let lowered = headerName.lowercased()
+                    if blockedExact.contains(lowered)
+                        || sensitiveSubstrings.contains(where: { lowered.contains($0) }) {
+                        sanitized.setValue(nil, forHTTPHeaderField: headerName)
+                    }
+                }
+            }
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "x-api-key")
+            sanitized.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
+            sanitized.setValue(nil, forHTTPHeaderField: "ChatGPT-Account-Id")
+            completionHandler(sanitized)
+            return
+        }
+
+        completionHandler(request)
+    }
+
+    private static func effectivePort(for url: URL) -> Int {
+        if let port = url.port { return port }
+        return url.scheme?.lowercased() == "https" ? 443 : 80
+    }
+
+    private static func cleanHostLiteral(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    private static func isCloudMetadataHost(_ rawHost: String) -> Bool {
+        let host = cleanHostLiteral(rawHost)
+        if host == "169.254.169.254"
+            || host == "169.254.170.2"
+            || host == "100.100.100.200"
+            || host == "fd00:ec2::254"
+            || host == "metadata"
+            || host == "metadata.google.internal"
+            || host == "metadata.goog"
+            || host == "instance-data" {
+            return true
+        }
+        return false
+    }
+
+    private static func isNonPublicOrLocalHostLiteral(_ rawHost: String) -> Bool {
+        let host = cleanHostLiteral(rawHost)
+        guard !host.isEmpty else { return true }
+        let blockedExact: Set<String> = [
+            "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+            "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
+            "kubernetes", "kubernetes.default", "kubernetes.default.svc"
+        ]
+        if blockedExact.contains(host) { return true }
+        let blockedSuffixes = [
+            ".localhost", ".local", ".internal", ".localdomain",
+            ".home.arpa", ".lan", ".intranet", ".corp", ".localnet"
+        ]
+        if blockedSuffixes.contains(where: { host.hasSuffix($0) }) { return true }
+        #if canImport(Darwin)
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return !isPublicIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return !isPublicIPv6(v6)
+        }
+        #endif
+        if !host.contains(".") { return true }
+        return false
+    }
+
+    #if canImport(Darwin)
+    private static func isPublicIPv4(_ addr: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        let b2 = (ip >> 8) & 0xFF
+        if b0 == 0 { return false }
+        if b0 == 10 { return false }
+        if b0 == 100 && (b1 & 0xC0) == 64 { return false }
+        if b0 == 127 { return false }
+        if b0 == 169 && b1 == 254 { return false }
+        if b0 == 172 && (b1 & 0xF0) == 16 { return false }
+        if b0 == 192 && b1 == 0 && b2 == 0 { return false }
+        if b0 == 192 && b1 == 0 && b2 == 2 { return false }
+        if b0 == 192 && b1 == 168 { return false }
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false }
+        if b0 == 198 && b1 == 51 && b2 == 100 { return false }
+        if b0 == 203 && b1 == 0 && b2 == 113 { return false }
+        if b0 >= 224 { return false }
+        return true
+    }
+
+    private static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        let bytes: [UInt8] = withUnsafeBytes(of: &copy) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        if bytes.allSatisfy({ $0 == 0 }) { return false }
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return false }
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false }
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if (bytes[0] & 0xFE) == 0xFC { return false }
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false }
+        if bytes[0] == 0xFF { return false }
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return false }
+        if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) { return false }
+        return true
+    }
+    #endif
+
+    private static func isSafePublicHost(_ rawHost: String) -> Bool {
+        let host = cleanHostLiteral(rawHost)
+        guard !host.isEmpty, !isNonPublicOrLocalHostLiteral(host) else { return false }
+        #if canImport(Darwin)
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isPublicIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isPublicIPv6(v6)
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(host, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                guard isPublicIPv4(sin.sin_addr) else { return false }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                guard isPublicIPv6(sin6.sin6_addr) else { return false }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+        #else
+        return AgentToolkitV3Core.isAllowedAgentHTTPURL("https://\(host)", allowedLiveServerPort: nil)
+        #endif
+    }
+}
+
 // MARK: - Generic Provider Client (model discovery + realtime streaming)
 
 public enum AIProviderClient {
+    private static let redirectGuardDelegate = AIProviderRedirectGuardDelegate()
+
     private static let session: URLSession = {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 180
         cfg.timeoutIntervalForResource = 900
         cfg.waitsForConnectivity = false
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.urlCredentialStorage = nil
         cfg.allowsConstrainedNetworkAccess = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.multipathServiceType = .none
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: redirectGuardDelegate, delegateQueue: nil)
     }()
 
     private static let streamingSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 300
         cfg.timeoutIntervalForResource = 900
         cfg.waitsForConnectivity = false
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.urlCredentialStorage = nil
         cfg.allowsConstrainedNetworkAccess = true
         cfg.allowsExpensiveNetworkAccess = true
         cfg.multipathServiceType = .none
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: redirectGuardDelegate, delegateQueue: nil)
     }()
 
     private final class PrewarmTracker: @unchecked Sendable {
@@ -897,6 +1201,13 @@ public enum AIProviderClient {
                     }
                     continuation.finish()
                 } catch {
+                    let flushed = reasoningParser.flush()
+                    if !flushed.thinkingText.isEmpty {
+                        continuation.yield(.thinking(flushed.thinkingText))
+                    }
+                    if !flushed.visibleText.isEmpty {
+                        continuation.yield(.text(flushed.visibleText))
+                    }
                     continuation.finish(throwing: error)
                 }
                 }
@@ -1263,7 +1574,7 @@ public enum AIProviderClient {
             let endpointString = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "https://chatgpt.com/backend-api/codex/responses"
                 : base.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsed = URL(string: endpointString) else {
+            guard let parsed = AIURLBuilder.validatedHTTPURL(endpointString) else {
                 throw AIProviderError.invalidURL(endpointString)
             }
             url = parsed
@@ -1376,7 +1687,10 @@ public enum AIProviderClient {
                 if eventType == "response.failed" || eventType == "error" {
                     let errObj = nonNullError(from: event)
                         ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
-                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
+                    let statusCode = errObj.flatMap { extractHTTPStatusCode(from: $0) }
+                        ?? extractHTTPStatusCode(from: event)
+                        ?? 0
+                    throw AIProviderError.http(statusCode, errObj.map { messageText(from: $0) } ?? "Responses API error")
                 }
 
                 if eventType == "response.reasoning_summary_text.delta"
@@ -1475,7 +1789,7 @@ public enum AIProviderClient {
                     }
                 }
 
-                if eventType == "response.completed" || eventType == "response.done" {
+                if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
                     let respObj = (event["response"] as? [String: Any]) ?? event
                     if let usage = respObj["usage"] as? [String: Any] {
                         let inTok = intValue(usage["input_tokens"]) ?? intValue(usage["prompt_tokens"]) ?? 0
@@ -1512,6 +1826,14 @@ public enum AIProviderClient {
                     produced = true
                     emitText(completedFallbackText)
                 } else if let obj = jsonObject(leftover) {
+                    let respObj = (obj["response"] as? [String: Any]) ?? obj
+                    if let usage = respObj["usage"] as? [String: Any] {
+                        let inTok = intValue(usage["input_tokens"]) ?? intValue(usage["prompt_tokens"]) ?? 0
+                        let outTok = intValue(usage["output_tokens"]) ?? intValue(usage["completion_tokens"]) ?? 0
+                        if inTok > 0 || outTok > 0 {
+                            emit(.usage(inputTokens: inTok, outputTokens: outTok))
+                        }
+                    }
                     emitCompletedFunctionCalls(from: obj)
                     if let extracted = extractResponsesOutputText(from: obj) {
                         produced = true
@@ -1760,7 +2082,12 @@ public enum AIProviderClient {
         // Non-streaming JSON fallback
         if !produced, let obj = jsonObject(leftover) {
             if let usage = obj["usage"] as? [String: Any] {
-                inputTokens = intValue(usage["input_tokens"]) ?? inputTokens
+                let baseIn = intValue(usage["input_tokens"])
+                let cacheRead = intValue(usage["cache_read_input_tokens"])
+                let cacheCreate = intValue(usage["cache_creation_input_tokens"])
+                if baseIn != nil || cacheRead != nil || cacheCreate != nil {
+                    inputTokens = (baseIn ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0)
+                }
                 outputTokens = intValue(usage["output_tokens"]) ?? outputTokens
             }
             if let contentBlocks = obj["content"] as? [[String: Any]] {
@@ -1846,6 +2173,8 @@ public enum AIProviderClient {
 
         var blockedFinishReason: String? = nil
         var lastInputTokens = 0
+        var lastCandidateTokens = 0
+        var lastThoughtsTokens = 0
         var lastOutputTokens = 0
         let blockedFinishReasons: Set<String> = [
             "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "LANGUAGE"
@@ -1858,7 +2187,9 @@ public enum AIProviderClient {
             }
             if let usage = event["usageMetadata"] as? [String: Any] {
                 if let inTok = intValue(usage["promptTokenCount"]) { lastInputTokens = inTok }
-                if let outTok = intValue(usage["candidatesTokenCount"]) { lastOutputTokens = outTok }
+                if let candTok = intValue(usage["candidatesTokenCount"]) { lastCandidateTokens = candTok }
+                if let thoughtsTok = intValue(usage["thoughtsTokenCount"]) { lastThoughtsTokens = thoughtsTok }
+                lastOutputTokens = lastCandidateTokens + lastThoughtsTokens
             }
             guard let candidates = event["candidates"] as? [[String: Any]],
                   let firstCandidate = candidates.first else { return false }
@@ -1932,7 +2263,10 @@ public enum AIProviderClient {
                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 for item in arr {
                     if let err = nonNullError(from: item) {
-                        throw AIProviderError.http(0, messageText(from: err))
+                        throw AIProviderError.http(
+                            extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: item) ?? 0,
+                            messageText(from: err)
+                        )
                     }
                     if try emitGeminiEvent(item) {
                         produced = true
@@ -2120,7 +2454,8 @@ public enum AIProviderClient {
         history.map { turn in
             let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
             if validImages.isEmpty {
-                return ["role": turn.role.rawValue, "content": turn.text]
+                let safeText = turn.text.isEmpty ? " " : turn.text
+                return ["role": turn.role.rawValue, "content": safeText]
             }
             var blocks: [[String: Any]] = validImages.map { img in
                 [
@@ -2284,7 +2619,7 @@ public enum AIProviderClient {
         let endpointString = base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "https://chatgpt.com/backend-api/codex/responses"
             : base.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: endpointString) else {
+        guard let url = AIURLBuilder.validatedHTTPURL(endpointString) else {
             throw AIProviderError.invalidURL(endpointString)
         }
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2339,7 +2674,10 @@ public enum AIProviderClient {
                 if eventType == "response.failed" || eventType == "error" {
                     let errObj = nonNullError(from: event)
                         ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
-                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "ChatGPT Codex endpoint error")
+                    let statusCode = errObj.flatMap { extractHTTPStatusCode(from: $0) }
+                        ?? extractHTTPStatusCode(from: event)
+                        ?? 0
+                    throw AIProviderError.http(statusCode, errObj.map { messageText(from: $0) } ?? "ChatGPT Codex endpoint error")
                 }
                 if eventType == "response.output_text.delta",
                    let delta = event["delta"] as? String, !delta.isEmpty {
@@ -2354,7 +2692,7 @@ public enum AIProviderClient {
                     emit(content)
                     return
                 }
-                if (eventType == "response.completed" || eventType == "response.done") && completedFallbackText.isEmpty {
+                if (eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete") && completedFallbackText.isEmpty {
                     completedFallbackText = extractResponsesOutputText(from: event) ?? ""
                 }
             }
@@ -2594,7 +2932,10 @@ public enum AIProviderClient {
                 if eventType == "response.failed" || eventType == "error" {
                     let errObj = nonNullError(from: event)
                         ?? (event["response"] as? [String: Any]).flatMap { nonNullError(from: $0) }
-                    throw AIProviderError.http(0, errObj.map { messageText(from: $0) } ?? "Responses API error")
+                    let statusCode = errObj.flatMap { extractHTTPStatusCode(from: $0) }
+                        ?? extractHTTPStatusCode(from: event)
+                        ?? 0
+                    throw AIProviderError.http(statusCode, errObj.map { messageText(from: $0) } ?? "Responses API error")
                 }
                 if eventType == "response.output_text.delta",
                    let delta = event["delta"] as? String, !delta.isEmpty {
@@ -2610,7 +2951,7 @@ public enum AIProviderClient {
                     emit(content)
                     return
                 }
-                if (eventType == "response.completed" || eventType == "response.done") && completedFallbackText.isEmpty {
+                if (eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete") && completedFallbackText.isEmpty {
                     completedFallbackText = extractResponsesOutputText(from: event) ?? ""
                 }
             }
@@ -2879,7 +3220,10 @@ public enum AIProviderClient {
                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 for item in arr {
                     if let err = nonNullError(from: item) {
-                        throw AIProviderError.http(0, messageText(from: err))
+                        throw AIProviderError.http(
+                            extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: item) ?? 0,
+                            messageText(from: err)
+                        )
                     }
                     if try emitGeminiEvent(item) {
                         produced = true
@@ -2981,7 +3325,7 @@ public enum AIProviderClient {
                 "{{api_key}}": encodedKey
             ]
         )
-        guard let url = URL(string: rawURL), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        guard let url = AIURLBuilder.validatedHTTPURL(rawURL) else {
             throw AIProviderError.invalidURL(config.endpointURL)
         }
 
@@ -3259,19 +3603,18 @@ public enum AIProviderClient {
                 throw AIProviderError.emptyResponse
             }
         } else {
-            let (data, response) = try await streamingSession.data(for: built.request)
-            if let http = response as? HTTPURLResponse {
-                if let qKey = Self.currentQuotaAccountKey {
-                    AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
-                }
-                if !(200..<300).contains(http.statusCode) {
-                    throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
-                }
-            }
+            let (data, _) = try await readBoundedResponseData(
+                from: streamingSession,
+                for: built.request,
+                maxBytes: 8 * 1024 * 1024
+            )
             if let json = try? JSONSerialization.jsonObject(with: data) {
                 if let dict = json as? [String: Any] {
                     if let err = nonNullError(from: dict) {
-                        throw AIProviderError.http(0, messageText(from: err))
+                        throw AIProviderError.http(
+                            extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: dict) ?? 0,
+                            messageText(from: err)
+                        )
                     }
                     if let text = extractDeltaOrFullText(
                         from: dict,
@@ -3340,6 +3683,8 @@ public enum AIProviderClient {
         var extracted = ""
         var lineBuffer: [UInt8] = []
         var eventDataLines: [String] = []
+        var eventDataBytes = 0
+        let maxInspectorEventBytes = 4 * 1024 * 1024
         var lastPublishAt = CFAbsoluteTimeGetCurrent()
 
         func makeSnapshot(error: String? = nil) -> AICustomPostInspectionResult {
@@ -3358,7 +3703,7 @@ public enum AIProviderClient {
             )
         }
 
-        func consumeInspectorSSELine(_ bytesLine: [UInt8]) {
+        func consumeInspectorSSELine(_ bytesLine: [UInt8]) throws {
             var slice = bytesLine
             if slice.last == 0x0D { slice.removeLast() }
             let line = String(decoding: slice, as: UTF8.self)
@@ -3366,6 +3711,7 @@ public enum AIProviderClient {
             if trimmed.isEmpty {
                 let payload = eventDataLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 eventDataLines.removeAll(keepingCapacity: true)
+                eventDataBytes = 0
                 if !payload.isEmpty && payload != "[DONE]", let obj = jsonObject(payload) {
                     if let chunk = extractDeltaOrFullText(
                         from: obj,
@@ -3380,20 +3726,31 @@ public enum AIProviderClient {
                 var val = String(trimmed.dropFirst(5))
                 if val.hasPrefix(" ") { val.removeFirst() }
                 if val.trimmingCharacters(in: .whitespaces) != "[DONE]" {
-                    if !eventDataLines.isEmpty, jsonObject(eventDataLines.joined(separator: "\n")) != nil {
-                        let payload = eventDataLines.joined(separator: "\n")
+                    if !eventDataLines.isEmpty,
+                       eventDataLines.count <= 8,
+                       eventDataBytes <= 256 * 1024,
+                       let firstLine = eventDataLines.first?.trimmingCharacters(in: .whitespaces),
+                       let lastLine = eventDataLines.last?.trimmingCharacters(in: .whitespaces),
+                       firstLine.hasPrefix("{"),
+                       lastLine.hasSuffix("}"),
+                       let obj = jsonObject(eventDataLines.joined(separator: "\n")) {
                         eventDataLines.removeAll(keepingCapacity: true)
-                        if let obj = jsonObject(payload),
-                           let chunk = extractDeltaOrFullText(
-                               from: obj,
-                               primaryPath: config.streamDeltaPath,
-                               fallbackPath: config.streamEventTextFallback,
-                               isFinalPass: false
-                           ) {
+                        eventDataBytes = 0
+                        if let chunk = extractDeltaOrFullText(
+                            from: obj,
+                            primaryPath: config.streamDeltaPath,
+                            fallbackPath: config.streamEventTextFallback,
+                            isFinalPass: false
+                        ) {
                             extracted += chunk
                         }
                     }
+                    let additionBytes = val.utf8.count + (eventDataLines.isEmpty ? 0 : 1)
+                    if eventDataBytes + additionBytes > maxInspectorEventBytes {
+                        throw AIProviderError.invalidResponse
+                    }
                     eventDataLines.append(val)
+                    eventDataBytes += additionBytes
                 }
             } else if config.useSSEResponse && eventDataLines.isEmpty,
                       trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
@@ -3435,7 +3792,7 @@ public enum AIProviderClient {
                 }
                 if byte == 0x0A || byte == 0x0D {
                     if byte == 0x0D { pendingCR = true }
-                    consumeInspectorSSELine(lineBuffer)
+                    try consumeInspectorSSELine(lineBuffer)
                     lineBuffer.removeAll(keepingCapacity: true)
                 } else {
                     lineBuffer.append(byte)
@@ -3448,9 +3805,9 @@ public enum AIProviderClient {
                 if rawData.count > 2_000_000 { break }
             }
             if !lineBuffer.isEmpty {
-                consumeInspectorSSELine(lineBuffer)
+                try consumeInspectorSSELine(lineBuffer)
             }
-            consumeInspectorSSELine([])
+            try consumeInspectorSSELine([])
 
             if extracted.isEmpty {
                 let rawText = String(decoding: trimIncompleteTrailingUTF8(rawData), as: UTF8.self)
@@ -3535,6 +3892,7 @@ public enum AIProviderClient {
             if !(200..<300).contains(http.statusCode) {
                 var body = Data()
                 for try await byte in bytes {
+                    try Task.checkCancellation()
                     body.append(byte)
                     if body.count > 32_000 { break }
                 }
@@ -3543,24 +3901,34 @@ public enum AIProviderClient {
         }
 
         let maxSSELineBytes = 4 * 1024 * 1024
+        let maxSSEEventBytes = 4 * 1024 * 1024
         let maxSSELeftoverBytes = 1 * 1024 * 1024
         var lineBytes: [UInt8] = []
         var eventDataLines: [String] = []
+        var eventDataBytes = 0
         var leftoverBytes: [UInt8] = []
         var firstNDJSONLineBytes: [UInt8] = []
         var ndjsonLineCount = 0
+
+        func emitParsedSSEEvent(_ event: [String: Any]) throws {
+            if let err = nonNullError(from: event) {
+                throw AIProviderError.http(
+                    extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: event) ?? 0,
+                    messageText(from: err)
+                )
+            }
+            try onEvent(event)
+        }
 
         func flushSSEEvent() throws -> Bool {
             guard !eventDataLines.isEmpty else { return false }
             let payload = eventDataLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             eventDataLines.removeAll(keepingCapacity: true)
+            eventDataBytes = 0
             if payload.isEmpty { return false }
             if payload == "[DONE]" { return true }
             guard let event = jsonObject(payload) else { return false }
-            if let err = nonNullError(from: event) {
-                throw AIProviderError.http(0, messageText(from: err))
-            }
-            try onEvent(event)
+            try emitParsedSSEEvent(event)
             return false
         }
 
@@ -3584,17 +3952,34 @@ public enum AIProviderClient {
                     _ = try flushSSEEvent()
                     return true
                 }
-                if !eventDataLines.isEmpty, jsonObject(eventDataLines.joined(separator: "\n")) != nil {
-                    if try flushSSEEvent() { return true }
+                if !eventDataLines.isEmpty,
+                   eventDataLines.count <= 8,
+                   eventDataBytes <= 256 * 1024,
+                   let firstLine = eventDataLines.first?.trimmingCharacters(in: .whitespaces),
+                   let lastLine = eventDataLines.last?.trimmingCharacters(in: .whitespaces),
+                   firstLine.hasPrefix("{"),
+                   lastLine.hasSuffix("}"),
+                   let parsedEvent = jsonObject(eventDataLines.joined(separator: "\n")) {
+                    eventDataLines.removeAll(keepingCapacity: true)
+                    eventDataBytes = 0
+                    try emitParsedSSEEvent(parsedEvent)
+                }
+                let additionBytes = value.utf8.count + (eventDataLines.isEmpty ? 0 : 1)
+                if eventDataBytes + additionBytes > maxSSEEventBytes {
+                    throw AIProviderError.invalidResponse
                 }
                 eventDataLines.append(value)
+                eventDataBytes += additionBytes
             } else if trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") {
                 // SSE control fields
             } else if eventDataLines.isEmpty && leftoverBytes.isEmpty,
                       trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
                       let obj = jsonObject(trimmed) {
                 if let err = nonNullError(from: obj) {
-                    throw AIProviderError.http(0, messageText(from: err))
+                    throw AIProviderError.http(
+                        extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: obj) ?? 0,
+                        messageText(from: err)
+                    )
                 }
                 ndjsonLineCount += 1
                 if ndjsonLineCount == 1 {
@@ -3645,16 +4030,53 @@ public enum AIProviderClient {
         let leftover = String(decoding: effectiveLeftoverBytes, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let obj = jsonObject(leftover), let err = nonNullError(from: obj) {
-            throw AIProviderError.http(0, messageText(from: err))
+            throw AIProviderError.http(
+                extractHTTPStatusCode(from: err) ?? extractHTTPStatusCode(from: obj) ?? 0,
+                messageText(from: err)
+            )
         }
         return leftover
     }
 
-    private static func fetchJSON(_ request: URLRequest) async throws -> Any {
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
+    private static func readBoundedResponseData(
+        from targetSession: URLSession,
+        for request: URLRequest,
+        maxBytes: Int
+    ) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await targetSession.bytes(for: request)
+        var data = Data()
+        if let http = response as? HTTPURLResponse {
+            if let qKey = Self.currentQuotaAccountKey {
+                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
+            }
+            if !(200..<300).contains(http.statusCode) {
+                for try await byte in bytes {
+                    try Task.checkCancellation()
+                    data.append(byte)
+                    if data.count >= 32_000 { break }
+                }
+                throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
+            }
+            if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                throw AIProviderError.invalidResponse
+            }
         }
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                throw AIProviderError.invalidResponse
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
+
+    private static func fetchJSON(_ request: URLRequest) async throws -> Any {
+        let (data, _) = try await readBoundedResponseData(
+            from: session,
+            for: request,
+            maxBytes: 4 * 1024 * 1024
+        )
         return try JSONSerialization.jsonObject(with: data)
     }
 
@@ -3743,6 +4165,51 @@ public enum AIProviderClient {
             return nil
         }
         return raw
+    }
+
+    private static func extractHTTPStatusCode(from error: Any) -> Int? {
+        func validStatus(_ value: Int?) -> Int? {
+            guard let value, (100...599).contains(value) else { return nil }
+            return value
+        }
+        func parseCode(_ raw: Any?) -> Int? {
+            if let n = intValue(raw) {
+                return validStatus(n)
+            }
+            if let s = raw as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let n = Int(trimmed) {
+                    return validStatus(n)
+                }
+                switch trimmed.lowercased() {
+                case "rate_limit_exceeded", "rate_limit_error", "resource_exhausted", "too_many_requests":
+                    return 429
+                case "overloaded_error", "service_unavailable":
+                    return 503
+                case "invalid_api_key", "authentication_error", "unauthorized":
+                    return 401
+                case "permission_error", "forbidden":
+                    return 403
+                case "not_found_error", "model_not_found":
+                    return 404
+                default:
+                    return nil
+                }
+            }
+            return nil
+        }
+        guard let dict = error as? [String: Any] else { return nil }
+        if let code = parseCode(dict["status_code"])
+            ?? parseCode(dict["statusCode"])
+            ?? parseCode(dict["http_status"])
+            ?? parseCode(dict["code"])
+            ?? parseCode(dict["status"]) {
+            return code
+        }
+        if let nested = dict["error"] {
+            return extractHTTPStatusCode(from: nested)
+        }
+        return nil
     }
 
     private static func messageText(from error: Any) -> String {

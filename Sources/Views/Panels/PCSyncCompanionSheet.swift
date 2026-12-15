@@ -1,10 +1,148 @@
+import CryptoKit
 import SwiftUI
 import UIKit
+
+public struct PendingSyncPairingProposal: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let rawPairingURL: String
+    public let relayURL: String?
+    public let lanURL: String?
+    public let wanURL: String?
+    public let roomIDPreview: String?
+    public let tokenFingerprint: String?
+    public let pinPreview: String?
+
+    public static func parse(from url: URL) -> PendingSyncPairingProposal? {
+        guard url.scheme?.lowercased() == "3012sync" else { return nil }
+        return parse(rawString: url.absoluteString)
+    }
+
+    public static func parse(rawString: String) -> PendingSyncPairingProposal? {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("3012sync://"),
+              let comps = URLComponents(string: trimmed),
+              let items = comps.queryItems else {
+            return nil
+        }
+
+        var parsedRelay: String?
+        var parsedKey: String?
+        var parsedPin: String?
+        var parsedLAN: String?
+        var parsedWAN: String?
+        var parsedToken: String?
+        var updated = false
+
+        for item in items {
+            guard let val = item.value, !val.isEmpty else { continue }
+            switch item.name.lowercased() {
+            case "relay":
+                guard isValidPairingURL(val) else { return nil }
+                parsedRelay = val
+                updated = true
+            case "key":
+                guard isValidPairingToken(val) else { return nil }
+                parsedKey = val
+                updated = true
+            case "pin":
+                guard isValidPairingPIN(val) else { return nil }
+                parsedPin = val
+                updated = true
+            case "lan", "ws":
+                guard isValidPairingURL(val) else { return nil }
+                parsedLAN = val
+                updated = true
+            case "wan", "wss", "tunnel", "internet":
+                guard isValidPairingURL(val) else { return nil }
+                parsedWAN = val
+                updated = true
+            case "token", "secret":
+                guard isValidPairingToken(val) else { return nil }
+                parsedToken = val
+                updated = true
+            default:
+                break
+            }
+        }
+        guard updated else { return nil }
+
+        let effectiveSecret = parsedKey ?? parsedToken ?? parsedPin
+        let roomIDPreview: String? = effectiveSecret.map { secret in
+            let fullRoom = PCSyncService.deriveRoomID(secret: secret)
+            return "\(fullRoom.prefix(12))…\(fullRoom.suffix(6))"
+        }
+        let tokenSecret = parsedKey ?? parsedToken
+        let tokenFingerprint: String? = tokenSecret.map { secret in
+            let digest = SHA256.hash(data: Data(secret.utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            return "sha256:\(hex.prefix(12))"
+        }
+        let pinPreview: String? = parsedPin.map { pin in
+            pin.count <= 2
+                ? String(repeating: "•", count: pin.count)
+                : "\(pin.prefix(2))••\(pin.suffix(2))"
+        }
+
+        return PendingSyncPairingProposal(
+            id: UUID(),
+            rawPairingURL: trimmed,
+            relayURL: parsedRelay,
+            lanURL: parsedLAN,
+            wanURL: parsedWAN,
+            roomIDPreview: roomIDPreview,
+            tokenFingerprint: tokenFingerprint,
+            pinPreview: pinPreview
+        )
+    }
+
+    private static func isValidPairingURL(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 1024 else { return false }
+        let forbiddenMeta: Set<UnicodeScalar> = ["'", "\"", ";", "&", "|", "$", "`", "\\"]
+        for scalar in raw.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F
+                || CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar)
+                || forbiddenMeta.contains(scalar) {
+                return false
+            }
+        }
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss",
+              comps.user == nil,
+              comps.password == nil,
+              let host = comps.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidPairingToken(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 128 else { return false }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E
+                || v == 0x5F
+                || v == 0x3A
+                || v == 0x2D
+        }
+    }
+
+    private static func isValidPairingPIN(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 16 else { return false }
+        return raw.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+    }
+}
 
 public struct PCSyncCompanionSheet: View {
     @ObservedObject private var pcSync: PCSyncService
     @ObservedObject private var workspace: WorkspaceManager
     @ObservedObject private var preferences: EditorPreferences
+    @Binding private var pendingPairingProposal: PendingSyncPairingProposal?
     @Environment(\.dismiss) private var dismiss
 
     @State private var pinInput: String = ""
@@ -30,11 +168,13 @@ public struct PCSyncCompanionSheet: View {
     public init(
         pcSync: PCSyncService,
         workspace: WorkspaceManager,
-        preferences: EditorPreferences
+        preferences: EditorPreferences,
+        pendingPairingProposal: Binding<PendingSyncPairingProposal?> = .constant(nil)
     ) {
         self.pcSync = pcSync
         self.workspace = workspace
         self.preferences = preferences
+        self._pendingPairingProposal = pendingPairingProposal
     }
 
     private static func containsShellOrControlCharacters(_ value: String) -> Bool {
@@ -173,6 +313,9 @@ public struct PCSyncCompanionSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             Form {
+                if let proposal = pendingPairingProposal {
+                    pendingPairingProposalSection(proposal)
+                }
                 statusSection
                 quickPairSection
                 pcSetupSection
@@ -198,6 +341,98 @@ public struct PCSyncCompanionSheet: View {
                     SyncReviewSheet(workspace: workspace)
                 }
             }
+        }
+    }
+
+    // MARK: - Pending Deep-Link Pairing Confirmation
+
+    private func pendingPairingProposalSection(_ proposal: PendingSyncPairingProposal) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.title3)
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(preferences.tr("Xác nhận liên kết ghép nối PC Sync", "Confirm PC Sync Pairing Link"))
+                            .font(.subheadline.bold())
+                        Text(preferences.tr(
+                            "Liên kết 3012sync:// muốn ghi đè cấu hình đồng bộ. Chỉ xác nhận nếu bạn tự tạo liên kết này từ máy tính tin cậy.",
+                            "A 3012sync:// link wants to update your PC Sync configuration. Confirm only if you generated it from a trusted computer."
+                        ))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let relay = proposal.relayURL {
+                        proposalDetailRow(label: "Relay URL", value: relay)
+                    } else if proposal.lanURL == nil && proposal.wanURL == nil {
+                        proposalDetailRow(label: "Relay URL", value: pcSync.relayServerURL.isEmpty ? PCSyncService.defaultRelayBaseURL : pcSync.relayServerURL)
+                    }
+                    if let lan = proposal.lanURL {
+                        proposalDetailRow(label: "LAN URL", value: lan)
+                    }
+                    if let wan = proposal.wanURL {
+                        proposalDetailRow(label: "WAN / Tunnel", value: wan)
+                    }
+                    if let room = proposal.roomIDPreview {
+                        proposalDetailRow(label: "Room ID", value: room)
+                    }
+                    if let fingerprint = proposal.tokenFingerprint {
+                        proposalDetailRow(label: preferences.tr("Dấu vân tay Token", "Token Fingerprint"), value: fingerprint)
+                    }
+                    if let pinPreview = proposal.pinPreview {
+                        proposalDetailRow(label: "PIN", value: pinPreview)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10))
+                .cornerRadius(8)
+
+                HStack(spacing: 10) {
+                    IDEActionButton(prominence: .prominent, tint: .orange, fullWidth: true, compact: true) {
+                        guard !BiometricVaultService.shared.isLocked else { return }
+                        let rawURL = proposal.rawPairingURL
+                        pendingPairingProposal = nil
+                        if pcSync.applyPairingString(rawURL) {
+                            copiedMessage = preferences.tr("Đã xác nhận & áp dụng ghép nối PC Sync!", "Confirmed & applied PC Sync pairing!")
+                            Task { () -> Void in
+                                await pcSync.connectAuto()
+                            }
+                        } else {
+                            copiedMessage = preferences.tr("Liên kết ghép nối không hợp lệ.", "Invalid pairing link.")
+                        }
+                    } label: {
+                        Text(preferences.tr("Xác nhận ghép nối", "Confirm Pairing"))
+                    }
+
+                    IDEPillButton(prominence: .destructive, tint: .red) {
+                        pendingPairingProposal = nil
+                        copiedMessage = preferences.tr("Đã huỷ yêu cầu ghép nối.", "Pairing request cancelled.")
+                    } label: {
+                        Text(preferences.tr("Huỷ", "Cancel"))
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text(preferences.tr("Yêu cầu ghép nối bên ngoài", "External Pairing Request"))
+        }
+    }
+
+    private func proposalDetailRow(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2.bold())
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.primary)
+                .lineLimit(2)
+                .truncationMode(.middle)
         }
     }
 

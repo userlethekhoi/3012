@@ -1832,11 +1832,12 @@ struct AIChatMessageRow: View {
         return String(trimmed.prefix(27)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
+    @MainActor
     private func openCitationURL(_ rawURL: String) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil),
+              let url = URL(string: trimmed) else {
             return
         }
         AgentBackgroundCoordinator.shared.triggerLightHaptic()

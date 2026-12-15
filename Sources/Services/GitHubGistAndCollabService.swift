@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 
 public enum GitCommitMutationAction: String, CaseIterable, Identifiable, Sendable {
@@ -18,6 +19,62 @@ public enum GitStashAction: String, CaseIterable, Identifiable, Sendable {
 }
 
 private final class GistAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -30,7 +87,9 @@ private final class GistAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate, 
               targetURL.port == nil || targetURL.port == 443,
               targetURL.user == nil,
               targetURL.password == nil,
-              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL.absoluteString) else {
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(targetURL.absoluteString),
+              let targetHost = targetURL.host,
+              Self.resolveAndValidatePublicHost(targetHost) else {
             completionHandler(nil)
             return
         }
@@ -145,11 +204,13 @@ public final class GitHubGistAndCollabService: ObservableObject {
         let (asyncBytes, response) = try await session.bytes(for: request)
         if let finalURL = response.url,
            !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            asyncBytes.task.cancel()
             throw NSError(domain: "GitHubGistAndCollabService", code: -1003, userInfo: [
                 NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
             ])
         }
         if response.expectedContentLength > Int64(maxBytes) {
+            asyncBytes.task.cancel()
             throw NSError(domain: "GitHubGistAndCollabService", code: -1004, userInfo: [
                 NSLocalizedDescriptionKey: "Gist API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
             ])
@@ -161,6 +222,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
         for try await byte in asyncBytes {
             try Task.checkCancellation()
             if data.count >= maxBytes {
+                asyncBytes.task.cancel()
                 throw NSError(domain: "GitHubGistAndCollabService", code: -1004, userInfo: [
                     NSLocalizedDescriptionKey: "Gist API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
                 ])

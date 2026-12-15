@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// 3012 AI Pro Intelligence Studio (v7.0):
+/// AI Pro Intelligence Studio (v7.0):
 /// - Tab 0: Multi-Agent Pipeline (Architect → Coder → Reviewer) (#2) + Visual Design-to-Code 2-Pass Loop (#5)
 /// - Tab 1: Background Task Queue (#7)
 /// - Tab 2: Local BM25 Semantic Search, Call Graph (#1), Next-Edit Predictor (#3) & Workspace Rules (#4)
@@ -932,7 +932,7 @@ public struct AIProIntelligenceSheet: View {
     private func enqueueNewGoal() {
         let clean = newQueueGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        orchestrator.enqueueTask(clean)
+        orchestrator.enqueueTask(clean, workspace: workspace)
         newQueueGoal = ""
     }
 

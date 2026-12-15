@@ -171,6 +171,7 @@ private func debugCoreIsSafeBreakpointCondition(_ raw: String) -> Bool {
     var expectOperand = true
     var lastWasIdentOrMember = false
     var unaryDepth = 0
+    var parenDepth = 0
 
     func skipSpaces() {
         while idx < count && (scalars[idx].value == 0x20 || scalars[idx].value == 0x09) {
@@ -193,6 +194,16 @@ private func debugCoreIsSafeBreakpointCondition(_ raw: String) -> Bool {
         let v = s.value
 
         if expectOperand {
+            // Balanced parenthesized grouping: `(` only allowed where an operand is expected (max depth <= 8)
+            if v == 0x28 { // (
+                parenDepth += 1
+                guard parenDepth <= 8 else { return false }
+                idx += 1
+                lastWasIdentOrMember = false
+                unaryDepth = 0
+                continue
+            }
+
             // Unary prefix operators: !, +, - (rejecting ++, --, +=, -=, !=, ->)
             if v == 0x21 { // !
                 if idx + 1 < count && scalars[idx + 1].value == 0x3D { return false }
@@ -296,9 +307,18 @@ private func debugCoreIsSafeBreakpointCondition(_ raw: String) -> Bool {
                 continue
             }
 
-            // Reject function calls `(`, bracket expressions `[`, arrow functions, etc.
+            // Reject bracket expressions `[`, empty `)`, arrow functions, etc.
             return false
         } else {
+            // Closing parenthesis for balanced grouping (blocks `(x)(1)` and `(x).prop` by clearing `lastWasIdentOrMember`)
+            if v == 0x29 { // )
+                guard parenDepth > 0 else { return false }
+                parenDepth -= 1
+                idx += 1
+                lastWasIdentOrMember = false
+                continue
+            }
+
             // Post-operand: safe member access (`.` / `->`) or constant integer index `[0]`
             if lastWasIdentOrMember && v == 0x2E { // .
                 idx += 1
@@ -451,7 +471,7 @@ private func debugCoreIsSafeBreakpointCondition(_ raw: String) -> Bool {
         }
     }
 
-    return !expectOperand
+    return !expectOperand && parenDepth == 0
 }
 
 private func debugCoreStripANSI(_ text: String) -> String {

@@ -7,16 +7,28 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
-SKIP = {'.git', 'node_modules', '.build', 'build', 'dist', '__pycache__', '.venv', 'venv', '.swiftpm', 'Pods', '.3012',
-        '.3012meta', '.ssh', '.aws', '.npmrc', '.pypirc', '.netrc', '.theos', 'DerivedData', 'packages'}
+SKIP = {'.git', 'node_modules', '.build', 'build', 'dist', '__pycache__', '.venv', 'venv', '.swiftpm', 'pods', '.3012',
+        '.3012meta', '.3012vault', '.ssh', '.aws', '.npmrc', '.pypirc', '.netrc', '.theos', 'deriveddata', 'packages'}
+SAFE_ENV_NAMES = {'.env.example', '.env.sample', '.env.template', '.env.dist'}
+SENSITIVE_NAMES = {
+    '.env', 'credentials.json', 'secrets.json', 'secrets.yml', 'secrets.yaml',
+    'google-services.json', 'googleservice-info.plist', 'auth.json', '.htpasswd',
+}
+SENSITIVE_EXTENSIONS = (
+    '.pem', '.key', '.p12', '.pfx', '.p8', '.jks', '.keystore',
+    '.kdbx', '.ovpn', '.mobileprovision', '.provisionprofile',
+)
+SENSITIVE_KEY_PREFIXES = ('id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa')
 
 
 def atomic(path, value):
@@ -34,10 +46,30 @@ def atomic(path, value):
             os.unlink(name)
 
 
+def is_sensitive_segment(segment):
+    low = segment.lower()
+    if low in SAFE_ENV_NAMES:
+        return False
+    if low in SKIP or low in SENSITIVE_NAMES:
+        return True
+    if low.startswith('.env.'):
+        return True
+    if (low.startswith('service-account') or low.startswith('serviceaccount')) and low.endswith('.json'):
+        return True
+    if not low.endswith('.pub'):
+        for prefix in SENSITIVE_KEY_PREFIXES:
+            if low == prefix or low.startswith(prefix + '.'):
+                return True
+    if low.endswith(SENSITIVE_EXTENSIONS):
+        return True
+    return False
+
+
 def allowed(relative):
+    if not isinstance(relative, str) or not relative or relative.startswith('/') or '\\' in relative or '\x00' in relative:
+        return False
     parts = relative.split('/')
-    return bool(relative) and not relative.startswith('/') and '\\' not in relative and '\x00' not in relative and all(
-        p not in {'', '.', '..'} | SKIP and not p.startswith('.env') and not p.lower().endswith(('.pem', '.key', '.p12', '.pfx')) for p in parts)
+    return all(p not in {'', '.', '..'} and not is_sensitive_segment(p) for p in parts)
 
 
 def is_reasoning_model(model):
@@ -82,8 +114,14 @@ class Worker:
     def target(self, relative):
         if not isinstance(relative, str) or not allowed(relative):
             raise ValueError('Invalid or excluded workspace path')
+        resolved_root = self.root.resolve()
         target = self.root / relative
-        if not target.resolve().is_relative_to(self.root.resolve()):
+        resolved_target = target.resolve()
+        try:
+            in_root = os.path.commonpath([str(resolved_root), str(resolved_target)]) == str(resolved_root)
+        except ValueError:
+            in_root = False
+        if not in_root:
             raise ValueError('Path escapes workspace')
         parent = target
         while parent != self.root:
@@ -157,7 +195,8 @@ class Worker:
         self.status('running', 'Running approved test command')
         # Dedicated process group, bounded pipe capture; never create an unbounded log file.
         import selectors
-        process = subprocess.Popen(['/bin/bash', '-lc', command], cwd=self.root,
+        shell_cmd = ['/bin/bash', '-lc', command] if os.path.exists('/bin/bash') and os.access('/bin/bash', os.X_OK) else ['/bin/sh', '-c', command]
+        process = subprocess.Popen(shell_cmd, cwd=self.root,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         selector = selectors.DefaultSelector()
@@ -259,14 +298,35 @@ class Worker:
         self.check()
         token_key = 'max_completion_tokens' if is_reasoning_model(self.config['model']) else 'max_tokens'
         body = {'model': self.config['model'], 'messages': messages, token_key: 8192, 'stream': False}
-        request = urllib.request.Request(self.config['endpoint'], data=json.dumps(body).encode(),
-                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.config['apiKey']})
+        payload = json.dumps(body).encode()
+        headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.config['apiKey']}
         # Prevent credentials being forwarded to redirect destinations.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=60) as response:
-            raw = response.read(512 * 1024 + 1)
+        opener = urllib.request.build_opener(NoRedirect)
+        retry_delays = (1, 2)
+        raw = b''
+        for attempt in range(len(retry_delays) + 1):
+            self.check()
+            request = urllib.request.Request(self.config['endpoint'], data=payload, headers=headers)
+            try:
+                with opener.open(request, timeout=60) as response:
+                    raw = response.read(512 * 1024 + 1)
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in (429, 502, 503, 504) or attempt >= len(retry_delays):
+                    raise
+            except (TimeoutError, socket.timeout):
+                if attempt >= len(retry_delays):
+                    raise
+            except urllib.error.URLError as error:
+                if not isinstance(error.reason, (TimeoutError, socket.timeout)) or attempt >= len(retry_delays):
+                    raise
+            sleep_until = time.monotonic() + retry_delays[attempt]
+            while time.monotonic() < sleep_until:
+                self.check()
+                time.sleep(min(0.2, max(0.0, sleep_until - time.monotonic())))
         if len(raw) > 512 * 1024:
             raise ValueError('Model response exceeds budget')
         value = json.loads(raw)['choices'][0]['message']['content']
@@ -328,21 +388,48 @@ def main():
             if len(sys.argv) > 2 and sys.argv[2] == '--can-remove':
                 raise SystemExit(1)
             return  # idempotent launch: an existing worker owns this job
+        status_path = job / 'status.json'
         if len(sys.argv) > 2 and sys.argv[2] == '--can-remove':
-            status = json.loads((job / 'status.json').read_text())
-            if status['state'] not in ('completed', 'needsReview', 'cancelled', 'failed', 'interrupted'):
+            if not status_path.exists():
+                raise SystemExit(1)
+            try:
+                status = json.loads(status_path.read_text())
+            except (OSError, ValueError):
+                raise SystemExit(1)
+            if not isinstance(status, dict) or status.get('state') not in ('completed', 'needsReview', 'cancelled', 'failed', 'interrupted'):
                 raise SystemExit(1)
             return
         if len(sys.argv) > 2 and sys.argv[2] == '--status':
-            status = json.loads((job / 'status.json').read_text())
-            if status['state'] == 'running':
-                status.update(state='interrupted', detail='Worker stopped (host reboot or process termination). Source retained; start a new task after review.')
-                atomic(job / 'status.json', status)
+            if not status_path.exists():
+                atomic(status_path, dict(
+                    state='interrupted',
+                    detail='Worker stopped before writing status. Source retained; start a new task after review.',
+                    events=[], tests=[], updated=time.time()
+                ))
+                (job / 'config.json').unlink(missing_ok=True)
+                (job / 'finished').touch(mode=0o600)
+                return
+            try:
+                status = json.loads(status_path.read_text())
+                if not isinstance(status, dict):
+                    raise ValueError('Invalid status payload')
+            except (OSError, ValueError):
+                status = dict(state='running', detail='', events=[], tests=[], updated=time.time())
+            if status.get('state') in ('queued', 'uploading', 'running'):
+                status.update(
+                    state='interrupted',
+                    detail='Worker stopped (host reboot or process termination). Source retained; start a new task after review.',
+                    updated=time.time()
+                )
+                atomic(status_path, status)
                 (job / 'config.json').unlink(missing_ok=True)
                 (job / 'finished').touch(mode=0o600)
             return
         if (job / 'result.json').exists() or (job / 'finished').exists():
             return
+        def handle_sigterm(*_):
+            raise InterruptedError('Worker terminated by SIGTERM')
+        signal.signal(signal.SIGTERM, handle_sigterm)
         worker = None
         try:
             worker = Worker(job)

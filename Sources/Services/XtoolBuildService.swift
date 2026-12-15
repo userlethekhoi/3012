@@ -185,7 +185,28 @@ public final class XtoolBuildService: ObservableObject {
     @Published public var buildLog: String = ""
     @Published public private(set) var downloadedArtifacts: [XtoolArtifactItem] = []
 
-    private var activeTask: Task<Void, Never>?
+    private final class XtoolTaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+
+        func set(_ newTask: Task<Void, Never>?) {
+            lock.lock()
+            let previous = task
+            task = newTask
+            lock.unlock()
+            previous?.cancel()
+        }
+
+        func cancelAndClear() {
+            lock.lock()
+            let current = task
+            task = nil
+            lock.unlock()
+            current?.cancel()
+        }
+    }
+
+    private let taskBox = XtoolTaskBox()
     private var buildGeneration: Int = 0
 
     public init() {
@@ -202,6 +223,10 @@ public final class XtoolBuildService: ObservableObject {
         } else {
             self.stripOldCodeSignature = true
         }
+    }
+
+    deinit {
+        taskBox.cancelAndClear()
     }
 
     // MARK: - Workspace Detection & Inspection
@@ -769,7 +794,7 @@ public final class XtoolBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) {
         guard !isBuilding else { return }
-        activeTask?.cancel()
+        taskBox.cancelAndClear()
         buildGeneration &+= 1
         let gen = buildGeneration
 
@@ -778,7 +803,7 @@ public final class XtoolBuildService: ObservableObject {
         buildStatusText = "Đang chuẩn bị xtool build..."
         runner.consoleOutput = buildLog
 
-        activeTask = Task { [weak self] () -> Void in
+        let task = Task { [weak self] () -> Void in
             guard let self else { return }
             defer {
                 if self.buildGeneration == gen {
@@ -804,11 +829,12 @@ public final class XtoolBuildService: ObservableObject {
                 )
             }
         }
+        taskBox.set(task)
     }
 
     public func cancelBuild() {
-        activeTask?.cancel()
-        activeTask = nil
+        buildGeneration &+= 1
+        taskBox.cancelAndClear()
         isBuilding = false
         buildStatusText = "Đã huỷ build xtool."
         appendLog("\n[3012 xtool] Người dùng đã huỷ tiến trình build.\n", runner: nil)
@@ -820,6 +846,7 @@ public final class XtoolBuildService: ObservableObject {
         runner: CodeRunnerService,
         onWorkspaceChanged: @escaping () -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         guard sshService.isConnected else {
             appendLog("[3012 xtool] Chưa kết nối SSH VPS. Hãy đăng nhập VPS trước.\n", runner: runner)
             buildStatusText = "Chưa kết nối SSH VPS"
@@ -828,16 +855,20 @@ public final class XtoolBuildService: ObservableObject {
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanXtoolZipData(workspaceRoot: workspaceRoot)
         }).value else {
-            appendLog("[3012 xtool] Không thể nén dự án xtool.\n", runner: runner)
-            buildStatusText = "Lỗi nén .zip"
+            if !Task.isCancelled {
+                appendLog("[3012 xtool] Không thể nén dự án xtool.\n", runner: runner)
+                buildStatusText = "Lỗi nén .zip"
+            }
             return
         }
+        guard !Task.isCancelled else { return }
 
         let remoteDir = "/tmp/3012_xtool_\(String(UUID().uuidString.prefix(8)))"
         buildStatusText = "Đang tải mã nguồn qua SFTP lên VPS..."
         appendLog("[3012 xtool] Đang tải dự án qua SFTP & biên dịch trên VPS (\(sshService.connectedProfile?.host ?? "VPS"))...\n", runner: runner)
 
         let prepOut = await sshService.executeCommandOnVPS("rm -rf '\(remoteDir)' && mkdir -p '\(remoteDir)/src'")
+        guard !Task.isCancelled else { return }
         if prepOut.contains("[Process exited with code") || prepOut.hasPrefix("[SSH Error]") {
             appendLog(prepOut + "\n", runner: runner)
             buildStatusText = "Không tạo được thư mục tạm trên VPS"
@@ -847,11 +878,13 @@ public final class XtoolBuildService: ObservableObject {
         do {
             try await sshService.uploadDataViaSFTP(data: zipData, remotePath: "\(remoteDir)/proj.zip")
         } catch {
+            if Task.isCancelled { return }
             _ = await sshService.executeCommandOnVPS("rm -rf '\(remoteDir)'")
             appendLog("[3012 xtool] Lỗi upload SFTP: \(error.localizedDescription)\n", runner: runner)
             buildStatusText = "Lỗi upload SFTP"
             return
         }
+        guard !Task.isCancelled else { return }
 
         buildStatusText = "Đang chạy xtool build trên VPS..."
         let script = """
@@ -869,11 +902,13 @@ public final class XtoolBuildService: ObservableObject {
         """
 
         let out = await sshService.executeCommandOnVPS(script)
+        guard !Task.isCancelled else { return }
         appendLog(out + "\n", runner: runner)
 
         let findOut = await sshService.executeCommandOnVPS(
             "find '\(remoteDir)/src' -type f \\( -name '*.ipa' -o -name '*.dylib' \\) -print"
         )
+        guard !Task.isCancelled else { return }
         let remoteArtifacts = findOut
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -889,13 +924,22 @@ public final class XtoolBuildService: ObservableObject {
         try? FileManager.default.createDirectory(at: packagesDir, withIntermediateDirectories: true)
         var fetched: [String] = []
         for path in remoteArtifacts {
+            if Task.isCancelled { return }
             let fileName = (path as NSString).lastPathComponent
+            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
             if let decoded = try? await sshService.downloadDataViaSFTP(remotePath: path) {
-                try? decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
-                fetched.append(fileName)
+                if Task.isCancelled { return }
+                do {
+                    try decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
+                    fetched.append(fileName)
+                } catch {
+                    appendLog("[3012 xtool] Không ghi được \(fileName): \(error.localizedDescription)\n", runner: runner)
+                }
             }
         }
+        guard !Task.isCancelled else { return }
         _ = await sshService.executeCommandOnVPS("rm -rf '\(remoteDir)'")
+        guard !Task.isCancelled else { return }
 
         if fetched.isEmpty {
             buildStatusText = "Không tải được file kết quả từ VPS"
@@ -912,6 +956,7 @@ public final class XtoolBuildService: ObservableObject {
         runner: CodeRunnerService,
         onWorkspaceChanged: @escaping () -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         let fm = FileManager.default
         let summary = inspectWorkspace(workspaceRoot)
         let product = summary.productName.isEmpty ? workspaceRoot.lastPathComponent : summary.productName
@@ -922,10 +967,13 @@ public final class XtoolBuildService: ObservableObject {
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanXtoolZipData(workspaceRoot: workspaceRoot)
         }).value else {
-            appendLog("[3012 xtool] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
-            buildStatusText = "Lỗi nén .zip"
+            if !Task.isCancelled {
+                appendLog("[3012 xtool] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
+                buildStatusText = "Lỗi nén .zip"
+            }
             return
         }
+        guard !Task.isCancelled else { return }
 
         let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
         try? fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
@@ -1144,13 +1192,23 @@ public final class XtoolBuildService: ObservableObject {
         try fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
         let baseAppName = ipaURL.deletingPathExtension().lastPathComponent
         let outputURL = packagesDir.appendingPathComponent("\(baseAppName)-Injected.ipa")
-        if fm.fileExists(atPath: outputURL.path) {
-            try fm.removeItem(at: outputURL)
+        let stagingZipURL = packagesDir.appendingPathComponent(".3012_ipa_stage_\(UUID().uuidString).ipa")
+        var didCommitStagingZip = false
+        defer {
+            if !didCommitStagingZip {
+                try? fm.removeItem(at: stagingZipURL)
+            }
         }
 
         onProgress("• Đang đóng gói lại thành \(outputURL.lastPathComponent)...")
         do {
-            try fm.zipItem(at: workRoot, to: outputURL, shouldKeepParent: false)
+            try fm.zipItem(at: workRoot, to: stagingZipURL, shouldKeepParent: false)
+            if fm.fileExists(atPath: outputURL.path) {
+                _ = try fm.replaceItemAt(outputURL, withItemAt: stagingZipURL)
+            } else {
+                try fm.moveItem(at: stagingZipURL, to: outputURL)
+            }
+            didCommitStagingZip = true
         } catch {
             throw XtoolInjectionError.packagingFailed("Không nén được file .ipa đầu ra: \(error.localizedDescription)")
         }
@@ -1184,7 +1242,7 @@ public final class XtoolBuildService: ObservableObject {
                 let archBase = 8 + idx * 20
                 let sliceOffset = Int(readUInt32BE(data, at: archBase + 8))
                 let sliceSize = Int(readUInt32BE(data, at: archBase + 12))
-                guard sliceOffset >= 0, sliceSize >= 32, sliceOffset + sliceSize <= data.count else { continue }
+                guard sliceOffset >= 0, sliceSize >= 32, sliceOffset <= data.count, sliceSize <= data.count - sliceOffset else { continue }
                 if readUInt32LE(data, at: sliceOffset) == 0xfeedfacf {
                     let inserted = try patchSingleSlice64(
                         data: &data,
@@ -1225,10 +1283,14 @@ public final class XtoolBuildService: ObservableObject {
         let ncmds = Int(readUInt32LE(data, at: sliceOffset + 16))
         let sizeofcmds = Int(readUInt32LE(data, at: sliceOffset + 20))
         let commandsStart = sliceOffset + headerSize
-        let commandsEnd = commandsStart + sizeofcmds
-        guard commandsEnd <= sliceLimit else {
-            throw XtoolInjectionError.invalidMachO("Vùng Load Commands vượt kích thước slice Mach-O.")
+        guard ncmds >= 0,
+              sizeofcmds >= 0,
+              sizeofcmds <= sliceLimit - commandsStart,
+              ncmds <= sizeofcmds / 8,
+              ncmds < Int(UInt32.max) else {
+            throw XtoolInjectionError.invalidMachO("Header Load Commands Mach-O không hợp lệ hoặc tràn giới hạn.")
         }
+        let commandsEnd = commandsStart + sizeofcmds
 
         // Scan existing load commands for duplicate LC_LOAD_DYLIB or first section file offset
         var cursor = commandsStart
@@ -1265,8 +1327,9 @@ public final class XtoolBuildService: ObservableObject {
             // LC_SEGMENT_64 (0x19): find earliest non-zero section file offset inside __TEXT
             if cmd == 0x00000019, cmdSize >= 72 {
                 let nsects = Int(readUInt32LE(data, at: cursor + 64))
+                let maxSects = (cmdSize - 72) / 80
                 var sectBase = cursor + 72
-                for _ in 0..<nsects {
+                for _ in 0..<min(max(0, nsects), maxSects) {
                     guard sectBase + 80 <= cursor + cmdSize else { break }
                     let sectOffset = Int(readUInt32LE(data, at: sectBase + 48))
                     if sectOffset > 0 && sectOffset < minSectionOffset {
@@ -1283,9 +1346,13 @@ public final class XtoolBuildService: ObservableObject {
         let unalignedSize = 24 + pathBytes.count + 1
         let newCmdSize = (unalignedSize + 7) & ~7
 
+        guard newCmdSize <= Int(UInt32.max) - sizeofcmds else {
+            throw XtoolInjectionError.invalidMachO("Tổng kích thước Load Commands Mach-O vượt giới hạn UInt32.")
+        }
+
         let firstCodeFilePos = sliceOffset + minSectionOffset
         let availablePadding = firstCodeFilePos - commandsEnd
-        guard availablePadding >= newCmdSize, commandsEnd + newCmdSize <= sliceLimit else {
+        guard availablePadding >= newCmdSize, newCmdSize <= sliceLimit - commandsEnd else {
             throw XtoolInjectionError.insufficientHeaderPadding(
                 available: max(0, availablePadding),
                 required: newCmdSize
@@ -1362,34 +1429,6 @@ public final class XtoolBuildService: ObservableObject {
         return canon.hasPrefix(rootPrefix)
     }
 
-    private nonisolated static func stripOrRejectExtractedSymlinks(in rootURL: URL) throws {
-        let fm = FileManager.default
-        let canonicalRoot = WorkspaceManager.canonicalPath(rootURL)
-        guard let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
-            options: []
-        ) else {
-            return
-        }
-        var symlinks: [URL] = []
-        for case let itemURL as URL in enumerator {
-            if isSymbolicLinkViaLstat(itemURL) {
-                symlinks.append(itemURL)
-            } else if !isContained(url: itemURL, inside: canonicalRoot) {
-                throw XtoolInjectionError.invalidIPA("Phát hiện đường dẫn thoát khỏi thư mục giải nén .ipa.")
-            }
-        }
-        for linkURL in symlinks {
-            let resolved = linkURL.resolvingSymlinksInPath().standardizedFileURL
-            if !isContained(url: resolved, inside: canonicalRoot) {
-                try? fm.removeItem(at: linkURL)
-                throw XtoolInjectionError.invalidIPA("File .ipa chứa symbolic link trỏ ra ngoài sandbox (từ chối để bảo mật).")
-            }
-            try fm.removeItem(at: linkURL)
-        }
-    }
-
     private nonisolated static func isSensitiveXtoolPackagingPath(
         relPath: String,
         itemName: String,
@@ -1416,23 +1455,13 @@ public final class XtoolBuildService: ObservableObject {
     }
 
     private nonisolated static func unzipIPAWithFallbackEncodings(from archiveURL: URL, to destinationURL: URL) throws {
-        let fm = FileManager.default
-        do {
-            try fm.unzipItem(at: archiveURL, to: destinationURL, skipCRC32: false, pathEncoding: .utf8)
-        } catch {
-            if let items = try? fm.contentsOfDirectory(at: destinationURL, includingPropertiesForKeys: nil) {
-                for item in items { try? fm.removeItem(at: item) }
-            }
-            do {
-                try fm.unzipItem(at: archiveURL, to: destinationURL, skipCRC32: false, pathEncoding: .isoLatin1)
-            } catch {
-                if let items = try? fm.contentsOfDirectory(at: destinationURL, includingPropertiesForKeys: nil) {
-                    for item in items { try? fm.removeItem(at: item) }
-                }
-                try fm.unzipItem(at: archiveURL, to: destinationURL)
-            }
-        }
-        try stripOrRejectExtractedSymlinks(in: destinationURL)
+        try SafeZipExtractor.extract(
+            from: archiveURL,
+            to: destinationURL,
+            maxEntries: 15_000,
+            maxTotalUncompressedBytes: 512 * 1024 * 1024,
+            maxSingleFileBytes: 256 * 1024 * 1024
+        )
     }
 
     // MARK: - Helpers & Templates
@@ -1587,7 +1616,8 @@ public final class XtoolBuildService: ObservableObject {
     }
 
     private static func githubWorkflowTemplate(productName: String) -> String {
-        """
+        let safeProduct = Self.sanitizeSwiftIdentifier(productName, fallback: "App3012")
+        return """
         name: Build xtool Unsigned IPA
 
         on:
@@ -1608,16 +1638,16 @@ public final class XtoolBuildService: ObservableObject {
                     swift build -c release
                     BIN=$(find .build/release -maxdepth 1 -type f -perm +111 | head -n 1 || true)
                     if [ -n "$BIN" ]; then
-                      mkdir -p "Payload/\(productName).app"
-                      cp "$BIN" "Payload/\(productName).app/\(productName)"
-                      [ -f Info.plist ] && cp Info.plist "Payload/\(productName).app/Info.plist"
-                      zip -qr "\(productName)-Unsigned.ipa" Payload
+                      mkdir -p "Payload/\(safeProduct).app"
+                      cp "$BIN" "Payload/\(safeProduct).app/\(safeProduct)"
+                      [ -f Info.plist ] && cp Info.plist "Payload/\(safeProduct).app/Info.plist"
+                      zip -qr "\(safeProduct)-Unsigned.ipa" Payload
                     fi
                   fi
               - uses: actions/upload-artifact@v4
                 if: always()
                 with:
-                  name: \(productName)-xtool-output
+                  name: \(safeProduct)-xtool-output
                   path: |
                     xtool/**/*.ipa
                     *.ipa

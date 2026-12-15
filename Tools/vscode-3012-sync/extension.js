@@ -159,6 +159,12 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
     onClose();
   }
 
+  function dispatchMessage(data) {
+    try {
+      Promise.resolve(onMessage(data)).catch(() => {});
+    } catch {}
+  }
+
   socket.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
@@ -195,7 +201,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
       }
 
       if (opcode === 0x8) {
-        socket.end();
+        try { socket.destroy(); } catch {}
         fireClose();
         return;
       }
@@ -211,7 +217,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
         frags = [payload];
         fragLen = payload.length;
         collecting = !fin;
-        if (fin) onMessage(Buffer.concat(frags));
+        if (fin) dispatchMessage(Buffer.concat(frags));
       } else if (opcode === 0x0 && collecting) {
         fragLen += payload.length;
         if (fragLen > MAX_WS_MESSAGE) {
@@ -222,7 +228,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
         frags.push(payload);
         if (fin) {
           collecting = false;
-          onMessage(Buffer.concat(frags));
+          dispatchMessage(Buffer.concat(frags));
         }
       }
     }
@@ -295,7 +301,11 @@ class SyncController {
     const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
     if (!clean) return null;
     const parts = clean.split("/");
-    if (parts.some((s) => !s || s === "." || s === ".." || s === ".git" || s === ".3012" || s === ".3012meta")) {
+    if (parts.some((s) => {
+      if (!s || s === "." || s === ".." || s.includes(":")) return true;
+      const norm = s.toLowerCase().replace(/[. ]+$/, "");
+      return !norm || norm === ".git" || norm === ".3012" || norm === ".3012meta";
+    })) {
       return null;
     }
     let realRoot;
@@ -306,7 +316,10 @@ class SyncController {
     }
     const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
     const abs = path.resolve(realRoot, ...parts);
-    if (!abs.startsWith(rootPrefix)) return null;
+    const inside = process.platform === "win32"
+      ? abs.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : abs.startsWith(rootPrefix);
+    if (!inside) return null;
     let current = realRoot;
     for (const part of parts) {
       current = path.join(current, part);
@@ -364,7 +377,11 @@ class SyncController {
     for (const doc of vscode.workspace.textDocuments) {
       if (doc.uri.scheme !== "file" || !doc.isDirty) continue;
       const rel = this.relPathForFs(doc.uri.fsPath);
-      if (rel) out[rel] = doc.getText();
+      if (!rel || !this.safeResolve(rel)) continue;
+      const text = doc.getText();
+      if (Buffer.byteLength(text, "utf8") <= 512 * 1024) {
+        out[rel] = text;
+      }
     }
     return out;
   }
@@ -718,10 +735,31 @@ class SyncController {
         "\r\n"
       ].join("\r\n"));
 
-      const client = { socket, authenticated: false };
+      const client = { socket, authenticated: false, authTimer: null };
       this.lanClients.add(client);
-      const replyFn = (o) => {
-        if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false));
+      const clearAuthTimer = () => {
+        if (client.authTimer) {
+          clearTimeout(client.authTimer);
+          client.authTimer = null;
+        }
+      };
+      client.authTimer = setTimeout(() => {
+        client.authTimer = null;
+        if (!client.authenticated) {
+          try { socket.destroy(); } catch {}
+        }
+      }, 10000);
+      const replyFn = (o, cb) => {
+        if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false), cb);
+        else if (cb) cb();
+      };
+      const rejectAndClose = (message) => {
+        clearAuthTimer();
+        const killTimer = setTimeout(() => { try { socket.destroy(); } catch {} }, 250);
+        replyFn({ type: "error", message }, () => {
+          clearTimeout(killTimer);
+          try { socket.destroy(); } catch {}
+        });
       };
 
       attachWsDecoder(socket, async (buf) => {
@@ -733,8 +771,7 @@ class SyncController {
         }
         if (!client.authenticated) {
           if (this.isIpAuthThrottled(remoteIp)) {
-            replyFn({ type: "error", message: "Qua nhieu lan thu sai, vui long doi" });
-            socket.end();
+            rejectAndClose("Qua nhieu lan thu sai, vui long doi");
             return;
           }
           const matchedPerm = constantTimeTokenMatch(msg.token, this.permanentKey);
@@ -742,6 +779,7 @@ class SyncController {
           const usedQuickPin = !matchedPerm && matchedPin;
           if (msg.type === "hello" && (matchedPerm || usedQuickPin)) {
             client.authenticated = true;
+            clearAuthTimer();
             this.lanAuthFailures.delete(remoteIp);
             await this.handleProtocolMessage(msg, replyFn, socket, usedQuickPin);
             if (usedQuickPin) {
@@ -749,13 +787,13 @@ class SyncController {
             }
           } else {
             this.recordLanAuthFailure(remoteIp);
-            replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
-            socket.end();
+            rejectAndClose("Sai Khoa Dong Bo");
           }
           return;
         }
         await this.handleProtocolMessage(msg, replyFn, socket, false);
       }, () => {
+        clearAuthTimer();
         this.lanClients.delete(client);
         this.updateStatusBar();
       }, false);
@@ -787,6 +825,10 @@ class SyncController {
 
   stopLanServer() {
     for (const c of this.lanClients) {
+      if (c.authTimer) {
+        clearTimeout(c.authTimer);
+        c.authTimer = null;
+      }
       try { c.socket.destroy(); } catch {}
     }
     this.lanClients.clear();

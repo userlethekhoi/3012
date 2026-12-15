@@ -51,16 +51,19 @@ static JSValue host_call(JSContext *context, JSValueConst this_value, int argc, 
     if (argc != 2) return JS_ThrowTypeError(context, "native bridge requires operation and JSON arguments");
     size_t op_length = 0, arg_length = 0;
     const char *op = JS_ToCStringLen(context, &op_length, argv[0]);
+    if (!op) return JS_EXCEPTION;
     const char *arguments = JS_ToCStringLen(context, &arg_length, argv[1]);
-    if (!op || !arguments) {
-        if (op) JS_FreeCString(context, op);
-        if (arguments) JS_FreeCString(context, arguments);
+    if (!arguments) {
+        JS_FreeCString(context, op);
         return JS_EXCEPTION;
     }
     char *reply = NULL;
-    if (strcmp(op, "log") != 0 && ++engine->native_calls > 256) {
-        JS_FreeCString(context, op); JS_FreeCString(context, arguments);
-        return JS_ThrowRangeError(context, "native operation budget exceeded (256 per turn)");
+    if (strcmp(op, "log") != 0) {
+        if (engine->native_calls >= 256) {
+            JS_FreeCString(context, op); JS_FreeCString(context, arguments);
+            return JS_ThrowRangeError(context, "native operation budget exceeded (256 per turn)");
+        }
+        ++engine->native_calls;
     }
     if (op_length <= 64 && arg_length <= 1048576 && engine->host) reply = engine->host(engine->opaque, op, arguments);
     JS_FreeCString(context, op);
@@ -88,13 +91,26 @@ AppJSEngine *appjs_new(AppJSControl *control, AppJSHost host, void *opaque) {
     if (!engine->context) { appjs_free(engine); return NULL; }
     JS_SetContextOpaque(engine->context, engine);
     JSValue global = JS_GetGlobalObject(engine->context);
-    JS_SetPropertyStr(engine->context, global, "__3012Native", JS_NewCFunction(engine->context, host_call, "__3012Native", 2));
+    JSValue host_fn = JS_NewCFunction(engine->context, host_call, "__3012Native", 2);
+    if (JS_IsException(host_fn) || JS_SetPropertyStr(engine->context, global, "__3012Native", host_fn) < 0) {
+        JS_FreeValue(engine->context, global);
+        appjs_free(engine);
+        return NULL;
+    }
     JS_FreeValue(engine->context, global);
     return engine;
 }
 static void capture_exception(AppJSEngine *engine) {
     JSValue exception = JS_GetException(engine->context);
+    if (atomic_load(&engine->control->reason)) {
+        snprintf(engine->error, sizeof(engine->error), "%s", "JavaScript execution interrupted");
+        JS_FreeValue(engine->context, exception);
+        return;
+    }
     const char *message = JS_ToCString(engine->context, exception);
+    if (!message) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+    }
     snprintf(engine->error, sizeof(engine->error), "%s", message ? message : "JavaScript exception/resource limit");
     if (message) JS_FreeCString(engine->context, message);
     JS_FreeValue(engine->context, exception);

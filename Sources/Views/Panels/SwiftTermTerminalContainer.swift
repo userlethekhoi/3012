@@ -201,6 +201,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             if lastSyncedWorkspaceRoot?.standardizedFileURL != currentRoot {
                 lastSyncedWorkspaceRoot = currentRoot
                 localCWD = parent.workspace.rootURL
+                drainRunID &+= 1
+                pendingCommands.removeAll()
+                activeCommandTask?.cancel()
+                activeCommandTask = nil
+                isDrainingCommands = false
+                isExecutingAsyncCommand = false
+                activeREPL = nil
                 if !nowSSH {
                     terminalView?.feed(text: "\r\n\u{001B}[1;36m[WORKSPACE]\u{001B}[0m Switched directory -> \u{001B}[1;33m\(parent.workspace.rootURL.lastPathComponent)\u{001B}[0m\r\n")
                     printLocalPrompt()
@@ -343,12 +350,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         public func scrolled(source: TerminalView, position: Double) {}
 
         public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            guard let url = URL(string: link),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
+            let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: 5500),
+                  let url = URL(string: trimmed) else {
                 return
             }
             Task { @MainActor in
+                guard !BiometricVaultService.shared.isLocked else { return }
                 UIApplication.shared.open(url)
             }
         }
@@ -624,18 +632,29 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if let targetName = redirTarget {
                     let activeCWD = localCWD ?? parent.workspace.rootURL
                     let destURL = resolvePath(targetName, cwd: activeCWD)
-                    guard isWithinWorkspace(destURL, allowRoot: false) else {
-                        tv.feed(text: "\u{001B}[31mredirect: refusing to write outside Workspace '\(targetName)'\u{001B}[0m\r\n")
+                    guard isWithinWorkspace(destURL, allowRoot: false),
+                          !Self.isSymbolicLinkPath(destURL.path) else {
+                        tv.feed(text: "\u{001B}[31mredirect: refusing to write outside Workspace or symlink '\(targetName)'\u{001B}[0m\r\n")
                         continue
                     }
                     let plainText = stripANSIEscapes(captured).replacingOccurrences(of: "\r\n", with: "\n")
                     try? FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if appendMode, let existing = try? String(contentsOf: destURL, encoding: .utf8) {
-                        try? (existing + plainText).write(to: destURL, atomically: true, encoding: .utf8)
+                    if appendMode && FileManager.default.fileExists(atPath: destURL.path) {
+                        switch Self.readBoundedUTF8File(at: destURL) {
+                        case .text(let existing):
+                            try? (existing + plainText).write(to: destURL, atomically: true, encoding: .utf8)
+                        case .tooLarge:
+                            tv.feed(text: "\u{001B}[31mredirect: '\(targetName)' exceeds 2 MiB limit\u{001B}[0m\r\n")
+                            continue
+                        case .unreadable:
+                            tv.feed(text: "\u{001B}[31mredirect: cannot append to unreadable file '\(targetName)'\u{001B}[0m\r\n")
+                            continue
+                        }
                     } else {
                         try? plainText.write(to: destURL, atomically: true, encoding: .utf8)
                     }
                     parent.workspace.reloadTree()
+                    parent.workspace.reloadTabFromDisk(at: destURL)
                 }
             }
         }
@@ -863,10 +882,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(first)'\u{001B}[0m\n")
                     return
                 }
-                if let content = try? String(contentsOf: target, encoding: .utf8) {
+                switch Self.readBoundedUTF8File(at: target) {
+                case .text(let content):
                     emit(content + (content.hasSuffix("\n") ? "" : "\n"))
-                } else {
-                    emit("\u{001B}[31m\(cmd): \(first): No such file\u{001B}[0m\n")
+                case .tooLarge(let bytes):
+                    emit("\u{001B}[31m\(cmd): '\(first)' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                case .unreadable:
+                    emit("\u{001B}[31m\(cmd): \(first): No such readable UTF-8 file\u{001B}[0m\n")
                 }
 
             case "head", "tail":
@@ -883,12 +905,15 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(f)'\u{001B}[0m\n")
                     return
                 }
-                if let content = try? String(contentsOf: target, encoding: .utf8) {
+                switch Self.readBoundedUTF8File(at: target) {
+                case .text(let content):
                     let lines = content.components(separatedBy: .newlines)
                     let slice = (cmd == "head") ? Array(lines.prefix(lineLimit)) : Array(lines.suffix(lineLimit))
                     emit(slice.joined(separator: "\n") + "\n")
-                } else {
-                    emit("\u{001B}[31m\(cmd): \(f): No such file\u{001B}[0m\n")
+                case .tooLarge(let bytes):
+                    emit("\u{001B}[31m\(cmd): '\(f)' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                case .unreadable:
+                    emit("\u{001B}[31m\(cmd): \(f): No such readable UTF-8 file\u{001B}[0m\n")
                 }
 
             case "wc":
@@ -898,13 +923,16 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31mwc: refusing path outside Workspace '\(first)'\u{001B}[0m\n")
                     return
                 }
-                if let content = try? String(contentsOf: target, encoding: .utf8) {
+                switch Self.readBoundedUTF8File(at: target) {
+                case .text(let content):
                     let lines = content.components(separatedBy: .newlines).count
                     let words = content.split(whereSeparator: { $0.isWhitespace }).count
                     let bytes = content.utf8.count
                     emit("  \(lines)  \(words)  \(bytes) \(first)\n")
-                } else {
-                    emit("\u{001B}[31mwc: \(first): No such file\u{001B}[0m\n")
+                case .tooLarge(let bytes):
+                    emit("\u{001B}[31mwc: '\(first)' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                case .unreadable:
+                    emit("\u{001B}[31mwc: \(first): No such readable UTF-8 file\u{001B}[0m\n")
                 }
 
             case "stat", "attrib":
@@ -939,8 +967,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 guard !args.isEmpty else { emit("usage: \(cmd) <file>\n"); return }
                 for f in args where !f.hasPrefix("-") {
                     let target = resolvePath(f, cwd: cwd)
-                    guard isWithinWorkspace(target, allowRoot: false) else {
-                        emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(f)'\u{001B}[0m\n")
+                    guard isWithinWorkspace(target, allowRoot: false),
+                          !Self.isSymbolicLinkPath(target.path) else {
+                        emit("\u{001B}[31m\(cmd): refusing path outside Workspace or symlink '\(f)'\u{001B}[0m\n")
                         continue
                     }
                     try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -949,6 +978,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     }
                 }
                 parent.workspace.reloadTree()
+                parent.workspace.reloadOpenTabsFromDisk()
 
             case "rm", "del", "erase", "rmdir", "rd", "remove-item":
                 let paths = args.filter { !$0.hasPrefix("-") && !($0.hasPrefix("/") && $0.count <= 3) }
@@ -965,44 +995,112 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         continue
                     }
                     if fm.fileExists(atPath: target.path) {
-                        parent.workspace.deleteItem(at: target)
+                        if !parent.workspace.deleteItem(at: target) {
+                            emit("\u{001B}[31m\(cmd): failed to remove '\(p)'\u{001B}[0m\n")
+                        }
                     } else {
                         emit("\u{001B}[31m\(cmd): cannot remove '\(p)': No such file or directory\u{001B}[0m\n")
                     }
                 }
+                parent.workspace.reloadOpenTabsFromDisk()
 
             case "cp", "copy", "xcopy", "mv", "move", "ren", "rename":
                 let paths = args.filter { !$0.hasPrefix("-") && !($0.hasPrefix("/") && $0.count <= 3) }
                 guard paths.count >= 2 else { emit("usage: \(cmd) <source> <dest>\n"); return }
                 let src = resolvePath(paths[0], cwd: cwd)
                 var dst = resolvePath(paths[1], cwd: cwd)
-                var isDstDir: ObjCBool = false
-                if fm.fileExists(atPath: dst.path, isDirectory: &isDstDir), isDstDir.boolValue {
+                if !Self.isSymbolicLinkPath(dst.path), Self.isDirectoryPathNoFollow(dst.path) {
                     dst = dst.appendingPathComponent(src.lastPathComponent)
                 }
-                guard isWithinWorkspace(src, allowRoot: false), isWithinWorkspace(dst, allowRoot: false) else {
-                    emit("\u{001B}[31m\(cmd): refusing operation outside Workspace\u{001B}[0m\n")
+                guard isWithinWorkspace(src, allowRoot: false),
+                      isWithinWorkspace(dst, allowRoot: false),
+                      !Self.isSymbolicLinkPath(src.path),
+                      !Self.isSymbolicLinkPath(dst.path),
+                      !Self.isSymbolicLinkPath(dst.deletingLastPathComponent().path) else {
+                    emit("\u{001B}[31m\(cmd): refusing operation outside Workspace or across symbolic links\u{001B}[0m\n")
                     return
                 }
                 guard fm.fileExists(atPath: src.path) else {
                     emit("\u{001B}[31m\(cmd): cannot stat '\(paths[0])': No such file or directory\u{001B}[0m\n")
                     return
                 }
-                guard WorkspaceManager.canonicalPath(src) != WorkspaceManager.canonicalPath(dst) else {
+                let srcCanon = WorkspaceManager.canonicalPath(src)
+                let dstCanon = WorkspaceManager.canonicalPath(dst)
+                guard srcCanon != dstCanon else {
                     emit("\u{001B}[31m\(cmd): source and destination are identical\u{001B}[0m\n")
                     return
                 }
-                do {
-                    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
-                    if cmd == "cp" || cmd == "copy" || cmd == "xcopy" {
-                        try fm.copyItem(at: src, to: dst)
-                    } else {
-                        try fm.moveItem(at: src, to: dst)
+                let srcPrefix = srcCanon.hasSuffix("/") ? srcCanon : (srcCanon + "/")
+                guard !dstCanon.hasPrefix(srcPrefix) else {
+                    emit("\u{001B}[31m\(cmd): cannot copy or move a directory into itself\u{001B}[0m\n")
+                    return
+                }
+                let isCopy = (cmd == "cp" || cmd == "copy" || cmd == "xcopy")
+                if !isCopy {
+                    let sameParent = WorkspaceManager.canonicalPath(src.deletingLastPathComponent())
+                        == WorkspaceManager.canonicalPath(dst.deletingLastPathComponent())
+                    let isCaseOnlyRename = src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
+                    if sameParent && (isCaseOnlyRename || !fm.fileExists(atPath: dst.path)) {
+                        parent.workspace.renameItem(at: src, to: dst.lastPathComponent)
+                        if !fm.fileExists(atPath: dst.path) {
+                            emit("\u{001B}[31m\(cmd): failed to rename '\(paths[0])' to '\(paths[1])'\u{001B}[0m\n")
+                        }
+                        return
                     }
-                    parent.workspace.reloadTree()
-                } catch {
-                    emit("\u{001B}[31m\(cmd): \(error.localizedDescription)\u{001B}[0m\n")
+                    guard parent.workspace.saveAllTabs() else {
+                        emit("\u{001B}[31m\(cmd): failed to save open tabs before moving\u{001B}[0m\n")
+                        return
+                    }
+                    let prevActiveID = parent.workspace.activeTabID
+                    let wasActiveMoved = parent.workspace.activeTab.map {
+                        WorkspaceManager.canonicalPath($0.fileURL) == srcCanon
+                    } ?? false
+                    let hadOpenTabAtSrc = parent.workspace.openTabs.contains {
+                        WorkspaceManager.canonicalPath($0.fileURL) == srcCanon
+                    }
+                    do {
+                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: dst.path) {
+                            guard !Self.isSymbolicLinkPath(dst.path) else {
+                                emit("\u{001B}[31m\(cmd): refusing to overwrite symbolic link\u{001B}[0m\n")
+                                return
+                            }
+                            try fm.removeItem(at: dst)
+                        }
+                        try fm.moveItem(at: src, to: dst)
+                        parent.workspace.reloadTree()
+                        parent.workspace.reloadOpenTabsFromDisk()
+                        parent.workspace.reloadTabFromDisk(at: dst)
+                        if hadOpenTabAtSrc && !Self.isDirectoryPathNoFollow(dst.path) {
+                            parent.workspace.openFile(at: dst)
+                            if !wasActiveMoved,
+                               let prevActiveID,
+                               parent.workspace.openTabs.contains(where: { $0.id == prevActiveID }) {
+                                parent.workspace.activeTabID = prevActiveID
+                            }
+                        }
+                    } catch {
+                        emit("\u{001B}[31m\(cmd): \(error.localizedDescription)\u{001B}[0m\n")
+                    }
+                } else {
+                    do {
+                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: dst.path) {
+                            guard !Self.isSymbolicLinkPath(dst.path) else {
+                                emit("\u{001B}[31m\(cmd): refusing to overwrite symbolic link\u{001B}[0m\n")
+                                return
+                            }
+                            try fm.removeItem(at: dst)
+                        }
+                        try fm.copyItem(at: src, to: dst)
+                        parent.workspace.reloadTree()
+                        parent.workspace.reloadTabFromDisk(at: dst)
+                        if Self.isDirectoryPathNoFollow(dst.path) {
+                            parent.workspace.reloadOpenTabsFromDisk()
+                        }
+                    } catch {
+                        emit("\u{001B}[31m\(cmd): \(error.localizedDescription)\u{001B}[0m\n")
+                    }
                 }
 
             case "grep", "findstr", "select-string":
@@ -1014,10 +1112,15 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(clean[1])'\u{001B}[0m\n")
                         return
                     }
-                    if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
+                    switch Self.readBoundedUTF8File(at: fileURL) {
+                    case .text(let content):
                         for (idx, line) in content.components(separatedBy: .newlines).enumerated() where line.localizedCaseInsensitiveContains(query) {
                             emit("\(clean[1]):\(idx + 1): \(line)\n")
                         }
+                    case .tooLarge(let bytes):
+                        emit("\u{001B}[31m\(cmd): '\(clean[1])' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                    case .unreadable:
+                        emit("\u{001B}[31m\(cmd): \(clean[1]): No such readable UTF-8 file\u{001B}[0m\n")
                     }
                 } else {
                     parent.workspace.performWorkspaceSearch(query)
@@ -1047,33 +1150,45 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             // MARK: Compilers & Runtimes (Foreground + Local Background Jobs)
             case "bg", "node", "js":
                 let targetName = args.first ?? ""
-                guard !targetName.isEmpty else { emit("usage: \(cmd) <file.js> [&]\n"); return }
+                guard !targetName.isEmpty else { emit("usage: \(cmd) <file.js> [&] | \(cmd) -e \"<code>\"\n"); return }
+                if (cmd == "node" || cmd == "js") && (targetName == "-e" || targetName == "--eval") {
+                    let inlineCode = args.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !inlineCode.isEmpty else {
+                        emit("\u{001B}[31m\(cmd): missing JavaScript expression after \(targetName)\u{001B}[0m\n")
+                        return
+                    }
+                    let job = parent.daemonService.startInlineCommand(name: "inline.js", jsCode: inlineCode, workspaceRoot: parent.workspace.rootURL)
+                    emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Inline JS started as PID \(job.pid)\n")
+                    return
+                }
                 let fileURL = resolvePath(targetName, cwd: cwd)
                 if !isWithinWorkspace(fileURL, allowRoot: false) {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(targetName)'\u{001B}[0m\n")
                     return
                 }
-                if !fm.fileExists(atPath: fileURL.path) {
-                    if cmd == "node" || cmd == "js" {
-                        parent.daemonService.keepTerminalAliveInBackground = true
-                        let job = parent.daemonService.startInlineCommand(name: "inline.js", jsCode: rawArgString, workspaceRoot: parent.workspace.rootURL)
-                        emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Inline JS started as PID \(job.pid)\n")
-                        return
-                    }
-                    emit("\u{001B}[31m\(cmd): file not found: \(targetName)\u{001B}[0m\n")
+                guard fm.fileExists(atPath: fileURL.path) else {
+                    emit("\u{001B}[31m\(cmd): cannot find file '\(targetName)'\u{001B}[0m\n")
+                    return
+                }
+                let jsContent: String
+                switch Self.readBoundedUTF8File(at: fileURL) {
+                case .text(let content):
+                    jsContent = content
+                case .tooLarge(let bytes):
+                    emit("\u{001B}[31m\(cmd): '\(targetName)' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                    return
+                case .unreadable:
+                    emit("\u{001B}[31m\(cmd): cannot read UTF-8 JavaScript file '\(targetName)'\u{001B}[0m\n")
                     return
                 }
                 if runInBackground || cmd == "bg" {
-                    parent.daemonService.keepTerminalAliveInBackground = true
                     let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
                     emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m PID \(job.pid) started on-device (\(job.name)); iOS may suspend background execution. Use VPS Agent for durable jobs.\n")
-                } else if let content = try? String(contentsOf: fileURL, encoding: .utf8),
-                          (content.contains("TelegramBot") || content.contains("setInterval(") || content.contains("startPolling")) {
-                    parent.daemonService.keepTerminalAliveInBackground = true
+                } else if jsContent.contains("TelegramBot") || jsContent.contains("setInterval(") || jsContent.contains("startPolling") {
                     let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
                     emit("\u{001B}[1;32m[DAEMON]\u{001B}[0m Long-running JS/Bot PID \(job.pid) started on-device; use VPS Agent for durable background jobs.\n")
-                } else if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
-                    await parent.runner.runCode(code: content, language: .javascript, fileName: fileURL.lastPathComponent, sshService: parent.sshService, projectRoot: parent.workspace.rootURL, entryPath: parent.workspace.relativePath(for: fileURL))
+                } else {
+                    await parent.runner.runCode(code: jsContent, language: .javascript, fileName: fileURL.lastPathComponent, sshService: parent.sshService, projectRoot: parent.workspace.rootURL, entryPath: parent.workspace.relativePath(for: fileURL))
                     emit(parent.runner.consoleOutput.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n")
                 }
 
@@ -1095,8 +1210,15 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(fileArg)'\u{001B}[0m\n")
                     return
                 }
-                guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
-                    emit("\u{001B}[31m\(cmd): cannot open '\(fileArg)': No such file\u{001B}[0m\n")
+                let content: String
+                switch Self.readBoundedUTF8File(at: fileURL) {
+                case .text(let loaded):
+                    content = loaded
+                case .tooLarge(let bytes):
+                    emit("\u{001B}[31m\(cmd): '\(fileArg)' exceeds 2 MiB read limit (\(bytes) bytes)\u{001B}[0m\n")
+                    return
+                case .unreadable:
+                    emit("\u{001B}[31m\(cmd): cannot open '\(fileArg)': No such readable UTF-8 file\u{001B}[0m\n")
                     return
                 }
                 let isPython = (cmd == "python" || cmd == "python3" || cmd == "py")
@@ -1128,23 +1250,31 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let sub = args.first?.lowercased() ?? ""
                 if sub == "init" {
                     let pkgURL = cwd.appendingPathComponent("package.json")
-                    guard isWithinWorkspace(pkgURL, allowRoot: false) else {
-                        emit("\u{001B}[31mnpm init: refusing to write outside Workspace\u{001B}[0m\n")
+                    guard isWithinWorkspace(pkgURL, allowRoot: false),
+                          !Self.isSymbolicLinkPath(pkgURL.path) else {
+                        emit("\u{001B}[31mnpm init: refusing to write outside Workspace or symlink\u{001B}[0m\n")
                         return
                     }
-                    let pkg = """
-                    {
-                      "name": "\(cwd.lastPathComponent.lowercased())",
-                      "version": "1.0.0",
-                      "main": "app.js",
-                      "scripts": {
-                        "start": "node app.js"
-                      }
+                    let pkgObject: [String: Any] = [
+                        "name": cwd.lastPathComponent.lowercased(),
+                        "version": "1.0.0",
+                        "main": "app.js",
+                        "scripts": [
+                            "start": "node app.js"
+                        ]
+                    ]
+                    do {
+                        let data = try JSONSerialization.data(
+                            withJSONObject: pkgObject,
+                            options: [.prettyPrinted, .sortedKeys]
+                        )
+                        try data.write(to: pkgURL, options: .atomic)
+                        parent.workspace.reloadTree()
+                        parent.workspace.reloadTabFromDisk(at: pkgURL)
+                        emit("Wrote \(parent.workspace.relativePath(for: pkgURL))\n")
+                    } catch {
+                        emit("\u{001B}[31mnpm init: \(error.localizedDescription)\u{001B}[0m\n")
                     }
-                    """
-                    try? pkg.write(to: pkgURL, atomically: true, encoding: .utf8)
-                    parent.workspace.reloadTree()
-                    emit("Wrote \(parent.workspace.relativePath(for: pkgURL))\n")
                 } else if sub == "start" || sub == "run" {
                     let pkgURL = cwd.appendingPathComponent("package.json")
                     guard isWithinWorkspace(pkgURL, allowRoot: false) else {
@@ -1152,7 +1282,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         return
                     }
                     var targetScript = "app.js"
-                    if let data = try? Data(contentsOf: pkgURL),
+                    if let data = Self.readBoundedData(at: pkgURL),
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                         if let scripts = json["scripts"] as? [String: String],
                            let scriptName = (sub == "start") ? "start" : args.dropFirst().first,
@@ -1169,7 +1299,6 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         return
                     }
                     if fm.fileExists(atPath: fileURL.path) {
-                        parent.daemonService.keepTerminalAliveInBackground = true
                         let job = parent.daemonService.startJob(fileURL: fileURL, workspaceRoot: parent.workspace.rootURL)
                         emit("\u{001B}[1;32m[NPM]\u{001B}[0m Launched \(targetScript) as PID \(job.pid) on-device.\n")
                     } else {
@@ -1193,19 +1322,31 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let archiveName = args[0].hasSuffix(".zip") ? args[0] : "\(args[0]).zip"
                 let zipURL = resolvePath(archiveName, cwd: cwd)
                 let sourceURL = resolvePath(args[1], cwd: cwd)
-                guard isWithinWorkspace(zipURL, allowRoot: false), isWithinWorkspace(sourceURL, allowRoot: true) else {
-                    emit("\u{001B}[31mzip: refusing path outside Workspace\u{001B}[0m\n")
+                let workspaceRoot = parent.workspace.rootURL
+                guard isWithinWorkspace(zipURL, allowRoot: false),
+                      isWithinWorkspace(sourceURL, allowRoot: true),
+                      !Self.isSymbolicLinkPath(zipURL.path),
+                      !Self.isSymbolicLinkPath(sourceURL.path) else {
+                    emit("\u{001B}[31mzip: refusing path outside Workspace or symbolic link\u{001B}[0m\n")
                     return
                 }
                 do {
-                    try await Task.detached(priority: .userInitiated) {
-                        let bgFM = FileManager.default
-                        try bgFM.createDirectory(at: zipURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        if bgFM.fileExists(atPath: zipURL.path) { try bgFM.removeItem(at: zipURL) }
-                        try bgFM.zipItem(at: sourceURL, to: zipURL, shouldKeepParent: true)
+                    let summary = try await Task.detached(priority: .userInitiated) { () throws -> StagedZipSummary in
+                        try Coordinator.stageAndZipSafely(
+                            sourceURL: sourceURL,
+                            targetZipURL: zipURL,
+                            workspaceRoot: workspaceRoot
+                        )
                     }.value
+                    guard !Task.isCancelled,
+                          parent.workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL else {
+                        return
+                    }
                     parent.workspace.reloadTree()
-                    emit("\u{001B}[32m[ZIP]\u{001B}[0m Created \(zipURL.lastPathComponent)\n")
+                    if summary.skippedSensitive > 0 || summary.skippedSymlinks > 0 {
+                        emit("\u{001B}[33m[ZIP]\u{001B}[0m Excluded \(summary.skippedSensitive) sensitive file(s) and \(summary.skippedSymlinks) symlink(s).\n")
+                    }
+                    emit("\u{001B}[32m[ZIP]\u{001B}[0m Created \(zipURL.lastPathComponent) (\(summary.copiedFiles) file(s))\n")
                 } catch {
                     emit("\u{001B}[31mzip error:\u{001B}[0m \(error.localizedDescription)\n")
                 }
@@ -1214,21 +1355,30 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 guard let zipArg = args.first else { emit("usage: unzip <archive.zip> [dest_folder]\n"); return }
                 let zipURL = resolvePath(zipArg, cwd: cwd)
                 let destURL = args.count >= 2 ? resolvePath(args[1], cwd: cwd) : cwd
-                guard isWithinWorkspace(zipURL, allowRoot: false), isWithinWorkspace(destURL, allowRoot: true) else {
-                    emit("\u{001B}[31munzip: refusing path outside Workspace\u{001B}[0m\n")
+                let workspaceRoot = parent.workspace.rootURL
+                guard isWithinWorkspace(zipURL, allowRoot: false),
+                      isWithinWorkspace(destURL, allowRoot: true),
+                      !Self.isSymbolicLinkPath(zipURL.path),
+                      !Self.isSymbolicLinkPath(destURL.path) else {
+                    emit("\u{001B}[31munzip: refusing path outside Workspace or symbolic link\u{001B}[0m\n")
                     return
                 }
                 do {
-                    let removedSymlinks = try await Task.detached(priority: .userInitiated) { () throws -> Int in
-                        let bgFM = FileManager.default
-                        try bgFM.createDirectory(at: destURL, withIntermediateDirectories: true)
-                        try bgFM.unzipItem(at: zipURL, to: destURL)
-                        return Coordinator.stripSymlinks(in: destURL)
+                    try await Task.detached(priority: .userInitiated) { () throws -> Void in
+                        try SafeZipExtractor.extract(
+                            from: zipURL,
+                            to: destURL,
+                            maxEntries: 5_000,
+                            maxTotalUncompressedBytes: 250 * 1024 * 1024,
+                            maxSingleFileBytes: 50 * 1024 * 1024
+                        )
                     }.value
-                    parent.workspace.reloadTree()
-                    if removedSymlinks > 0 {
-                        emit("\u{001B}[33m[UNZIP]\u{001B}[0m Stripped \(removedSymlinks) symbolic link(s) for sandbox safety.\n")
+                    guard !Task.isCancelled,
+                          parent.workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL else {
+                        return
                     }
+                    parent.workspace.reloadTree()
+                    parent.workspace.reloadOpenTabsFromDisk()
                     emit("\u{001B}[32m[UNZIP]\u{001B}[0m Extracted \(zipURL.lastPathComponent) into \(workspaceRelativeLabel(destURL))\n")
                 } catch {
                     emit("\u{001B}[31munzip error:\u{001B}[0m \(error.localizedDescription)\n")
@@ -1239,9 +1389,9 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let subCmd = args.first?.lowercased() ?? ""
                 if subCmd == "new" {
                     let token = args.count > 1 ? args[1] : ""
-                    parent.daemonService.keepTerminalAliveInBackground = true
                     let botURL = parent.daemonService.scaffoldTelegramBot(botToken: token, in: parent.workspace, startImmediately: true)
-                    emit("\u{001B}[1;32m[BOT]\u{001B}[0m Created & launched \(botURL.lastPathComponent) on-device (best-effort Keep-Alive ON).\n")
+                    let keepStatus = parent.daemonService.isKeepAliveActive ? "ON" : "OFF (run 'keepalive on' to enable)"
+                    emit("\u{001B}[1;32m[BOT]\u{001B}[0m Created & launched \(botURL.lastPathComponent) on-device (Keep-Alive: \(keepStatus)).\n")
                 } else {
                     emit("usage: bot new [TELEGRAM_BOT_TOKEN]\n")
                 }
@@ -1331,8 +1481,10 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     let fallbackName = (rawLast.isEmpty || rawLast == "/" || rawLast == "." || rawLast == "..") ? "downloaded.txt" : rawLast
                     let outName = explicitOutName ?? fallbackName
                     let destURL = resolvePath(outName, cwd: cwd)
-                    guard isWithinWorkspace(destURL, allowRoot: false) else {
-                        emit("\u{001B}[31m\(cmd): refusing to write outside Workspace '\(outName)'\u{001B}[0m\n")
+                    let workspaceRoot = parent.workspace.rootURL
+                    guard isWithinWorkspace(destURL, allowRoot: false),
+                          !Self.isSymbolicLinkPath(destURL.path) else {
+                        emit("\u{001B}[31m\(cmd): refusing to write outside Workspace or symlink '\(outName)'\u{001B}[0m\n")
                         return
                     }
                     emit("Downloading \(fullURL) -> \(outName)...\n")
@@ -1340,9 +1492,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         var req = URLRequest(url: url)
                         req.timeoutInterval = 30
                         let (data, _) = try await Self.streamBoundedDownload(for: req, maxBytes: 10 * 1024 * 1024)
+                        guard !Task.isCancelled,
+                              parent.workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL else {
+                            return
+                        }
                         try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try data.write(to: destURL, options: .atomic)
                         parent.workspace.reloadTree()
+                        parent.workspace.reloadTabFromDisk(at: destURL)
                         emit("\u{001B}[32m[SAVED]\u{001B}[0m \(outName) (\(data.count) bytes)\n")
                     } catch {
                         emit("\u{001B}[31m\(cmd): \(error.localizedDescription)\u{001B}[0m\n")
@@ -1370,14 +1527,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     return
                 }
                 emit("Pinging \(hostArg) via HTTPS probe (4 packets)...\n")
-                let redirectGuard = TerminalHTTPRedirectGuard()
                 for seq in 1...4 {
                     if Task.isCancelled { break }
                     var req = URLRequest(url: url, timeoutInterval: 6)
                     req.httpMethod = "HEAD"
                     let t0 = Date()
                     do {
-                        let (_, resp) = try await URLSession.shared.bytes(for: req, delegate: redirectGuard)
+                        let (_, resp) = try await Self.streamBoundedDownload(for: req, maxBytes: 4096)
                         if let finalURL = resp.url?.absoluteString, !Self.isAllowedTerminalHTTPURL(finalURL) {
                             emit("Blocked redirect (seq=\(seq)): non-public target\n")
                             continue
@@ -1386,6 +1542,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
                         emit("Reply from \(hostArg): seq=\(seq) status=\(code) time=\(ms)ms\n")
                     } catch {
+                        if Task.isCancelled { break }
                         emit("Request timed out (seq=\(seq)): \(error.localizedDescription)\n")
                     }
                 }
@@ -1471,6 +1628,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             default:
                 parent.runner.executeLocalShellCommand(raw, workspaceRoot: cwd) { [weak self] in
                     self?.parent.workspace.reloadTree()
+                    self?.parent.workspace.reloadOpenTabsFromDisk()
                 }
                 if let last = parent.runner.shellHistory.last {
                     emit(last + "\n")
@@ -1623,10 +1781,20 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if let mIdx = args.firstIndex(where: { $0 == "-m" || $0 == "-am" }), mIdx + 1 < args.count {
                     message = args[mIdx + 1]
                 }
-                guard parent.workspace.saveAllTabs() else { return }
-                await parent.gitService.commitAll(message: message, workspaceRoot: root, sshService: nil)
-                parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
-                emit(parent.gitService.statusBanner + "\n")
+                guard parent.workspace.saveAllTabs() else {
+                    emit("\u{001B}[31mgit commit: failed to save open tabs before committing.\u{001B}[0m\n")
+                    return
+                }
+                let ok = await parent.gitService.commitAll(message: message, workspaceRoot: root, sshService: nil)
+                guard !Task.isCancelled, parent.workspace.rootURL == root else {
+                    return
+                }
+                if ok {
+                    parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
+                    emit("\u{001B}[32m\(parent.gitService.statusBanner)\u{001B}[0m\n")
+                } else {
+                    emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
+                }
             case "log":
                 await parent.gitService.refreshStatus(workspaceRoot: root, sshService: nil)
                 if parent.gitService.commits.isEmpty {
@@ -1701,7 +1869,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let rest = Array(args.dropFirst())
                 let branchArg = rest.last(where: { !$0.hasPrefix("-") && $0 != "origin" })
                 let ok = await parent.gitService.pullFromGitHub(into: root, branchOverride: branchArg, workspace: parent.workspace)
-                if ok && parent.workspace.rootURL == root {
+                guard !Task.isCancelled, parent.workspace.rootURL == root else { return }
+                if ok {
                     parent.workspace.reloadTree()
                     parent.workspace.reloadOpenTabsFromDisk()
                     parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
@@ -1719,6 +1888,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     force: force,
                     pushAllWorkspaceFiles: false
                 )
+                guard !Task.isCancelled, parent.workspace.rootURL == root else { return }
                 if ok {
                     parent.workspace.resetDiffBaselineToCurrentDisk(with: parent.gitService.commits.first?.snapshotFiles)
                     emit("\u{001B}[32m\(parent.gitService.statusBanner)\u{001B}[0m\n")
@@ -1757,10 +1927,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     into: parent.workspace.documentsDirectory,
                     branchOverride: branchArg
                 ) {
+                    guard !Task.isCancelled else { return }
+                    self.lastSyncedWorkspaceRoot = dest.standardizedFileURL
                     parent.workspace.switchWorkspaceFolder(to: dest)
                     self.localCWD = dest
                     emit("\u{001B}[32m[CLONED]\u{001B}[0m \(repo) -> opened workspace \(dest.lastPathComponent)/\n")
                 } else {
+                    guard !Task.isCancelled else { return }
                     emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
                 }
             default:
@@ -1892,10 +2065,13 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         into: parent.workspace.documentsDirectory,
                         branchOverride: branchArg
                     ) {
+                        guard !Task.isCancelled else { return }
+                        self.lastSyncedWorkspaceRoot = dest.standardizedFileURL
                         parent.workspace.switchWorkspaceFolder(to: dest)
                         self.localCWD = dest
                         emit("\u{001B}[32m[CLONED]\u{001B}[0m \(repo) -> opened workspace \(dest.lastPathComponent)/\n")
                     } else {
+                        guard !Task.isCancelled else { return }
                         emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
                     }
                 case "create":
@@ -1974,6 +2150,231 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         }
 
         // MARK: - Helpers
+        private static let maxTerminalFileReadBytes: Int = 2 * 1024 * 1024
+
+        private enum TerminalFileReadResult {
+            case text(String)
+            case tooLarge(Int64)
+            case unreadable
+        }
+
+        private struct StagedZipSummary: Sendable {
+            let copiedFiles: Int
+            let skippedSensitive: Int
+            let skippedSymlinks: Int
+        }
+
+        private enum TerminalZipError: LocalizedError {
+            case sourceMissing
+            case sensitiveSource(String)
+            case symlinkRejected(String)
+            case emptyArchive
+            case tooManyFiles(Int)
+
+            var errorDescription: String? {
+                switch self {
+                case .sourceMissing:
+                    return "Source file or directory does not exist."
+                case .sensitiveSource(let name):
+                    return "Refusing to archive sensitive file '\(name)'."
+                case .symlinkRejected(let name):
+                    return "Refusing to archive symbolic link '\(name)'."
+                case .emptyArchive:
+                    return "No archivable non-sensitive files found."
+                case .tooManyFiles(let limit):
+                    return "Archive source exceeds maximum file limit (\(limit))."
+                }
+            }
+        }
+
+        private static func readBoundedUTF8File(
+            at url: URL,
+            maxBytes: Int = maxTerminalFileReadBytes
+        ) -> TerminalFileReadResult {
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                return .unreadable
+            }
+            if st.st_size > Int64(maxBytes) {
+                return .tooLarge(st.st_size)
+            }
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                return .unreadable
+            }
+            defer { try? handle.close() }
+            let data: Data
+            do {
+                data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            } catch {
+                return .unreadable
+            }
+            if data.count > maxBytes {
+                return .tooLarge(Int64(data.count))
+            }
+            guard let text = String(data: data, encoding: .utf8) else {
+                return .unreadable
+            }
+            return .text(text)
+        }
+
+        private static func readBoundedData(
+            at url: URL,
+            maxBytes: Int = maxTerminalFileReadBytes
+        ) -> Data? {
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size <= Int64(maxBytes),
+                  let handle = try? FileHandle(forReadingFrom: url) else {
+                return nil
+            }
+            defer { try? handle.close() }
+            let data: Data
+            do {
+                data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            } catch {
+                return nil
+            }
+            guard data.count <= maxBytes else { return nil }
+            return data
+        }
+
+        private static func stageAndZipSafely(
+            sourceURL: URL,
+            targetZipURL: URL,
+            workspaceRoot: URL,
+            maxFiles: Int = 5_000
+        ) throws -> StagedZipSummary {
+            let bgFM = FileManager.default
+            var srcStat = Darwin.stat()
+            guard Darwin.lstat(sourceURL.path, &srcStat) == 0 else {
+                throw TerminalZipError.sourceMissing
+            }
+            let srcType = UInt32(srcStat.st_mode) & UInt32(S_IFMT)
+            if srcType == UInt32(S_IFLNK) {
+                throw TerminalZipError.symlinkRejected(sourceURL.lastPathComponent)
+            }
+
+            let rootCanon = WorkspaceManager.canonicalPath(workspaceRoot)
+            let rootPrefix = rootCanon == "/" ? "/" : (rootCanon + "/")
+            let targetZipCanon = WorkspaceManager.canonicalPath(targetZipURL)
+            let targetZipStd = targetZipURL.standardizedFileURL.path
+
+            let tempRoot = bgFM.temporaryDirectory
+                .appendingPathComponent("3012-term-zip-\(UUID().uuidString)", isDirectory: true)
+            try bgFM.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+            defer { try? bgFM.removeItem(at: tempRoot) }
+
+            let stageRoot = tempRoot.appendingPathComponent("stage", isDirectory: true)
+            try bgFM.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+            let tempArchiveURL = tempRoot.appendingPathComponent("archive.zip")
+
+            let topName = sourceURL.lastPathComponent.isEmpty || sourceURL.lastPathComponent == "/"
+                ? "workspace"
+                : sourceURL.lastPathComponent
+
+            var copiedFiles = 0
+            var skippedSensitive = 0
+            var skippedSymlinks = 0
+
+            func isSensitiveCandidate(_ url: URL) -> Bool {
+                let canon = WorkspaceManager.canonicalPath(url)
+                if canon.hasPrefix(rootPrefix) {
+                    let wsRel = String(canon.dropFirst(rootPrefix.count))
+                    if AgentContextSecretGuard.isSensitivePath(wsRel) {
+                        return true
+                    }
+                }
+                return AgentContextSecretGuard.isSensitivePath(url.lastPathComponent)
+                    || AgentContextSecretGuard.isSensitivePath(canon)
+            }
+
+            func copyDirectoryContents(from dirURL: URL, to stagedDirURL: URL, depth: Int) throws {
+                try Task.checkCancellation()
+                guard depth < 40 else { return }
+                try bgFM.createDirectory(at: stagedDirURL, withIntermediateDirectories: true)
+                let entries = try bgFM.contentsOfDirectory(
+                    at: dirURL,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for item in entries {
+                    try Task.checkCancellation()
+                    var st = Darwin.stat()
+                    guard Darwin.lstat(item.path, &st) == 0 else { continue }
+                    let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+                    if fileType == UInt32(S_IFLNK) {
+                        skippedSymlinks += 1
+                        continue
+                    }
+
+                    let itemCanon = WorkspaceManager.canonicalPath(item)
+                    if itemCanon == targetZipCanon || item.standardizedFileURL.path == targetZipStd {
+                        continue
+                    }
+                    guard itemCanon == rootCanon || itemCanon.hasPrefix(rootPrefix) else {
+                        continue
+                    }
+
+                    let stagedDest = stagedDirURL.appendingPathComponent(item.lastPathComponent)
+                    if fileType == UInt32(S_IFDIR) {
+                        let lowerName = item.lastPathComponent.lowercased()
+                        if lowerName == ".ssh" || lowerName == ".aws" {
+                            skippedSensitive += 1
+                            continue
+                        }
+                        try copyDirectoryContents(from: item, to: stagedDest, depth: depth + 1)
+                    } else if fileType == UInt32(S_IFREG) {
+                        if isSensitiveCandidate(item) {
+                            skippedSensitive += 1
+                            continue
+                        }
+                        copiedFiles += 1
+                        if copiedFiles > maxFiles {
+                            throw TerminalZipError.tooManyFiles(maxFiles)
+                        }
+                        try bgFM.copyItem(at: item, to: stagedDest)
+                    }
+                }
+            }
+
+            if srcType == UInt32(S_IFDIR) {
+                let stagedFolder = stageRoot.appendingPathComponent(topName, isDirectory: true)
+                try copyDirectoryContents(from: sourceURL, to: stagedFolder, depth: 0)
+                guard copiedFiles > 0 else {
+                    throw TerminalZipError.emptyArchive
+                }
+                try bgFM.zipItem(at: stagedFolder, to: tempArchiveURL, shouldKeepParent: true)
+            } else if srcType == UInt32(S_IFREG) {
+                if isSensitiveCandidate(sourceURL) {
+                    throw TerminalZipError.sensitiveSource(topName)
+                }
+                let stagedFile = stageRoot.appendingPathComponent(topName)
+                try bgFM.copyItem(at: sourceURL, to: stagedFile)
+                copiedFiles = 1
+                try bgFM.zipItem(at: stagedFile, to: tempArchiveURL, shouldKeepParent: false)
+            } else {
+                throw TerminalZipError.sourceMissing
+            }
+
+            try Task.checkCancellation()
+            try bgFM.createDirectory(at: targetZipURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if isSymbolicLinkPath(targetZipURL.path) {
+                throw TerminalZipError.symlinkRejected(targetZipURL.lastPathComponent)
+            }
+            if bgFM.fileExists(atPath: targetZipURL.path) {
+                _ = try bgFM.replaceItemAt(targetZipURL, withItemAt: tempArchiveURL)
+            } else {
+                try bgFM.moveItem(at: tempArchiveURL, to: targetZipURL)
+            }
+            return StagedZipSummary(
+                copiedFiles: copiedFiles,
+                skippedSensitive: skippedSensitive,
+                skippedSymlinks: skippedSymlinks
+            )
+        }
+
         private enum TerminalHTTPError: LocalizedError {
             case blockedURL
             case responseTooLarge(Int)
@@ -1983,12 +2384,65 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 case .blockedURL:
                     return "Blocked URL scheme or private/internal host"
                 case .responseTooLarge(let limit):
-                    return "Download exceeds \(limit / (1024 * 1024)) MiB limit"
+                    if limit >= 1024 * 1024 {
+                        return "Download exceeds \(limit / (1024 * 1024)) MiB limit"
+                    }
+                    return "Download exceeds \(limit) byte limit"
                 }
             }
         }
 
-        private final class TerminalHTTPRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private final class TerminalBoundedTransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private let maxBytes: Int
+            private var buffer = Data()
+            private var response: URLResponse? = nil
+            private var continuation: CheckedContinuation<(Data, URLResponse), Error>? = nil
+            private weak var activeTask: URLSessionDataTask? = nil
+            private var finished: Bool = false
+            private var cancelled: Bool = false
+            private var failureError: Error? = nil
+
+            init(maxBytes: Int) {
+                self.maxBytes = maxBytes
+            }
+
+            func attach(
+                continuation: CheckedContinuation<(Data, URLResponse), Error>,
+                task: URLSessionDataTask
+            ) {
+                lock.lock()
+                if cancelled || finished {
+                    finished = true
+                    lock.unlock()
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                self.activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+
+            func cancelTransfer() {
+                lock.lock()
+                cancelled = true
+                let task = activeTask
+                let cont: CheckedContinuation<(Data, URLResponse), Error>?
+                if !finished {
+                    finished = true
+                    cont = continuation
+                    continuation = nil
+                    buffer.removeAll(keepingCapacity: false)
+                } else {
+                    cont = nil
+                }
+                lock.unlock()
+                task?.cancel()
+                cont?.resume(throwing: CancellationError())
+            }
+
             func urlSession(
                 _ session: URLSession,
                 task: URLSessionTask,
@@ -2000,8 +2454,105 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                    Coordinator.isAllowedTerminalHTTPURL(nextURL) {
                     completionHandler(request)
                 } else {
+                    lock.lock()
+                    if failureError == nil {
+                        failureError = TerminalHTTPError.blockedURL
+                    }
+                    lock.unlock()
+                    task.cancel()
                     completionHandler(nil)
                 }
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                dataTask: URLSessionDataTask,
+                didReceive response: URLResponse,
+                completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+            ) {
+                if let finalURL = response.url?.absoluteString,
+                   !Coordinator.isAllowedTerminalHTTPURL(finalURL) {
+                    lock.lock()
+                    if failureError == nil {
+                        failureError = TerminalHTTPError.blockedURL
+                    }
+                    lock.unlock()
+                    completionHandler(.cancel)
+                    return
+                }
+                if response.expectedContentLength > Int64(maxBytes) {
+                    lock.lock()
+                    if failureError == nil {
+                        failureError = TerminalHTTPError.responseTooLarge(maxBytes)
+                    }
+                    lock.unlock()
+                    completionHandler(.cancel)
+                    return
+                }
+                lock.lock()
+                self.response = response
+                if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+                    buffer.reserveCapacity(Int(response.expectedContentLength))
+                }
+                let shouldCancel = cancelled || finished
+                lock.unlock()
+                completionHandler(shouldCancel ? .cancel : .allow)
+            }
+
+            func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+                lock.lock()
+                if finished || cancelled {
+                    lock.unlock()
+                    dataTask.cancel()
+                    return
+                }
+                if buffer.count + data.count > maxBytes {
+                    if failureError == nil {
+                        failureError = TerminalHTTPError.responseTooLarge(maxBytes)
+                    }
+                    lock.unlock()
+                    dataTask.cancel()
+                    return
+                }
+                buffer.append(data)
+                lock.unlock()
+            }
+
+            func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let cont = continuation
+                continuation = nil
+
+                let result: Result<(Data, URLResponse), Error>
+                if let overrideErr = failureError {
+                    buffer.removeAll(keepingCapacity: false)
+                    result = .failure(overrideErr)
+                } else if cancelled {
+                    buffer.removeAll(keepingCapacity: false)
+                    result = .failure(CancellationError())
+                } else if let error {
+                    buffer.removeAll(keepingCapacity: false)
+                    result = .failure(error)
+                } else if let resp = response {
+                    if let finalURL = resp.url?.absoluteString, !Coordinator.isAllowedTerminalHTTPURL(finalURL) {
+                        buffer.removeAll(keepingCapacity: false)
+                        result = .failure(TerminalHTTPError.blockedURL)
+                    } else {
+                        let out = buffer
+                        buffer.removeAll(keepingCapacity: false)
+                        result = .success((out, resp))
+                    }
+                } else {
+                    buffer.removeAll(keepingCapacity: false)
+                    result = .failure(URLError(.badServerResponse))
+                }
+                lock.unlock()
+                cont?.resume(with: result)
             }
         }
 
@@ -2015,30 +2566,37 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             return AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil)
         }
 
+        private static func makeEphemeralURLSessionConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.httpCookieStorage = nil
+            config.httpCookieAcceptPolicy = .never
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = timeout
+            config.timeoutIntervalForResource = max(timeout, 30)
+            return config
+        }
+
         private static func streamBoundedDownload(
             for request: URLRequest,
             maxBytes: Int = 10 * 1024 * 1024
         ) async throws -> (Data, URLResponse) {
-            let redirectGuard = TerminalHTTPRedirectGuard()
-            let (asyncBytes, response) = try await URLSession.shared.bytes(for: request, delegate: redirectGuard)
-            if let finalURL = response.url?.absoluteString, !isAllowedTerminalHTTPURL(finalURL) {
-                throw TerminalHTTPError.blockedURL
-            }
-            if response.expectedContentLength > Int64(maxBytes) {
-                throw TerminalHTTPError.responseTooLarge(maxBytes)
-            }
-            var data = Data()
-            if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
-                data.reserveCapacity(Int(response.expectedContentLength))
-            }
-            for try await byte in asyncBytes {
-                try Task.checkCancellation()
-                if data.count >= maxBytes {
-                    throw TerminalHTTPError.responseTooLarge(maxBytes)
+            try Task.checkCancellation()
+            let timeout = request.timeoutInterval > 0 ? request.timeoutInterval : 30
+            let config = makeEphemeralURLSessionConfiguration(timeout: timeout)
+            let delegate = TerminalBoundedTransferDelegate(maxBytes: maxBytes)
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let task = session.dataTask(with: request)
+                    delegate.attach(continuation: continuation, task: task)
                 }
-                data.append(byte)
+            } onCancel: {
+                delegate.cancelTransfer()
             }
-            return (data, response)
         }
 
         private static func isSymbolicLinkPath(_ path: String) -> Bool {
@@ -2051,24 +2609,6 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             var st = Darwin.stat()
             guard Darwin.lstat(path, &st) == 0 else { return false }
             return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
-        }
-
-        @discardableResult
-        private static func stripSymlinks(in directory: URL) -> Int {
-            let fm = FileManager.default
-            guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: []) else {
-                return 0
-            }
-            var removed = 0
-            for item in entries {
-                if isSymbolicLinkPath(item.path) {
-                    try? fm.removeItem(at: item)
-                    removed += 1
-                } else if isDirectoryPathNoFollow(item.path) {
-                    removed += stripSymlinks(in: item)
-                }
-            }
-            return removed
         }
 
         private static func normalizeLexicalPath(_ url: URL) -> String {

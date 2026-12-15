@@ -35,13 +35,22 @@ private enum CodeRunnerHTTPError: LocalizedError, Sendable {
 }
 
 private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let originalScheme: String
     private let originalHost: String
     private let originalPort: Int?
     private let pinnedHost: String?
+    private let skipDNSValidationForTests: Bool
 
     private let stateLock = NSLock()
     private var _didBlockUnsafeTarget = false
+    private var _didFinishMetrics = false
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var didBlockUnsafeTarget: Bool {
         stateLock.lock()
@@ -55,6 +64,71 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         stateLock.unlock()
     }
 
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return .alreadyFinished
+        }
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
+        stateLock.unlock()
+        return .installed
+    }
+
+    private func markMetricsFinished() {
+        stateLock.lock()
+        _didFinishMetrics = true
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func drainMetricsWaiters() {
+        stateLock.lock()
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters()
+        }
+    }
+
     private static func effectivePort(for url: URL) -> Int? {
         if let port = url.port { return port }
         switch url.scheme?.lowercased() {
@@ -64,11 +138,12 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         }
     }
 
-    init(originalURL: URL, pinnedHost: String?) {
+    init(originalURL: URL, pinnedHost: String?, skipDNSValidationForTests: Bool = false) {
         self.originalScheme = originalURL.scheme?.lowercased() ?? ""
         self.originalHost = originalURL.host?.lowercased() ?? ""
         self.originalPort = Self.effectivePort(for: originalURL)
         self.pinnedHost = pinnedHost?.lowercased()
+        self.skipDNSValidationForTests = skipDNSValidationForTests
     }
 
     func urlSession(
@@ -97,7 +172,8 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
 
         // For Tiers A/B (godbolt.org / wandbox.org), block redirects off the pinned host
         if let pinnedHost {
-            guard CodeRunnerService.isSafePinnedPublicHTTPSURL(targetURL, expectedHost: pinnedHost) else {
+            guard CodeRunnerService.isSafePinnedPublicHTTPSURL(targetURL, expectedHost: pinnedHost),
+                  skipDNSValidationForTests || CodeRunnerService.resolvedHostIsPublicIP(targetHost) else {
                 markBlocked()
                 completionHandler(nil)
                 return
@@ -133,14 +209,34 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
+        defer { markMetricsFinished() }
         for tx in metrics.transactionMetrics {
-            if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
-                if CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP) {
+            if let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !remoteIP.isEmpty {
+                let isUnsafe: Bool
+                if pinnedHost != nil {
+                    isUnsafe = !CodeRunnerService.isPublicRemoteIPAddress(remoteIP)
+                } else {
+                    isUnsafe = CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP)
+                }
+                if isUnsafe {
                     markBlocked()
                     task.cancel()
                     return
                 }
             }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if error == nil {
+            markMetricsFinished()
+        } else {
+            drainMetricsWaiters()
         }
     }
 }
@@ -538,6 +634,122 @@ public final class CodeRunnerService: ObservableObject {
         return true
     }
 
+    fileprivate nonisolated static func isPublicIPv4(_ addr: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        let b2 = (ip >> 8) & 0xFF
+        if b0 == 0 { return false } // 0.0.0.0/8
+        if b0 == 10 { return false } // 10.0.0.0/8
+        if b0 == 100 && (b1 & 0xC0) == 64 { return false } // 100.64.0.0/10 CGNAT / metadata
+        if b0 == 127 { return false } // 127.0.0.0/8 loopback
+        if b0 == 169 && b1 == 254 { return false } // 169.254.0.0/16 link-local / IMDS
+        if b0 == 172 && (b1 & 0xF0) == 16 { return false } // 172.16.0.0/12
+        if b0 == 192 && b1 == 0 && b2 == 0 { return false } // 192.0.0.0/24
+        if b0 == 192 && b1 == 0 && b2 == 2 { return false } // 192.0.2.0/24
+        if b0 == 192 && b1 == 168 { return false } // 192.168.0.0/16
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false } // 198.18.0.0/15
+        if b0 == 198 && b1 == 51 && b2 == 100 { return false } // 198.51.100.0/24
+        if b0 == 203 && b1 == 0 && b2 == 113 { return false } // 203.0.113.0/24
+        if b0 >= 224 { return false } // multicast & reserved
+        return true
+    }
+
+    fileprivate nonisolated static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        let bytes: [UInt8] = withUnsafeBytes(of: &copy) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        if bytes.allSatisfy({ $0 == 0 }) { return false } // ::
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return false } // ::1
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false } // deprecated IPv4-compatible
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4] == 0x00 && bytes[5] == 0x01 {
+            return false // 64:ff9b:1::/48 local-use NAT64
+        }
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { // 6to4 2002::/16
+            let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return false } // Teredo
+        if (bytes[0] & 0xFE) == 0xFC { return false } // fc00::/7 ULA (includes fd00:ec2::254)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false } // fe80::/10 link-local
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return false } // fec0::/10 site-local
+        if bytes[0] == 0xFF { return false } // ff00::/8 multicast
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8 { return false } // 2001:db8::/32
+        if bytes[0] == 0x01 && bytes[1] == 0x00 && bytes[2..<8].allSatisfy({ $0 == 0 }) { return false } // 100::/64
+        return true
+    }
+
+    fileprivate nonisolated static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pct = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pct])
+        }
+        guard !clean.isEmpty else { return false }
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            return isPublicIPv4(addr4)
+        }
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            return isPublicIPv6(addr6)
+        }
+        return false
+    }
+
+    fileprivate nonisolated static func resolvedHostIsPublicIP(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                guard isPublicIPv4(sin.sin_addr) else { return false }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                guard isPublicIPv6(sin6.sin6_addr) else { return false }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
     private final class RunnerTestProtocolBox: @unchecked Sendable {
         private let lock = NSLock()
         private var classes: [AnyClass] = []
@@ -594,6 +806,14 @@ public final class CodeRunnerService: ObservableObject {
             guard isSafePinnedPublicHTTPSURL(initialURL, expectedHost: pinnedHost) else {
                 throw CodeRunnerHTTPError.blockedURL(host)
             }
+            if injectedProtocols.isEmpty {
+                let dnsPublic = await Task.detached(priority: .userInitiated) {
+                    CodeRunnerService.resolvedHostIsPublicIP(host)
+                }.value
+                guard dnsPublic else {
+                    throw CodeRunnerHTTPError.blockedURL(host)
+                }
+            }
         } else {
             guard !isMetadataOrLinkLocalHost(host) else {
                 throw CodeRunnerHTTPError.blockedURL(host)
@@ -618,7 +838,11 @@ public final class CodeRunnerService: ObservableObject {
             cfg.protocolClasses = injectedProtocols + (cfg.protocolClasses ?? [])
         }
 
-        let delegate = CodeRunnerRedirectDelegate(originalURL: initialURL, pinnedHost: pinnedHost)
+        let delegate = CodeRunnerRedirectDelegate(
+            originalURL: initialURL,
+            pinnedHost: pinnedHost,
+            skipDNSValidationForTests: !injectedProtocols.isEmpty
+        )
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
@@ -653,7 +877,13 @@ public final class CodeRunnerService: ObservableObject {
             }
             data.append(byte)
         }
-        if delegate.didBlockUnsafeTarget {
+        if injectedProtocols.isEmpty {
+            try Task.checkCancellation()
+            let metricsOK = await delegate.waitForMetricsIfNeeded()
+            if !metricsOK || delegate.didBlockUnsafeTarget {
+                throw CodeRunnerHTTPError.blockedURL("remote IP")
+            }
+        } else if delegate.didBlockUnsafeTarget {
             throw CodeRunnerHTTPError.blockedURL("remote IP")
         }
         return (data, response)

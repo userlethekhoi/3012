@@ -41,6 +41,14 @@ fi
 cd "$project_dir" || exit 2
 rm -rf packages
 
+# Clean any stale auto-generated control/Filter.plist left by a prior SIGKILL'd incremental build
+if [ -f control ] && grep -qE '^(# 3012-AUTO-GENERATED|X-3012-Auto-Generated:)' control 2>/dev/null; then
+    rm -f control
+fi
+if [ -f Filter.plist ] && grep -q '<!-- 3012-AUTO-GENERATED -->' Filter.plist 2>/dev/null; then
+    rm -f Filter.plist
+fi
+
 if [ "${BUILD_MODE:-zip}" != "incremental" ] || [ "${CLEAN_BUILD:-0}" = "1" ]; then
     rm -rf .theos
 else
@@ -139,6 +147,7 @@ Maintainer: 3012
 Author: 3012
 Section: Tweaks
 Depends: mobilesubstrate
+X-3012-Auto-Generated: yes
 EOF
     auto_control=1
     say "Dự án chưa có file control — tự động tạo cấu hình đóng gói mặc định (${safe_display})."
@@ -150,6 +159,7 @@ if [ -n "$mf_file" ] && [ -f "$mf_file" ] && grep -q 'tweak\.mk' "$mf_file" 2>/d
         cat > Filter.plist <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 3012-AUTO-GENERATED -->
 <plist version="1.0">
 <dict>
 	<key>Filter</key>

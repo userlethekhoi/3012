@@ -158,15 +158,20 @@ public final class LiveServerService: ObservableObject {
             lock.lock(); defer { lock.unlock() }
             _failedAttempts.removeValue(forKey: host)
         }
-        func registerActive(_ conn: NWConnection) {
-            lock.lock(); _activeConns[ObjectIdentifier(conn)] = conn; lock.unlock()
-        }
-        func registerNonLoopback(_ conn: NWConnection) {
+        private static let maxActiveConnections: Int = 48
+
+        func tryRegister(_ conn: NWConnection, isNonLoopback: Bool) -> Bool {
             lock.lock()
+            defer { lock.unlock() }
             let key = ObjectIdentifier(conn)
-            _nonLoopbackConns[key] = conn
+            if _activeConns[key] == nil && _activeConns.count >= Self.maxActiveConnections {
+                return false
+            }
             _activeConns[key] = conn
-            lock.unlock()
+            if isNonLoopback {
+                _nonLoopbackConns[key] = conn
+            }
+            return true
         }
         func unregister(_ conn: NWConnection) {
             lock.lock()
@@ -326,9 +331,13 @@ public final class LiveServerService: ObservableObject {
     }
 
     private func tryStartListener(on candidatePort: UInt16, attemptsRemaining: Int, keepAlive: Bool) {
-        guard let nwPort = NWEndpoint.Port(rawValue: candidatePort) else { return }
-        listener?.cancel()
-        listener = nil
+        listenerBox.cancelAndClear()
+        guard let nwPort = NWEndpoint.Port(rawValue: candidatePort) else {
+            isRunning = false
+            isShareLinkEnabled = false
+            updateBackgroundKeepAlive(enabled: false)
+            return
+        }
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
@@ -345,24 +354,29 @@ public final class LiveServerService: ObservableObject {
                         self.updateBackgroundKeepAlive(enabled: keepAlive)
                     case .waiting(let err):
                         if case .posix = err {
-                            newListener.cancel()
-                            if self.listener === newListener {
-                                self.listener = nil
-                            }
+                            self.listenerBox.cancelAndClear()
                             self.isRunning = false
+                            self.updateBackgroundKeepAlive(enabled: false)
                             if attemptsRemaining > 0 && candidatePort < 65535 {
                                 self.tryStartListener(on: candidatePort + 1, attemptsRemaining: attemptsRemaining - 1, keepAlive: keepAlive)
+                            } else {
+                                self.isShareLinkEnabled = false
                             }
                         }
                     case .failed:
-                        newListener.cancel()
-                        if self.listener === newListener {
-                            self.listener = nil
-                        }
+                        self.listenerBox.cancelAndClear()
                         self.isRunning = false
+                        self.updateBackgroundKeepAlive(enabled: false)
                         if attemptsRemaining > 0 && candidatePort < 65535 {
                             self.tryStartListener(on: candidatePort + 1, attemptsRemaining: attemptsRemaining - 1, keepAlive: keepAlive)
+                        } else {
+                            self.isShareLinkEnabled = false
                         }
+                    case .cancelled:
+                        self.listenerBox.cancelAndClear()
+                        self.isRunning = false
+                        self.isShareLinkEnabled = false
+                        self.updateBackgroundKeepAlive(enabled: false)
                     default:
                         break
                     }
@@ -380,8 +394,12 @@ public final class LiveServerService: ObservableObject {
             self.listener = newListener
             newListener.start(queue: serverQueue)
         } catch {
+            isRunning = false
+            updateBackgroundKeepAlive(enabled: false)
             if attemptsRemaining > 0 && candidatePort < 65535 {
                 tryStartListener(on: candidatePort + 1, attemptsRemaining: attemptsRemaining - 1, keepAlive: keepAlive)
+            } else {
+                isShareLinkEnabled = false
             }
         }
     }
@@ -480,10 +498,23 @@ public final class LiveServerService: ObservableObject {
             if let headerRange = buffer.range(of: headerEnd) {
                 let headerSlice = buffer[..<headerRange.lowerBound]
                 let headerStr = String(data: headerSlice, encoding: .utf8) ?? ""
-                let isPairUpdate = headerStr.hasPrefix("POST /__pair/update")
-                let maxAllowedBytes = isPairUpdate ? (1024 * 1024) : 65536
+                let isPairUpdateRoute = headerStr.hasPrefix("POST /__pair/update")
+                var isAuthorizedPairUpdate = false
+                if isPairUpdateRoute {
+                    let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
+                    let parts = firstLine.split(separator: " ")
+                    let rawTarget = parts.count >= 2 ? String(parts[1]) : ""
+                    let queryStr = rawTarget.split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+                    let pairToken = Self.extractQueryValue(named: "token", from: queryStr)
+                    if !self.pairRoomStore.isActive || !self.pairRoomStore.isValidToken(pairToken) {
+                        completion(buffer)
+                        return
+                    }
+                    isAuthorizedPairUpdate = true
+                }
+                let maxAllowedBytes = isAuthorizedPairUpdate ? (1024 * 1024) : 65536
                 let declaredBodyLen = WebhookInspectorParser.extractContentLength(from: headerStr)
-                if isPairUpdate && (headerRange.upperBound + declaredBodyLen > maxAllowedBytes) {
+                if isAuthorizedPairUpdate && declaredBodyLen > max(0, maxAllowedBytes - headerRange.upperBound) {
                     completion(buffer)
                     return
                 }
@@ -504,26 +535,44 @@ public final class LiveServerService: ObservableObject {
         }
     }
 
+    nonisolated private func sendAndClose(
+        _ response: Data,
+        on connection: NWConnection,
+        timeoutSeconds: TimeInterval = 20
+    ) {
+        let sendTimeout = DispatchWorkItem { [weak self, weak connection] () -> Void in
+            guard let connection else { return }
+            self?.shareBox.unregister(connection)
+            connection.cancel()
+        }
+        serverQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: sendTimeout)
+        connection.send(content: response, completion: .contentProcessed { [weak self] _ in
+            sendTimeout.cancel()
+            self?.shareBox.unregister(connection)
+            connection.cancel()
+        })
+    }
+
     nonisolated private func handleHTTPConnection(_ connection: NWConnection) {
         let remoteHost = Self.endpointHostString(connection.endpoint)
         let isLocalOwner = Self.isLoopbackHost(remoteHost)
 
-        if !isLocalOwner {
-            if !shareBox.enabled {
-                let deniedHTML = """
-                <html><body style="font-family:-apple-system,sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;">
-                <h2>3012 Live Preview — Sharing Is Turned Off</h2>
-                <p>Chủ dự án đã tắt liên kết chia sẻ Live Server trên ứng dụng 3012 iOS.</p>
-                </body></html>
-                """
-                let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/html; charset=utf-8", body: Data(deniedHTML.utf8), allowCORS: isLocalOwner)
-                connection.start(queue: serverQueue)
-                connection.send(content: resp, completion: .contentProcessed { _ in connection.cancel() })
-                return
-            }
-            shareBox.registerNonLoopback(connection)
-        } else {
-            shareBox.registerActive(connection)
+        guard shareBox.tryRegister(connection, isNonLoopback: !isLocalOwner) else {
+            connection.cancel()
+            return
+        }
+
+        if !isLocalOwner && !shareBox.enabled {
+            let deniedHTML = """
+            <html><body style="font-family:-apple-system,sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;">
+            <h2>3012 Live Preview — Sharing Is Turned Off</h2>
+            <p>Chủ dự án đã tắt liên kết chia sẻ Live Server trên ứng dụng 3012 iOS.</p>
+            </body></html>
+            """
+            let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/html; charset=utf-8", body: Data(deniedHTML.utf8), allowCORS: isLocalOwner)
+            connection.start(queue: serverQueue)
+            sendAndClose(resp, on: connection)
+            return
         }
 
         let timeoutWorkItem = DispatchWorkItem { [weak self, weak connection] () -> Void in
@@ -555,10 +604,7 @@ public final class LiveServerService: ObservableObject {
 
             if !isLocalOwner && !self.shareBox.enabled {
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: Data("403 Sharing Disabled".utf8), allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -596,10 +642,7 @@ public final class LiveServerService: ObservableObject {
                             allowCORS: isLocalOwner,
                             extraHeaders: ["Retry-After: 60"]
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
 
@@ -617,10 +660,7 @@ public final class LiveServerService: ObservableObject {
                                 "",
                                 ""
                             ].joined(separator: "\r\n")
-                            connection.send(content: Data(redirHeaders.utf8), completion: .contentProcessed { _ in
-                                self.shareBox.unregister(connection)
-                                connection.cancel()
-                            })
+                            self.sendAndClose(Data(redirHeaders.utf8), on: connection)
                             return
                         } else {
                             self.shareBox.recordFailedPin(host: viewerHostKey)
@@ -629,10 +669,7 @@ public final class LiveServerService: ObservableObject {
 
                     let pinHTML = Self.buildPinGateHTML(wrongAttempt: queryPIN != nil && !queryPIN!.isEmpty)
                     let resp = Self.buildHTTPResponse(status: "401 Unauthorized", contentType: "text/html; charset=utf-8", body: Data(pinHTML.utf8), allowCORS: isLocalOwner)
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
             }
@@ -647,10 +684,7 @@ public final class LiveServerService: ObservableObject {
             if pathOnly == "/__3012_version" {
                 let body = Data("\(self.versionBox.value)".utf8)
                 let response = Self.buildHTTPResponse(status: "200 OK", contentType: "text/plain; charset=utf-8", body: body, allowCORS: isLocalOwner)
-                connection.send(content: response, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(response, on: connection)
                 return
             }
 
@@ -662,10 +696,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Webhook Inspector is disabled in 3012"}"#.utf8),
                         allowCORS: true
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
                 if let captured = WebhookInspectorParser.parse(rawData: data, remoteHost: viewerHostKey) {
@@ -673,17 +704,21 @@ public final class LiveServerService: ObservableObject {
                     Task { @MainActor [weak self] in
                         self?.capturedWebhooks = updated
                     }
-                    let replyJSON = #"{"ok":true,"captured":true,"id":"\#(captured.id)","method":"\#(captured.method)"}"#
+                    let replyPayload: [String: Any] = [
+                        "ok": true,
+                        "captured": true,
+                        "id": captured.id,
+                        "method": captured.method
+                    ]
+                    let replyBody = (try? JSONSerialization.data(withJSONObject: replyPayload))
+                        ?? Data(#"{"ok":true,"captured":true}"#.utf8)
                     let resp = Self.buildHTTPResponse(
                         status: "200 OK",
                         contentType: "application/json; charset=utf-8",
-                        body: Data(replyJSON.utf8),
+                        body: replyBody,
                         allowCORS: true
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
             }
@@ -697,10 +732,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"LAN sharing is disabled in 3012"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -711,10 +743,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"No active pair-coding room"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -726,10 +755,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Invalid or missing pair room token"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -751,10 +777,7 @@ public final class LiveServerService: ObservableObject {
                             allowCORS: false,
                             extraHeaders: ["Allow: GET"]
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
                     guard let snap = self.pairRoomStore.currentSnapshot() else {
@@ -764,10 +787,7 @@ public final class LiveServerService: ObservableObject {
                             body: Data("Pair room closed".utf8),
                             allowCORS: false
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
                     let fileName = (snap.filePath as NSString).lastPathComponent
@@ -782,10 +802,7 @@ public final class LiveServerService: ObservableObject {
                         allowCORS: false,
                         extraHeaders: ["Referrer-Policy: no-referrer"]
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -798,10 +815,7 @@ public final class LiveServerService: ObservableObject {
                             allowCORS: false,
                             extraHeaders: ["Allow: GET"]
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
                     guard let snap = self.pairRoomStore.currentSnapshot(),
@@ -812,10 +826,7 @@ public final class LiveServerService: ObservableObject {
                             body: Data(#"{"ok":false,"error":"Pair room unavailable"}"#.utf8),
                             allowCORS: false
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
                     let resp = Self.buildHTTPResponse(
@@ -824,10 +835,7 @@ public final class LiveServerService: ObservableObject {
                         body: jsonData,
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -840,27 +848,21 @@ public final class LiveServerService: ObservableObject {
                         allowCORS: false,
                         extraHeaders: ["Allow: POST"]
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
                 let maxPairWireBytes = 1024 * 1024
                 let declaredContentLength = WebhookInspectorParser.extractContentLength(from: requestText)
                 let headerByteCount = headerData.count + headerEndMarker.count
-                if headerByteCount + declaredContentLength > maxPairWireBytes {
+                if declaredContentLength > max(0, maxPairWireBytes - headerByteCount) {
                     let resp = Self.buildHTTPResponse(
                         status: "413 Payload Too Large",
                         contentType: "application/json; charset=utf-8",
                         body: Data(#"{"ok":false,"error":"Payload exceeds maximum allowed size"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -878,10 +880,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Incomplete request body"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -893,10 +892,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Invalid JSON update payload"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -907,10 +903,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Content exceeds 512 KiB limit"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -941,10 +934,7 @@ public final class LiveServerService: ObservableObject {
                         body: Data(#"{"ok":false,"error":"Update rejected"}"#.utf8),
                         allowCORS: false
                     )
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
 
@@ -972,33 +962,34 @@ public final class LiveServerService: ObservableObject {
                     body: replyData,
                     allowCORS: false
                 )
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
             guard let rootDir = self.rootBox.url else {
                 let resp = Self.buildHTTPResponse(status: "503 Service Unavailable", contentType: "text/plain", body: Data("Workspace not mounted".utf8), allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
-            let decodedPath = pathOnly.removingPercentEncoding ?? pathOnly
+            guard let decodedPath = pathOnly.removingPercentEncoding,
+                  !decodedPath.contains("\0") else {
+                let resp = Self.buildHTTPResponse(
+                    status: "400 Bad Request",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("400 Bad Request".utf8),
+                    allowCORS: isLocalOwner
+                )
+                self.sendAndClose(resp, on: connection)
+                return
+            }
             let hasForbiddenDotfile = decodedPath
                 .split(separator: "/", omittingEmptySubsequences: true)
                 .contains { $0.hasPrefix(".") && $0 != ".well-known" }
             if hasForbiddenDotfile {
                 let forbidden = Data("403 Forbidden".utf8)
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1009,10 +1000,7 @@ public final class LiveServerService: ObservableObject {
             if Self.containsWorkspaceSymlink(relativePath: relative, under: resolvedRoot) {
                 let forbidden = Data("403 Forbidden".utf8)
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1023,10 +1011,7 @@ public final class LiveServerService: ObservableObject {
             guard Self.isCanonicalPathPermitted(targetURL, rootPath: rootPath) else {
                 let forbidden = Data("403 Forbidden".utf8)
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1056,20 +1041,14 @@ public final class LiveServerService: ObservableObject {
                 if Self.isSymlinkPath(resolvedURL.path) {
                     let forbidden = Data("403 Forbidden".utf8)
                     let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
                 resolvedURL = resolvedURL.resolvingSymlinksInPath().standardizedFileURL
                 guard Self.isCanonicalPathPermitted(resolvedURL, rootPath: rootPath) else {
                     let forbidden = Data("403 Forbidden".utf8)
                     let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
-                    connection.send(content: resp, completion: .contentProcessed { _ in
-                        self.shareBox.unregister(connection)
-                        connection.cancel()
-                    })
+                    self.sendAndClose(resp, on: connection)
                     return
                 }
             }
@@ -1077,10 +1056,7 @@ public final class LiveServerService: ObservableObject {
             if let listDir = directoryToList {
                 let listingHTML = Self.buildDirectoryListingHTML(for: listDir, relativePath: relative)
                 let resp = Self.buildHTTPResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(listingHTML.utf8), allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1094,10 +1070,7 @@ public final class LiveServerService: ObservableObject {
                 </body></html>
                 """
                 let resp = Self.buildHTTPResponse(status: "404 Not Found", contentType: "text/html; charset=utf-8", body: Data(notFoundHTML.utf8), allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1121,10 +1094,7 @@ public final class LiveServerService: ObservableObject {
                             allowCORS: isLocalOwner,
                             extraHeaders: ["Content-Range: bytes */0", "Accept-Ranges: bytes"]
                         )
-                        connection.send(content: resp, completion: .contentProcessed { _ in
-                            self.shareBox.unregister(connection)
-                            connection.cancel()
-                        })
+                        self.sendAndClose(resp, on: connection)
                         return
                     }
                     if bounds.count == 2 {
@@ -1155,10 +1125,7 @@ public final class LiveServerService: ObservableObject {
                                         allowCORS: isLocalOwner,
                                         extraHeaders: ["Content-Range: bytes */\(totalFileBytes)", "Accept-Ranges: bytes"]
                                     )
-                                    connection.send(content: resp, completion: .contentProcessed { _ in
-                                        self.shareBox.unregister(connection)
-                                        connection.cancel()
-                                    })
+                                    self.sendAndClose(resp, on: connection)
                                     return
                                 }
                                 let actualEnd = r.lowerBound + slice.count - 1
@@ -1172,10 +1139,7 @@ public final class LiveServerService: ObservableObject {
                                         "Content-Range: bytes \(r.lowerBound)-\(actualEnd)/\(totalFileBytes)"
                                     ]
                                 )
-                                connection.send(content: resp, completion: .contentProcessed { _ in
-                                    self.shareBox.unregister(connection)
-                                    connection.cancel()
-                                })
+                                self.sendAndClose(resp, on: connection)
                                 return
                             } catch {
                                 let resp = Self.buildHTTPResponse(
@@ -1184,10 +1148,7 @@ public final class LiveServerService: ObservableObject {
                                     body: Data("Could not read requested byte range".utf8),
                                     allowCORS: isLocalOwner
                                 )
-                                connection.send(content: resp, completion: .contentProcessed { _ in
-                                    self.shareBox.unregister(connection)
-                                    connection.cancel()
-                                })
+                                self.sendAndClose(resp, on: connection)
                                 return
                             }
                         } else {
@@ -1198,10 +1159,7 @@ public final class LiveServerService: ObservableObject {
                                 allowCORS: isLocalOwner,
                                 extraHeaders: ["Content-Range: bytes */\(totalFileBytes)", "Accept-Ranges: bytes"]
                             )
-                            connection.send(content: resp, completion: .contentProcessed { _ in
-                                self.shareBox.unregister(connection)
-                                connection.cancel()
-                            })
+                            self.sendAndClose(resp, on: connection)
                             return
                         }
                     }
@@ -1217,19 +1175,13 @@ public final class LiveServerService: ObservableObject {
                     allowCORS: isLocalOwner,
                     extraHeaders: ["Accept-Ranges: bytes"]
                 )
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
             guard var fileData = try? Data(contentsOf: resolvedURL) else {
                 let resp = Self.buildHTTPResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Could not read file".utf8), allowCORS: isLocalOwner)
-                connection.send(content: resp, completion: .contentProcessed { _ in
-                    self.shareBox.unregister(connection)
-                    connection.cancel()
-                })
+                self.sendAndClose(resp, on: connection)
                 return
             }
 
@@ -1265,10 +1217,7 @@ public final class LiveServerService: ObservableObject {
                 allowCORS: isLocalOwner,
                 extraHeaders: isHTML ? [] : ["Accept-Ranges: bytes"]
             )
-            connection.send(content: response, completion: .contentProcessed { _ in
-                self.shareBox.unregister(connection)
-                connection.cancel()
-            })
+            self.sendAndClose(response, on: connection)
         }
     }
 
@@ -1394,11 +1343,17 @@ public final class LiveServerService: ObservableObject {
         )) ?? []).sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
 
         let baseRel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let listItems: String = entries.map { url in
+        let listItems: String = entries.compactMap { url -> String? in
+            if isSymlinkPath(url.path) {
+                return nil
+            }
             let name = url.lastPathComponent
+            let hrefRel = baseRel.isEmpty ? name : "\(baseRel)/\(name)"
+            if AgentContextSecretGuard.isSensitivePath(hrefRel) {
+                return nil
+            }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             let display = isDir ? "\(name)/" : name
-            let hrefRel = baseRel.isEmpty ? name : "\(baseRel)/\(name)"
             let hrefEncoded = "/" + encodeRelativePath(hrefRel)
             let escapedDisplay = escapeHTML(display)
             return "<li><a href=\"\(hrefEncoded)\">\(escapedDisplay)</a></li>"

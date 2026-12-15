@@ -85,6 +85,8 @@ private final class ConfirmingHostKeyValidator: NIOSSHClientServerAuthentication
 private final class TunnelInboundBridgeHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = ByteBuffer
     let nwConnection: NWConnection
+    private var inFlightSends: Int = 0
+    private var isClosed: Bool = false
 
     init(nwConnection: NWConnection) {
         self.nwConnection = nwConnection
@@ -92,18 +94,49 @@ private final class TunnelInboundBridgeHandler: ChannelInboundHandler, @unchecke
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         var buffer = unwrapInboundIn(data)
-        if let bytes = buffer.readBytes(length: buffer.readableBytes), !bytes.isEmpty {
-            nwConnection.send(content: Data(bytes), completion: .contentProcessed { _ in })
+        guard let bytes = buffer.readBytes(length: buffer.readableBytes), !bytes.isEmpty else {
+            return
         }
+        let channel = context.channel
+        let eventLoop = context.eventLoop
+        inFlightSends += 1
+        if inFlightSends == 1 {
+            _ = channel.setOption(ChannelOptions.autoRead, value: false)
+        }
+        nwConnection.send(content: Data(bytes), completion: .contentProcessed { [weak self] error in
+            eventLoop.execute {
+                guard let self else {
+                    if error != nil {
+                        channel.close(promise: nil)
+                    }
+                    return
+                }
+                if error != nil {
+                    self.isClosed = true
+                    self.nwConnection.cancel()
+                    channel.close(promise: nil)
+                    return
+                }
+                self.inFlightSends = max(0, self.inFlightSends - 1)
+                if self.inFlightSends == 0 && !self.isClosed {
+                    _ = channel.setOption(ChannelOptions.autoRead, value: true)
+                    if channel.isActive {
+                        channel.read()
+                    }
+                }
+            }
+        })
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        isClosed = true
         nwConnection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [nwConnection] _ in
             nwConnection.cancel()
         })
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        isClosed = true
         nwConnection.cancel()
         context.close(promise: nil)
     }
@@ -298,6 +331,7 @@ public final class SSHWorkspaceService: ObservableObject {
     @Published public private(set) var activeMountedRemoteProjectPath: String? = nil
     @Published public private(set) var isMountingRemoteProject: Bool = false
     @Published public private(set) var isProvisioningTheos: Bool = false
+    @Published public var isInstallingCompiler: Bool = false
     @Published public private(set) var isPTYReady: Bool = false
 
     // Interactive PTY Bridge callbacks for SwiftTerm
@@ -331,6 +365,8 @@ public final class SSHWorkspaceService: ObservableObject {
     private var ptyTask: Task<Void, Never>?
     private var ptyGeneration: UInt64 = 0
     private var ptyStdinWriter: TTYStdinWriter?
+    private var ptyWriteContinuation: AsyncStream<ByteBuffer>.Continuation?
+    private var ptyWriterTask: Task<Void, Never>?
     private var pendingPTYCommands: [String] = []
     private var ptyRecentTail: String = ""
     private var tunnelListeners: [UInt16: NWListener] = [:]
@@ -494,6 +530,10 @@ public final class SSHWorkspaceService: ObservableObject {
         hostKeyPromptGate.finish(accepted: false)
         ptyTask?.cancel()
         ptyTask = nil
+        ptyWriteContinuation?.finish()
+        ptyWriteContinuation = nil
+        ptyWriterTask?.cancel()
+        ptyWriterTask = nil
         ptyStdinWriter = nil
         isPTYReady = false
         pendingPTYCommands.removeAll()
@@ -501,6 +541,8 @@ public final class SSHWorkspaceService: ObservableObject {
         ptyScrollbackBuffer.removeAll()
 
         for (_, listener) in tunnelListeners {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
             listener.cancel()
         }
         tunnelListeners.removeAll()
@@ -514,6 +556,7 @@ public final class SSHWorkspaceService: ObservableObject {
         activeMountedRemoteProjectPath = nil
         isMountingRemoteProject = false
         isProvisioningTheos = false
+        isInstallingCompiler = false
 
         if let sftp = sftpClient {
             try? await sftp.close()
@@ -530,13 +573,60 @@ public final class SSHWorkspaceService: ObservableObject {
         statusMessage = "Đã ngắt kết nối VPS"
     }
 
+    private nonisolated static func readBoundedSFTPFile(
+        _ file: SFTPFile,
+        maxBytes: Int,
+        chunkSize: Int = 64 * 1024
+    ) async throws -> Data {
+        let effectiveLimit = maxBytes > 0 ? maxBytes : (128 * 1024 * 1024)
+        if let attrs = try? await file.readAttributes(),
+           let size = attrs.size,
+           size > UInt64(effectiveLimit) {
+            throw NSError(
+                domain: "SSHWorkspaceService",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(effectiveLimit) bytes (\(size) bytes)."]
+            )
+        }
+        var data = Data()
+        var offset: UInt64 = 0
+        let step = max(4096, chunkSize)
+        do {
+            while true {
+                try Task.checkCancellation()
+                let remaining = effectiveLimit - data.count
+                let requestLen = min(step, remaining + 1)
+                let chunk = try await file.read(from: offset, length: UInt32(requestLen))
+                let count = chunk.readableBytes
+                if count == 0 {
+                    break
+                }
+                if count > remaining {
+                    throw NSError(
+                        domain: "SSHWorkspaceService",
+                        code: 413,
+                        userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(effectiveLimit) bytes."]
+                    )
+                }
+                data.append(contentsOf: chunk.readableBytesView)
+                offset += UInt64(count)
+            }
+        } catch let status as SFTPMessage.Status where status.errorCode == .eof {
+            // Normal EOF
+        }
+        return data
+    }
+
     // MARK: - SFTP Remote File Explorer & Seamless Editor Sync
     public func refreshRemoteDirectory(at customPath: String? = nil) async {
         guard let sftp = sftpClient else { return }
+        let gen = connectGeneration
         let target = customPath ?? currentRemoteDirectory
         do {
             let canonical = (try? await sftp.getRealPath(atPath: target)) ?? target
+            guard self.connectGeneration == gen else { return }
             let namePackets = try await sftp.listDirectory(atPath: canonical)
+            guard self.connectGeneration == gen else { return }
             var parsed: [SFTPRemoteItem] = []
 
             for packet in namePackets {
@@ -569,6 +659,7 @@ public final class SSHWorkspaceService: ObservableObject {
             self.currentRemoteDirectory = canonical
             self.remoteEntries = parsed
         } catch {
+            guard self.connectGeneration == gen else { return }
             self.statusMessage = "Lỗi đọc SFTP: \(error.localizedDescription)"
         }
     }
@@ -581,34 +672,26 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func downloadRemoteFileToLocalCache(remotePath: String, maxBytes: Int = 25 * 1024 * 1024) async -> URL? {
         guard let sftp = sftpClient, let profile = connectedProfile else { return nil }
+        let gen = connectGeneration
         do {
-            let buffer = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
-                if maxBytes > 0, let attrs = try? await file.readAttributes(), let size = attrs.size, size > UInt64(maxBytes) {
-                    throw NSError(
-                        domain: "SSHWorkspaceService",
-                        code: 413,
-                        userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB (\(size) bytes)."]
-                    )
-                }
-                return try await file.readAll()
+            let data = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
+                try await Self.readBoundedSFTPFile(file, maxBytes: maxBytes)
             }
-            let data = Data(buffer.readableBytesView)
-            if maxBytes > 0, data.count > maxBytes {
-                throw NSError(
-                    domain: "SSHWorkspaceService",
-                    code: 413,
-                    userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB (\(data.count) bytes)."]
-                )
-            }
+            guard self.connectGeneration == gen else { return nil }
             let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("RemoteSFTP", isDirectory: true)
                 .appendingPathComponent(profile.id.uuidString, isDirectory: true)
 
             let cleanRel = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !cleanRel.contains("..") else {
+            let relComponents = cleanRel.split(separator: "/", omittingEmptySubsequences: true)
+            guard !relComponents.isEmpty,
+                  !cleanRel.contains("\\"),
+                  !cleanRel.contains("\0"),
+                  relComponents.allSatisfy({ $0 != "." && $0 != ".." }) else {
                 throw NSError(domain: "SSHWorkspaceService", code: 403, userInfo: [NSLocalizedDescriptionKey: "Invalid SFTP path"])
             }
-            let localMirrorURL = cacheRoot.appendingPathComponent(cleanRel)
+            let safeRel = relComponents.map(String.init).joined(separator: "/")
+            let localMirrorURL = cacheRoot.appendingPathComponent(safeRel)
             let canonRoot = WorkspaceManager.canonicalPath(cacheRoot)
             let canonMirror = WorkspaceManager.canonicalPath(localMirrorURL)
             guard canonMirror.hasPrefix(canonRoot.hasSuffix("/") ? canonRoot : canonRoot + "/") else {
@@ -619,7 +702,9 @@ public final class SSHWorkspaceService: ObservableObject {
             remoteFileBindings[localMirrorURL.standardizedFileURL] = remotePath
             return localMirrorURL
         } catch {
-            statusMessage = "Không tải được file SFTP: \(error.localizedDescription)"
+            if self.connectGeneration == gen {
+                statusMessage = "Không tải được file SFTP: \(error.localizedDescription)"
+            }
             return nil
         }
     }
@@ -668,13 +753,16 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func ensureRemoteDirectoryExists(_ remoteDirPath: String) async throws {
         guard let sftp = sftpClient else { return }
+        let gen = connectGeneration
         let clean = Self.normalizedCanonDir(remoteDirPath)
         guard !clean.isEmpty, clean != "/" else { return }
         var partial = ""
         for comp in clean.split(separator: "/") {
+            guard self.connectGeneration == gen else { return }
             partial += "/\(comp)"
             if verifiedRemoteDirs.contains(partial) { continue }
             try? await sftp.createDirectory(atPath: partial)
+            guard self.connectGeneration == gen else { return }
             verifiedRemoteDirs.insert(partial)
         }
     }
@@ -766,10 +854,23 @@ public final class SSHWorkspaceService: ObservableObject {
         let profileSlug = Self.sanitizeSlug("\(profile.username)-\(profile.host)-\(profile.port)")
         let remoteFolderName = canonicalRemote == "/" ? "root" : (canonicalRemote as NSString).lastPathComponent
         let safeFolder = Self.sanitizeSlug(remoteFolderName)
-        let localMountRoot = docs
+        let pathHash = SHA256.hash(data: Data(canonicalRemote.utf8))
+            .prefix(4)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let profileMountDir = docs
             .appendingPathComponent("_RemoteVPS", isDirectory: true)
             .appendingPathComponent(profileSlug, isDirectory: true)
-            .appendingPathComponent(safeFolder, isDirectory: true)
+        let legacyMountRoot = profileMountDir.appendingPathComponent(safeFolder, isDirectory: true)
+        let hashedMountRoot = profileMountDir.appendingPathComponent("\(safeFolder)-\(pathHash)", isDirectory: true)
+        let legacyCanon = Self.normalizedCanonDir(WorkspaceManager.canonicalPath(legacyMountRoot))
+        let localMountRoot: URL
+        if FileManager.default.fileExists(atPath: legacyMountRoot.path),
+           directoryBindings.contains(where: { $0.localCanonicalPath == legacyCanon && $0.profileID == profile.id && $0.remotePath == canonicalRemote }) {
+            localMountRoot = legacyMountRoot
+        } else {
+            localMountRoot = hashedMountRoot
+        }
 
         let fm = FileManager.default
         if fm.fileExists(atPath: localMountRoot.path) {
@@ -832,16 +933,17 @@ public final class SSHWorkspaceService: ObservableObject {
                     let fname = comp.filename
                     guard fname != "." && fname != ".." && !fname.contains("/") && !fname.contains("\\") else { continue }
 
-                    let isSymlink: Bool
                     let isDir: Bool
-                    if let perms = comp.attributes.permissions {
-                        isSymlink = (perms & 0o170000) == 0o120000
-                        isDir = (perms & 0o170000) == 0o040000
+                    let isRegularFile: Bool
+                    if let perms = comp.attributes.permissions, (perms & 0o170000) != 0 {
+                        let modeType = perms & 0o170000
+                        isDir = (modeType == 0o040000)
+                        isRegularFile = (modeType == 0o100000)
                     } else {
-                        isSymlink = comp.longname.hasPrefix("l")
                         isDir = comp.longname.hasPrefix("d")
+                        isRegularFile = comp.longname.hasPrefix("-")
                     }
-                    if isSymlink { continue }
+                    guard isDir || isRegularFile else { continue }
 
                     let childRemote = item.remoteDir == "/" ? "/\(fname)" : "\(item.remoteDir)/\(fname)"
                     let childLocal = item.localDir.appendingPathComponent(fname, isDirectory: isDir)
@@ -857,12 +959,11 @@ public final class SSHWorkspaceService: ObservableObject {
                         guard !skippedExts.contains(ext) else { continue }
                         if let fileSize = comp.attributes.size, fileSize > maxBytesPerFile { continue }
 
-                        let fileBuf = try? await sftp.withFile(filePath: childRemote, flags: .read) { file in
-                            try await file.readAll()
+                        let fileData = try? await sftp.withFile(filePath: childRemote, flags: .read) { file in
+                            try await Self.readBoundedSFTPFile(file, maxBytes: Int(maxBytesPerFile))
                         }
                         guard stillCurrent() else { return nil }
-                        if let buffer = fileBuf {
-                            let data = Data(buffer.readableBytesView)
+                        if let data = fileData {
                             guard UInt64(data.count) <= maxBytesPerFile else { continue }
                             if data.prefix(2048).contains(0) { continue }
                             do {
@@ -938,6 +1039,7 @@ public final class SSHWorkspaceService: ObservableObject {
 
     public func createRemoteFile(named name: String) async -> URL? {
         guard let sftp = sftpClient else { return nil }
+        let gen = connectGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeSingleRemoteComponent(trimmed) else {
             statusMessage = "Tên file SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
@@ -952,16 +1054,21 @@ public final class SSHWorkspaceService: ObservableObject {
             try await sftp.withFile(filePath: remotePath, flags: [.write, .create, .truncate]) { file in
                 try await file.write(finalBuf)
             }
+            guard self.connectGeneration == gen else { return nil }
             await refreshRemoteDirectory()
+            guard self.connectGeneration == gen else { return nil }
             return await downloadRemoteFileToLocalCache(remotePath: remotePath)
         } catch {
-            statusMessage = "Lỗi tạo file SFTP: \(error.localizedDescription)"
+            if self.connectGeneration == gen {
+                statusMessage = "Lỗi tạo file SFTP: \(error.localizedDescription)"
+            }
             return nil
         }
     }
 
     public func createRemoteFolder(named name: String) async {
         guard let sftp = sftpClient else { return }
+        let gen = connectGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeSingleRemoteComponent(trimmed) else {
             statusMessage = "Tên thư mục SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
@@ -970,23 +1077,30 @@ public final class SSHWorkspaceService: ObservableObject {
         let remotePath = currentRemoteDirectory == "/" ? "/\(trimmed)" : "\(currentRemoteDirectory)/\(trimmed)"
         do {
             try await sftp.createDirectory(atPath: remotePath)
+            guard self.connectGeneration == gen else { return }
             await refreshRemoteDirectory()
         } catch {
-            statusMessage = "Lỗi tạo thư mục SFTP: \(error.localizedDescription)"
+            if self.connectGeneration == gen {
+                statusMessage = "Lỗi tạo thư mục SFTP: \(error.localizedDescription)"
+            }
         }
     }
 
     public func deleteRemoteItem(_ item: SFTPRemoteItem) async {
         guard let sftp = sftpClient else { return }
+        let gen = connectGeneration
         do {
             if item.isDirectory {
                 try await sftp.rmdir(at: item.fullPath)
             } else {
                 try await sftp.remove(at: item.fullPath)
             }
+            guard self.connectGeneration == gen else { return }
             await refreshRemoteDirectory()
         } catch {
-            statusMessage = "Lỗi xóa trên VPS: \(error.localizedDescription)"
+            if self.connectGeneration == gen {
+                statusMessage = "Lỗi xóa trên VPS: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1006,17 +1120,9 @@ public final class SSHWorkspaceService: ObservableObject {
         guard let sftp = sftpClient else {
             throw NSError(domain: "SSHWorkspaceService", code: 503, userInfo: [NSLocalizedDescriptionKey: "Chưa kết nối SFTP tới VPS."])
         }
-        let buffer = try await sftp.withFile(filePath: remotePath, flags: .read) { file in
-            if maxBytes > 0, let attrs = try? await file.readAttributes(), let size = attrs.size, size > UInt64(maxBytes) {
-                throw NSError(domain: "SSHWorkspaceService", code: 413, userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes) bytes (\(size) bytes)."])
-            }
-            return try await file.readAll()
+        return try await sftp.withFile(filePath: remotePath, flags: .read) { file in
+            try await Self.readBoundedSFTPFile(file, maxBytes: maxBytes)
         }
-        let data = Data(buffer.readableBytesView)
-        if maxBytes > 0, data.count > maxBytes {
-            throw NSError(domain: "SSHWorkspaceService", code: 413, userInfo: [NSLocalizedDescriptionKey: "File vượt quá giới hạn \(maxBytes) bytes (\(data.count) bytes)."])
-        }
-        return data
     }
 
     // MARK: - Remote Command & Zero-Config VPS Code Runner
@@ -1061,12 +1167,35 @@ public final class SSHWorkspaceService: ObservableObject {
     private func executeSSHExecWithTimeout(
         client: SSHClient,
         wrappedScript: String,
+        stdinData: Data? = nil,
         maxResponseSize: Int = 4 * 1024 * 1024,
         timeoutSeconds: Int
     ) async throws -> ByteBuffer {
         let clampedTimeout = max(1, timeoutSeconds)
         var data = ByteBuffer()
-        try await client.withExec("sh -c " + Self.shellQuote(wrappedScript)) { input, _ in
+        try await client.withExec("sh -c " + Self.shellQuote(wrappedScript)) { input, outbound in
+            let stdinWriteTask: Task<Void, Never>?
+            if let stdinData, !stdinData.isEmpty {
+                stdinWriteTask = Task {
+                    let chunkSize = 16 * 1024
+                    let baseIndex = stdinData.startIndex
+                    var offset = 0
+                    while offset < stdinData.count && !Task.isCancelled {
+                        let end = min(offset + chunkSize, stdinData.count)
+                        var chunkBuf = ByteBufferAllocator().buffer(capacity: end - offset)
+                        chunkBuf.writeBytes(stdinData[(baseIndex + offset)..<(baseIndex + end)])
+                        do {
+                            try await outbound.write(chunkBuf)
+                        } catch {
+                            break
+                        }
+                        offset = end
+                    }
+                }
+            } else {
+                stdinWriteTask = nil
+            }
+            defer { stdinWriteTask?.cancel() }
             data = try await withThrowingTaskGroup(of: ByteBuffer.self) { group in
                 group.addTask {
                     var buffer = ByteBuffer()
@@ -1093,6 +1222,55 @@ public final class SSHWorkspaceService: ObservableObject {
             }
         }
         return data
+    }
+
+    public func executeCommandOnVPSWithStdin(
+        _ command: String,
+        stdinData: Data,
+        in directory: String? = nil,
+        timeoutSeconds: TimeInterval = 30
+    ) async -> (output: String, exitCode: Int) {
+        guard let client = sshClient else {
+            return ("Chưa kết nối SSH tới VPS.", 1)
+        }
+        let bodyCommand: String
+        if let directory, !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bodyCommand = "cd \(Self.shellQuote(directory)) && (\n\(command)\n)"
+        } else {
+            bodyCommand = command
+        }
+        let marker = "__3012_EXIT:"
+        let wrapped = "(\n\(bodyCommand)\n); printf '\\n\(marker)%d__' $?"
+        let clampedSeconds = max(1, Int(ceil(timeoutSeconds)))
+        do {
+            let buffer = try await executeSSHExecWithTimeout(
+                client: client,
+                wrappedScript: wrapped,
+                stdinData: stdinData,
+                maxResponseSize: 4 * 1024 * 1024,
+                timeoutSeconds: clampedSeconds
+            )
+            let raw = String(buffer: buffer)
+            guard let markerRange = raw.range(of: marker, options: .backwards) else {
+                return (raw, 0)
+            }
+            let body = String(raw[..<markerRange.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+            let afterMarker = raw[markerRange.upperBound...]
+            let codeStr = afterMarker.prefix { $0.isNumber || $0 == "-" }
+            let exitCode = Int(codeStr) ?? 0
+            return (body, exitCode)
+        } catch let failed as SSHClient.CommandFailed {
+            return ("[Process exited with code \(failed.exitCode)]", Int(failed.exitCode))
+        } catch let execErr as SSHCommandExecutionError {
+            switch execErr {
+            case .timedOut:
+                return ("[SSH Error] \(execErr.localizedDescription)", 124)
+            case .responseTooLarge:
+                return ("[SSH Error] \(execErr.localizedDescription)", 1)
+            }
+        } catch {
+            return ("[SSH Error] \(error.localizedDescription)", 1)
+        }
     }
 
     public func executeCommandOnVPS(_ command: String, timeoutSeconds: Int = 120) async -> String {
@@ -1163,7 +1341,7 @@ public final class SSHWorkspaceService: ObservableObject {
         Self.shellQuote(raw)
     }
 
-    /// Runs `git` on the connected SSH VPS with an ephemeral 0700 `GIT_ASKPASS` script deleted cleanly on shell exit.
+    /// Runs `git` on the connected SSH VPS with an ephemeral 0700 `GIT_ASKPASS` script fed via stdin and deleted cleanly via `trap`.
     public func executeGitCommandOnVPS(_ gitArgs: [String], in remoteDir: String, githubToken: String? = nil, timeoutSeconds: Int = 120) async -> (exitCode: Int, output: String) {
         guard let client = sshClient else {
             return (1, "Chưa kết nối SSH tới VPS.")
@@ -1172,10 +1350,14 @@ public final class SSHWorkspaceService: ObservableObject {
         let argsJoined = gitArgs.map { shellSingleQuote($0) }.joined(separator: " ")
         let cleanToken = (githubToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let script: String
         if !cleanToken.isEmpty {
-            let tokenEsc = shellSingleQuote(cleanToken)
-            script = """
+            let safeTokenLine = cleanToken
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            let script = """
+            IFS= read -r _3012_GH_TOK || _3012_GH_TOK=""
+            ASKPASS=""
+            trap 'rm -f "$ASKPASS"' EXIT INT TERM HUP
             ASKPASS=$(mktemp /tmp/.3012_askpass_XXXXXX) && chmod 700 "$ASKPASS" && cat << 'EOF_3012_ASKPASS' > "$ASKPASS"
             #!/bin/sh
             case "$1" in
@@ -1185,16 +1367,23 @@ public final class SSHWorkspaceService: ObservableObject {
             EOF_3012_ASKPASS
             rc=$?
             if [ "$rc" -eq 0 ]; then
-                (cd \(dirEsc) && _3012_GH_TOK=\(tokenEsc) GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 git -c credential.helper= \(argsJoined))
+                (cd \(dirEsc) && _3012_GH_TOK="$_3012_GH_TOK" GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 git -c credential.helper= \(argsJoined) </dev/null)
                 rc=$?
             fi
+            unset _3012_GH_TOK
             rm -f "$ASKPASS"
             (exit "$rc")
             """
-        } else {
-            script = "cd \(dirEsc) && GIT_TERMINAL_PROMPT=0 git \(argsJoined)"
+            let res = await executeCommandOnVPSWithStdin(
+                script,
+                stdinData: Data((safeTokenLine + "\n").utf8),
+                in: nil,
+                timeoutSeconds: TimeInterval(timeoutSeconds)
+            )
+            return (res.exitCode, res.output)
         }
 
+        let script = "cd \(dirEsc) && GIT_TERMINAL_PROMPT=0 git \(argsJoined)"
         let marker = "__3012_EXIT:"
         let wrapped = "(\n\(script)\n); printf '\\n\(marker)%d__' $?"
         do {
@@ -1416,6 +1605,9 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     public func provisionVPSToolchain() async -> String {
+        guard sshClient != nil else { return "Chưa kết nối SSH tới VPS." }
+        isInstallingCompiler = true
+        defer { isInstallingCompiler = false }
         let script = """
         if command -v apt-get >/dev/null 2>&1; then
           DEBIAN_FRONTEND=noninteractive sudo -n apt-get update && DEBIAN_FRONTEND=noninteractive sudo -n apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip python3-venv nodejs npm git ripgrep || (apt-get update && apt-get install -y build-essential gcc g++ gdb clang clangd cmake python3 python3-pip python3-venv nodejs npm git ripgrep)
@@ -1490,6 +1682,10 @@ public final class SSHWorkspaceService: ObservableObject {
     public func startInteractivePTYShell(cols: Int = 80, rows: Int = 24) {
         guard let client = sshClient else { return }
         ptyTask?.cancel()
+        ptyWriteContinuation?.finish()
+        ptyWriteContinuation = nil
+        ptyWriterTask?.cancel()
+        ptyWriterTask = nil
         ptyStdinWriter = nil
         isPTYReady = false
         ptyRecentTail = ""
@@ -1500,6 +1696,10 @@ public final class SSHWorkspaceService: ObservableObject {
         ptyTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen {
+                    self.ptyWriteContinuation?.finish()
+                    self.ptyWriteContinuation = nil
+                    self.ptyWriterTask?.cancel()
+                    self.ptyWriterTask = nil
                     self.ptyStdinWriter = nil
                     self.isPTYReady = false
                     self.ptyTask = nil
@@ -1516,9 +1716,34 @@ public final class SSHWorkspaceService: ObservableObject {
             )
             do {
                 try await client.withPTY(ptyReq) { inbound, outbound in
+                    var capturedContinuation: AsyncStream<ByteBuffer>.Continuation?
+                    let writeStream = AsyncStream<ByteBuffer>(bufferingPolicy: .unbounded) { continuation in
+                        capturedContinuation = continuation
+                    }
+                    guard let writeCont = capturedContinuation else { return }
+                    let writerTask = Task {
+                        for await buf in writeStream {
+                            if Task.isCancelled { break }
+                            do {
+                                try await outbound.write(buf)
+                            } catch {
+                                break
+                            }
+                        }
+                    }
+                    defer {
+                        writeCont.finish()
+                        writerTask.cancel()
+                    }
                     await MainActor.run {
-                        guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
+                        guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else {
+                            writeCont.finish()
+                            writerTask.cancel()
+                            return
+                        }
                         self.ptyStdinWriter = outbound
+                        self.ptyWriteContinuation = writeCont
+                        self.ptyWriterTask = writerTask
                         self.isPTYReady = true
                         let queued = self.pendingPTYCommands
                         self.pendingPTYCommands.removeAll()
@@ -1554,8 +1779,13 @@ public final class SSHWorkspaceService: ObservableObject {
             } catch {
                 await MainActor.run {
                     guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
+                    self.ptyWriteContinuation?.finish()
+                    self.ptyWriteContinuation = nil
+                    self.ptyWriterTask?.cancel()
+                    self.ptyWriterTask = nil
                     self.ptyStdinWriter = nil
                     self.isPTYReady = false
+                    self.pendingPTYCommands.removeAll()
                     let notice = Array("\r\n[SSH PTY disconnected: \(error.localizedDescription)]\r\n".utf8)
                     self.ptyScrollbackBuffer.append(contentsOf: notice)
                     if self.ptyScrollbackBuffer.count > 65_536 {
@@ -1580,7 +1810,7 @@ public final class SSHWorkspaceService: ObservableObject {
     public func sendPTYCommand(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return }
-        if ptyStdinWriter == nil {
+        if ptyWriteContinuation == nil {
             if pendingPTYCommands.count < 8 {
                 pendingPTYCommands.append(trimmed)
             }
@@ -1593,13 +1823,10 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     public func sendPTYInput(_ bytes: [UInt8]) {
-        guard let writer = ptyStdinWriter else { return }
+        guard !bytes.isEmpty, let continuation = ptyWriteContinuation else { return }
         var buf = ByteBufferAllocator().buffer(capacity: bytes.count)
         buf.writeBytes(bytes)
-        let sendBuf = buf
-        Task {
-            try? await writer.write(sendBuf)
-        }
+        continuation.yield(buf)
     }
 
     public func resizePTY(cols: Int, rows: Int) {
@@ -1613,6 +1840,20 @@ public final class SSHWorkspaceService: ObservableObject {
     public func startLocalPortForward(localPort: UInt16, remoteHost: String = "127.0.0.1", remotePort: UInt16) {
         guard let client = sshClient else {
             statusMessage = "Hãy kết nối SSH trước khi bật Port Forwarding."
+            return
+        }
+        guard localPort >= 1024 else {
+            statusMessage = L10n.tr(
+                "Cổng cục bộ phải từ 1024 đến 65535.",
+                "Local port must be between 1024 and 65535."
+            )
+            return
+        }
+        guard remotePort > 0 else {
+            statusMessage = L10n.tr(
+                "Cổng đích VPS phải lớn hơn 0.",
+                "Remote VPS port must be greater than 0."
+            )
             return
         }
         if tunnelListeners[localPort] != nil {
@@ -1670,6 +1911,10 @@ public final class SSHWorkspaceService: ObservableObject {
                         if !self.activeTunnels.contains(where: { $0.localPort == localPort }) {
                             self.activeTunnels.append(ActivePortTunnel(localPort: localPort, remoteHost: remoteHost, remotePort: remotePort))
                         }
+                        let keepBgEnabled = UserDefaults.standard.object(forKey: "3012.keepServerBg") as? Bool ?? true
+                        if keepBgEnabled {
+                            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+                        }
                         self.statusMessage = L10n.tr(
                             "Đã forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)",
                             "Forwarded localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)"
@@ -1678,6 +1923,8 @@ public final class SSHWorkspaceService: ObservableObject {
                 case .waiting(let err):
                     if case .posix = err {
                         let message = err.localizedDescription
+                        listener?.stateUpdateHandler = nil
+                        listener?.newConnectionHandler = nil
                         listener?.cancel()
                         Task { @MainActor [weak self, weak listener] in
                             guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
@@ -1735,8 +1982,11 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     public func stopLocalPortForward(localPort: UInt16) {
-        tunnelListeners[localPort]?.cancel()
-        tunnelListeners.removeValue(forKey: localPort)
+        if let oldListener = tunnelListeners.removeValue(forKey: localPort) {
+            oldListener.stateUpdateHandler = nil
+            oldListener.newConnectionHandler = nil
+            oldListener.cancel()
+        }
         tunnelConnectionStore.cancelAll(forPort: localPort)
         activeTunnels.removeAll { $0.localPort == localPort }
         if activeTunnels.isEmpty {

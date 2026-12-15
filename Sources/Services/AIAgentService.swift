@@ -279,18 +279,30 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
     public var updatedAt: Date
     public var messages: [AIChatMessage]
     public var isPinned: Bool
+    public var isolationBoundaryID: String? = nil
+    public var isBusinessIsolated: Bool = false
 
-    public init(id: UUID = UUID(), title: String, messages: [AIChatMessage], isPinned: Bool = false) {
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        messages: [AIChatMessage],
+        isPinned: Bool = false,
+        isolationBoundaryID: String? = nil,
+        isBusinessIsolated: Bool = false
+    ) {
         self.id = id
         self.title = title
         self.createdAt = Date()
         self.updatedAt = Date()
         self.messages = messages
         self.isPinned = isPinned
+        self.isolationBoundaryID = isolationBoundaryID
+        self.isBusinessIsolated = isBusinessIsolated
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspacePath, id, title, createdAt, updatedAt, messages, isPinned
+        case isolationBoundaryID, isBusinessIsolated
     }
 
     public init(from decoder: Decoder) throws {
@@ -302,6 +314,20 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         self.messages = try c.decodeIfPresent([AIChatMessage].self, forKey: .messages) ?? []
         self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.isolationBoundaryID = try c.decodeIfPresent(String.self, forKey: .isolationBoundaryID)
+        self.isBusinessIsolated = try c.decodeIfPresent(Bool.self, forKey: .isBusinessIsolated) ?? false
+    }
+}
+
+private final class FreeLLMDirectoryRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -504,7 +530,12 @@ public final class AIAgentService: ObservableObject {
     private var activeGenerationID = UUID()
     private var isLoadingSession = false
     public private(set) var currentProjectPath: String?
-    public var projectSessions: [AIChatSession] { sessions.filter { $0.workspacePath == currentProjectPath || $0.workspacePath == nil } }
+    public var projectSessions: [AIChatSession] {
+        sessions.filter {
+            ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                && isSessionCompatibleWithActiveBoundary($0)
+        }
+    }
     private var sessionCheckpointTask: Task<Void, Never>?
     private let sessionIOQueue = DispatchQueue(label: "com.dev.app3012.ai-history", qos: .utility)
     @Published public private(set) var historySaveError: String?
@@ -602,6 +633,73 @@ public final class AIAgentService: ObservableObject {
         return dir.appendingPathComponent("sessions.json")
     }
 
+    private var freeLLMDirectoryCacheFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = appSupport.appendingPathComponent("3012AIAgent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("freellm_directory_cache.json")
+    }
+
+    private var activeIsolationState: (isBusiness: Bool, boundaryID: String?) {
+        guard let active = activeProfile else { return (false, nil) }
+        let isBiz = isProfileBusinessIsolated(active)
+        return (isBiz, isolationBoundaryID(for: active, isBusiness: isBiz))
+    }
+
+    public func currentIsolationSnapshot(for profileID: UUID) -> (isBusinessIsolated: Bool, boundaryID: String?)? {
+        guard let profile = self.profile(id: profileID) else { return nil }
+        let isBiz = isProfileBusinessIsolated(profile)
+        return (isBiz, isolationBoundaryID(for: profile, isBusiness: isBiz))
+    }
+
+    private func isSessionCompatibleWithActiveBoundary(_ session: AIChatSession) -> Bool {
+        let current = activeIsolationState
+        if current.isBusiness {
+            guard session.isBusinessIsolated else { return false }
+            return session.isolationBoundaryID == current.boundaryID
+        }
+        return !session.isBusinessIsolated && session.isolationBoundaryID == nil
+    }
+
+    private func stampActiveIsolation(onto session: inout AIChatSession) {
+        let current = activeIsolationState
+        session.isBusinessIsolated = current.isBusiness
+        session.isolationBoundaryID = current.boundaryID
+    }
+
+    private func ensureActiveSessionMatchesBoundary(for profile: AIProviderProfile? = nil) {
+        let effectiveProfile = profile ?? activeProfile
+        let isBiz = effectiveProfile.map { isProfileBusinessIsolated($0) } ?? false
+        let boundaryID = effectiveProfile.flatMap { isolationBoundaryID(for: $0, isBusiness: isBiz) }
+        if let activeID = activeSessionID,
+           let idx = sessions.firstIndex(where: { $0.id == activeID }) {
+            let session = sessions[idx]
+            let matches = (session.isBusinessIsolated == isBiz) && (session.isolationBoundaryID == boundaryID)
+            if matches {
+                return
+            }
+            if messages.isEmpty && session.messages.isEmpty {
+                sessions[idx].isBusinessIsolated = isBiz
+                sessions[idx].isolationBoundaryID = boundaryID
+                persistSessions()
+                return
+            }
+        }
+        flushHistoryToDisk()
+        var fresh = AIChatSession(
+            title: "Phiên mới",
+            messages: [],
+            isolationBoundaryID: boundaryID,
+            isBusinessIsolated: isBiz
+        )
+        fresh.workspacePath = currentProjectPath
+        sessions.insert(fresh, at: 0)
+        sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
+        activeSessionID = fresh.id
+        setMessagesWithoutSync(fresh.messages)
+        persistSessions()
+    }
+
     private static let maxDecodedAttachmentBytesTotal = 16 * 1024 * 1024
 
     private func setMessagesWithoutSync(_ newMessages: [AIChatMessage]) {
@@ -651,11 +749,20 @@ public final class AIAgentService: ObservableObject {
                 }
                 return restored
             }
-            activeSessionID = sessions.first?.id
-            messages = sessions.first?.messages ?? []
+            if let compatible = sessions.first(where: { isSessionCompatibleWithActiveBoundary($0) }) {
+                activeSessionID = compatible.id
+                messages = compatible.messages
+            } else {
+                var fresh = AIChatSession(title: "Phiên mới", messages: [])
+                stampActiveIsolation(onto: &fresh)
+                sessions.insert(fresh, at: 0)
+                activeSessionID = fresh.id
+                messages = fresh.messages
+            }
             return
         }
-        let initial = AIChatSession(title: "Phiên mới", messages: [])
+        var initial = AIChatSession(title: "Phiên mới", messages: [])
+        stampActiveIsolation(onto: &initial)
         sessions = [initial]
         activeSessionID = initial.id
         messages = initial.messages
@@ -663,7 +770,7 @@ public final class AIAgentService: ObservableObject {
 
     private func scheduleSessionSync() {
         guard !isLoadingSession else { return }
-        if messages.last?.isStreaming == true {
+        if messages.contains(where: \.isStreaming) {
             guard sessionCheckpointTask == nil else { return }
             sessionCheckpointTask = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
@@ -740,21 +847,26 @@ public final class AIAgentService: ObservableObject {
     public func activateProject(_ path: String) {
         guard path != currentProjectPath else { return }
         stopGenerating()
+        clearPromptQueue()
         flushHistoryToDisk()
         currentProjectPath = path
         if let session = sessions
-            .filter({ $0.workspacePath == path })
+            .filter({ $0.workspacePath == path && isSessionCompatibleWithActiveBoundary($0) })
             .sorted(by: { $0.updatedAt > $1.updatedAt })
             .first {
             activeSessionID = session.id
             setMessagesWithoutSync(session.messages)
-        } else { createNewSession() }
+        } else {
+            createNewSession()
+        }
     }
 
     public func createNewSession() {
         stopGenerating()
+        flushHistoryToDisk()
         var fresh = AIChatSession(title: "Phiên mới", messages: [])
         fresh.workspacePath = currentProjectPath
+        stampActiveIsolation(onto: &fresh)
         sessions.insert(fresh, at: 0)
         sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
         activeSessionID = fresh.id
@@ -765,12 +877,18 @@ public final class AIAgentService: ObservableObject {
     public func clearProjectSessions() {
         stopGenerating()
         let removedIDs = sessions
-            .filter { $0.workspacePath == currentProjectPath || $0.workspacePath == nil }
+            .filter {
+                ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                    && isSessionCompatibleWithActiveBoundary($0)
+            }
             .map(\.id)
         for id in removedIDs {
             clearDraft(for: id)
         }
-        sessions.removeAll { $0.workspacePath == currentProjectPath || $0.workspacePath == nil }
+        sessions.removeAll {
+            ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                && isSessionCompatibleWithActiveBoundary($0)
+        }
         createNewSession()
     }
 
@@ -822,9 +940,12 @@ public final class AIAgentService: ObservableObject {
     public func filteredSessions(projectPath: String?, query: String) -> [AIChatSession] {
         let scoped: [AIChatSession]
         if let projectPath, !projectPath.isEmpty {
-            scoped = sessions.filter { $0.workspacePath == projectPath || $0.workspacePath == nil }
+            scoped = sessions.filter {
+                ($0.workspacePath == projectPath || $0.workspacePath == nil)
+                    && isSessionCompatibleWithActiveBoundary($0)
+            }
         } else {
-            scoped = sessions
+            scoped = sessions.filter { isSessionCompatibleWithActiveBoundary($0) }
         }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched: [AIChatSession]
@@ -998,10 +1119,14 @@ public final class AIAgentService: ObservableObject {
 
     public func switchSession(to id: UUID) {
         guard activeSessionID != id else { return }
+        guard let preIndex = sessions.firstIndex(where: { $0.id == id }),
+              (sessions[preIndex].workspacePath == nil || sessions[preIndex].workspacePath == currentProjectPath),
+              isSessionCompatibleWithActiveBoundary(sessions[preIndex]) else { return }
         stopGenerating()
         flushHistoryToDisk()
         guard let index = sessions.firstIndex(where: { $0.id == id }),
-              sessions[index].workspacePath == nil || sessions[index].workspacePath == currentProjectPath else { return }
+              (sessions[index].workspacePath == nil || sessions[index].workspacePath == currentProjectPath),
+              isSessionCompatibleWithActiveBoundary(sessions[index]) else { return }
         let boundPathChanged = (sessions[index].workspacePath != currentProjectPath)
         sessions[index].workspacePath = currentProjectPath
         let target = sessions[index]
@@ -1013,14 +1138,23 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func deleteSession(id: UUID) {
-        stopGenerating()
+        let deletingActive = (activeSessionID == id)
+        if deletingActive {
+            stopGenerating()
+        }
         clearDraft(for: id)
         sessions.removeAll { $0.id == id }
         if sessions.isEmpty {
             createNewSession()
             return
-        } else if activeSessionID == id {
-            if let target = sessions.first(where: { $0.workspacePath == currentProjectPath }) {
+        } else if deletingActive {
+            if let target = sessions
+                .filter({
+                    ($0.workspacePath == currentProjectPath || $0.workspacePath == nil)
+                        && isSessionCompatibleWithActiveBoundary($0)
+                })
+                .sorted(by: { $0.updatedAt > $1.updatedAt })
+                .first {
                 activeSessionID = target.id
                 setMessagesWithoutSync(target.messages)
             } else {
@@ -1070,9 +1204,16 @@ public final class AIAgentService: ObservableObject {
         flushHistoryToDisk()
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return nil }
         let branchedMessages = Array(messages.prefix(idx + 1))
-        let baseTitle = sessions.first(where: { $0.id == activeSessionID })?.title ?? "Phiên mới"
+        let sourceSession = sessions.first(where: { $0.id == activeSessionID })
+        let baseTitle = sourceSession?.title ?? "Phiên mới"
         let forkTitle = baseTitle.hasPrefix("Branch:") ? baseTitle : "Branch: \(String(baseTitle.prefix(26)))"
-        var forked = AIChatSession(title: forkTitle, messages: branchedMessages)
+        let fallbackIsolation = activeIsolationState
+        var forked = AIChatSession(
+            title: forkTitle,
+            messages: branchedMessages,
+            isolationBoundaryID: sourceSession?.isolationBoundaryID ?? fallbackIsolation.boundaryID,
+            isBusinessIsolated: sourceSession?.isBusinessIsolated ?? fallbackIsolation.isBusiness
+        )
         forked.workspacePath = currentProjectPath
         sessions.insert(forked, at: 0)
         sessions = Self.pruneSessions(sessions, keepingActiveID: forked.id)
@@ -1102,27 +1243,80 @@ public final class AIAgentService: ObservableObject {
         let safeKeep = max(1, keepRecent)
         guard conversationalIndices.count > safeKeep else { return nil }
 
+        let keepStartConvIdx = conversationalIndices[conversationalIndices.count - safeKeep]
+        let priorCompactedMemory = nonStreaming[..<keepStartConvIdx]
+            .filter { $0.role == .system && $0.text.hasPrefix("[Compacted Conversation Memory") }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+
         let turns: [(role: String, text: String)] = conversationalIndices.map { idx in
             (nonStreaming[idx].role.rawValue, nonStreaming[idx].text)
         }
-        let result = AgentContextCompactor.compact(turns: turns, keepRecent: safeKeep)
+        let maxSummaryChars = 6000
+        let result = AgentContextCompactor.compact(turns: turns, keepRecent: safeKeep, maxSummaryChars: maxSummaryChars)
         guard !result.summary.isEmpty else { return nil }
 
-        let keepStartConvIdx = conversationalIndices[conversationalIndices.count - safeKeep]
+        let finalSummary: String
+        if priorCompactedMemory.isEmpty {
+            finalSummary = result.summary
+        } else {
+            let priorBody: String
+            if let newlineIdx = priorCompactedMemory.firstIndex(of: "\n") {
+                priorBody = String(priorCompactedMemory[priorCompactedMemory.index(after: newlineIdx)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                priorBody = priorCompactedMemory
+            }
+            let priorBudget = max(400, maxSummaryChars / 3)
+            let clippedPrior: String
+            if priorBody.count > priorBudget {
+                clippedPrior = String(priorBody.prefix(priorBudget - 18)) + "\n... [earlier]"
+            } else {
+                clippedPrior = priorBody
+            }
+
+            let newHeader: String
+            let newBody: String
+            if let newlineIdx = result.summary.firstIndex(of: "\n") {
+                newHeader = String(result.summary[..<newlineIdx])
+                newBody = String(result.summary[result.summary.index(after: newlineIdx)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                newHeader = "[Compacted Conversation Memory]"
+                newBody = result.summary
+            }
+
+            let combined = """
+            \(newHeader)
+
+            Earlier compacted memory:
+            \(clippedPrior)
+
+            \(newBody)
+            """.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if combined.count > maxSummaryChars {
+                finalSummary = String(combined.prefix(maxSummaryChars - 24)) + "\n... [compacted]"
+            } else {
+                finalSummary = combined
+            }
+        }
+
         let activeStreaming = messages.filter { $0.isStreaming }
         var compactedMessages: [AIChatMessage] = []
         compactedMessages.append(AIChatMessage(
             role: .system,
-            text: result.summary
+            text: finalSummary
         ))
         compactedMessages.append(contentsOf: nonStreaming[keepStartConvIdx...])
         compactedMessages.append(contentsOf: activeStreaming)
 
-        lastCompactionSummary = result.summary
+        lastCompactionSummary = finalSummary
         setMessagesWithoutSync(compactedMessages)
         syncMessagesToActiveSession()
         streamRevision &+= 1
-        return result.summary
+        return finalSummary
     }
 
     private func classifyCodexWorkspace(workspace: CodexWorkspace?, planType: String?) -> WorkspaceClassification {
@@ -1175,11 +1369,14 @@ public final class AIAgentService: ObservableObject {
         }
 
         if profile.format == .codexAccount {
+            let trimmedBound = profile.codexWorkspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveBoundID = (trimmedBound?.isEmpty == false) ? trimmedBound : nil
+
             let sameOrUnboundHost = (codexAccount.currentHostKey == nil
                 || profile.codexHostKey == nil
                 || profile.codexHostKey == codexAccount.currentHostKey)
             if sameOrUnboundHost {
-                let targetWSID = profile.codexWorkspaceID ?? codexAccount.workspaceCatalog?.selectedWorkspaceId
+                let targetWSID = effectiveBoundID ?? codexAccount.workspaceCatalog?.selectedWorkspaceId
                 if let catalog = codexAccount.workspaceCatalog {
                     if let targetWSID,
                        let ws = catalog.workspaces.first(where: { $0.id == targetWSID }) {
@@ -1197,7 +1394,7 @@ public final class AIAgentService: ObservableObject {
                         }
                         return false
                     }
-                    if catalog.workspaces.count > 1 {
+                    if catalog.workspaces.count > 1 || effectiveBoundID != nil {
                         return true
                     }
                 }
@@ -1212,6 +1409,7 @@ public final class AIAgentService: ObservableObject {
                !stampedKind.isEmpty {
                 return stampedKind != WorkspaceClassification.personal.rawValue
             }
+            return effectiveBoundID != nil
         }
 
         return false
@@ -1456,15 +1654,21 @@ public final class AIAgentService: ObservableObject {
         return profile.id.uuidString
     }
 
-    public func evaluateQuotaFallback(errorText: String? = nil) {
-        guard let active = activeProfile else {
+    public func evaluateQuotaFallback(
+        errorText: String? = nil,
+        for failedProfile: AIProviderProfile? = nil,
+        excluding failedBackupIDs: Set<UUID> = []
+    ) {
+        guard let active = failedProfile ?? activeProfile else {
             quotaFallbackRecommendation = nil
             return
         }
         let activeUsedFraction = effectiveQuotaUsedFraction(for: active)
         let activeIsBusiness = isProfileBusinessIsolated(active)
         let activeBoundaryID = isolationBoundaryID(for: active, isBusiness: activeIsBusiness)
-        let candidates: [AIQuotaFallbackCandidate] = profiles.map { profile in
+        let candidates: [AIQuotaFallbackCandidate] = profiles
+            .filter { !failedBackupIDs.contains($0.id) }
+            .map { profile in
             let usedFraction = effectiveQuotaUsedFraction(for: profile)
             let resolvedModel = profile.resolvedModelID.isEmpty ? profile.name : profile.resolvedModelID
             let candidateIsBusiness = isProfileBusinessIsolated(profile)
@@ -1599,8 +1803,62 @@ public final class AIAgentService: ObservableObject {
         guard let primary = activeProfile else {
             return .failure(.unavailable(L10n.tr("Chưa cấu hình AI nào. Mở Cấu hình AI để thêm provider miễn phí hoặc API key.", "No AI provider configured. Open AI Settings to add a free provider or API key.")))
         }
+        let primaryIsolated = isProfileBusinessIsolated(primary)
+        let primaryBoundary = isolationBoundaryID(for: primary, isBusiness: primaryIsolated)
+        return await collectSingleCompletionPinned(
+            profileID: primary.id,
+            expectedBusinessIsolated: primaryIsolated,
+            expectedIsolationBoundaryID: primaryBoundary,
+            systemPrompt: systemPrompt,
+            history: history
+        )
+    }
+
+    /// Collects a full completion pinned to an originating profile and isolation boundary,
+    /// aborting safely if the pinned profile disappears or its Business/Personal isolation boundary changes.
+    public func collectSingleCompletionPinned(
+        profileID: UUID,
+        expectedBusinessIsolated: Bool,
+        expectedIsolationBoundaryID: String? = nil,
+        systemPrompt: String,
+        history: [AIChatTurn]
+    ) async -> Result<(text: String, modelLabel: String, switchedFrom: String?), AIProviderError> {
+        func verifyBoundaryInvariant() -> Result<AIProviderProfile, AIProviderError> {
+            guard let pinned = self.profile(id: profileID) else {
+                return .failure(.unavailable(L10n.tr(
+                    "Hồ sơ AI đã ghim không còn tồn tại; đã dừng an toàn.",
+                    "Pinned AI profile is no longer available; aborted safely."
+                )))
+            }
+            let currentIsolated = isProfileBusinessIsolated(pinned)
+            let currentBoundary = isolationBoundaryID(for: pinned, isBusiness: currentIsolated)
+            guard currentIsolated == expectedBusinessIsolated else {
+                return .failure(.unavailable(L10n.tr(
+                    "Ranh giới cách ly Workspace Business/Personal đã thay đổi; đã dừng an toàn.",
+                    "Business/Personal workspace isolation boundary changed; aborted safely."
+                )))
+            }
+            if expectedBusinessIsolated,
+               let expectedIsolationBoundaryID,
+               currentBoundary != expectedIsolationBoundaryID {
+                return .failure(.unavailable(L10n.tr(
+                    "Workspace Business đã thay đổi trong lúc chạy; đã dừng an toàn.",
+                    "Business workspace boundary changed mid-run; aborted safely."
+                )))
+            }
+            return .success(pinned)
+        }
+
+        let primary: AIProviderProfile
+        switch verifyBoundaryInvariant() {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let resolved):
+            primary = resolved
+        }
+
         var candidateIDs: [UUID] = [primary.id]
-        if enableAutoFallback && !isProfileBusinessIsolated(primary) {
+        if enableAutoFallback && !expectedBusinessIsolated {
             let backups = AIFallbackPolicy.fallbackCandidates(
                 excluding: primary.id,
                 available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)) }
@@ -1611,11 +1869,20 @@ public final class AIAgentService: ObservableObject {
         var lastError: Error = AIProviderError.emptyResponse
         for (idx, candidateID) in candidateIDs.enumerated() {
             if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
+            if case .failure(let boundaryErr) = verifyBoundaryInvariant() {
+                return .failure(boundaryErr)
+            }
+            if idx > 0 {
+                guard let backupProfile = self.profile(id: candidateID),
+                      !isProfileBusinessIsolated(backupProfile) else {
+                    continue
+                }
+            }
             let prepared = await streamDirectTurn(profileID: candidateID, systemPrompt: systemPrompt, history: history)
             switch prepared {
             case .failure(let err):
                 lastError = err
-                if idx == 0 && (!enableAutoFallback || isProfileBusinessIsolated(primary)) { return .failure(err) }
+                if idx == 0 && (!enableAutoFallback || expectedBusinessIsolated) { return .failure(err) }
                 continue
             case .success(let req):
                 do {
@@ -1623,6 +1890,9 @@ public final class AIAgentService: ObservableObject {
                     for try await chunk in req.stream {
                         if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
                         acc += chunk
+                    }
+                    if case .failure(let boundaryErr) = verifyBoundaryInvariant() {
+                        return .failure(boundaryErr)
                     }
                     guard !acc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw AIProviderError.emptyResponse
@@ -1641,7 +1911,7 @@ public final class AIAgentService: ObservableObject {
                 } catch {
                     lastError = error
                     let code = (error as? AIProviderError)?.statusCode
-                    if enableAutoFallback && !isProfileBusinessIsolated(primary)
+                    if enableAutoFallback && !expectedBusinessIsolated
                         && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription)
                         && idx + 1 < candidateIDs.count {
                         continue
@@ -1784,11 +2054,13 @@ public final class AIAgentService: ObservableObject {
                 workspaces: record.workspaces
             ) || (previousFormat != .chatgptLocalOAuth && (targetWS?.classification == .business || targetWS?.classification == .edu))
             if needsFreshThread {
+                clearPromptQueue()
                 flushHistoryToDisk()
                 createNewSession()
             }
 
             setActiveProfile(value.id)
+            ensureActiveSessionMatchesBoundary(for: value)
             _ = await refreshModels(for: value.id, announceChanges: false)
 
         case .githubCopilot:
@@ -1886,6 +2158,7 @@ public final class AIAgentService: ObservableObject {
 
     public func switchLocalChatGPTWorkspace(accountID: UUID, toWorkspaceID targetID: String) async {
         stopGenerating()
+        clearPromptQueue()
         do {
             _ = try localAuth.switchChatGPTWorkspace(accountID: accountID, toWorkspaceID: targetID)
             await useLocalAccount(accountID: accountID, workspaceID: targetID)
@@ -1898,17 +2171,14 @@ public final class AIAgentService: ObservableObject {
     public func signOutLocalAccount(accountID: UUID) {
         let wasActive = activeProfile?.localAccountID == accountID
         stopGenerating()
+        clearPromptQueue()
         localAuth.signOut(accountID: accountID)
         let boundIDs = profiles.filter { $0.localAccountID == accountID }.map(\.id)
         for pid in boundIDs {
             deleteProfile(id: pid)
         }
         if wasActive {
-            let isAlreadyFreshSession = messages.isEmpty
-            if !isAlreadyFreshSession {
-                flushHistoryToDisk()
-                createNewSession()
-            }
+            ensureActiveSessionMatchesBoundary()
         }
     }
 
@@ -1951,16 +2221,19 @@ public final class AIAgentService: ObservableObject {
             if existing == nil { profiles.append(value); persistProfiles() }
             else { updateProfile(value) }
             if previousWorkspaceID != workspaceID {
+                clearPromptQueue()
                 flushHistoryToDisk()
                 createNewSession()
             }
             setActiveProfile(value.id)
+            ensureActiveSessionMatchesBoundary(for: value)
             codexAccount.errorMessage = nil
         } catch { codexAccount.errorMessage = error.localizedDescription }
     }
 
     func switchCodexWorkspace(to id: String) async {
         guard !isThinking else { return }
+        clearPromptQueue()
         do {
             try await codexAccount.switchWorkspace(to: id)
             flushHistoryToDisk()
@@ -1988,6 +2261,7 @@ public final class AIAgentService: ObservableObject {
 
     func signOutCodexAccount() async {
         stopGenerating()
+        clearPromptQueue()
         let host = codexAccount.currentHostKey
         await codexAccount.logout()
         guard codexAccount.errorMessage == nil else { return }
@@ -2063,7 +2337,9 @@ public final class AIAgentService: ObservableObject {
 
     private func loadCachedFreeLLMDirectory() {
         let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: Self.freeLLMDirectoryCacheKey),
+        let data = defaults.data(forKey: Self.freeLLMDirectoryCacheKey)
+            ?? (try? Data(contentsOf: freeLLMDirectoryCacheFileURL))
+        guard let data,
               let snapshot = try? JSONDecoder().decode(FreeLLMDirectorySnapshot.self, from: data) else {
             freeLLMDirectory = FreeLLMDirectoryCore.builtInKeylessProviders
             return
@@ -2082,10 +2358,27 @@ public final class AIAgentService: ObservableObject {
                 return
             }
         }
-        guard let url = URL(string: FreeLLMDirectoryCore.feedURLString) else { return }
+        guard let url = URL(string: FreeLLMDirectoryCore.feedURLString),
+              url.scheme?.lowercased() == "https",
+              AgentToolkitV3Core.isAllowedAgentHTTPURL(url.absoluteString, allowedLiveServerPort: nil) else {
+            return
+        }
 
         isRefreshingFreeLLMDirectory = true
         defer { isRefreshingFreeLLMDirectory = false }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 25
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        let redirectBlocker = FreeLLMDirectoryRedirectBlocker()
+        let session = URLSession(configuration: config, delegate: redirectBlocker, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
@@ -2093,14 +2386,36 @@ public final class AIAgentService: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
 
+        let maxBytes = 2 * 1024 * 1024
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                freeLLMDirectoryError = L10n.tr(
-                    "Không tải được danh mục Free-LLM (HTTP \(http.statusCode)). Đang dùng danh sách cục bộ.",
-                    "Could not refresh Free-LLM catalog (HTTP \(http.statusCode)). Using built-in list."
-                )
-                return
+            let (bytes, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse {
+                if !(200...299).contains(http.statusCode) {
+                    freeLLMDirectoryError = L10n.tr(
+                        "Không tải được danh mục Free-LLM (HTTP \(http.statusCode)). Đang dùng danh sách cục bộ.",
+                        "Could not refresh Free-LLM catalog (HTTP \(http.statusCode)). Using built-in list."
+                    )
+                    return
+                }
+                if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                    freeLLMDirectoryError = L10n.tr(
+                        "Danh mục Free-LLM vượt giới hạn dung lượng (2 MB). Đang dùng danh sách cục bộ.",
+                        "Free-LLM catalog exceeds 2 MiB size limit. Using built-in list."
+                    )
+                    return
+                }
+            }
+            var data = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                if data.count >= maxBytes {
+                    freeLLMDirectoryError = L10n.tr(
+                        "Danh mục Free-LLM vượt giới hạn dung lượng (2 MB). Đang dùng danh sách cục bộ.",
+                        "Free-LLM catalog exceeds 2 MiB size limit. Using built-in list."
+                    )
+                    return
+                }
+                data.append(byte)
             }
             guard let snapshot = FreeLLMDirectoryCore.parseDirectoryJSON(data) else {
                 freeLLMDirectoryError = L10n.tr(
@@ -2120,8 +2435,20 @@ public final class AIAgentService: ObservableObject {
                 modelCount: snapshot.modelCount,
                 providers: merged
             )
+            let maxUserDefaultsBytes = 512 * 1024
             if let encoded = try? JSONEncoder().encode(persistedSnapshot) {
-                defaults.set(encoded, forKey: Self.freeLLMDirectoryCacheKey)
+                let cacheFileURL = freeLLMDirectoryCacheFileURL
+                if encoded.count <= maxUserDefaultsBytes {
+                    defaults.set(encoded, forKey: Self.freeLLMDirectoryCacheKey)
+                    sessionIOQueue.async {
+                        try? FileManager.default.removeItem(at: cacheFileURL)
+                    }
+                } else {
+                    defaults.removeObject(forKey: Self.freeLLMDirectoryCacheKey)
+                    sessionIOQueue.async {
+                        try? encoded.write(to: cacheFileURL, options: .atomic)
+                    }
+                }
                 defaults.set(Date().timeIntervalSince1970, forKey: Self.freeLLMDirectoryFetchedAtKey)
             }
         } catch {
@@ -2227,11 +2554,8 @@ public final class AIAgentService: ObservableObject {
                 stopGenerating()
             }
             if crossesBoundary {
-                let isAlreadyFreshSession = messages.isEmpty
-                if !isAlreadyFreshSession {
-                    flushHistoryToDisk()
-                    createNewSession()
-                }
+                clearPromptQueue()
+                flushHistoryToDisk()
             }
             if let fallbackID = nextProfile?.id {
                 activeProfileID = nil
@@ -2239,12 +2563,16 @@ public final class AIAgentService: ObservableObject {
             } else {
                 activeProfileID = nil
             }
+            if crossesBoundary {
+                ensureActiveSessionMatchesBoundary()
+            }
         }
     }
 
     public func setActiveProfile(_ id: UUID) {
         guard let next = profiles.first(where: { $0.id == id }) else { return }
         let previous = activeProfile
+        var crossedBoundary = false
         if let previous, previous.id != next.id {
             let prevIsolated = isProfileBusinessIsolated(previous)
             let nextIsolated = isProfileBusinessIsolated(next)
@@ -2256,12 +2584,10 @@ public final class AIAgentService: ObservableObject {
                 || (prevIsolated && nextIsolated && (previous.id != next.id || prevWorkspaceID != nextWorkspaceID))
                 || crossesWorkspace
             if crossesIsolationBoundary {
+                crossedBoundary = true
                 stopGenerating()
-                let isAlreadyFreshSession = messages.isEmpty
-                if !isAlreadyFreshSession {
-                    flushHistoryToDisk()
-                    createNewSession()
-                }
+                clearPromptQueue()
+                flushHistoryToDisk()
             }
         }
 
@@ -2278,6 +2604,9 @@ public final class AIAgentService: ObservableObject {
             } catch {
                 localAuth.errorMessage = error.localizedDescription
             }
+        }
+        if crossedBoundary {
+            ensureActiveSessionMatchesBoundary(for: next)
         }
         prewarmActiveProviderConnection()
     }
@@ -2388,6 +2717,15 @@ public final class AIAgentService: ObservableObject {
             }
             return true
         } catch {
+            if var latest = self.profile(id: profileID), latest.cachedModels.isEmpty {
+                if latest.presetID == "builtin_free_ai" {
+                    latest.cachedModels = FreeLLMDirectoryCore.kiloFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+                    updateProfile(latest)
+                } else if latest.presetID == "ai_horde_free" {
+                    latest.cachedModels = FreeLLMDirectoryCore.aiHordeFallbackModels.map { AIModelInfo(id: $0, displayName: $0) }
+                    updateProfile(latest)
+                }
+            }
             lastRefreshMessage[profileID] = "Không tải được danh sách model: \(error.localizedDescription)"
             return false
         }
@@ -2517,11 +2855,13 @@ public final class AIAgentService: ObservableObject {
         guard (!cleanPrompt.isEmpty || !attachedImages.isEmpty), !isThinking else { return }
 
         if let workspaceRootPath { activateProject(workspaceRootPath) }
+        let routeIntent: SmartModelRouter.RouteIntent = (activeChatMode == .ask) ? .fastLookupOrCompact : .deepCoding
+        let selectedProfile = resolvedProfileForIntent(routeIntent) ?? activeProfile
+        ensureActiveSessionMatchesBoundary(for: selectedProfile)
         let userText = cleanPrompt.isEmpty ? "Hãy phân tích hình ảnh đính kèm và đề xuất chỉnh sửa." : cleanPrompt
         messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages, modeRaw: activeChatMode.rawValue))
 
-        let routeIntent: SmartModelRouter.RouteIntent = (activeChatMode == .ask) ? .fastLookupOrCompact : .deepCoding
-        guard let profile = resolvedProfileForIntent(routeIntent) ?? activeProfile else {
+        guard let profile = selectedProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
                 text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn.",
@@ -2850,6 +3190,8 @@ public final class AIAgentService: ObservableObject {
 
         let displayModel = model.isEmpty ? "custom-post" : model
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
+        activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
+        ensureActiveSessionMatchesBoundary(for: hydratedActive)
         messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
 
         let cliSavedMemoryBlock = AIMemoryService.shared.memoryPromptContext(workspaceRoot: workspace.rootURL)
@@ -2965,14 +3307,18 @@ public final class AIAgentService: ObservableObject {
                             onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe or sensitive path rejected: \(finalEdits[idx].relativePath)\n")
                             continue
                         }
+                        var resolvedEdit = AgentProposedEdit(
+                            relativePath: finalRel,
+                            oldContent: finalEdits[idx].previousContent,
+                            newContent: finalEdits[idx].newContent
+                        )
+                        resolvedEdit.workspacePath = rootCanon
+                        resolvedEdit.state = .pending
+                        finalEdits[idx] = resolvedEdit
                         if workspace.isApplyingAgentCheckpoint {
                             onPrint("\u{001B}[33m[PENDING]\u{001B}[0m Checkpoint busy; kept \(finalRel) pending.\n")
                             continue
                         }
-                        var resolvedEdit = AgentProposedEdit(relativePath: finalRel,
-                                                             oldContent: finalEdits[idx].previousContent,
-                                                             newContent: finalEdits[idx].newContent)
-                        resolvedEdit.workspacePath = rootCanon
                         guard workspace.applyProposedAgentEdit(resolvedEdit) else {
                             onPrint("[3012] Could not save \(finalRel); kept the proposal pending.\n")
                             continue
@@ -2985,6 +3331,8 @@ public final class AIAgentService: ObservableObject {
                 } else {
                     onPrint("\n")
                 }
+                guard self.currentProjectPath == rootCanon else { return }
+                self.ensureActiveSessionMatchesBoundary(for: finalProfile)
                 self.messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: finalModel))
                 self.recordTokenTelemetry(
                     projectPath: workspace.rootURL.path,
@@ -3331,12 +3679,16 @@ public final class AIAgentService: ObservableObject {
                     do {
                         outboundAuth = try await resolveOutboundAuth(for: profile)
                     } catch {
+                        guard self.activeGenerationID == generationID else { return }
                         updateMessage(messageID) {
                             $0.text = error.localizedDescription
                             $0.isErrorReply = true
                             $0.isStreaming = false
                         }
-                        evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: error.localizedDescription))
+                        evaluateQuotaFallback(
+                            errorText: quotaErrorContext(for: error, fallbackText: error.localizedDescription),
+                            for: profile
+                        )
                         streamState.finish()
                         streamRevision &+= 1
                         return
@@ -3457,41 +3809,103 @@ public final class AIAgentService: ObservableObject {
                     excluding: profile.id,
                     available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)) }
                 )
-                if let backupID = backups.first,
-                   case .success(let backupReq) = await streamDirectTurn(profileID: backupID, systemPrompt: systemPrompt, history: history) {
-                    guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
-                    let backupProfile = self.profile(id: backupID)
-                    let liveBanner = "_[Auto-Fallback] → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
+                let fallbackCandidates = Array(backups.prefix(3))
+                var failedFallbackIDs: Set<UUID> = []
+                var fallbackSucceeded = false
+                var handledTerminalFallbackFailure = false
+
+                for (backupIdx, backupID) in fallbackCandidates.enumerated() {
+                    guard self.activeGenerationID == generationID else { return }
+                    if Task.isCancelled {
+                        finishStopped(messageID, accumulated: accumulated, reasoning: accumulatedThinking)
+                        return
+                    }
+                    let credsResult = await resolveOutboundCredentials(for: backupID)
+                    guard self.activeGenerationID == generationID else { return }
+                    if Task.isCancelled {
+                        finishStopped(messageID, accumulated: accumulated, reasoning: accumulatedThinking)
+                        return
+                    }
+                    guard case .success(let backupCreds) = credsResult,
+                          backupCreds.profile.format != .codexAccount,
+                          !isProfileBusinessIsolated(backupCreds.profile) else {
+                        failedFallbackIDs.insert(backupID)
+                        continue
+                    }
+
+                    let backupProfile = backupCreds.profile
+                    let backupModel = backupCreds.model
+                    let liveBanner = "_[Auto-Fallback] → **\(backupProfile.name)** (`\(backupModel)`)_\n\n"
                     updateMessage(messageID) {
-                        $0.modelLabel = backupReq.modelLabel
-                        $0.providerLabel = "\(backupReq.profileName) (Fallback)"
-                        $0.providerBrandID = backupProfile?.chatBrand?.rawValue
-                        $0.text = "_[Auto-Fallback] \(profile.name) chạm giới hạn — tự chuyển sang **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)..._\n\n"
+                        $0.modelLabel = backupModel
+                        $0.providerLabel = "\(backupProfile.name) (Fallback)"
+                        $0.providerBrandID = backupProfile.chatBrand?.rawValue
+                        $0.text = "_[Auto-Fallback] \(profile.name) chạm giới hạn — tự chuyển sang **\(backupProfile.name)** (`\(backupModel)`)..._\n\n"
                     }
                     streamState.begin(messageID: messageID)
                     streamState.appendBuffered(text: liveBanner, reasoning: "")
+
                     var fallbackAccumulated = ""
+                    var fallbackThinking = ""
+                    var fbThinkingStart: Date? = nil
+                    var fbThinkingDuration: Double? = nil
+                    var fbInputTokens: Int? = nil
+                    var fbOutputTokens: Int? = nil
                     var fbCheckpointAt = CFAbsoluteTimeGetCurrent()
+
                     do {
-                        for try await chunk in backupReq.stream {
+                        let fallbackEvents = AIProviderClient.streamAgentEvents(
+                            profile: backupProfile,
+                            apiKey: backupCreds.apiKey,
+                            systemPrompt: systemPrompt,
+                            history: history,
+                            tools: [],
+                            extraHeaders: backupCreds.extraHeaders,
+                            reasoningEffort: self.reasoningEffort
+                        )
+                        for try await event in fallbackEvents {
                             guard self.activeGenerationID == generationID else { return }
                             if Task.isCancelled {
-                                finishStopped(messageID, accumulated: fallbackAccumulated)
+                                finishStopped(messageID, accumulated: fallbackAccumulated, reasoning: fallbackThinking)
                                 return
                             }
-                            fallbackAccumulated += chunk
-                            streamState.appendBuffered(text: chunk, reasoning: "")
+                            switch event {
+                            case .thinking(let t):
+                                if fbThinkingStart == nil {
+                                    fbThinkingStart = Date()
+                                    if fallbackAccumulated.isEmpty {
+                                        streamState.setStatus(L10n.tr("Đang suy luận…", "Thinking…"))
+                                    }
+                                }
+                                fallbackThinking += t
+                                streamState.appendBuffered(text: "", reasoning: t)
+                            case .text(let s):
+                                if let start = fbThinkingStart, fbThinkingDuration == nil {
+                                    fbThinkingDuration = max(0.1, Date().timeIntervalSince(start))
+                                }
+                                fallbackAccumulated += s
+                                streamState.appendBuffered(text: s, reasoning: "")
+                            case .usage(let inTok, let outTok):
+                                if inTok > 0 { fbInputTokens = inTok }
+                                if outTok > 0 { fbOutputTokens = outTok }
+                            case .toolCall:
+                                break
+                            }
                             let now = CFAbsoluteTimeGetCurrent()
                             if now - fbCheckpointAt >= 2.5 {
+                                let liveThinking = fallbackThinking.isEmpty ? nil : fallbackThinking
+                                let liveDur = fbThinkingDuration ?? fbThinkingStart.map { max(0.1, Date().timeIntervalSince($0)) }
                                 updateMessage(messageID) {
                                     $0.text = liveBanner + fallbackAccumulated
+                                    $0.thinkingText = liveThinking
+                                    $0.thinkingDurationSec = liveDur
                                 }
                                 fbCheckpointAt = now
                             }
                         }
                         guard self.activeGenerationID == generationID else { return }
                         if Task.isCancelled {
-                            finishStopped(messageID, accumulated: fallbackAccumulated)
+                            finishStopped(messageID, accumulated: fallbackAccumulated, reasoning: fallbackThinking)
                             return
                         }
                         let (cleaned, parsedEdits) = Self.extractFileEdits(from: fallbackAccumulated, existingFileReader: existingFileReader)
@@ -3500,57 +3914,107 @@ public final class AIAgentService: ObservableObject {
                             edit.workspacePath = workspaceRootPath
                             return edit
                         }
-                        let testProposal = AgentTestProposal.extract(from: cleaned)
-                        let banner = "_[Auto-Fallback] \(profile.name) → **\(backupReq.profileName)** (`\(backupReq.modelLabel)`)_\n\n"
+                        let extractedPlan = (currentMode == .plan || cleaned.contains("<execution_plan"))
+                            ? AgentPlanParser.extract(from: cleaned)
+                            : nil
+                        let withoutPlanTag = extractedPlan != nil ? AgentPlanParser.stripPlanTags(from: cleaned) : cleaned
+                        let testProposal = AgentTestProposal.extract(from: withoutPlanTag)
+                        let finalThinking = fallbackThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalDur = fbThinkingDuration ?? fbThinkingStart.map { max(0.1, Date().timeIntervalSince($0)) }
+                        let banner = "_[Auto-Fallback] \(profile.name) → **\(backupProfile.name)** (`\(backupModel)`)_\n\n"
+                        let bodyText = testProposal.text.isEmpty
+                            ? (extractedPlan != nil
+                                ? L10n.tr("Đã lập kế hoạch bên dưới — bấm duyệt để chạy.", "Execution plan ready below — approve to run.")
+                                : "(Xem đề xuất bên dưới / Review proposals below.)")
+                            : testProposal.text
                         updateMessage(messageID) {
-                            $0.text = banner + (testProposal.text.isEmpty ? "(Xem đề xuất bên dưới / Review proposals below.)" : testProposal.text)
+                            $0.text = banner + bodyText
                             $0.proposedTestCommand = testProposal.command
                             $0.proposedEdits = edits
+                            $0.thinkingText = finalThinking.isEmpty ? nil : finalThinking
+                            $0.thinkingDurationSec = finalThinking.isEmpty ? nil : finalDur
+                            $0.executionPlan = extractedPlan
                             $0.isStreaming = false
                         }
                         streamState.finish()
                         let historyPromptText = history.map(\.text).joined(separator: "\n")
                         recordTokenTelemetry(
                             projectPath: workspaceRootPath,
-                            providerName: backupReq.profileName,
-                            modelID: backupReq.modelLabel,
+                            providerName: backupProfile.name,
+                            modelID: backupModel,
                             promptText: systemPrompt + "\n" + historyPromptText,
-                            outputText: fallbackAccumulated,
-                            profileID: backupID
+                            outputText: fallbackAccumulated.isEmpty ? finalThinking : fallbackAccumulated,
+                            exactInputTokens: fbInputTokens,
+                            exactOutputTokens: fbOutputTokens,
+                            profileID: backupProfile.id
                         )
                         let fallbackPreview = testProposal.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         let fallbackBody = fallbackPreview.isEmpty
                             ? L10n.tr("Phản hồi đã hoàn tất.", "Response is ready.")
                             : String(fallbackPreview.prefix(120))
                         AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
-                            title: backupReq.modelLabel,
+                            title: backupModel,
                             body: fallbackBody
                         )
                         AgentBackgroundCoordinator.shared.triggerLightHaptic()
-                    } catch {
+                        fallbackSucceeded = true
+                        break
+                    } catch let fbError {
                         guard self.activeGenerationID == generationID else { return }
-                        if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                            finishStopped(messageID, accumulated: fallbackAccumulated)
-                        } else {
-                            let errorText = friendlyErrorText(error, profile: backupProfile ?? profile, model: backupReq.modelLabel)
-                            updateMessage(messageID) {
-                                $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
-                                $0.isErrorReply = true
-                                $0.isStreaming = false
-                            }
-                            evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
-                            streamState.finish()
+                        if Task.isCancelled || fbError is CancellationError || (fbError as? URLError)?.code == .cancelled {
+                            finishStopped(messageID, accumulated: fallbackAccumulated, reasoning: fallbackThinking)
+                            return
                         }
+                        failedFallbackIDs.insert(backupID)
+                        let hasMoreBackups = (backupIdx + 1) < fallbackCandidates.count
+                        let canTryNext = fallbackAccumulated.isEmpty
+                            && hasMoreBackups
+                            && AIFallbackPolicy.shouldFallback(
+                                statusCode: (fbError as? AIProviderError)?.statusCode,
+                                errorMessage: fbError.localizedDescription
+                            )
+                        if canTryNext {
+                            continue
+                        }
+                        let errorText = friendlyErrorText(fbError, profile: backupProfile, model: backupModel)
+                        let finalThinking = fallbackThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let finalDur = fbThinkingDuration ?? fbThinkingStart.map { max(0.1, Date().timeIntervalSince($0)) }
+                        updateMessage(messageID) {
+                            $0.text = fallbackAccumulated.isEmpty ? errorText : fallbackAccumulated + "\n\n" + errorText
+                            if !finalThinking.isEmpty {
+                                $0.thinkingText = finalThinking
+                                $0.thinkingDurationSec = finalDur
+                            }
+                            $0.isErrorReply = true
+                            $0.isStreaming = false
+                        }
+                        evaluateQuotaFallback(
+                            errorText: quotaErrorContext(for: fbError, fallbackText: errorText),
+                            for: profile,
+                            excluding: failedFallbackIDs
+                        )
+                        streamState.finish()
+                        handledTerminalFallbackFailure = true
+                        break
                     }
-                } else {
+                }
+
+                if !fallbackSucceeded && !handledTerminalFallbackFailure {
                     guard self.activeGenerationID == generationID else { return }
                     let errorText = friendlyErrorText(error, profile: profile, model: model)
                     updateMessage(messageID) {
+                        $0.modelLabel = displayModel
+                        $0.providerLabel = profile.name
+                        $0.providerBrandID = profile.chatBrand?.rawValue
                         $0.text = errorText
                         $0.isErrorReply = true
                         $0.isStreaming = false
                     }
-                    evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
+                    evaluateQuotaFallback(
+                        errorText: quotaErrorContext(for: error, fallbackText: errorText),
+                        for: profile,
+                        excluding: failedFallbackIDs
+                    )
                     streamState.finish()
                 }
             } else {
@@ -3560,7 +4024,10 @@ public final class AIAgentService: ObservableObject {
                     $0.isErrorReply = true
                     $0.isStreaming = false
                 }
-                evaluateQuotaFallback(errorText: quotaErrorContext(for: error, fallbackText: errorText))
+                evaluateQuotaFallback(
+                    errorText: quotaErrorContext(for: error, fallbackText: errorText),
+                    for: profile
+                )
                 streamState.finish()
             }
         }
@@ -3578,11 +4045,13 @@ public final class AIAgentService: ObservableObject {
         guard !isThinking,
               let msg = messages.first(where: { $0.id == messageID }),
               let operationID = msg.pendingCodexOperationID else { return }
-        let matchedProfile = msg.pendingCodexProfileID.flatMap { self.profile(id: $0) }
-            ?? profiles.first(where: { $0.format == .codexAccount })
-        guard let profile = matchedProfile else {
+        guard let boundProfileID = msg.pendingCodexProfileID,
+              let profile = self.profile(id: boundProfileID),
+              profile.format == .codexAccount else {
             updateMessage(messageID) {
-                $0.text += "\n\n_(Không tìm thấy hồ sơ Codex đang gắn với VPS để khôi phục.)_"
+                $0.text += "\n\n_(Không thể khôi phục phiên Codex vì thiếu hoặc đã xoá hồ sơ Codex gốc gắn với yêu cầu này / Cannot resume Codex stream: original bound Codex profile is missing.)_"
+                $0.isErrorReply = true
+                $0.isStreaming = false
                 $0.pendingCodexOperationID = nil
                 $0.pendingCodexProfileID = nil
             }
@@ -3658,7 +4127,10 @@ public final class AIAgentService: ObservableObject {
                         $0.isErrorReply = true
                         $0.isStreaming = false
                     }
-                    self.evaluateQuotaFallback(errorText: self.quotaErrorContext(for: error, fallbackText: errMsg))
+                    self.evaluateQuotaFallback(
+                        errorText: self.quotaErrorContext(for: error, fallbackText: errMsg),
+                        for: profile
+                    )
                     self.streamState.finish()
                 }
             }

@@ -46,10 +46,11 @@ enum CoreRegressionTests {
         testAIWebSearchAndMemoryCore()
         try await testV960HardeningRegressions()
         try await testV970DeepHardeningRegressions()
+        testV980Pass3HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -7567,6 +7568,134 @@ enum CoreRegressionTests {
             }
         } else {
             fatalError("Missing pushUpdate() in browser pair HTML")
+        }
+    }
+
+    static func testV980Pass3HardeningRegressions() {
+        // 1. WebhookInspectorCore: Content-Length overflow cap, negative/non-digit rejection, HTTP method sanitization
+        let overflowHeader = "POST /__webhook/test HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\nHost: 127.0.0.1\r\n"
+        precondition(
+            WebhookInspectorParser.extractContentLength(from: overflowHeader) == WebhookInspectorParser.maxContentLengthBytes,
+            "Overflow Content-Length must cap cleanly to maxContentLengthBytes"
+        )
+        let negativeHeader = "POST /__webhook/test HTTP/1.1\r\nContent-Length: -42\r\nHost: 127.0.0.1\r\n"
+        precondition(WebhookInspectorParser.extractContentLength(from: negativeHeader) == 0)
+        let nonDigitHeader = "POST /__webhook/test HTTP/1.1\r\nContent-Length: 123abc\r\nHost: 127.0.0.1\r\n"
+        precondition(WebhookInspectorParser.extractContentLength(from: nonDigitHeader) == 0)
+
+        let badMethodReq = Data("P@ST/bad /__webhook/test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        let parsedBadMethod = WebhookInspectorParser.parse(rawData: badMethodReq, remoteHost: "127.0.0.1")
+        precondition(parsedBadMethod?.method == "UNKNOWN")
+
+        let overlongMethodReq = Data("SUPERLONGINVALIDMETHODNAME /__webhook/test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        let parsedOverlongMethod = WebhookInspectorParser.parse(rawData: overlongMethodReq, remoteHost: "127.0.0.1")
+        precondition(parsedOverlongMethod?.method == "UNKNOWN")
+
+        let validPostReq = Data("POST /__webhook/test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"ok\":true}".utf8)
+        let parsedPost = WebhookInspectorParser.parse(rawData: validPostReq, remoteHost: "127.0.0.1")
+        precondition(parsedPost?.method == "POST")
+
+        let validPatchReq = Data("patch /__webhook/test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        let parsedPatch = WebhookInspectorParser.parse(rawData: validPatchReq, remoteHost: "127.0.0.1")
+        precondition(parsedPatch?.method == "PATCH")
+
+        // 2. SecurityAndSyncCore: inline ghost text toggle registered in allowlist as .bool
+        precondition(CrossDeviceSyncCore.allowedKeyTypes["3012.editor.enableInlineGhostText.v1"] == .bool)
+        precondition(CrossDeviceSyncCore.isValidTypedSyncValue("true", forKey: "3012.editor.enableInlineGhostText.v1"))
+        precondition(!CrossDeviceSyncCore.isValidTypedSyncValue("notabool", forKey: "3012.editor.enableInlineGhostText.v1"))
+
+        // 3. GitProCore: length-safe constantTimeEquals via PairRoomStore.isValidToken
+        let pairStore = PairRoomStore()
+        _ = pairStore.startRoom(filePath: "main.swift", initialContent: "let v = 980", hostName: "Host")
+        let roomToken = pairStore.sessionToken
+        precondition(roomToken.count == 32)
+        precondition(pairStore.isValidToken(roomToken))
+        let flippedPrefix = roomToken.first == "a" ? "b" : "a"
+        let sameLengthDiff = flippedPrefix + String(roomToken.dropFirst())
+        precondition(sameLengthDiff.count == roomToken.count)
+        precondition(!pairStore.isValidToken(sameLengthDiff))
+        precondition(!pairStore.isValidToken(String(roomToken.dropLast())))
+        precondition(!pairStore.isValidToken(roomToken + "0"))
+        precondition(!pairStore.isValidToken(""))
+
+        // 4. DevOpsAndNetCore: MultiDBQueryCore.buildQueryCommandWithStdinPassword keeps secret off cmdline
+        let dbSecret = "Sup3rS3cret!DB#Pass980"
+        let dbCases: [(DBConnectionConfig, String, String)] = [
+            (DBConnectionConfig(engine: .postgres, host: "127.0.0.1", port: 5432, database: "appdb", username: "appuser"), "SELECT 1;", "PGPASSWORD"),
+            (DBConnectionConfig(engine: .mysql, host: "127.0.0.1", port: 3306, database: "appdb", username: "appuser"), "SELECT 1;", "MYSQL_PWD"),
+            (DBConnectionConfig(engine: .redis, host: "127.0.0.1", port: 6379, database: "0", username: ""), "PING", "REDISCLI_AUTH")
+        ]
+        for (cfg, query, envName) in dbCases {
+            guard let built = MultiDBQueryCore.buildQueryCommandWithStdinPassword(config: cfg, query: query, password: dbSecret) else {
+                fatalError("Expected stdin-password command for \(cfg.engine.rawValue)")
+            }
+            precondition(!built.command.contains(dbSecret), "Plaintext password must never appear in command string")
+            precondition(built.command.contains("IFS= read -r _3012_DB_PWD"))
+            precondition(built.command.contains("export \(envName)=\"$_3012_DB_PWD\""))
+            precondition(built.stdinSecretLine == dbSecret + "\n")
+        }
+        precondition(
+            MultiDBQueryCore.buildQueryCommandWithStdinPassword(
+                config: dbCases[0].0,
+                query: "SELECT 1;",
+                password: "bad\npass"
+            ) == nil
+        )
+
+        // 5. DebugAndTestingCore: balanced parenthesized arithmetic allowed; calls/member-after-paren/empty/deep nesting rejected
+        precondition(DAPProtocolCore.isSafeBreakpointCondition("(a + b) == 10"))
+        precondition(DAPProtocolCore.isSafeBreakpointCondition("((a + b) * 2) > 5"))
+        precondition(DAPProtocolCore.isSafeBreakpointCondition("((((((((a)))))))) == 1"))
+        for unsafeParenCond in [
+            "(x)(1)",
+            "(x).constructor",
+            "()",
+            "(((((((((a))))))))) == 1"
+        ] {
+            precondition(
+                !DAPProtocolCore.isSafeBreakpointCondition(unsafeParenCond),
+                "Expected unsafe parenthesized breakpoint condition rejected: \(unsafeParenCond)"
+            )
+        }
+
+        // 6. EcosystemMarketplaceCore: neutral default AIGatewayConfig displayName
+        let defaultGateway = AIGatewayConfig()
+        precondition(defaultGateway.displayName == "Custom AI Gateway")
+        precondition(!defaultGateway.displayName.contains("3012"))
+
+        // 7. EditorProToolsCore: VimMotionCore.processKey preserves CRLF unmodified on non-mutating motion keys
+        let crlfSource = "alpha beta\r\ngamma delta\r\nepsilon\r\n"
+        var vimLine = 0
+        var vimCol = 0
+        var vimPending = ""
+        for motionKey in ["j", "k", "w", "0", "$"] {
+            let outcome = VimMotionCore.processKey(
+                motionKey,
+                text: crlfSource,
+                line: vimLine,
+                column: vimCol,
+                mode: .normal,
+                yankBuffer: "",
+                pendingOperator: &vimPending
+            )
+            precondition(outcome.text == crlfSource, "Motion '\(motionKey)' must preserve CRLF unmodified")
+            precondition(outcome.text.contains("\r\n"))
+            vimLine = outcome.cursorLine
+            vimCol = outcome.cursorColumn
+        }
+
+        // 8. SkillHubCore: parseWorkspaceSkillMarkdown with unclosed leading --- preserves body
+        let unclosedMarkdown = """
+        ---
+        title: Unclosed Skill
+        Always run regression tests before shipping.
+        Keep diffs minimal and focused.
+        """
+        let parsedSkill = SkillHubCore.parseWorkspaceSkillMarkdown(fileName: "unclosed.md", content: unclosedMarkdown)
+        precondition(parsedSkill != nil, "Unclosed leading --- must preserve skill body instead of returning nil")
+        if let parsedSkill {
+            precondition(parsedSkill.instruction.contains("Always run regression tests before shipping."))
+            precondition(parsedSkill.instruction.contains("Keep diffs minimal and focused."))
         }
     }
 }

@@ -153,7 +153,8 @@ public final class AIMemoryService: ObservableObject {
             guard modeType == UInt32(S_IFREG) else {
                 return (0, 0, "Refused to sync non-regular .3012rules path.")
             }
-            guard WorkspaceManager.canonicalPath(rulesURL).hasPrefix(prefix) else {
+            guard let resolvedRulesCanon = Self.canonicalResolvedPath(for: rulesURL),
+                  resolvedRulesCanon.hasPrefix(prefix) else {
                 return (0, 0, "Refused to sync .3012rules outside workspace root.")
             }
             guard let snapshot = TextFileTransaction.readSnapshot(at: rulesURL, maxBytes: maxRulesBytes) else {
@@ -165,7 +166,8 @@ public final class AIMemoryService: ObservableObject {
             let reason = NSError(domain: NSPOSIXErrorDomain, code: Int(lstatErrno)).localizedDescription
             return (0, 0, "Failed to inspect .3012rules: \(reason)")
         } else {
-            guard WorkspaceManager.canonicalPath(rulesURL).hasPrefix(prefix) else {
+            guard let resolvedRulesCanon = Self.canonicalResolvedPath(for: rulesURL),
+                  resolvedRulesCanon.hasPrefix(prefix) else {
                 return (0, 0, "Refused to sync .3012rules outside workspace root.")
             }
         }
@@ -229,7 +231,8 @@ public final class AIMemoryService: ObservableObject {
                 let reason = NSError(domain: NSPOSIXErrorDomain, code: Int(writeLstatErrno)).localizedDescription
                 return (importedCount, 0, "Failed to verify .3012rules before write: \(reason)")
             }
-            guard WorkspaceManager.canonicalPath(rulesURL).hasPrefix(prefix) else {
+            guard let resolvedRulesCanon = Self.canonicalResolvedPath(for: rulesURL),
+                  resolvedRulesCanon.hasPrefix(prefix) else {
                 return (importedCount, 0, "Refused to sync .3012rules outside workspace root.")
             }
 
@@ -331,6 +334,28 @@ public final class AIMemoryService: ObservableObject {
         }
     }
 
+    private static func canonicalResolvedPath(for url: URL) -> String? {
+        let fm = FileManager.default
+        var ancestor = url.standardizedFileURL
+        var suffix: [String] = []
+        while !fm.fileExists(atPath: ancestor.path) {
+            var st = Darwin.stat()
+            if Darwin.lstat(ancestor.path, &st) == 0,
+               (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK) {
+                return nil
+            }
+            suffix.insert(ancestor.lastPathComponent, at: 0)
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { return nil }
+            ancestor = parent
+        }
+        var resolved = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        for component in suffix {
+            resolved.appendPathComponent(component)
+        }
+        return WorkspaceManager.canonicalPath(resolved)
+    }
+
     private static func normalizedWorkspacePath(for url: URL?) -> String? {
         guard let url else { return nil }
         return AIMemoryCore.normalizeWorkspacePath(WorkspaceManager.canonicalPath(url))
@@ -360,6 +385,31 @@ private final class TrackedSpeechUtterance: AVSpeechUtterance {
     let trackingToken = UUID()
 }
 
+private final class SpeechObserverTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: NSObjectProtocol?
+
+    func store(_ observer: NSObjectProtocol) {
+        lock.lock()
+        let previous = token
+        token = observer
+        lock.unlock()
+        if let previous {
+            NotificationCenter.default.removeObserver(previous)
+        }
+    }
+
+    func remove() {
+        lock.lock()
+        let current = token
+        token = nil
+        lock.unlock()
+        if let current {
+            NotificationCenter.default.removeObserver(current)
+        }
+    }
+}
+
 @MainActor
 public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     public static let shared = AISpeechService()
@@ -375,6 +425,7 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
     }
 
     private let synthesizer = AVSpeechSynthesizer()
+    private let interruptionObserverBox = SpeechObserverTokenBox()
     private var activeUtteranceToken: UUID? = nil
     private var ownsAudioSession: Bool = false
 
@@ -382,6 +433,25 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
         self.handsFreeAutoSpeak = UserDefaults.standard.bool(forKey: Self.handsFreeDefaultsKey)
         super.init()
         synthesizer.delegate = self
+        let observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let typeValue,
+                  AVAudioSession.InterruptionType(rawValue: typeValue) == .began else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.stop()
+            }
+        }
+        interruptionObserverBox.store(observer)
+    }
+
+    deinit {
+        interruptionObserverBox.remove()
     }
 
     public static func cleanTextForSpeech(_ markdown: String) -> String {
@@ -464,7 +534,7 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
             return
         }
 
-        if synthesizer.isSpeaking || synthesizer.isPaused {
+        if activeUtteranceToken != nil || synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
@@ -497,9 +567,7 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
 
     public func stop() {
         activeUtteranceToken = nil
-        if synthesizer.isSpeaking || synthesizer.isPaused {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        synthesizer.stopSpeaking(at: .immediate)
         isSpeaking = false
         speakingMessageID = nil
         restoreAudioSessionAfterSpeech()
@@ -548,7 +616,9 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
         guard !AudioKeepAliveCoordinator.shared.isPausedForMicrophone else { return }
         let session = AVAudioSession.sharedInstance()
         if AudioKeepAliveCoordinator.shared.isActive {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
             AudioKeepAliveCoordinator.shared.ensurePlayingIfRequested()
         } else {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)

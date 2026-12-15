@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.7.0-2563eb?style=flat-square" alt="Version v9.7.0" />
+    <img src="https://img.shields.io/badge/Version-v9.8.0-2563eb?style=flat-square" alt="Version v9.8.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.7.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.8.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.7.0 — Pass 2 Full-Codebase Security, Stability, BuildServer & UI Hardening
+### Điểm mới nổi bật trên v9.8.0 — Pass 3 Deep Security, Isolation, Runtime & UI Hardening
+- **Cách ly AI, Chống SSRF & Đồng bộ an toàn:** Rà soát và trung lập hóa cấu hình cổng AI mặc định (`Custom AI Gateway`), bảo vệ nghiêm ngặt đường dẫn `.git`/`.3012`/`.3012meta` không phân biệt chữ hoa/dấu chấm/khoảng trắng trên cả `sync_review.js` và `sync.mjs`, kiểm duyệt host `github.com`/`www.github.com` chống giả mạo và xác thực chặt scheme `http`/`https` trước khi mở `SFSafariViewController`.
+- **Gia cố ZIP, Mach-O, Markdown XSS & Bí mật qua `stdin`:** Truyền mật khẩu Multi-DB qua `stdin` (`IFS= read -r _3012_DB_PWD`) thay vì nhúng lên dòng lệnh SSH, gia cố kiểm tra cấu trúc ZIP/Mach-O và chống XSS khi hiển thị Markdown, đồng thời bổ sung giới hạn kích thước 5 MB + tự dọn tệp tạm Inbox cho trình nhập Theme `.json` và `.ipa`/`.dylib`.
+- **Hoàn thiện Core Logic (`WebhookInspector`, `DAP`, `Vim`, `SkillHub`, `PairRoom`):** Chặn tràn số nguyên `Content-Length` và chuẩn hóa phương thức HTTP lạ, so sánh token hằng thời gian an toàn độ dài, mở rộng kiểm tra ngoặc cân bằng có giới hạn độ sâu cho điều kiện breakpoint DAP, bảo toàn kết thúc dòng `CRLF` khi di chuyển Vim và giữ nguyên nội dung Skill khi `---` không đóng.
+- **Hợp nhất Sheet/Alert & Tối ưu Giao diện SwiftUI:** Gộp `.alert` / `.sheet` xếp chồng thành route enum đơn trên `ProjectAgentToolsSheet` và `GitHubAccountAndReposSheet` (kèm generation token chống ghi đè dữ liệu cũ), khắc phục đua trạng thái đóng sheet lồng nhau trên `TheosBuilderSheet`, thay `Timer.publish` bằng vòng lặp `.task` có thể hủy và bảo toàn `preventScreenSleep` trên `ServerKioskModeSheet`, đồng thời cache ảnh QR và thông tin dự án `xtool` khỏi `body`.
+
+### Điểm nổi bật từ v9.7.0 — Pass 2 Full-Codebase Security, Stability, BuildServer & UI Hardening
 - **Siết chặt Symlink nội bộ, OAuth & Chống SSRF (RFC 6890):** Chặn cả symlink nội bộ lẫn symlink đứt gãy trên `ProjectFileAccess`, `SnapshotTarArchive`, `TextFileTransaction`, lưu trữ dự án, giải nén `.vsix`/`.zip` và **PC Sync**; chặn tấn công duyệt đường dẫn (`..`, `%2e`, `\`) ở URL xác thực OAuth Device Flow (`LocalAIAuthCore`) và loại bỏ địa chỉ IPv4 dành riêng theo **RFC 6890**, `.home.arpa`, cổng `:0` cùng ký tự `\` trên bộ kiểm duyệt HTTPS công khai.
 - **Bảo vệ Truy vấn DB, Điều kiện Breakpoint DAP & Công cụ MCP Mức 3:** Mở rộng nhận diện truy vấn ghi/nguy hiểm trong `MultiDBQueryCore` (`INTO OUTFILE`, `INTO DUMPFILE`, lệnh client `\!` kể cả sau chú thích hoặc nhiều câu lệnh), thay bộ lọc điều kiện breakpoint DAP bằng trình kiểm tra biểu thức đóng chặt (`DAPProtocolCore`), và yêu cầu xác nhận rõ ràng ở **Level 3 Auto** đối với công cụ **Remote MCP** có tính phá hủy hoặc chưa xác minh chỉ đọc.
 - **Ổn định Hạn mức AI (`AIQuotaAndUsageCore`), Next-Edit & Live Pair Coding:** Khắc phục tràn/số phi hữu hạn (`inf`/`nan`/`1e25`) khi phân tích header rate-limit và bộ đếm lùi reset, giữ nguyên snapshot hạn mức tuần **7 ngày** qua ngưỡng dọn 24 giờ, phản ánh chính xác trạng thái chạm trần **HTTP 429 (`Retry-After` / `remaining == 0`)**, sửa mẫu gọi hàm Python (`param=None`) trong **Next-Edit Predictor** và bảo toàn ký tự đang gõ song song trên trình duyệt **LAN Live Pair**.
@@ -77,7 +83,7 @@
 - **Remote MCP Client, Bộ sưu tập `.http` / GraphQL / WebSocket, Parallel Read Tools & Local Watchdog:** Hỗ trợ kết nối máy chủ **Remote MCP** chuẩn JSON-RPC 2.0 / SSE (kèm hàng rào chống SSRF và phân quyền `readOnlyHint`), thực thi & xuất mã (`curl` / `fetch` / `URLSession` ẩn bí mật) cho tệp **`.http` / GraphQL / `wss://`**, chạy song song các công cụ đọc của Agent để giảm độ trễ, và **Local Performance Watchdog** (100% cục bộ, không telemetry) ghi nhận treo luồng chính / thoát bất thường (OOM Jetsam).
 
 ### Nền tảng từ v8.0.0
-- **3012 Free AI (Dùng ngay không cần API Key) & Danh mục Free-LLM:** Tự động sẵn sàng ngay lần mở đầu tiên qua **Kilo AI Gateway** (`kilo-auto/free`, 0 API key) kèm nguồn dự phòng **AI Horde** và danh mục 90+ nhà cung cấp miễn phí cập nhật hằng ngày từ dự án mã nguồn mở `nejib1/Free-LLM` (chỉ chấp nhận HTTPS công khai & chuẩn OpenAI-compatible).
+- **Free AI Gateway (Dùng ngay không cần API Key) & Danh mục Free-LLM:** Tự động sẵn sàng ngay lần mở đầu tiên qua **Kilo AI Gateway** (`kilo-auto/free`, 0 API key) kèm nguồn dự phòng **AI Horde** và danh mục 90+ nhà cung cấp miễn phí cập nhật hằng ngày từ dự án mã nguồn mở `nejib1/Free-LLM` (chỉ chấp nhận HTTPS công khai & chuẩn OpenAI-compatible).
 - **Unified AI Agent Chat v2 (`Ask` / `Plan` / `Agent`):** Hợp nhất Chat và On-Device Autonomous Agent với **22 Native Tools** (workspace, QuickJS, SQLite, SSH, Git, Theos, docs fetch), **Thinking / Reasoning Drawer**, bảng duyệt **Per-Hunk Diff** (Accept/Reject từng đoạn), **Time-Travel Restore & Fork**, **Auto-Compaction** quản lý ngữ cảnh dài, **Prompt Caching**, hàng đợi prompt và nút **1-Tap `Fix with AI`** trực tiếp từ Output, Web F12 (JS/Network) và Theos Build Log.
 - **Unified Local AI Account Hub (Zero-VPS OAuth):** Đăng nhập trực tiếp trên thiết bị (`ASWebAuthenticationSession` + PKCE / Device Flow, lưu token trong Keychain) cho OpenAI / ChatGPT, Anthropic Claude, Google Gemini, OpenRouter và GitHub Copilot — hỗ trợ **tách biệt Workspace ChatGPT Personal / Business (SSO)** và tự động chuyển nhà cung cấp dự phòng.
 - **SnapCode Zoom/Resize WYSIWYG Pro & Đại tu Giao diện/Icon Chuyên nghiệp:** Xem trước WYSIWYG thời gian thực hỗ trợ **Pinch-to-Zoom, kéo 2D & kéo chỉnh kích thước khung trực tiếp**, xuất ảnh mã nguồn Retina `@3x` PNG đúng tỷ lệ; tối ưu bố cục iPhone 375pt, độ tương phản Light/Dark Mode và bộ icon hệ thống gọn gàng tương thích tuyệt đối từ iOS 15.0+.

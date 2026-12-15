@@ -1,4 +1,5 @@
 import AuthenticationServices
+import Combine
 import Darwin
 import Foundation
 import Network
@@ -846,7 +847,36 @@ public final class LocalAIAuthService: ObservableObject {
     private var deviceFlowGeneration: UInt64 = 0
 
     private let httpSessionBox = LocalAIAuthSessionBox()
-    private var httpSession: URLSession { httpSessionBox.session() }
+    private nonisolated var httpSession: URLSession { httpSessionBox.session() }
+
+    private nonisolated func performBoundedAuthData(
+        for request: URLRequest,
+        maxBytes: Int = 4 * 1024 * 1024
+    ) async throws -> (Data, URLResponse) {
+        let (asyncBytes, response) = try await httpSession.bytes(for: request)
+        if let finalURL = response.url,
+           !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            asyncBytes.task.cancel()
+            throw LocalOAuthError.tokenExchangeFailed("Blocked redirect to untrusted or non-public URL.")
+        }
+        if response.expectedContentLength > Int64(maxBytes) {
+            asyncBytes.task.cancel()
+            throw LocalOAuthError.tokenExchangeFailed("OAuth response exceeds \(maxBytes / (1024 * 1024)) MiB limit.")
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(response.expectedContentLength))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if data.count >= maxBytes {
+                asyncBytes.task.cancel()
+                throw LocalOAuthError.tokenExchangeFailed("OAuth response exceeds \(maxBytes / (1024 * 1024)) MiB limit.")
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
 
     public init() {
         self.googleCustomClientID = UserDefaults.standard.string(forKey: Self.googleClientIDStorageKey) ?? ""
@@ -1027,7 +1057,7 @@ public final class LocalAIAuthService: ObservableObject {
                     "client_id": LocalOAuthEndpoints.openAICodexClientID
                 ])
 
-                let (data, response) = try await self.httpSession.data(for: req)
+                let (data, response) = try await self.performBoundedAuthData(for: req)
                 guard !Task.isCancelled, self.deviceFlowGeneration == gen else { return }
                 let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(statusCode),
@@ -1121,7 +1151,7 @@ public final class LocalAIAuthService: ObservableObject {
                 "user_code": userCode
             ])
 
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             try Task.checkCancellation()
             guard deviceFlowGeneration == generation else { return }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -1199,7 +1229,7 @@ public final class LocalAIAuthService: ObservableObject {
             ("code_verifier", codeVerifier)
         ])
 
-        let (data, response) = try await httpSession.data(for: req)
+        let (data, response) = try await performBoundedAuthData(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1229,7 +1259,7 @@ public final class LocalAIAuthService: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return []
             }
@@ -1490,7 +1520,7 @@ public final class LocalAIAuthService: ObservableObject {
             ("client_id", LocalOAuthEndpoints.openAICodexClientID)
         ])
 
-        let (data, response) = try await httpSession.data(for: req)
+        let (data, response) = try await performBoundedAuthData(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1581,7 +1611,7 @@ public final class LocalAIAuthService: ObservableObject {
                 "code_challenge_method": "S256"
             ])
 
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1631,7 +1661,7 @@ public final class LocalAIAuthService: ObservableObject {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let inner = json["data"] as? [String: Any] else {
@@ -1671,7 +1701,7 @@ public final class LocalAIAuthService: ObservableObject {
                     ("scope", "read:user")
                 ])
 
-                let (data, response) = try await self.httpSession.data(for: req)
+                let (data, response) = try await self.performBoundedAuthData(for: req)
                 guard !Task.isCancelled, self.deviceFlowGeneration == gen else { return }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200..<300).contains(status),
@@ -1759,7 +1789,7 @@ public final class LocalAIAuthService: ObservableObject {
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
             ])
 
-            let (data, _) = try await httpSession.data(for: req)
+            let (data, _) = try await performBoundedAuthData(for: req)
             try Task.checkCancellation()
             guard deviceFlowGeneration == generation else { return }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -1828,7 +1858,7 @@ public final class LocalAIAuthService: ObservableObject {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
         do {
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return ("", "")
@@ -1859,7 +1889,7 @@ public final class LocalAIAuthService: ObservableObject {
         req.setValue("3012-copilot/1.0", forHTTPHeaderField: "Editor-Plugin-Version")
         req.setValue("3012-Mobile-IDE/8.0", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await httpSession.data(for: req)
+        let (data, response) = try await performBoundedAuthData(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2025,7 +2055,7 @@ public final class LocalAIAuthService: ObservableObject {
                 ("code_verifier", pkce.verifier)
             ])
 
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2170,7 +2200,7 @@ public final class LocalAIAuthService: ObservableObject {
                 "code_verifier": pkce.verifier
             ])
 
-            let (data, response) = try await httpSession.data(for: req)
+            let (data, response) = try await performBoundedAuthData(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2318,7 +2348,7 @@ public final class LocalAIAuthService: ObservableObject {
             ("refresh_token", refreshToken),
             ("client_id", clientID)
         ])
-        let (data, response) = try await httpSession.data(for: req)
+        let (data, response) = try await performBoundedAuthData(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2366,7 +2396,7 @@ public final class LocalAIAuthService: ObservableObject {
             "client_id": LocalOAuthEndpoints.anthropicOAuthClientID
         ])
 
-        let (data, response) = try await httpSession.data(for: req)
+        let (data, response) = try await performBoundedAuthData(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

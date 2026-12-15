@@ -1,4 +1,47 @@
+import Foundation
 import SwiftUI
+
+private struct InlineAIEditWorkspaceAcceptBar: View {
+    @ObservedObject var workspace: WorkspaceManager
+    let isDisabled: Bool
+    let discardTitle: String
+    let acceptTitle: String
+    let onDiscard: () -> Void
+    let onAccept: () -> Void
+
+    var body: some View {
+        let effectiveDisabled = isDisabled || workspace.isApplyingAgentCheckpoint
+        HStack(spacing: 10) {
+            Button(action: onDiscard) {
+                Text(discardTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.16))
+                    .foregroundColor(.primary)
+                    .cornerRadius(9)
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onAccept) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                    Text(acceptTitle)
+                }
+                .font(.system(size: 13, weight: .bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(effectiveDisabled ? Color.gray.opacity(0.55) : Color.green)
+                .foregroundColor(.white)
+                .cornerRadius(9)
+            }
+            .buttonStyle(.plain)
+            .disabled(effectiveDisabled)
+        }
+        .padding(12)
+        .background(Color(uiColor: .systemBackground))
+    }
+}
 
 /// Cursor-style `Cmd+K` Inline AI Edit sheet: shows the exact selected code (or block around cursor),
 /// generates a surgical replacement with live BoundedLineDiff preview, and applies it Undo-safely.
@@ -6,6 +49,7 @@ public struct InlineAIEditSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var aiService: AIAgentService
     @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var vault = BiometricVaultService.shared
 
     let fileName: String
     let languageName: String
@@ -13,6 +57,11 @@ public struct InlineAIEditSheet: View {
     let targetRange: NSRange
     let originalSnippet: String
     let onApplyReplacement: (NSRange, String) -> Void
+
+    private let workspace: WorkspaceManager?
+    private let targetFileURL: URL?
+    private let targetTabID: URL?
+    private let expectedWorkspaceRootCanonical: String?
 
     @State private var instruction: String = ""
     @State private var generatedCode: String = ""
@@ -22,6 +71,7 @@ public struct InlineAIEditSheet: View {
     @State private var streamTask: Task<Void, Never>? = nil
     @State private var activeGenerationID = UUID()
 
+    @MainActor
     public init(
         fileName: String,
         languageName: String,
@@ -29,6 +79,9 @@ public struct InlineAIEditSheet: View {
         selectedRange: NSRange,
         aiService: AIAgentService,
         preferences: EditorPreferences,
+        workspace: WorkspaceManager? = nil,
+        fileURL: URL? = nil,
+        targetTabID: URL? = nil,
         onApplyReplacement: @escaping (NSRange, String) -> Void
     ) {
         self.fileName = fileName
@@ -36,6 +89,13 @@ public struct InlineAIEditSheet: View {
         self.fullCode = fullCode
         self.aiService = aiService
         self.preferences = preferences
+        self.workspace = workspace
+        let resolvedTabID = targetTabID ?? workspace?.activeTabID
+        self.targetTabID = resolvedTabID
+        self.targetFileURL = fileURL
+            ?? workspace?.openTabs.first(where: { $0.id == resolvedTabID })?.fileURL
+            ?? workspace?.activeTab?.fileURL
+        self.expectedWorkspaceRootCanonical = workspace.map { WorkspaceManager.canonicalPath($0.rootURL) }
         self.onApplyReplacement = onApplyReplacement
 
         let resolved = Self.resolveTargetRange(in: fullCode, selectedRange: selectedRange)
@@ -65,8 +125,169 @@ public struct InlineAIEditSheet: View {
         return (lineRange, snippet)
     }
 
+    @MainActor
     private var isSensitiveFile: Bool {
-        AgentContextSecretGuard.isSensitivePath(fileName)
+        secretGuardBlockedReason(for: targetFileURL) != nil
+    }
+
+    @MainActor
+    private func secretGuardBlockedReason(for candidateURL: URL?) -> String? {
+        let secretMsg = preferences.tr(
+            "3012 Secret Guard đã chặn file nhạy cảm (`\(fileName)`) để bảo vệ khóa và mật khẩu cục bộ.",
+            "3012 Secret Guard blocked sensitive file (`\(fileName)`) to protect local secrets and credentials."
+        )
+        let symlinkMsg = preferences.tr(
+            "3012 Secret Guard đã chặn đường dẫn qua liên kết tượng trưng (symlink) cho `\(fileName)`.",
+            "3012 Secret Guard blocked symbolic link path for `\(fileName)`."
+        )
+
+        if AgentContextSecretGuard.isSensitivePath(fileName) {
+            return secretMsg
+        }
+
+        if let url = candidateURL {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                return symlinkMsg
+            }
+            let canonicalTarget = WorkspaceManager.canonicalPath(url)
+            if AgentContextSecretGuard.isSensitivePath(url.path)
+                || AgentContextSecretGuard.isSensitivePath(url.lastPathComponent)
+                || AgentContextSecretGuard.isSensitivePath(canonicalTarget) {
+                return secretMsg
+            }
+            if let ws = workspace {
+                let stdRoot = ws.rootURL.standardizedFileURL.path
+                let stdPrefix = stdRoot.hasSuffix("/") ? stdRoot : (stdRoot + "/")
+                let stdTarget = url.standardizedFileURL.path
+                if stdTarget.hasPrefix(stdPrefix) {
+                    let lexRel = String(stdTarget.dropFirst(stdPrefix.count))
+                    if !lexRel.isEmpty {
+                        if WorkspaceManager.hasSymlinkInRelativeChain(lexRel, under: ws.rootURL) {
+                            return symlinkMsg
+                        }
+                        if AgentContextSecretGuard.isSensitivePath(lexRel) {
+                            return secretMsg
+                        }
+                    }
+                }
+                if let insideRel = ws.relativePathIfInsideRoot(url) {
+                    if WorkspaceManager.hasSymlinkInRelativeChain(insideRel, under: ws.rootURL) {
+                        return symlinkMsg
+                    }
+                    if AgentContextSecretGuard.isSensitivePath(insideRel) {
+                        return secretMsg
+                    }
+                }
+            }
+        } else if let ws = workspace, WorkspaceManager.isSafeRelativeSyncPath(fileName) {
+            if WorkspaceManager.hasSymlinkInRelativeChain(fileName, under: ws.rootURL) {
+                return symlinkMsg
+            }
+            let candidate = ws.rootURL.appendingPathComponent(fileName)
+            if AgentContextSecretGuard.isSensitivePath(WorkspaceManager.canonicalPath(candidate)) {
+                return secretMsg
+            }
+        } else if let projectRootPath = aiService.currentProjectPath,
+                  WorkspaceManager.isSafeRelativeSyncPath(fileName) {
+            let rootURL = URL(fileURLWithPath: projectRootPath)
+            if WorkspaceManager.hasSymlinkInRelativeChain(fileName, under: rootURL) {
+                return symlinkMsg
+            }
+            let candidate = rootURL.appendingPathComponent(fileName)
+            if AgentContextSecretGuard.isSensitivePath(WorkspaceManager.canonicalPath(candidate)) {
+                return secretMsg
+            }
+        }
+
+        return nil
+    }
+
+    @MainActor
+    private func validateLiveTargetState(requireSnippetMatch: Bool) -> String? {
+        if BiometricVaultService.shared.isLocked {
+            return preferences.tr(
+                "Ứng dụng đang khóa sinh trắc học — mở khóa trước khi gửi hoặc áp dụng bản sửa AI.",
+                "App is locked by Biometric Vault — unlock before sending or applying AI edits."
+            )
+        }
+        if let blocked = secretGuardBlockedReason(for: targetFileURL) {
+            return blocked
+        }
+        if let ws = workspace {
+            if ws.isApplyingAgentCheckpoint {
+                return preferences.tr(
+                    "Workspace đang áp dụng Checkpoint khác — vui lòng đợi hoàn tất rồi thử lại.",
+                    "Another workspace checkpoint mutation is in progress — please try again shortly."
+                )
+            }
+            if let expectedRoot = expectedWorkspaceRootCanonical,
+               WorkspaceManager.canonicalPath(ws.rootURL) != expectedRoot {
+                return preferences.tr(
+                    "Dự án đang mở đã thay đổi — đã hủy thao tác để tránh ghi nhầm file.",
+                    "The active workspace changed — operation aborted to prevent editing the wrong file."
+                )
+            }
+            guard let activeTab = ws.activeTab,
+                  (targetTabID == nil || (activeTab.id == targetTabID && ws.activeTabID == targetTabID)) else {
+                return preferences.tr(
+                    "Tab đang mở đã thay đổi hoặc bị đóng trong lúc AI xử lý — đã hủy áp dụng để tránh làm hỏng file.",
+                    "The active editor tab changed or closed while AI was working — apply aborted to prevent modifying the wrong file."
+                )
+            }
+            if activeTab.isReadOnlyLargeFile {
+                return preferences.tr(
+                    "File đang mở ở chế độ chỉ đọc (file lớn) — không thể áp dụng bản sửa.",
+                    "This file is open in read-only large-file mode and cannot be edited."
+                )
+            }
+            if activeTab.requiresDiskReview {
+                return preferences.tr(
+                    "File đang có xung đột đĩa chờ duyệt — hãy xử lý trước khi áp dụng bản sửa AI.",
+                    "This file has a pending disk conflict review — resolve it before applying AI edits."
+                )
+            }
+            if let liveBlocked = secretGuardBlockedReason(for: activeTab.fileURL) {
+                return liveBlocked
+            }
+            if requireSnippetMatch {
+                let liveNS = activeTab.content as NSString
+                guard targetRange.location >= 0,
+                      targetRange.length >= 0,
+                      targetRange.location <= liveNS.length,
+                      targetRange.location + targetRange.length <= liveNS.length,
+                      liveNS.substring(with: targetRange) == originalSnippet else {
+                    return preferences.tr(
+                        "Đoạn code gốc đã bị thay đổi trong lúc AI đang tạo bản sửa — đã hủy áp dụng để tránh làm hỏng file. Hãy đóng và chạy lại ⌘K.",
+                        "The original target range changed while AI was generating — apply aborted to avoid corrupting the file. Close and re-run Cmd+K."
+                    )
+                }
+            }
+        } else if requireSnippetMatch {
+            let snapshotNS = fullCode as NSString
+            guard targetRange.location >= 0,
+                  targetRange.length >= 0,
+                  targetRange.location <= snapshotNS.length,
+                  targetRange.location + targetRange.length <= snapshotNS.length,
+                  snapshotNS.substring(with: targetRange) == originalSnippet else {
+                return preferences.tr(
+                    "Vùng chọn gốc không còn hợp lệ — hãy đóng và thử lại ⌘K.",
+                    "The target range is no longer valid — close and re-run Cmd+K."
+                )
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func applyGeneratedEdit() {
+        if let validationError = validateLiveTargetState(requireSnippetMatch: true) {
+            errorMessage = validationError
+            statusMessage = nil
+            return
+        }
+        onApplyReplacement(targetRange, generatedCode)
+        dismiss()
     }
 
     private var targetLineCount: Int {
@@ -124,15 +345,12 @@ public struct InlineAIEditSheet: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if isSensitiveFile {
+                        if let secretBlockedText = secretGuardBlockedReason(for: targetFileURL) {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "lock.shield.fill")
                                     .foregroundColor(.orange)
                                     .font(.system(size: 14))
-                                Text(preferences.tr(
-                                    "3012 Secret Guard đã chặn gửi file nhạy cảm (`\(fileName)`) lên Cloud AI để bảo vệ khóa và mật khẩu cục bộ.",
-                                    "3012 Secret Guard blocked sending sensitive file (`\(fileName)`) to Cloud AI to protect local secrets and credentials."
-                                ))
+                                Text(secretBlockedText)
                                 .font(.caption)
                                 .foregroundColor(.orange)
                             }
@@ -266,40 +484,61 @@ public struct InlineAIEditSheet: View {
                 // Bottom Accept / Reject Action Bar
                 if !generatedCode.isEmpty && !isGenerating {
                     Divider()
-                    HStack(spacing: 10) {
-                        Button {
-                            generatedCode = ""
-                            statusMessage = nil
-                        } label: {
-                            Text(preferences.tr("Bỏ qua", "Discard"))
-                                .font(.system(size: 13, weight: .semibold))
+                    let discardTitle = preferences.tr("Bỏ qua", "Discard")
+                    let acceptTitle = preferences.tr("Áp dụng vào Editor", "Accept Edit")
+                    if let ws = workspace {
+                        InlineAIEditWorkspaceAcceptBar(
+                            workspace: ws,
+                            isDisabled: vault.isLocked || isSensitiveFile,
+                            discardTitle: discardTitle,
+                            acceptTitle: acceptTitle,
+                            onDiscard: {
+                                generatedCode = ""
+                                statusMessage = nil
+                                errorMessage = nil
+                            },
+                            onAccept: {
+                                applyGeneratedEdit()
+                            }
+                        )
+                    } else {
+                        let applyDisabled = vault.isLocked || isSensitiveFile
+                        HStack(spacing: 10) {
+                            Button {
+                                generatedCode = ""
+                                statusMessage = nil
+                                errorMessage = nil
+                            } label: {
+                                Text(discardTitle)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.secondary.opacity(0.16))
+                                    .foregroundColor(.primary)
+                                    .cornerRadius(9)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                applyGeneratedEdit()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                    Text(acceptTitle)
+                                }
+                                .font(.system(size: 13, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
-                                .background(Color.secondary.opacity(0.16))
-                                .foregroundColor(.primary)
+                                .background(applyDisabled ? Color.gray.opacity(0.55) : Color.green)
+                                .foregroundColor(.white)
                                 .cornerRadius(9)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            onApplyReplacement(targetRange, generatedCode)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text(preferences.tr("Áp dụng vào Editor", "Accept Edit"))
                             }
-                            .font(.system(size: 13, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(Color.green)
-                            .foregroundColor(.white)
-                            .cornerRadius(9)
+                            .buttonStyle(.plain)
+                            .disabled(applyDisabled)
                         }
-                        .buttonStyle(.plain)
+                        .padding(12)
+                        .background(Color(uiColor: .systemBackground))
                     }
-                    .padding(12)
-                    .background(Color(uiColor: .systemBackground))
                 }
             }
             .navigationTitle(preferences.tr("Sửa nhanh AI (⌘K)", "Inline AI Edit (⌘K)"))
@@ -322,12 +561,10 @@ public struct InlineAIEditSheet: View {
         }
     }
 
+    @MainActor
     private func runInlineGeneration() {
-        if isSensitiveFile {
-            errorMessage = preferences.tr(
-                "3012 Secret Guard đã chặn gửi `\(fileName)` lên Cloud AI.",
-                "3012 Secret Guard blocked sending `\(fileName)` to Cloud AI."
-            )
+        if let validationError = validateLiveTargetState(requireSnippetMatch: true) {
+            errorMessage = validationError
             statusMessage = nil
             return
         }

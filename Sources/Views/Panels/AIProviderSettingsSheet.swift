@@ -40,6 +40,7 @@ private enum SettingsConfirmationAlert: Identifiable {
         crossesBoundary: Bool
     )
     case pendingSignOut(account: LocalAIAccountRecord)
+    case codex(CodexAccountAlert)
 
     var id: String {
         switch self {
@@ -47,6 +48,8 @@ private enum SettingsConfirmationAlert: Identifiable {
             return "switch-\(account.id.uuidString)-\(target.id)"
         case .pendingSignOut(let account):
             return "signout-\(account.id.uuidString)"
+        case .codex(let alert):
+            return "codex-\(alert.id)"
         }
     }
 
@@ -56,6 +59,8 @@ private enum SettingsConfirmationAlert: Identifiable {
             return L10n.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
         case .pendingSignOut(let account):
             return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out \(account.displayName)?")
+        case .codex(let alert):
+            return alert.title
         }
     }
 }
@@ -71,6 +76,7 @@ public struct AIProviderSettingsSheet: View {
     @State private var activeModal: SettingsModal? = nil
     @State private var activeAlert: SettingsConfirmationAlert? = nil
     @State private var switchingAccountID: UUID? = nil
+    @State private var isRunningCodexAction: Bool = false
     @State private var showCustomInstructions: Bool = false
     @State private var freeLLMFilter: FreeLLMCatalogFilter = .noCardOnly
     @State private var freeLLMSearch: String = ""
@@ -295,7 +301,15 @@ public struct AIProviderSettingsSheet: View {
                         L10n.tr("Nâng cao: Codex qua VPS SSH (Tùy chọn)", "Advanced: Codex via VPS SSH (Optional)"),
                         isExpanded: $showAdvancedVPSCodex
                     ) {
-                        CodexAccountSection(ai: aiService, service: aiService.codexAccount, embedded: true)
+                        CodexAccountSection(
+                            ai: aiService,
+                            service: aiService.codexAccount,
+                            embedded: true,
+                            externalBusy: isRunningCodexAction,
+                            onRequestAlert: { codexAlert in
+                                activeAlert = .codex(codexAlert)
+                            }
+                        )
                     }
                 } footer: {
                     Text(L10n.tr(
@@ -369,6 +383,16 @@ public struct AIProviderSettingsSheet: View {
                         aiService.signOutLocalAccount(accountID: account.id)
                     }
                     Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+                case .codex(let codexAlert):
+                    CodexAccountAlertHelper.actions(
+                        for: codexAlert,
+                        ai: aiService,
+                        service: aiService.codexAccount,
+                        onBusyChanged: { busy in
+                            isRunningCodexAction = busy
+                        }
+                    )
                 }
             } message: { alert in
                 switch alert {
@@ -389,6 +413,9 @@ public struct AIProviderSettingsSheet: View {
                         "Dừng phản hồi đang chạy, xoá toàn bộ access/refresh token của \(account.displayName) khỏi iOS Keychain và gỡ các hồ sơ liên kết.",
                         "Stops any active generation, deletes all access/refresh tokens for \(account.displayName) from iOS Keychain, and removes bound profiles."
                     ))
+
+                case .codex(let codexAlert):
+                    Text(codexAlert.message(hostLabel: aiService.codexAccount.hostLabel))
                 }
             }
         }
@@ -975,6 +1002,8 @@ struct AIProviderProfileEditor: View {
     @State private var modelSearch: String = ""
     @State private var showAllModels: Bool = false
     @State private var activeSheet: ProfileEditorSheet? = nil
+    @State private var activeCodexAlert: CodexAccountAlert? = nil
+    @State private var isRunningCodexAction: Bool = false
     @State private var curlImportText: String = ""
     @State private var curlImportAutoPlaceholders: Bool = true
     @State private var curlImportError: String? = nil
@@ -1002,7 +1031,15 @@ struct AIProviderProfileEditor: View {
             if let binding = profileBinding {
                 let format = binding.wrappedValue.format
                 if format == .codexAccount {
-                    CodexAccountSection(ai: aiService, service: aiService.codexAccount, profileID: profileID)
+                    CodexAccountSection(
+                        ai: aiService,
+                        service: aiService.codexAccount,
+                        profileID: profileID,
+                        externalBusy: isRunningCodexAction,
+                        onRequestAlert: { codexAlert in
+                            activeCodexAlert = codexAlert
+                        }
+                    )
                     Section("Model Codex") {
                         TextField("Tên hiển thị", text: binding.name)
                         if binding.wrappedValue.cachedModels.isEmpty {
@@ -1102,6 +1139,25 @@ struct AIProviderProfileEditor: View {
                     )
                 }
             }
+        }
+        .alert(
+            activeCodexAlert?.title ?? "",
+            isPresented: Binding(
+                get: { activeCodexAlert != nil },
+                set: { if !$0 { activeCodexAlert = nil } }
+            ),
+            presenting: activeCodexAlert
+        ) { codexAlert in
+            CodexAccountAlertHelper.actions(
+                for: codexAlert,
+                ai: aiService,
+                service: aiService.codexAccount,
+                onBusyChanged: { busy in
+                    isRunningCodexAction = busy
+                }
+            )
+        } message: { codexAlert in
+            Text(codexAlert.message(hostLabel: aiService.codexAccount.hostLabel))
         }
     }
 

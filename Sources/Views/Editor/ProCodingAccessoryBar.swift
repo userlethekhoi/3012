@@ -61,6 +61,9 @@ public final class ProCodingAccessoryBar: UIInputView {
     private weak var trackpadIconView: UIImageView?
     private weak var trackpadLabel: UILabel?
     private var lastAppliedIsDark: Bool? = nil
+    private var cachedThemeID: String? = nil
+    private var cachedCustomThemesData: Data? = nil
+    private var cachedThemeIsDark: Bool? = nil
     private var isCompactBar: Bool = UserDefaults.standard.bool(forKey: "3012.compactCodingBar")
     private var accumulatedX: CGFloat = 0
     private var accumulatedY: CGFloat = 0
@@ -70,16 +73,38 @@ public final class ProCodingAccessoryBar: UIInputView {
         UserDefaults.standard.bool(forKey: EditorProSettingsKeys.enableVimQuickBar)
     }
 
+    private func refreshThemeAppearanceCache() {
+        let themeID = UserDefaults.standard.string(forKey: "3012.themeID") ?? ""
+        guard !themeID.isEmpty else {
+            cachedThemeID = nil
+            cachedCustomThemesData = nil
+            cachedThemeIsDark = nil
+            return
+        }
+        if let builtIn = IDEColorPalette.builtInThemes.first(where: { $0.id == themeID }) {
+            cachedThemeID = themeID
+            cachedCustomThemesData = nil
+            cachedThemeIsDark = builtIn.isDark
+            return
+        }
+        let customData = UserDefaults.standard.data(forKey: "3012.customThemes")
+        if cachedThemeID == themeID && cachedCustomThemesData == customData {
+            return
+        }
+        cachedThemeID = themeID
+        cachedCustomThemesData = customData
+        if let customData,
+           let customThemes = try? JSONDecoder().decode([IDEColorPalette].self, from: customData),
+           let matched = customThemes.first(where: { $0.id == themeID }) {
+            cachedThemeIsDark = matched.isDark
+        } else {
+            cachedThemeIsDark = nil
+        }
+    }
+
     private var isDarkAppearance: Bool {
-        if let themeID = UserDefaults.standard.string(forKey: "3012.themeID"), !themeID.isEmpty {
-            if let builtIn = IDEColorPalette.builtInThemes.first(where: { $0.id == themeID }) {
-                return builtIn.isDark
-            }
-            if let data = UserDefaults.standard.data(forKey: "3012.customThemes"),
-               let customThemes = try? JSONDecoder().decode([IDEColorPalette].self, from: data),
-               let matched = customThemes.first(where: { $0.id == themeID }) {
-                return matched.isDark
-            }
+        if let cachedThemeIsDark {
+            return cachedThemeIsDark
         }
         if let kbAppearance = targetTextView?.keyboardAppearance, kbAppearance != .default {
             return kbAppearance == .dark
@@ -135,6 +160,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     public override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow != nil {
+            refreshThemeAppearanceCache()
             refreshVimQuickBarVisibility()
             applyAppearance()
         }
@@ -156,6 +182,7 @@ public final class ProCodingAccessoryBar: UIInputView {
 
     @objc private nonisolated func handleUserDefaultsDidChange() {
         Task { @MainActor [weak self] in
+            self?.refreshThemeAppearanceCache()
             self?.refreshVimQuickBarVisibility()
             self?.applyAppearance()
         }
@@ -589,6 +616,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         for v in [makeGroupSpacer(), commentBtn, moveUpBtn, moveDownBtn, dupLineBtn, delLineBtn, goToLineBtn, findBtn] {
             row2Stack.addArrangedSubview(v)
         }
+        refreshThemeAppearanceCache()
         applyAppearance(force: true)
     }
 
@@ -700,17 +728,28 @@ public final class ProCodingAccessoryBar: UIInputView {
         guard let clip = UIPasteboard.general.string, !clip.isEmpty else { return }
         let ns = tv.text as NSString
         let safeSel = Self.clampRange(tv.selectedRange, maxLength: ns.length)
-        if clip.hasSuffix("\n") && safeSel.length == 0 {
+        let clipNS = clip as NSString
+        let clipBreak = Self.trailingLineBreak(in: clipNS, range: NSRange(location: 0, length: clipNS.length))
+        if !clipBreak.isEmpty && safeSel.length == 0 {
             feedback.impactOccurred()
             let lineRange = ns.lineRange(for: safeSel)
-            let currentLine = ns.substring(with: lineRange)
+            let currentBreak = Self.trailingLineBreak(in: ns, range: lineRange)
             let insertLoc = lineRange.location + lineRange.length
-            let insertionText = currentLine.hasSuffix("\n")
-                ? clip
-                : "\n" + String(clip.dropLast())
+            let insertionText: String
+            let cursorOffset: Int
+            if !currentBreak.isEmpty {
+                insertionText = clip
+                cursorOffset = 0
+            } else {
+                let preferredSep = Self.preferredLineBreak(in: ns)
+                let clipUsableLen = Self.lineUsableLength(in: clipNS, lineRange: NSRange(location: 0, length: clipNS.length))
+                let clipBody = clipNS.substring(with: NSRange(location: 0, length: clipUsableLen))
+                insertionText = preferredSep + clipBody
+                cursorOffset = (preferredSep as NSString).length
+            }
             tv.replace(NSRange(location: insertLoc, length: 0), withText: insertionText)
             let newLen = (tv.text as NSString).length
-            let cursorLoc = min(currentLine.hasSuffix("\n") ? insertLoc : insertLoc + 1, newLen)
+            let cursorLoc = min(insertLoc + cursorOffset, newLen)
             tv.selectedRange = NSRange(location: cursorLoc, length: 0)
             tv.scrollRangeToVisible(tv.selectedRange)
             onAfterProgrammaticEdit?(tv)
@@ -784,9 +823,11 @@ public final class ProCodingAccessoryBar: UIInputView {
         }
         switch kind {
         case .undo:
+            guard tv.undoManager?.canUndo == true else { return false }
             tv.undoManager?.undo()
             return true
         case .redo:
+            guard tv.undoManager?.canRedo == true else { return false }
             tv.undoManager?.redo()
             return true
         case .copy:
@@ -879,10 +920,13 @@ public final class ProCodingAccessoryBar: UIInputView {
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
         let lineRange = ns.lineRange(for: safeSel)
         let lineText = ns.substring(with: lineRange)
-        let insertionText = lineText.hasSuffix("\n") ? lineText : "\n" + lineText
+        let existingBreak = trailingLineBreak(in: ns, range: lineRange)
+        let sep = existingBreak.isEmpty ? preferredLineBreak(in: ns) : ""
+        let insertionText = sep + lineText
         let insertLoc = lineRange.location + lineRange.length
         tv.replace(NSRange(location: insertLoc, length: 0), withText: insertionText)
-        let targetCursor = min(insertLoc + (lineText.hasSuffix("\n") ? (safeSel.location - lineRange.location) : 1 + (safeSel.location - lineRange.location)), (tv.text as NSString).length)
+        let colOffset = safeSel.location - lineRange.location
+        let targetCursor = min(insertLoc + (sep as NSString).length + colOffset, (tv.text as NSString).length)
         tv.selectedRange = NSRange(location: max(0, targetCursor), length: 0)
         tv.scrollRangeToVisible(tv.selectedRange)
         return true
@@ -894,9 +938,16 @@ public final class ProCodingAccessoryBar: UIInputView {
         guard ns.length > 0 else { return false }
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
         var lineRange = ns.lineRange(for: safeSel)
-        // If deleting the final line without trailing newline and a previous newline exists, include it
-        if lineRange.location > 0 && lineRange.location + lineRange.length == ns.length && !ns.substring(with: lineRange).hasSuffix("\n") {
-            lineRange = NSRange(location: lineRange.location - 1, length: lineRange.length + 1)
+        // If deleting the final line without trailing line break and a previous line break exists, include the full break (\r\n or \n or \r)
+        if lineRange.location > 0 && lineRange.location + lineRange.length == ns.length && trailingLineBreak(in: ns, range: lineRange).isEmpty {
+            if lineRange.location >= 2 && ns.substring(with: NSRange(location: lineRange.location - 2, length: 2)) == "\r\n" {
+                lineRange = NSRange(location: lineRange.location - 2, length: lineRange.length + 2)
+            } else {
+                let prevUnit = ns.substring(with: NSRange(location: lineRange.location - 1, length: 1))
+                if prevUnit == "\n" || prevUnit == "\r" {
+                    lineRange = NSRange(location: lineRange.location - 1, length: lineRange.length + 1)
+                }
+            }
         }
         tv.replace(lineRange, withText: "")
         let newLen = (tv.text as NSString).length
@@ -929,10 +980,10 @@ public final class ProCodingAccessoryBar: UIInputView {
                 targetRange = safeSel
             } else {
                 let rawLine = ns.lineRange(for: safeSel)
-                let rawStr = ns.substring(with: rawLine)
-                let noNewline = rawStr.hasSuffix("\n") ? String(rawStr.dropLast()) : rawStr
-                let leadCount = (String(noNewline.prefix { $0 == " " || $0 == "\t" }) as NSString).length
-                let innerLen = max(0, (noNewline as NSString).length - leadCount)
+                let usableLen = lineUsableLength(in: ns, lineRange: rawLine)
+                let usableStr = ns.substring(with: NSRange(location: rawLine.location, length: usableLen))
+                let leadCount = (String(usableStr.prefix { $0 == " " || $0 == "\t" }) as NSString).length
+                let innerLen = max(0, usableLen - leadCount)
                 targetRange = NSRange(location: rawLine.location + leadCount, length: innerLen)
             }
 
@@ -974,42 +1025,53 @@ public final class ProCodingAccessoryBar: UIInputView {
             return true
         }
 
-        var effectiveSel = safeSel
-        if safeSel.length > 0,
-           ns.substring(with: NSRange(location: safeSel.location + safeSel.length - 1, length: 1)) == "\n" {
-            effectiveSel.length -= 1
-        }
+        let effectiveSel = trimTrailingLineBreakFromSelection(safeSel, in: ns)
         let lineRange = ns.lineRange(for: effectiveSel)
-        let block = ns.substring(with: lineRange)
-        let hasTrailingNewline = block.hasSuffix("\n")
-        var lines = block.components(separatedBy: "\n")
-        if hasTrailingNewline && lines.last == "" {
-            lines.removeLast()
+        var lineEntries: [(body: String, lineBreak: String)] = []
+        var cursor = lineRange.location
+        let rangeEnd = lineRange.location + lineRange.length
+        while cursor < rangeEnd {
+            let singleRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
+            let usableLen = lineUsableLength(in: ns, lineRange: singleRange)
+            let body = ns.substring(with: NSRange(location: singleRange.location, length: usableLen))
+            let lineBreak = trailingLineBreak(in: ns, range: singleRange)
+            lineEntries.append((body: body, lineBreak: lineBreak))
+            let nextCursor = singleRange.location + singleRange.length
+            if nextCursor <= cursor { break }
+            cursor = nextCursor
+        }
+        if lineEntries.isEmpty {
+            lineEntries.append((body: "", lineBreak: ""))
         }
 
-        let nonEmptyLines = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let allCommented = !nonEmptyLines.isEmpty && nonEmptyLines.allSatisfy {
+        let nonEmptyBodies = lineEntries.map(\.body).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let allCommented = !nonEmptyBodies.isEmpty && nonEmptyBodies.allSatisfy {
             $0.trimmingCharacters(in: .whitespaces).hasPrefix(trimmedPrefix)
         }
 
-        let transformed = lines.map { line -> String in
+        let transformed = lineEntries.map { entry -> String in
+            let line = entry.body
             let indent = String(line.prefix { $0 == " " || $0 == "\t" })
             let body = String(line.dropFirst(indent.count))
+            let updatedLine: String
             if allCommented {
                 if body.hasPrefix(prefix) {
-                    return indent + String(body.dropFirst(prefix.count))
+                    updatedLine = indent + String(body.dropFirst(prefix.count))
                 } else if body.hasPrefix(trimmedPrefix) {
-                    return indent + String(body.dropFirst(trimmedPrefix.count))
+                    updatedLine = indent + String(body.dropFirst(trimmedPrefix.count))
+                } else {
+                    updatedLine = line
                 }
-                return line
             } else {
-                if line.trimmingCharacters(in: .whitespaces).isEmpty && lines.count > 1 {
-                    return line
+                if line.trimmingCharacters(in: .whitespaces).isEmpty && lineEntries.count > 1 {
+                    updatedLine = line
+                } else {
+                    updatedLine = indent + prefix + body
                 }
-                return indent + prefix + body
             }
+            return updatedLine + entry.lineBreak
         }
-        let replacement = transformed.joined(separator: "\n") + (hasTrailingNewline ? "\n" : "")
+        let replacement = transformed.joined()
         tv.replace(lineRange, withText: replacement)
         return true
     }
@@ -1021,11 +1083,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         guard ns.length > 0 else { return false }
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
 
-        var effectiveSel = safeSel
-        if safeSel.length > 0,
-           ns.substring(with: NSRange(location: safeSel.location + safeSel.length - 1, length: 1)) == "\n" {
-            effectiveSel.length -= 1
-        }
+        let effectiveSel = trimTrailingLineBreakFromSelection(safeSel, in: ns)
         let blockRange = ns.lineRange(for: effectiveSel)
         let cursorOffsetInBlock = safeSel.location - blockRange.location
 
@@ -1034,12 +1092,16 @@ public final class ProCodingAccessoryBar: UIInputView {
             let prevLineRange = ns.lineRange(for: NSRange(location: blockRange.location - 1, length: 0))
             let blockText = ns.substring(with: blockRange)
             let prevText = ns.substring(with: prevLineRange)
+            let blockBreak = trailingLineBreak(in: ns, range: blockRange)
+            let prevBreak = trailingLineBreak(in: ns, range: prevLineRange)
 
             let swappedFirst: String
             let swappedSecond: String
-            if !blockText.hasSuffix("\n") && prevText.hasSuffix("\n") {
-                swappedFirst = blockText + "\n"
-                swappedSecond = String(prevText.dropLast())
+            if blockBreak.isEmpty && !prevBreak.isEmpty {
+                let prevUsable = lineUsableLength(in: ns, lineRange: prevLineRange)
+                let prevBody = ns.substring(with: NSRange(location: prevLineRange.location, length: prevUsable))
+                swappedFirst = blockText + prevBreak
+                swappedSecond = prevBody
             } else {
                 swappedFirst = blockText
                 swappedSecond = prevText
@@ -1058,12 +1120,16 @@ public final class ProCodingAccessoryBar: UIInputView {
             let nextLineRange = ns.lineRange(for: NSRange(location: afterBlockLoc, length: 0))
             let blockText = ns.substring(with: blockRange)
             let nextText = ns.substring(with: nextLineRange)
+            let blockBreak = trailingLineBreak(in: ns, range: blockRange)
+            let nextBreak = trailingLineBreak(in: ns, range: nextLineRange)
 
             let swappedFirst: String
             let swappedSecond: String
-            if !nextText.hasSuffix("\n") && blockText.hasSuffix("\n") {
-                swappedFirst = nextText + "\n"
-                swappedSecond = String(blockText.dropLast())
+            if nextBreak.isEmpty && !blockBreak.isEmpty {
+                let blockUsable = lineUsableLength(in: ns, lineRange: blockRange)
+                let blockBody = ns.substring(with: NSRange(location: blockRange.location, length: blockUsable))
+                swappedFirst = nextText + blockBreak
+                swappedSecond = blockBody
             } else {
                 swappedFirst = nextText
                 swappedSecond = blockText
@@ -1077,6 +1143,35 @@ public final class ProCodingAccessoryBar: UIInputView {
             tv.scrollRangeToVisible(tv.selectedRange)
             return true
         }
+    }
+
+    private static func trimTrailingLineBreakFromSelection(_ range: NSRange, in nsText: NSString) -> NSRange {
+        var adjusted = range
+        if adjusted.length >= 2,
+           nsText.substring(with: NSRange(location: adjusted.location + adjusted.length - 2, length: 2)) == "\r\n" {
+            adjusted.length -= 2
+        } else if adjusted.length >= 1 {
+            let lastUnit = nsText.substring(with: NSRange(location: adjusted.location + adjusted.length - 1, length: 1))
+            if lastUnit == "\n" || lastUnit == "\r" {
+                adjusted.length -= 1
+            }
+        }
+        return adjusted
+    }
+
+    private static func trailingLineBreak(in nsText: NSString, range: NSRange) -> String {
+        guard range.length > 0, range.location + range.length <= nsText.length else { return "" }
+        let usable = lineUsableLength(in: nsText, lineRange: range)
+        let breakLen = range.length - usable
+        guard breakLen > 0 else { return "" }
+        return nsText.substring(with: NSRange(location: range.location + usable, length: breakLen))
+    }
+
+    private static func preferredLineBreak(in nsText: NSString) -> String {
+        let probeLen = min(nsText.length, 8192)
+        guard probeLen > 0 else { return "\n" }
+        let sample = nsText.substring(with: NSRange(location: 0, length: probeLen))
+        return sample.contains("\r\n") ? "\r\n" : "\n"
     }
 
     private static func clampRange(_ range: NSRange, maxLength: Int) -> NSRange {

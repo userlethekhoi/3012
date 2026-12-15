@@ -150,6 +150,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     private let semanticIndex = CodebaseSemanticIndex()
     private var indexedWorkspacePath: String? = nil
     private var nextEditWorkspacePath: String? = nil
+    private var activeQueueWorkspacePath: String? = nil
     private let usageStore = AITokenUsageStore(maxRecords: 500)
     private var pipelineTask: Task<Void, Never>?
     private var visualTask: Task<Void, Never>?
@@ -190,6 +191,30 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             MultiAgentStageRecord(role: .coder),
             MultiAgentStageRecord(role: .reviewer)
         ]
+    }
+
+    private func isPinnedProfileBoundaryStillValid(
+        pinnedProfileID: UUID,
+        expectedBusinessIsolated: Bool,
+        expectedBoundaryID: String?,
+        aiService: AIAgentService
+    ) -> Bool {
+        guard let pinnedSnapshot = aiService.currentIsolationSnapshot(for: pinnedProfileID),
+              pinnedSnapshot.isBusinessIsolated == expectedBusinessIsolated,
+              pinnedSnapshot.boundaryID == expectedBoundaryID else {
+            return false
+        }
+        guard let active = aiService.activeProfile,
+              let activeSnapshot = aiService.currentIsolationSnapshot(for: active.id) else {
+            return false
+        }
+        if activeSnapshot.isBusinessIsolated != expectedBusinessIsolated {
+            return false
+        }
+        if expectedBusinessIsolated && activeSnapshot.boundaryID != expectedBoundaryID {
+            return false
+        }
+        return true
     }
 
     // MARK: - #1, #3, #4 Workspace Rules, Semantic Index, Call Graph & Next-Edit
@@ -331,6 +356,14 @@ public final class MultiAgentOrchestratorService: ObservableObject {
     ) async {
         let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanGoal.isEmpty, !isRunningPipeline else { return }
+        guard let pinnedProfile = aiService.activeProfile,
+              let pinnedIsolation = aiService.currentIsolationSnapshot(for: pinnedProfile.id) else {
+            pipelineError = "No active AI provider configured. Open AI Settings first."
+            return
+        }
+        let pinnedProfileID = pinnedProfile.id
+        let pinnedBusinessIsolated = pinnedIsolation.isBusinessIsolated
+        let pinnedBoundaryID = pinnedIsolation.boundaryID
 
         pipelineTask?.cancel()
         let runID = UUID()
@@ -392,7 +425,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             Top Semantically Relevant Files:
             \(semanticBlock)
             """
-            let archRes = await aiService.collectSingleCompletionWithFallback(
+            let archRes = await aiService.collectSingleCompletionPinned(
+                profileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedIsolationBoundaryID: pinnedBoundaryID,
                 systemPrompt: archSystem,
                 history: [AIChatTurn(role: .user, text: archUser)]
             )
@@ -406,6 +442,17 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[0].status = .cancelled
                 self.pipelineStatusMessage = "Aborted (workspace switched)"
                 self.pipelineError = "Workspace changed while pipeline was running; aborted safely."
+                return
+            }
+            guard self.isPinnedProfileBoundaryStillValid(
+                pinnedProfileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedBoundaryID: pinnedBoundaryID,
+                aiService: aiService
+            ) else {
+                self.stages[0].status = .cancelled
+                self.pipelineStatusMessage = "Aborted (AI profile/workspace boundary changed)"
+                self.pipelineError = "AI profile or Business/Personal isolation boundary changed while pipeline was running; aborted safely."
                 return
             }
             let architectSpec: String
@@ -457,7 +504,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             \(activeFileBlock)
             \(semanticBlock)
             """
-            let coderRes = await aiService.collectSingleCompletionWithFallback(
+            let coderRes = await aiService.collectSingleCompletionPinned(
+                profileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedIsolationBoundaryID: pinnedBoundaryID,
                 systemPrompt: coderSystem,
                 history: [AIChatTurn(role: .user, text: coderUser)]
             )
@@ -471,6 +521,17 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[1].status = .cancelled
                 self.pipelineStatusMessage = "Aborted (workspace switched)"
                 self.pipelineError = "Workspace changed while pipeline was running; aborted safely."
+                return
+            }
+            guard self.isPinnedProfileBoundaryStillValid(
+                pinnedProfileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedBoundaryID: pinnedBoundaryID,
+                aiService: aiService
+            ) else {
+                self.stages[1].status = .cancelled
+                self.pipelineStatusMessage = "Aborted (AI profile/workspace boundary changed)"
+                self.pipelineError = "AI profile or Business/Personal isolation boundary changed while pipeline was running; aborted safely."
                 return
             }
             let coderOutput: String
@@ -513,7 +574,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             Coder Proposal (Stage 2):
             \(String(coderOutput.prefix(14_000)))
             """
-            let revRes = await aiService.collectSingleCompletionWithFallback(
+            let revRes = await aiService.collectSingleCompletionPinned(
+                profileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedIsolationBoundaryID: pinnedBoundaryID,
                 systemPrompt: revSystem,
                 history: [AIChatTurn(role: .user, text: revUser)]
             )
@@ -527,6 +591,17 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 self.stages[2].status = .cancelled
                 self.pipelineStatusMessage = "Aborted (workspace switched)"
                 self.pipelineError = "Workspace changed while pipeline was running; aborted safely."
+                return
+            }
+            guard self.isPinnedProfileBoundaryStillValid(
+                pinnedProfileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedBoundaryID: pinnedBoundaryID,
+                aiService: aiService
+            ) else {
+                self.stages[2].status = .cancelled
+                self.pipelineStatusMessage = "Aborted (AI profile/workspace boundary changed)"
+                self.pipelineError = "AI profile or Business/Personal isolation boundary changed while pipeline was running; aborted safely."
                 return
             }
             let reviewerOutput: String
@@ -742,10 +817,14 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             visualError = "Could not compress reference image."
             return
         }
-        guard let profile = aiService.activeProfile else {
+        guard let profile = aiService.activeProfile,
+              let pinnedIsolation = aiService.currentIsolationSnapshot(for: profile.id) else {
             visualError = "No active AI provider configured. Open AI Settings first."
             return
         }
+        let pinnedProfileID = profile.id
+        let pinnedBusinessIsolated = pinnedIsolation.isBusinessIsolated
+        let pinnedBoundaryID = pinnedIsolation.boundaryID
 
         visualTask?.cancel()
         let runID = UUID()
@@ -790,7 +869,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 : "Recreate this UI design faithfully as a responsive single-file HTML/CSS/JS page.\nAdditional instructions: \(cleanInstruction)"
 
             let pass1Res = await self.collectDirectStream(
-                profileID: profile.id,
+                profileID: pinnedProfileID,
                 systemPrompt: pass1System,
                 history: [AIChatTurn(role: .user, text: pass1User, attachments: [attachment])],
                 aiService: aiService
@@ -799,6 +878,16 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
                 self.visualLoopStatus = "Aborted (workspace switched)"
                 self.visualError = "Workspace changed while visual loop was running; aborted safely."
+                return
+            }
+            guard self.isPinnedProfileBoundaryStillValid(
+                pinnedProfileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedBoundaryID: pinnedBoundaryID,
+                aiService: aiService
+            ) else {
+                self.visualLoopStatus = "Aborted (AI profile/workspace boundary changed)"
+                self.visualError = "AI profile or Business/Personal isolation boundary changed while visual loop was running; aborted safely."
                 return
             }
 
@@ -856,7 +945,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             """
 
             let pass2Res = await self.collectDirectStream(
-                profileID: profile.id,
+                profileID: pinnedProfileID,
                 systemPrompt: pass2System,
                 history: [AIChatTurn(role: .user, text: pass2User, attachments: [attachment])],
                 aiService: aiService
@@ -865,6 +954,16 @@ public final class MultiAgentOrchestratorService: ObservableObject {
             guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
                 self.visualLoopStatus = "Aborted (workspace switched)"
                 self.visualError = "Workspace changed while visual loop was running; aborted safely."
+                return
+            }
+            guard self.isPinnedProfileBoundaryStillValid(
+                pinnedProfileID: pinnedProfileID,
+                expectedBusinessIsolated: pinnedBusinessIsolated,
+                expectedBoundaryID: pinnedBoundaryID,
+                aiService: aiService
+            ) else {
+                self.visualLoopStatus = "Aborted (AI profile/workspace boundary changed)"
+                self.visualError = "AI profile or Business/Personal isolation boundary changed while visual loop was running; aborted safely."
                 return
             }
 
@@ -976,11 +1075,13 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
     public func stopQueue() {
         let previousRunID = activeQueueRunID
+        let targetWorkspacePath = activeQueueWorkspacePath
         activeQueueRunID = UUID()
+        activeQueueWorkspacePath = nil
         AgentBackgroundCoordinator.shared.endJob(id: previousRunID)
         queueTask?.cancel()
         queueTask = nil
-        AgentTaskQueueEngine.cancelPending(in: &queuedTasks)
+        AgentTaskQueueEngine.cancelPending(in: &queuedTasks, workspacePath: targetWorkspacePath)
         isRunningQueue = false
         activeQueueTaskID = nil
         persistQueue()
@@ -992,6 +1093,14 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         projectAgent: ProjectAgentService
     ) async {
         guard !isRunningQueue else { return }
+        guard let pinnedProfile = aiService.activeProfile,
+              let pinnedIsolation = aiService.currentIsolationSnapshot(for: pinnedProfile.id) else {
+            pipelineError = "No active AI provider configured. Open AI Settings first."
+            return
+        }
+        let pinnedProfileID = pinnedProfile.id
+        let pinnedBusinessIsolated = pinnedIsolation.isBusinessIsolated
+        let pinnedBoundaryID = pinnedIsolation.boundaryID
         let boundRoot = workspace.rootURL
         let rootCanon = WorkspaceManager.canonicalPath(boundRoot)
         guard AgentTaskQueueEngine.nextPendingIndex(in: queuedTasks, workspacePath: rootCanon) != nil else {
@@ -1004,6 +1113,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
         queueTask?.cancel()
         let runID = UUID()
         activeQueueRunID = runID
+        activeQueueWorkspacePath = rootCanon
         isRunningQueue = true
         pipelineError = nil
         AgentBackgroundCoordinator.shared.beginJob(id: runID, label: "Agent Task Queue")
@@ -1017,6 +1127,7 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 if self.activeQueueRunID == runID {
                     self.isRunningQueue = false
                     self.activeQueueTaskID = nil
+                    self.activeQueueWorkspacePath = nil
                     self.queueTask = nil
                     self.persistQueue()
                 }
@@ -1034,13 +1145,24 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                     self.pipelineError = "Workspace changed while queue was running; stopped safely."
                     break
                 }
+                guard self.isPinnedProfileBoundaryStillValid(
+                    pinnedProfileID: pinnedProfileID,
+                    expectedBusinessIsolated: pinnedBusinessIsolated,
+                    expectedBoundaryID: pinnedBoundaryID,
+                    aiService: aiService
+                ) else {
+                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
+                    self.pipelineError = "AI profile or Business/Personal isolation boundary changed while queue was running; stopped safely."
+                    break
+                }
                 if self.queuedTasks[nextIndex].workspacePath == nil {
                     self.queuedTasks[nextIndex].workspacePath = rootCanon
                 }
                 let taskID = self.queuedTasks[nextIndex].id
                 let goal = self.queuedTasks[nextIndex].goal
                 self.activeQueueTaskID = taskID
-                AgentTaskQueueEngine.markRunning(at: nextIndex, in: &self.queuedTasks, modelLabel: aiService.modelName)
+                let pinnedModelLabel = aiService.profile(id: pinnedProfileID)?.resolvedModelID ?? aiService.modelName
+                AgentTaskQueueEngine.markRunning(at: nextIndex, in: &self.queuedTasks, modelLabel: pinnedModelLabel)
                 self.persistQueue()
 
                 let hits = self.semanticIndex.query(goal, topK: 5)
@@ -1064,7 +1186,10 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 \(semanticBlock)
                 """
 
-                let res = await aiService.collectSingleCompletionWithFallback(
+                let res = await aiService.collectSingleCompletionPinned(
+                    profileID: pinnedProfileID,
+                    expectedBusinessIsolated: pinnedBusinessIsolated,
+                    expectedIsolationBoundaryID: pinnedBoundaryID,
                     systemPrompt: sysPrompt,
                     history: [AIChatTurn(role: .user, text: userPrompt)]
                 )
@@ -1077,6 +1202,16 @@ public final class MultiAgentOrchestratorService: ObservableObject {
                 guard WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
                     AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
                     self.pipelineError = "Workspace changed while queue was running; stopped safely."
+                    break
+                }
+                guard self.isPinnedProfileBoundaryStillValid(
+                    pinnedProfileID: pinnedProfileID,
+                    expectedBusinessIsolated: pinnedBusinessIsolated,
+                    expectedBoundaryID: pinnedBoundaryID,
+                    aiService: aiService
+                ) else {
+                    AgentTaskQueueEngine.cancelPending(in: &self.queuedTasks, workspacePath: rootCanon)
+                    self.pipelineError = "AI profile or Business/Personal isolation boundary changed while queue was running; stopped safely."
                     break
                 }
 
@@ -1387,9 +1522,41 @@ public final class MultiAgentOrchestratorService: ObservableObject {
 
     private func formatActiveFileContext(workspace: WorkspaceManager) -> String {
         guard let tab = workspace.activeTab else { return "Active file: None" }
-        let rel = workspace.relativePath(for: tab.fileURL)
+        guard let rel = workspace.relativePathIfInsideRoot(tab.fileURL) else {
+            return "Active file: [skipped: outside workspace root]"
+        }
+        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         let targetCanon = WorkspaceManager.canonicalPath(tab.fileURL)
+        guard targetCanon.hasPrefix(rootPrefix) else {
+            return "Active file: [skipped: outside workspace root]"
+        }
+        let canonicalRel = String(targetCanon.dropFirst(rootPrefix.count))
+        let logicalRel: String? = {
+            func normalizePrivatePrefix(_ raw: String) -> String {
+                var p = raw
+                if p.hasPrefix("/private/var/") || p.hasPrefix("/private/tmp/") {
+                    p = String(p.dropFirst("/private".count))
+                }
+                while p.count > 1 && p.hasSuffix("/") {
+                    p.removeLast()
+                }
+                return p
+            }
+            let r = normalizePrivatePrefix(workspace.rootURL.standardizedFileURL.path)
+            let t = normalizePrivatePrefix(tab.fileURL.standardizedFileURL.path)
+            let pre = r == "/" ? "/" : r + "/"
+            guard t.hasPrefix(pre) else { return nil }
+            let sub = String(t.dropFirst(pre.count))
+            return sub.isEmpty ? nil : sub
+        }()
+        if WorkspaceManager.hasSymlinkInRelativeChain(rel, under: workspace.rootURL)
+            || (logicalRel.map { WorkspaceManager.hasSymlinkInRelativeChain($0, under: workspace.rootURL) } ?? false) {
+            return "Active file: \(rel) [skipped: symlinked path]"
+        }
         if AgentContextSecretGuard.isSensitivePath(rel)
+            || (logicalRel.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false)
+            || AgentContextSecretGuard.isSensitivePath(canonicalRel)
             || AgentContextSecretGuard.isSensitivePath(targetCanon) {
             return "Active file: \(rel) [redacted by 3012 Secret Guard]"
         }

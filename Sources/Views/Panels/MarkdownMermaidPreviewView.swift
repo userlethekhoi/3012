@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import UIKit
 import WebKit
@@ -6,6 +7,9 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     public let markdown: String
     public let palette: IDEColorPalette
     public let baseDirectoryURL: URL?
+
+    private static let maxInlinedLocalImages = 12
+    private static let maxInlinedImageBytes = 4 * 1024 * 1024
 
     public init(markdown: String, palette: IDEColorPalette, baseDirectoryURL: URL? = nil) {
         self.markdown = markdown
@@ -18,19 +22,22 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     }
 
     public func makeUIView(context: Context) -> WKWebView {
+        let built = Self.buildHTML(markdown: markdown, palette: palette, baseDirectoryURL: baseDirectoryURL)
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = built.hasMermaid
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = UIColor(hexString: palette.editorBackground)
         webView.scrollView.backgroundColor = UIColor(hexString: palette.editorBackground)
-        let html = Self.buildHTML(markdown: markdown, palette: palette)
         context.coordinator.lastMarkdown = markdown
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
+        context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
         context.coordinator.isExpectingInitialLoad = true
-        webView.loadHTMLString(html, baseURL: baseDirectoryURL)
+        webView.loadHTMLString(built.html, baseURL: nil)
         return webView
     }
 
@@ -42,12 +49,20 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
            context.coordinator.lastBaseURL == baseDirectoryURL {
             return
         }
-        let html = Self.buildHTML(markdown: markdown, palette: palette)
+        let built = Self.buildHTML(markdown: markdown, palette: palette, baseDirectoryURL: baseDirectoryURL)
+        webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = built.hasMermaid
         context.coordinator.lastMarkdown = markdown
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
+        context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
         context.coordinator.isExpectingInitialLoad = true
-        webView.loadHTMLString(html, baseURL: baseDirectoryURL)
+        webView.loadHTMLString(built.html, baseURL: nil)
+    }
+
+    public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        coordinator.isExpectingInitialLoad = false
     }
 
     public final class Coordinator: NSObject, WKNavigationDelegate {
@@ -55,60 +70,103 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         var lastPaletteID: String? = nil
         var lastBaseURL: URL? = nil
         var isExpectingInitialLoad: Bool = false
+        var allowsJavaScriptForCurrentDocument: Bool = false
 
         public func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            preferences: WKWebpagePreferences,
+            decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
         ) {
+            preferences.allowsContentJavaScript = allowsJavaScriptForCurrentDocument
+
             if navigationAction.navigationType == .other,
                (navigationAction.targetFrame?.isMainFrame ?? true),
                isExpectingInitialLoad {
-                let isAllowedInitialURL: Bool
-                if let url = navigationAction.request.url {
-                    if url.absoluteString == "about:blank" {
-                        isAllowedInitialURL = true
-                    } else if let baseURL = lastBaseURL {
-                        isAllowedInitialURL = url.standardizedFileURL.path == baseURL.standardizedFileURL.path
-                    } else {
-                        isAllowedInitialURL = false
-                    }
-                } else {
-                    isAllowedInitialURL = true
-                }
-                if isAllowedInitialURL {
+                let urlString = navigationAction.request.url?.absoluteString
+                if urlString == nil || urlString == "about:blank" {
                     isExpectingInitialLoad = false
-                    decisionHandler(.allow)
+                    decisionHandler(.allow, preferences)
                     return
                 }
             }
 
             if navigationAction.navigationType == .linkActivated,
                let url = navigationAction.request.url,
-               let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
-                DispatchQueue.main.async {
+               AgentToolkitV3Core.isAllowedAgentHTTPURL(url.absoluteString, allowedLiveServerPort: nil) {
+                Task { @MainActor in
+                    guard !BiometricVaultService.shared.isLocked else { return }
                     UIApplication.shared.open(url)
                 }
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
                 return
             }
 
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
         }
     }
 
     // MARK: - Lightweight Native Markdown + Mermaid HTML Compiler
-    private static func buildHTML(markdown: String, palette: IDEColorPalette) -> String {
-        let bodyHTML = convertMarkdownToHTML(markdown)
+    private static func safeCSSHexColor(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chars = Array(trimmed)
+        guard chars.first == "#", (chars.count == 7 || chars.count == 9) else {
+            return fallback
+        }
+        for ch in chars.dropFirst() {
+            let isHex = (ch >= "0" && ch <= "9")
+                || (ch >= "a" && ch <= "f")
+                || (ch >= "A" && ch <= "F")
+            if !isHex {
+                return fallback
+            }
+        }
+        return trimmed
+    }
+
+    private static func buildHTML(
+        markdown: String,
+        palette: IDEColorPalette,
+        baseDirectoryURL: URL?
+    ) -> (html: String, hasMermaid: Bool) {
+        let rendered = convertMarkdownToHTML(markdown, baseDirectoryURL: baseDirectoryURL)
+        let bodyHTML = rendered.html
+        let hasMermaid = rendered.hasMermaid
         let mermaidTheme = palette.isDark ? "dark" : "default"
 
-        return """
+        let editorBg = safeCSSHexColor(palette.editorBackground, fallback: palette.isDark ? "#1E1E1E" : "#FFFFFF")
+        let foreground = safeCSSHexColor(palette.foreground, fallback: palette.isDark ? "#D4D4D4" : "#1E1E1E")
+        let currentLineBg = safeCSSHexColor(palette.currentLineBackground, fallback: palette.isDark ? "#2D2D30" : "#E5E7EB")
+        let accent = safeCSSHexColor(palette.accent, fallback: "#007AFF")
+        let functionColor = safeCSSHexColor(palette.function, fallback: palette.isDark ? "#DCDCAA" : "#795E26")
+        let sidebarBg = safeCSSHexColor(palette.sidebarBackground, fallback: palette.isDark ? "#252526" : "#F3F4F6")
+        let gutterFg = safeCSSHexColor(palette.gutterForeground, fallback: palette.isDark ? "#858585" : "#6B7280")
+
+        let scriptNonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let cspPolicy: String
+        let mermaidScripts: String
+        if hasMermaid {
+            cspPolicy = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src 'none'; script-src 'nonce-\(scriptNonce)' https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';"
+            mermaidScripts = """
+              <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+              <script nonce="\(scriptNonce)">
+                if (window.mermaid) {
+                  mermaid.initialize({ startOnLoad: true, theme: "\(mermaidTheme)", securityLevel: "strict" });
+                }
+              </script>
+            """
+        } else {
+            cspPolicy = "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';"
+            mermaidScripts = ""
+        }
+
+        let html = """
         <!DOCTYPE html>
         <html>
         <head>
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <meta http-equiv="Content-Security-Policy" content="\(cspPolicy)" />
           <style>
             :root {
               color-scheme: \(palette.isDark ? "dark" : "light");
@@ -120,40 +178,40 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
               font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
               font-size: 14.5px;
               line-height: 1.62;
-              background: \(palette.editorBackground);
-              color: \(palette.foreground);
+              background: \(editorBg);
+              color: \(foreground);
               word-wrap: break-word;
             }
             h1, h2, h3, h4 {
               margin-top: 1.2em;
               margin-bottom: 0.45em;
               line-height: 1.3;
-              color: \(palette.foreground);
+              color: \(foreground);
             }
             h1 {
               font-size: 1.55em;
               padding-bottom: 0.25em;
-              border-bottom: 1px solid \(palette.currentLineBackground);
+              border-bottom: 1px solid \(currentLineBg);
             }
             h2 {
               font-size: 1.3em;
               padding-bottom: 0.2em;
-              border-bottom: 1px solid \(palette.currentLineBackground);
+              border-bottom: 1px solid \(currentLineBg);
             }
             h3 { font-size: 1.12em; }
             p { margin: 0.65em 0; }
-            a { color: \(palette.accent); text-decoration: none; }
+            a { color: \(accent); text-decoration: none; }
             code {
               font-family: Menlo, ui-monospace, SFMono-Regular, monospace;
               font-size: 0.88em;
-              background: \(palette.currentLineBackground);
-              color: \(palette.function);
+              background: \(currentLineBg);
+              color: \(functionColor);
               padding: 2px 6px;
               border-radius: 5px;
             }
             pre {
-              background: \(palette.sidebarBackground);
-              border: 1px solid \(palette.currentLineBackground);
+              background: \(sidebarBg);
+              border: 1px solid \(currentLineBg);
               border-radius: 9px;
               padding: 12px 14px;
               overflow-x: auto;
@@ -161,23 +219,23 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             }
             pre code {
               background: transparent;
-              color: \(palette.foreground);
+              color: \(foreground);
               padding: 0;
               font-size: 12.5px;
             }
             blockquote {
               margin: 0.8em 0;
               padding: 6px 14px;
-              border-left: 3px solid \(palette.accent);
-              background: \(palette.sidebarBackground);
+              border-left: 3px solid \(accent);
+              background: \(sidebarBg);
               border-radius: 0 6px 6px 0;
-              color: \(palette.gutterForeground);
+              color: \(gutterFg);
             }
             ul, ol { padding-left: 22px; margin: 0.6em 0; }
             li { margin: 0.25em 0; }
             hr {
               border: none;
-              border-top: 1px solid \(palette.currentLineBackground);
+              border-top: 1px solid \(currentLineBg);
               margin: 1.2em 0;
             }
             table {
@@ -187,17 +245,17 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
               font-size: 13px;
             }
             th, td {
-              border: 1px solid \(palette.currentLineBackground);
+              border: 1px solid \(currentLineBg);
               padding: 7px 10px;
               text-align: left;
             }
             th {
-              background: \(palette.sidebarBackground);
+              background: \(sidebarBg);
               font-weight: 600;
             }
             .mermaid {
-              background: \(palette.sidebarBackground);
-              border: 1px solid \(palette.currentLineBackground);
+              background: \(sidebarBg);
+              border: 1px solid \(currentLineBg);
               border-radius: 10px;
               padding: 12px;
               margin: 0.9em 0;
@@ -208,15 +266,11 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         </head>
         <body>
           \(bodyHTML)
-          <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
-          <script>
-            if (window.mermaid) {
-              mermaid.initialize({ startOnLoad: true, theme: "\(mermaidTheme)", securityLevel: "strict" });
-            }
-          </script>
+          \(mermaidScripts)
         </body>
         </html>
         """
+        return (html, hasMermaid)
     }
 
     private static func escapeHTML(_ text: String) -> String {
@@ -225,52 +279,206 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
     }
 
-    private static func sanitizeMarkdownURL(_ rawURL: String, isImage: Bool) -> String? {
-        let unescaped = rawURL
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !unescaped.isEmpty else { return nil }
+    private static func containsPathTraversal(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        if lower.contains("\\") || lower.contains("%2e%2e") || lower.contains("%5c") {
+            return true
+        }
+        let decoded = path.removingPercentEncoding ?? path
+        if decoded.contains("\\") || decoded.contains("\0") {
+            return true
+        }
+        for candidate in [path, decoded] {
+            let trimmedPath = candidate.split(separator: "?", maxSplits: 1).first.map(String.init) ?? candidate
+            let noFrag = trimmedPath.split(separator: "#", maxSplits: 1).first.map(String.init) ?? trimmedPath
+            let segments = noFrag.split(separator: "/", omittingEmptySubsequences: false)
+            if segments.contains("..") {
+                return true
+            }
+        }
+        return false
+    }
 
-        let compact = String(unescaped.unicodeScalars.filter { $0.value > 0x20 && $0.value != 0x7f }.map { Character($0) }).lowercased()
-        if let colonIdx = compact.firstIndex(of: ":"),
-           !compact[..<colonIdx].contains("/"),
-           !compact[..<colonIdx].contains("?"),
-           !compact[..<colonIdx].contains("#") {
-            let scheme = String(compact[..<colonIdx])
-            if isImage {
-                if scheme == "https" || scheme == "http" {
-                    return rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if scheme == "data" && (
-                    compact.hasPrefix("data:image/png;base64,")
-                    || compact.hasPrefix("data:image/jpeg;base64,")
-                    || compact.hasPrefix("data:image/jpg;base64,")
-                    || compact.hasPrefix("data:image/gif;base64,")
-                    || compact.hasPrefix("data:image/webp;base64,")
-                ) {
-                    return rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                return nil
-            } else {
-                if scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
-                    return rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+    private static func inlineLocalRasterImageDataURI(
+        relativePath rawRel: String,
+        baseDirectoryURL: URL?,
+        inlinedImageCount: inout Int
+    ) -> String? {
+        guard let baseDirectoryURL,
+              inlinedImageCount < maxInlinedLocalImages else {
+            return nil
+        }
+
+        let noQuery = rawRel.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawRel
+        let noFrag = noQuery.split(separator: "#", maxSplits: 1).first.map(String.init) ?? noQuery
+        let decoded = (noFrag.removingPercentEncoding ?? noFrag).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = decoded.hasPrefix("./") ? String(decoded.dropFirst(2)) : decoded
+
+        guard !cleaned.isEmpty,
+              !cleaned.hasPrefix("/"),
+              !containsPathTraversal(cleaned),
+              AgentFilePatchEngine.isSafeRelativePath(cleaned),
+              !AgentContextSecretGuard.isSensitivePath(cleaned),
+              !WorkspaceManager.hasSymlinkInRelativeChain(cleaned, under: baseDirectoryURL) else {
+            return nil
+        }
+
+        let candidate = baseDirectoryURL.appendingPathComponent(cleaned)
+        let ext = candidate.pathExtension.lowercased()
+        let mimeType: String
+        switch ext {
+        case "png": mimeType = "image/png"
+        case "jpg", "jpeg": mimeType = "image/jpeg"
+        case "gif": mimeType = "image/gif"
+        case "webp": mimeType = "image/webp"
+        default:
+            return nil
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.lstat(candidate.path, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size > 0,
+              st.st_size <= Int64(maxInlinedImageBytes) else {
+            return nil
+        }
+
+        let baseCanon = WorkspaceManager.canonicalPath(baseDirectoryURL)
+        let basePrefix = baseCanon == "/" ? "/" : baseCanon + "/"
+        let targetCanon = WorkspaceManager.canonicalPath(candidate)
+        guard targetCanon.hasPrefix(basePrefix) else {
+            return nil
+        }
+        let resolvedRel = String(targetCanon.dropFirst(basePrefix.count))
+        guard !resolvedRel.isEmpty,
+              !AgentContextSecretGuard.isSensitivePath(resolvedRel),
+              !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
+            return nil
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: candidate) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxInlinedImageBytes + 1),
+              !data.isEmpty,
+              data.count <= maxInlinedImageBytes else {
+            return nil
+        }
+
+        inlinedImageCount += 1
+        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+
+    private static func sanitizeMarkdownURL(
+        _ rawURL: String,
+        isImage: Bool,
+        baseDirectoryURL: URL?,
+        inlinedImageCount: inout Int
+    ) -> String? {
+        let trimmedRaw = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRaw.isEmpty else { return nil }
+
+        // Reject raw or entity-escaped attribute/tag breakouts immediately
+        let lowerRaw = trimmedRaw.lowercased()
+        let forbiddenTokens = ["<", ">", "\"", "'", "`", "\\", "\0", "&lt;", "&gt;", "&quot;", "&#39;", "&#x"]
+        for token in forbiddenTokens {
+            if lowerRaw.contains(token) {
                 return nil
             }
         }
-        if compact.hasPrefix("//") {
-            return "https:" + rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let unescaped = trimmedRaw
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !unescaped.isEmpty else { return nil }
+
+        for scalar in unescaped.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F {
+                return nil
+            }
+            if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return nil
+            }
+            if scalar == "<" || scalar == ">" || scalar == "\"" || scalar == "'" || scalar == "\\" {
+                return nil
+            }
         }
-        return rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if containsPathTraversal(unescaped) {
+            return nil
+        }
+
+        let lower = unescaped.lowercased()
+        if lower.hasPrefix("javascript:")
+            || lower.hasPrefix("data:")
+            || lower.hasPrefix("vbscript:")
+            || lower.hasPrefix("file:")
+            || lower.hasPrefix("blob:")
+            || lower.hasPrefix("about:") {
+            return nil
+        }
+
+        if lower.hasPrefix("//") {
+            let promoted = "https:" + unescaped
+            guard AgentToolkitV3Core.isAllowedAgentHTTPURL(promoted, allowedLiveServerPort: nil) else {
+                return nil
+            }
+            return escapeHTML(promoted)
+        }
+
+        if let colonIdx = lower.firstIndex(of: ":"),
+           !lower[..<colonIdx].contains("/"),
+           !lower[..<colonIdx].contains("?"),
+           !lower[..<colonIdx].contains("#") {
+            let scheme = String(lower[..<colonIdx])
+            if scheme == "https" || scheme == "http" {
+                guard AgentToolkitV3Core.isAllowedAgentHTTPURL(unescaped, allowedLiveServerPort: nil) else {
+                    return nil
+                }
+                return escapeHTML(unescaped)
+            }
+            return nil
+        }
+
+        if isImage {
+            return inlineLocalRasterImageDataURI(
+                relativePath: unescaped,
+                baseDirectoryURL: baseDirectoryURL,
+                inlinedImageCount: &inlinedImageCount
+            )
+        } else {
+            // Only allow safe in-page fragment anchors for non-HTTP links
+            if unescaped.hasPrefix("#"), unescaped.count > 1 {
+                let fragment = unescaped.dropFirst()
+                let isSafeFragment = fragment.unicodeScalars.allSatisfy { scalar in
+                    (scalar.value >= 48 && scalar.value <= 57)
+                    || (scalar.value >= 65 && scalar.value <= 90)
+                    || (scalar.value >= 97 && scalar.value <= 122)
+                    || scalar == "-" || scalar == "_" || scalar == "."
+                }
+                return isSafeFragment ? unescaped : nil
+            }
+            return nil
+        }
     }
 
-    private static func formatInline(_ raw: String) -> String {
+    private static func formatInline(
+        _ raw: String,
+        baseDirectoryURL: URL?,
+        inlinedImageCount: inout Int
+    ) -> String {
+        let tokenSalt = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let sanitizedInput = raw
+            .replacingOccurrences(of: "\u{0001}", with: "")
+            .replacingOccurrences(of: "\u{0002}", with: "")
+
         // Extract inline `code` spans before HTML escaping / emphasis / links so markdown syntax inside code is untouched.
         var codePlaceholders: [String] = []
-        var working = raw
+        var working = sanitizedInput
         if let codeRx = try? NSRegularExpression(pattern: #"`([^`]+)`"#) {
             let matches = codeRx.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length))
             let mutable = NSMutableString(string: working)
@@ -278,7 +486,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
                 let codeContent = (working as NSString).substring(with: match.range(at: 1))
                 let tokenIdx = codePlaceholders.count
                 codePlaceholders.append(codeContent)
-                mutable.replaceCharacters(in: match.range, with: "\u{0001}CODE\(tokenIdx)\u{0002}")
+                mutable.replaceCharacters(in: match.range, with: "\u{0001}CODE_\(tokenSalt)_\(tokenIdx)\u{0002}")
             }
             working = mutable as String
         }
@@ -292,34 +500,50 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         if let italicRx = try? NSRegularExpression(pattern: #"(?<!\*)\*([^*]+)\*(?!\*)"#) {
             out = italicRx.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: "<em>$1</em>")
         }
-        // Images ![alt](src) before links [label](url), validating URL scheme
+
+        // Images ![alt](src): replace with opaque sentinel placeholders BEFORE running linkRx
+        // so nested `[![alt](img)](link)` or crafted brackets cannot break out of HTML attributes.
+        var imagePlaceholders: [String] = []
         if let imgRx = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)]+)\)"#) {
             let matches = imgRx.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length))
             let mutable = NSMutableString(string: out)
+            let nsOut = out as NSString
             for match in matches.reversed() {
-                let nsOut = out as NSString
                 let alt = nsOut.substring(with: match.range(at: 1))
                 let src = nsOut.substring(with: match.range(at: 2))
-                let replacement: String
-                if let safeSrc = sanitizeMarkdownURL(src, isImage: true) {
-                    replacement = "<img src=\"\(safeSrc)\" alt=\"\(alt)\" style=\"max-width:100%;border-radius:8px;margin:6px 0;\" />"
+                let renderedTag: String
+                if let safeSrc = sanitizeMarkdownURL(
+                    src,
+                    isImage: true,
+                    baseDirectoryURL: baseDirectoryURL,
+                    inlinedImageCount: &inlinedImageCount
+                ) {
+                    renderedTag = "<img src=\"\(safeSrc)\" alt=\"\(alt)\" style=\"max-width:100%;border-radius:8px;margin:6px 0;\" />"
                 } else {
-                    replacement = alt
+                    renderedTag = alt
                 }
-                mutable.replaceCharacters(in: match.range, with: replacement)
+                let tokenIdx = imagePlaceholders.count
+                imagePlaceholders.append(renderedTag)
+                mutable.replaceCharacters(in: match.range, with: "\u{0001}IMG_\(tokenSalt)_\(tokenIdx)\u{0002}")
             }
             out = mutable as String
         }
-        // Links [label](url), validating URL scheme
+
+        // Links [label](url), validating URL scheme & attributes
         if let linkRx = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\(([^)]+)\)"#) {
             let matches = linkRx.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length))
             let mutable = NSMutableString(string: out)
+            let nsOut = out as NSString
             for match in matches.reversed() {
-                let nsOut = out as NSString
                 let label = nsOut.substring(with: match.range(at: 1))
                 let url = nsOut.substring(with: match.range(at: 2))
                 let replacement: String
-                if let safeURL = sanitizeMarkdownURL(url, isImage: false) {
+                if let safeURL = sanitizeMarkdownURL(
+                    url,
+                    isImage: false,
+                    baseDirectoryURL: baseDirectoryURL,
+                    inlinedImageCount: &inlinedImageCount
+                ) {
                     replacement = "<a href=\"\(safeURL)\">\(label)</a>"
                 } else {
                     replacement = label
@@ -329,13 +553,19 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             out = mutable as String
         }
 
+        for (idx, imageTag) in imagePlaceholders.enumerated() {
+            out = out.replacingOccurrences(of: "\u{0001}IMG_\(tokenSalt)_\(idx)\u{0002}", with: imageTag)
+        }
         for (idx, codeText) in codePlaceholders.enumerated() {
-            out = out.replacingOccurrences(of: "\u{0001}CODE\(idx)\u{0002}", with: "<code>\(escapeHTML(codeText))</code>")
+            out = out.replacingOccurrences(of: "\u{0001}CODE_\(tokenSalt)_\(idx)\u{0002}", with: "<code>\(escapeHTML(codeText))</code>")
         }
         return out
     }
 
-    private static func convertMarkdownToHTML(_ md: String) -> String {
+    private static func convertMarkdownToHTML(
+        _ md: String,
+        baseDirectoryURL: URL?
+    ) -> (html: String, hasMermaid: Bool) {
         let lines = md.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var html: [String] = []
         var inCodeFence = false
@@ -343,6 +573,8 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         var fenceLines: [String] = []
         var inList = false
         var inTable = false
+        var hasMermaid = false
+        var inlinedImageCount = 0
 
         func closeOpenContainers() {
             if inList {
@@ -367,6 +599,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
                     inCodeFence = false
                     let joined = fenceLines.joined(separator: "\n")
                     if fenceLang == "mermaid" {
+                        hasMermaid = true
                         html.append("<div class=\"mermaid\">\(escapeHTML(joined))</div>")
                     } else {
                         html.append("<pre><code>\(escapeHTML(joined))</code></pre>")
@@ -397,19 +630,19 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             // Headings
             if trimmed.hasPrefix("#### ") {
                 closeOpenContainers()
-                html.append("<h4>\(formatInline(String(trimmed.dropFirst(5))))</h4>")
+                html.append("<h4>\(formatInline(String(trimmed.dropFirst(5)), baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</h4>")
                 continue
             } else if trimmed.hasPrefix("### ") {
                 closeOpenContainers()
-                html.append("<h3>\(formatInline(String(trimmed.dropFirst(4))))</h3>")
+                html.append("<h3>\(formatInline(String(trimmed.dropFirst(4)), baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</h3>")
                 continue
             } else if trimmed.hasPrefix("## ") {
                 closeOpenContainers()
-                html.append("<h2>\(formatInline(String(trimmed.dropFirst(3))))</h2>")
+                html.append("<h2>\(formatInline(String(trimmed.dropFirst(3)), baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</h2>")
                 continue
             } else if trimmed.hasPrefix("# ") {
                 closeOpenContainers()
-                html.append("<h1>\(formatInline(String(trimmed.dropFirst(2))))</h1>")
+                html.append("<h1>\(formatInline(String(trimmed.dropFirst(2)), baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</h1>")
                 continue
             }
 
@@ -417,7 +650,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             if trimmed.hasPrefix(">") {
                 closeOpenContainers()
                 let quote = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
-                html.append("<blockquote>\(formatInline(quote))</blockquote>")
+                html.append("<blockquote>\(formatInline(quote, baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</blockquote>")
                 continue
             }
 
@@ -436,10 +669,10 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
                 }
                 if !inTable {
                     inTable = true
-                    let ths = cells.map { "<th>\(formatInline($0))</th>" }.joined()
+                    let ths = cells.map { "<th>\(formatInline($0, baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</th>" }.joined()
                     html.append("<table><thead><tr>\(ths)</tr></thead><tbody>")
                 } else {
-                    let tds = cells.map { "<td>\(formatInline($0))</td>" }.joined()
+                    let tds = cells.map { "<td>\(formatInline($0, baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</td>" }.joined()
                     html.append("<tr>\(tds)</tr>")
                 }
                 continue
@@ -454,18 +687,18 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
                     inList = true
                     html.append("<ul>")
                 }
-                html.append("<li>\(formatInline(String(trimmed.dropFirst(2))))</li>")
+                html.append("<li>\(formatInline(String(trimmed.dropFirst(2)), baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</li>")
                 continue
             }
 
             closeOpenContainers()
-            html.append("<p>\(formatInline(trimmed))</p>")
+            html.append("<p>\(formatInline(trimmed, baseDirectoryURL: baseDirectoryURL, inlinedImageCount: &inlinedImageCount))</p>")
         }
 
         if inCodeFence {
             html.append("<pre><code>\(escapeHTML(fenceLines.joined(separator: "\n")))</code></pre>")
         }
         closeOpenContainers()
-        return html.joined(separator: "\n")
+        return (html.joined(separator: "\n"), hasMermaid)
     }
 }

@@ -2,13 +2,42 @@ import SwiftUI
 import UIKit
 import Runestone
 
+public enum EditorRequestTokenGenerator {
+    private final class CounterBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int = 0
+
+        func next() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            value &+= 1
+            if value <= 0 { value = 1 }
+            return value
+        }
+    }
+
+    private static let counter = CounterBox()
+
+    public static func next() -> Int {
+        counter.next()
+    }
+}
+
 public struct CompletionReplacementRequest: Equatable {
+    public let requestID: UUID
     public let token: Int
     public let range: NSRange
     public let replacement: String
     public let cursorOffset: Int?
 
-    public init(token: Int, range: NSRange, replacement: String, cursorOffset: Int? = nil) {
+    public init(
+        token: Int = EditorRequestTokenGenerator.next(),
+        range: NSRange,
+        replacement: String,
+        cursorOffset: Int? = nil,
+        requestID: UUID = UUID()
+    ) {
+        self.requestID = requestID
         self.token = token
         self.range = range
         self.replacement = replacement
@@ -17,10 +46,16 @@ public struct CompletionReplacementRequest: Equatable {
 }
 
 public struct JumpToLineRequest: Equatable {
+    public let requestID: UUID
     public let token: Int
     public let line: Int // 1-based line number
 
-    public init(token: Int, line: Int) {
+    public init(
+        token: Int = EditorRequestTokenGenerator.next(),
+        line: Int,
+        requestID: UUID = UUID()
+    ) {
+        self.requestID = requestID
         self.token = token
         self.line = line
     }
@@ -56,20 +91,32 @@ public enum EditorQuickActionKind: Equatable {
 }
 
 public struct SelectRangeRequest: Equatable {
+    public let requestID: UUID
     public let token: Int
     public let range: NSRange
 
-    public init(token: Int, range: NSRange) {
+    public init(
+        token: Int = EditorRequestTokenGenerator.next(),
+        range: NSRange,
+        requestID: UUID = UUID()
+    ) {
+        self.requestID = requestID
         self.token = token
         self.range = range
     }
 }
 
 public struct EditorQuickActionRequest: Equatable {
+    public let requestID: UUID
     public let token: Int
     public let kind: EditorQuickActionKind
 
-    public init(token: Int, kind: EditorQuickActionKind) {
+    public init(
+        token: Int = EditorRequestTokenGenerator.next(),
+        kind: EditorQuickActionKind,
+        requestID: UUID = UUID()
+    ) {
+        self.requestID = requestID
         self.token = token
         self.kind = kind
     }
@@ -259,19 +306,34 @@ public struct RunestoneEditorView: UIViewRepresentable {
             coord?.parent.onTriggerGoToLine()
         }
         codingBar.onAfterProgrammaticEdit = { [weak coord] tv in
-            guard let coord, coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
+            guard let coord,
+                  !coord.isInternalEdit,
+                  coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
+            let updatedText = tv.text
+            let updatedRange = tv.selectedRange
+            let didTextChange = (coord.lastKnownText != updatedText)
             coord.isInternalEdit = true
-            coord.lastKnownText = tv.text
+            coord.lastKnownText = updatedText
             MainActor.assumeIsolated {
                 coord.dismissActiveInlineGhostSuggestion()
             }
-            coord.parent.onTextChange(tv.text, tv.selectedRange)
+            if didTextChange {
+                if coord.isUpdatingUIView {
+                    let expectedURL = coord.parent.fileURL
+                    DispatchQueue.main.async { [weak coord] in
+                        guard let coord,
+                              coord.loadedFileURL == expectedURL,
+                              coord.lastKnownText == updatedText else { return }
+                        coord.parent.onTextChange(updatedText, updatedRange)
+                    }
+                } else {
+                    coord.parent.onTextChange(updatedText, updatedRange)
+                }
+            }
             MainActor.assumeIsolated {
                 coord.updateGhostOverlay(in: tv)
             }
-            DispatchQueue.main.async {
-                coord.isInternalEdit = false
-            }
+            coord.isInternalEdit = false
         }
         textView.inputAccessoryView = codingBar
         coord.codingBar = codingBar
@@ -293,6 +355,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
         textView.addGestureRecognizer(pinch)
+        coord.pinchGesture = pinch
 
         applyAppearance(to: textView)
         context.coordinator.loadedAppearanceSignature = "\(preferences.themeSignature)|\(preferences.fontName)|\(Int(preferences.fontSize * 2))"
@@ -301,11 +364,52 @@ public struct RunestoneEditorView: UIViewRepresentable {
         return textView
     }
 
+    public static func dismantleUIView(_ uiView: TextView, coordinator: Coordinator) {
+        uiView.editorDelegate = nil
+        uiView.inputAccessoryView = nil
+        if let pinch = coordinator.pinchGesture {
+            uiView.removeGestureRecognizer(pinch)
+            coordinator.pinchGesture = nil
+        }
+        if let codingBar = coordinator.codingBar {
+            codingBar.targetTextView = nil
+            codingBar.tabWidthProvider = nil
+            codingBar.commentPrefixProvider = nil
+            codingBar.languageProvider = nil
+            codingBar.onAcceptPrimaryCompletion = nil
+            codingBar.onAcceptGhostSuggestion = nil
+            codingBar.onTriggerAI = nil
+            codingBar.onTriggerFind = nil
+            codingBar.onTriggerGoToLine = nil
+            codingBar.onTriggerSave = nil
+            codingBar.onAfterProgrammaticEdit = nil
+            coordinator.codingBar = nil
+        }
+        if let ghostView = coordinator.ghostView {
+            ghostView.onTapAccept = nil
+            ghostView.removeFromSuperview()
+            coordinator.ghostView = nil
+        }
+        _ = coordinator.documentGate.begin("__dismantled__")
+        coordinator.loadedFileURL = nil
+        coordinator.loadedLanguage = nil
+        coordinator.pendingJumpLine = nil
+        coordinator.pendingSelectRange = nil
+        coordinator.pendingCompletionRequest = nil
+        coordinator.pendingQuickAction = nil
+        coordinator.pendingToggleComment = false
+        coordinator.isInternalEdit = false
+        coordinator.isUpdatingUIView = false
+    }
+
     private var uiOptionsSignature: String {
         "\(preferences.themeSignature)|\(preferences.showLineNumbers)|\(preferences.wordWrap)|\(preferences.enableCodeFolding)|\(preferences.showInvisibleCharacters)|\(Int(preferences.lineHeightMultiplier * 100))|\(preferences.tabWidth)|\(language.rawValue)"
     }
 
     public func updateUIView(_ textView: TextView, context: Context) {
+        context.coordinator.isUpdatingUIView = true
+        defer { context.coordinator.isUpdatingUIView = false }
+
         context.coordinator.parent = self
         let gateAccepts = context.coordinator.documentGate.acceptsEdits(for: fileURL.standardizedFileURL.path)
         textView.isEditable = isEditable && gateAccepts
@@ -338,14 +442,12 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var appliedMatchingCompletion = false
         if !fileChanged,
            let comp = completionRequest,
-           comp.token > context.coordinator.lastCompletionToken {
+           !Coordinator.consumedRequests.hasConsumed(comp.requestID) {
             if !isEditable {
-                context.coordinator.lastCompletionToken = comp.token
-                Coordinator.consumedTokens.markCompletion(comp.token)
+                Coordinator.consumedRequests.markConsumed(comp.requestID)
                 context.coordinator.pendingCompletionRequest = nil
             } else if !incomingTextChanged || comp.replacement == text {
-                context.coordinator.lastCompletionToken = comp.token
-                Coordinator.consumedTokens.markCompletion(comp.token)
+                Coordinator.consumedRequests.markConsumed(comp.requestID)
                 if gateAccepts {
                     if comp.range.location == 0 && comp.replacement == textView.text {
                         if let cursorOffset = comp.cursorOffset {
@@ -366,15 +468,21 @@ public struct RunestoneEditorView: UIViewRepresentable {
                             textView.selectedRange = NSRange(location: targetCursor, length: 0)
                         }
                         context.coordinator.ghostView?.isHidden = true
-                        context.coordinator.lastKnownText = textView.text
+                        let updatedText = textView.text
+                        let updatedRange = textView.selectedRange
+                        context.coordinator.lastKnownText = updatedText
+                        context.coordinator.isInternalEdit = false
                         if !incomingTextChanged {
-                            onTextChange(textView.text, textView.selectedRange)
+                            let expectedURL = fileURL
+                            DispatchQueue.main.async { [weak coord = context.coordinator] in
+                                guard let coord,
+                                      coord.loadedFileURL == expectedURL,
+                                      coord.lastKnownText == updatedText else { return }
+                                coord.parent.onTextChange(updatedText, updatedRange)
+                            }
                         } else {
                             appliedMatchingCompletion = true
                             incomingTextChanged = (text != context.coordinator.lastKnownText && textView.text != text)
-                        }
-                        DispatchQueue.main.async {
-                            context.coordinator.isInternalEdit = false
                         }
                     }
                 } else {
@@ -386,14 +494,15 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         let stateReady = isEditable && !incomingTextChanged && gateAccepts
         if fileChanged || (incomingTextChanged && !appliedMatchingCompletion) {
-            let skippedComp = completionRequest?.token ?? 0
-            let skippedQuick = quickActionRequest?.token ?? 0
-            context.coordinator.lastCompletionToken = max(context.coordinator.lastCompletionToken, skippedComp)
-            context.coordinator.lastQuickActionToken = max(context.coordinator.lastQuickActionToken, skippedQuick)
-            context.coordinator.lastToggleCommentToken = max(context.coordinator.lastToggleCommentToken, toggleCommentToken)
-            Coordinator.consumedTokens.markCompletion(skippedComp)
-            Coordinator.consumedTokens.markQuickAction(skippedQuick)
-            Coordinator.consumedTokens.markToggleComment(toggleCommentToken)
+            if let skippedComp = completionRequest {
+                Coordinator.consumedRequests.markConsumed(skippedComp.requestID)
+            }
+            if let skippedQuick = quickActionRequest {
+                Coordinator.consumedRequests.markConsumed(skippedQuick.requestID)
+            }
+            if toggleCommentToken > 0 {
+                Coordinator.consumedRequests.markToggleCommentConsumed(toggleCommentToken)
+            }
             context.coordinator.pendingCompletionRequest = nil
             context.coordinator.pendingQuickAction = nil
             context.coordinator.pendingToggleComment = false
@@ -401,20 +510,29 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         // 2. Toggle Line Comment (Cmd+/ or Command Palette)
         if !fileChanged && !incomingTextChanged,
-           toggleCommentToken > context.coordinator.lastToggleCommentToken {
-            context.coordinator.lastToggleCommentToken = toggleCommentToken
-            Coordinator.consumedTokens.markToggleComment(toggleCommentToken)
+           toggleCommentToken > 0,
+           !Coordinator.consumedRequests.hasConsumedToggleComment(toggleCommentToken) {
+            Coordinator.consumedRequests.markToggleCommentConsumed(toggleCommentToken)
             if !isEditable {
                 context.coordinator.pendingToggleComment = false
             } else if stateReady {
-                if ProCodingAccessoryBar.performToggleComment(in: textView, language: language) {
-                    context.coordinator.isInternalEdit = true
+                context.coordinator.isInternalEdit = true
+                let toggled = ProCodingAccessoryBar.performToggleComment(in: textView, language: language)
+                if toggled {
                     context.coordinator.ghostView?.isHidden = true
-                    context.coordinator.lastKnownText = textView.text
-                    onTextChange(textView.text, textView.selectedRange)
-                    DispatchQueue.main.async {
-                        context.coordinator.isInternalEdit = false
+                    let updatedText = textView.text
+                    let updatedRange = textView.selectedRange
+                    context.coordinator.lastKnownText = updatedText
+                    context.coordinator.isInternalEdit = false
+                    let expectedURL = fileURL
+                    DispatchQueue.main.async { [weak coord = context.coordinator] in
+                        guard let coord,
+                              coord.loadedFileURL == expectedURL,
+                              coord.lastKnownText == updatedText else { return }
+                        coord.parent.onTextChange(updatedText, updatedRange)
                     }
+                } else {
+                    context.coordinator.isInternalEdit = false
                 }
             } else {
                 context.coordinator.pendingToggleComment = true
@@ -424,23 +542,30 @@ public struct RunestoneEditorView: UIViewRepresentable {
         // 2.5 Quick Action (Undo / Redo / Copy / Paste / Cut / Line / Comment / Move Line / Arrows)
         if !fileChanged && !incomingTextChanged,
            let action = quickActionRequest,
-           action.token > context.coordinator.lastQuickActionToken {
-            context.coordinator.lastQuickActionToken = action.token
-            Coordinator.consumedTokens.markQuickAction(action.token)
+           !Coordinator.consumedRequests.hasConsumed(action.requestID) {
+            Coordinator.consumedRequests.markConsumed(action.requestID)
             if action.kind.isMutating && !isEditable {
                 context.coordinator.pendingQuickAction = nil
             } else {
                 let canExecuteNow = action.kind.isMutating ? stateReady : (!incomingTextChanged && gateAccepts)
                 if canExecuteNow {
+                    context.coordinator.isInternalEdit = true
                     let mutated = ProCodingAccessoryBar.performAction(action.kind, on: textView, language: language)
                     if mutated {
-                        context.coordinator.isInternalEdit = true
                         context.coordinator.ghostView?.isHidden = true
-                        context.coordinator.lastKnownText = textView.text
-                        onTextChange(textView.text, textView.selectedRange)
-                        DispatchQueue.main.async {
-                            context.coordinator.isInternalEdit = false
+                        let updatedText = textView.text
+                        let updatedRange = textView.selectedRange
+                        context.coordinator.lastKnownText = updatedText
+                        context.coordinator.isInternalEdit = false
+                        let expectedURL = fileURL
+                        DispatchQueue.main.async { [weak coord = context.coordinator] in
+                            guard let coord,
+                                  coord.loadedFileURL == expectedURL,
+                                  coord.lastKnownText == updatedText else { return }
+                            coord.parent.onTextChange(updatedText, updatedRange)
                         }
+                    } else {
+                        context.coordinator.isInternalEdit = false
                     }
                 } else {
                     context.coordinator.pendingQuickAction = action.kind
@@ -489,9 +614,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 4. Jump to Line (Outline / Problems / Breadcrumb / Go to Line)
-        if let jump = jumpRequest, jump.token > context.coordinator.lastJumpToken {
-            context.coordinator.lastJumpToken = jump.token
-            Coordinator.consumedTokens.markJump(jump.token)
+        if let jump = jumpRequest, !Coordinator.consumedRequests.hasConsumed(jump.requestID) {
+            Coordinator.consumedRequests.markConsumed(jump.requestID)
             if willReloadState || !gateAccepts {
                 context.coordinator.pendingJumpLine = jump.line
                 context.coordinator.pendingSelectRange = nil
@@ -505,9 +629,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         // 4.5 Select & Scroll to Find Match Range
-        if let selReq = selectRangeRequest, selReq.token > context.coordinator.lastSelectRangeToken {
-            context.coordinator.lastSelectRangeToken = selReq.token
-            Coordinator.consumedTokens.markSelectRange(selReq.token)
+        if let selReq = selectRangeRequest, !Coordinator.consumedRequests.hasConsumed(selReq.requestID) {
+            Coordinator.consumedRequests.markConsumed(selReq.requestID)
             if willReloadState || !gateAccepts {
                 context.coordinator.pendingSelectRange = selReq.range
                 context.coordinator.pendingJumpLine = nil
@@ -546,56 +669,59 @@ public struct RunestoneEditorView: UIViewRepresentable {
     }
 
     public final class Coordinator: NSObject, TextViewDelegate {
-        final class ConsumedTokenTracker: @unchecked Sendable {
+        final class ConsumedRequestTracker: @unchecked Sendable {
             private let lock = NSLock()
-            private var completion: Int = 0
-            private var jump: Int = 0
-            private var selectRange: Int = 0
-            private var toggleComment: Int = 0
-            private var quickAction: Int = 0
+            private let maxEntries = 512
+            private var consumedUUIDSet: Set<UUID> = []
+            private var consumedUUIDOrder: [UUID] = []
+            private var consumedToggleCommentSet: Set<Int> = []
+            private var consumedToggleCommentOrder: [Int] = []
 
-            func snapshot() -> (completion: Int, jump: Int, selectRange: Int, toggleComment: Int, quickAction: Int) {
+            func hasConsumed(_ id: UUID) -> Bool {
                 lock.lock()
                 defer { lock.unlock() }
-                return (completion, jump, selectRange, toggleComment, quickAction)
+                return consumedUUIDSet.contains(id)
             }
 
-            func markCompletion(_ token: Int) {
+            func markConsumed(_ id: UUID) {
                 lock.lock()
-                if token > completion { completion = token }
-                lock.unlock()
+                defer { lock.unlock() }
+                guard !consumedUUIDSet.contains(id) else { return }
+                consumedUUIDSet.insert(id)
+                consumedUUIDOrder.append(id)
+                if consumedUUIDOrder.count > maxEntries {
+                    let evicted = consumedUUIDOrder.removeFirst()
+                    consumedUUIDSet.remove(evicted)
+                }
             }
 
-            func markJump(_ token: Int) {
+            func hasConsumedToggleComment(_ token: Int) -> Bool {
+                guard token > 0 else { return true }
                 lock.lock()
-                if token > jump { jump = token }
-                lock.unlock()
+                defer { lock.unlock() }
+                return consumedToggleCommentSet.contains(token)
             }
 
-            func markSelectRange(_ token: Int) {
+            func markToggleCommentConsumed(_ token: Int) {
+                guard token > 0 else { return }
                 lock.lock()
-                if token > selectRange { selectRange = token }
-                lock.unlock()
-            }
-
-            func markToggleComment(_ token: Int) {
-                lock.lock()
-                if token > toggleComment { toggleComment = token }
-                lock.unlock()
-            }
-
-            func markQuickAction(_ token: Int) {
-                lock.lock()
-                if token > quickAction { quickAction = token }
-                lock.unlock()
+                defer { lock.unlock() }
+                guard !consumedToggleCommentSet.contains(token) else { return }
+                consumedToggleCommentSet.insert(token)
+                consumedToggleCommentOrder.append(token)
+                if consumedToggleCommentOrder.count > maxEntries {
+                    let evicted = consumedToggleCommentOrder.removeFirst()
+                    consumedToggleCommentSet.remove(evicted)
+                }
             }
         }
 
-        static let consumedTokens = ConsumedTokenTracker()
+        static let consumedRequests = ConsumedRequestTracker()
 
         var parent: RunestoneEditorView
         weak var ghostView: GhostCompletionOverlayView?
         weak var codingBar: ProCodingAccessoryBar?
+        weak var pinchGesture: UIPinchGestureRecognizer?
         var loadedFileURL: URL?
         var loadedLanguage: CodeLanguage?
         var loadedAppearanceSignature: String = ""
@@ -603,11 +729,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var lastKnownText: String = ""
         var documentGate = EditorDocumentGate()
         var isInternalEdit: Bool = false
-        var lastCompletionToken: Int = 0
-        var lastJumpToken: Int = 0
-        var lastSelectRangeToken: Int = 0
-        var lastToggleCommentToken: Int = 0
-        var lastQuickActionToken: Int = 0
+        var isUpdatingUIView: Bool = false
         var pendingJumpLine: Int? = nil
         var pendingSelectRange: NSRange? = nil
         var pendingCompletionRequest: CompletionReplacementRequest? = nil
@@ -688,12 +810,6 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         init(parent: RunestoneEditorView) {
             self.parent = parent
-            let snap = Self.consumedTokens.snapshot()
-            self.lastToggleCommentToken = snap.toggleComment
-            self.lastCompletionToken = snap.completion
-            self.lastJumpToken = snap.jump
-            self.lastSelectRangeToken = snap.selectRange
-            self.lastQuickActionToken = snap.quickAction
         }
 
         @MainActor
@@ -1026,9 +1142,11 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: fullInsert)
                     let cursorTarget = safeLoc + (innerLine as NSString).length
                     textView.selectedRange = NSRange(location: min(cursorTarget, (textView.text as NSString).length), length: 0)
-                    lastKnownText = textView.text
-                    parent.onTextChange(textView.text, textView.selectedRange)
-                    DispatchQueue.main.async { [weak self] in self?.isInternalEdit = false }
+                    let updatedText = textView.text
+                    let updatedRange = textView.selectedRange
+                    lastKnownText = updatedText
+                    isInternalEdit = false
+                    parent.onTextChange(updatedText, updatedRange)
                     return false
                 }
 
@@ -1049,9 +1167,11 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         self.dismissActiveInlineGhostSuggestion()
                     }
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: insert)
-                    lastKnownText = textView.text
-                    parent.onTextChange(textView.text, textView.selectedRange)
-                    DispatchQueue.main.async { [weak self] in self?.isInternalEdit = false }
+                    let updatedText = textView.text
+                    let updatedRange = textView.selectedRange
+                    lastKnownText = updatedText
+                    isInternalEdit = false
+                    parent.onTextChange(updatedText, updatedRange)
                     return false
                 }
 
@@ -1063,9 +1183,11 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         self.dismissActiveInlineGhostSuggestion()
                     }
                     textView.replace(NSRange(location: safeLoc, length: safeEnd - safeLoc), withText: insert)
-                    lastKnownText = textView.text
-                    parent.onTextChange(textView.text, textView.selectedRange)
-                    DispatchQueue.main.async { [weak self] in self?.isInternalEdit = false }
+                    let updatedText = textView.text
+                    let updatedRange = textView.selectedRange
+                    lastKnownText = updatedText
+                    isInternalEdit = false
+                    parent.onTextChange(updatedText, updatedRange)
                     return false
                 }
             }
@@ -1082,26 +1204,47 @@ public struct RunestoneEditorView: UIViewRepresentable {
         }
 
         public func textViewDidChange(_ textView: TextView) {
-            guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
+            guard !isInternalEdit,
+                  documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
+            let updatedText = textView.text
+            guard updatedText != lastKnownText else { return }
+            let updatedRange = textView.selectedRange
             isInternalEdit = true
-            lastKnownText = textView.text
+            lastKnownText = updatedText
             MainActor.assumeIsolated {
                 if !self.isAcceptingGhostSuggestion {
                     self.dismissActiveInlineGhostSuggestion()
                 }
             }
-            parent.onTextChange(textView.text, textView.selectedRange)
+            if isUpdatingUIView {
+                let expectedURL = parent.fileURL
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.loadedFileURL == expectedURL,
+                          self.lastKnownText == updatedText else { return }
+                    self.parent.onTextChange(updatedText, updatedRange)
+                }
+            } else {
+                parent.onTextChange(updatedText, updatedRange)
+            }
             MainActor.assumeIsolated {
                 self.updateGhostOverlay(in: textView)
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.isInternalEdit = false
-            }
+            isInternalEdit = false
         }
 
         public func textViewDidChangeSelection(_ textView: TextView) {
             guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
-            parent.onSelectionChange(textView.selectedRange)
+            let selRange = textView.selectedRange
+            if isUpdatingUIView {
+                let expectedURL = parent.fileURL
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.loadedFileURL == expectedURL else { return }
+                    self.parent.onSelectionChange(selRange)
+                }
+            } else {
+                parent.onSelectionChange(selRange)
+            }
             MainActor.assumeIsolated {
                 if !self.isInternalEdit && !self.isAcceptingGhostSuggestion && self.hasActiveInlineGhostSuggestion {
                     let movedSignificantly: Bool = {

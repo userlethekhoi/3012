@@ -1,4 +1,3 @@
-import Combine
 import SwiftUI
 import UIKit
 import Darwin
@@ -25,8 +24,6 @@ public struct ServerKioskModeSheet: View {
     @State private var copiedNotice: String? = nil
     @State private var expandedWebhookID: String? = nil
     @State private var pendingDismissAction: (() -> Void)? = nil
-
-    private let telemetryTimer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
 
     public init(
         liveServer: LiveServerService,
@@ -96,9 +93,13 @@ public struct ServerKioskModeSheet: View {
             UIDevice.current.isBatteryMonitoringEnabled = true
             refreshTelemetry()
         }
-        .onReceive(telemetryTimer) { tick in
-            nowDate = tick
-            refreshTelemetry()
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if Task.isCancelled { break }
+                nowDate = Date()
+                refreshTelemetry()
+            }
         }
         .onDisappear {
             disableKioskIdleLock()
@@ -241,7 +242,7 @@ public struct ServerKioskModeSheet: View {
                     }
                 }
                 .onChange(of: keepScreenAwake) { enabled in
-                    UIApplication.shared.isIdleTimerDisabled = enabled
+                    UIApplication.shared.isIdleTimerDisabled = enabled || daemonService.preventScreenSleep
                 }
 
                 Button {

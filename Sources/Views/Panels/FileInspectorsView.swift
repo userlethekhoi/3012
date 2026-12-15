@@ -266,6 +266,12 @@ public struct DualFileSplitEditorSheet: View {
         case stacked
     }
 
+    private struct PendingPaneSwitch: Identifiable {
+        let id = UUID()
+        let isA: Bool
+        let relativePath: String
+    }
+
     @State private var availableFiles: [String] = []
     @State private var capturedWorkspaceRoot: String = ""
     @State private var paneA = SplitPaneState()
@@ -273,6 +279,7 @@ public struct DualFileSplitEditorSheet: View {
     @State private var layoutMode: LayoutMode = .auto
     @State private var statusBanner: String? = nil
     @State private var errorBanner: String? = nil
+    @State private var pendingPaneSwitch: PendingPaneSwitch? = nil
 
     public init(
         workspace: WorkspaceManager,
@@ -329,16 +336,16 @@ public struct DualFileSplitEditorSheet: View {
                                     title: preferences.tr("Khung A", "Pane A"),
                                     pane: $paneA,
                                     palette: palette,
-                                    onSelectPath: { loadPaneA(relativePath: $0) },
-                                    onSave: { savePane(isA: true) }
+                                    onSelectPath: { requestSelectPath(isA: true, relativePath: $0) },
+                                    onSave: { _ = savePane(isA: true) }
                                 )
                                 Divider()
                                 splitPaneView(
                                     title: preferences.tr("Khung B", "Pane B"),
                                     pane: $paneB,
                                     palette: palette,
-                                    onSelectPath: { loadPaneB(relativePath: $0) },
-                                    onSave: { savePane(isA: false) }
+                                    onSelectPath: { requestSelectPath(isA: false, relativePath: $0) },
+                                    onSave: { _ = savePane(isA: false) }
                                 )
                             }
                         } else {
@@ -347,16 +354,16 @@ public struct DualFileSplitEditorSheet: View {
                                     title: preferences.tr("Khung A", "Pane A"),
                                     pane: $paneA,
                                     palette: palette,
-                                    onSelectPath: { loadPaneA(relativePath: $0) },
-                                    onSave: { savePane(isA: true) }
+                                    onSelectPath: { requestSelectPath(isA: true, relativePath: $0) },
+                                    onSave: { _ = savePane(isA: true) }
                                 )
                                 Divider()
                                 splitPaneView(
                                     title: preferences.tr("Khung B", "Pane B"),
                                     pane: $paneB,
                                     palette: palette,
-                                    onSelectPath: { loadPaneB(relativePath: $0) },
-                                    onSave: { savePane(isA: false) }
+                                    onSelectPath: { requestSelectPath(isA: false, relativePath: $0) },
+                                    onSave: { _ = savePane(isA: false) }
                                 )
                             }
                         }
@@ -375,6 +382,47 @@ public struct DualFileSplitEditorSheet: View {
             }
             .onAppear {
                 bootstrapSplitEditor()
+            }
+            .alert(
+                preferences.tr("Có thay đổi chưa lưu", "Unsaved Changes"),
+                isPresented: Binding(
+                    get: { pendingPaneSwitch != nil },
+                    set: { isPresented in
+                        if !isPresented { pendingPaneSwitch = nil }
+                    }
+                ),
+                presenting: pendingPaneSwitch
+            ) { pending in
+                Button(preferences.tr("Lưu & Chuyển", "Save & Switch")) {
+                    pendingPaneSwitch = nil
+                    if savePane(isA: pending.isA) {
+                        if pending.isA {
+                            loadPaneA(relativePath: pending.relativePath)
+                        } else {
+                            loadPaneB(relativePath: pending.relativePath)
+                        }
+                    }
+                }
+                Button(preferences.tr("Bỏ thay đổi", "Discard Changes"), role: .destructive) {
+                    pendingPaneSwitch = nil
+                    if pending.isA {
+                        loadPaneA(relativePath: pending.relativePath)
+                    } else {
+                        loadPaneB(relativePath: pending.relativePath)
+                    }
+                }
+                Button(preferences.tr("Hủy", "Cancel"), role: .cancel) {
+                    pendingPaneSwitch = nil
+                }
+            } message: { pending in
+                let paneLabel = pending.isA
+                    ? preferences.tr("Khung A", "Pane A")
+                    : preferences.tr("Khung B", "Pane B")
+                let currentPath = pending.isA ? paneA.relativePath : paneB.relativePath
+                Text(preferences.tr(
+                    "\(paneLabel) đang có chỉnh sửa chưa lưu tại '\(currentPath)'. Bạn muốn lưu trước khi chuyển sang '\(pending.relativePath)' không?",
+                    "\(paneLabel) has unsaved edits in '\(currentPath)'. Save before switching to '\(pending.relativePath)'?"
+                ))
             }
         }
     }
@@ -552,12 +600,33 @@ public struct DualFileSplitEditorSheet: View {
         }
     }
 
+    private func requestSelectPath(isA: Bool, relativePath: String) {
+        let current = isA ? paneA : paneB
+        if current.isDirty {
+            pendingPaneSwitch = PendingPaneSwitch(isA: isA, relativePath: relativePath)
+            return
+        }
+        if isA {
+            loadPaneA(relativePath: relativePath)
+        } else {
+            loadPaneB(relativePath: relativePath)
+        }
+    }
+
     private func loadPaneA(relativePath: String) {
         paneA = loadPaneState(relativePath: relativePath)
     }
 
     private func loadPaneB(relativePath: String) {
         paneB = loadPaneState(relativePath: relativePath)
+    }
+
+    private func panesReferToSameFile(_ first: SplitPaneState, _ second: SplitPaneState) -> Bool {
+        guard !first.relativePath.isEmpty, !second.relativePath.isEmpty else { return false }
+        if first.relativePath == second.relativePath { return true }
+        let urlA = workspace.rootURL.appendingPathComponent(first.relativePath)
+        let urlB = workspace.rootURL.appendingPathComponent(second.relativePath)
+        return WorkspaceManager.canonicalPath(urlA) == WorkspaceManager.canonicalPath(urlB)
     }
 
     private func loadPaneState(relativePath: String) -> SplitPaneState {
@@ -616,29 +685,43 @@ public struct DualFileSplitEditorSheet: View {
     }
 
     private func saveBothPanes() {
+        let sameFile = panesReferToSameFile(paneA, paneB)
+        if sameFile && paneA.isDirty && paneB.isDirty {
+            if paneA.content != paneB.content {
+                errorBanner = preferences.tr(
+                    "Xung đột: Cả Khung A và Khung B đều có sửa đổi khác nhau cho '\(paneA.relativePath)'. Hãy lưu từng khung để chọn phiên bản cần giữ.",
+                    "Conflict: Both Pane A and Pane B have different unsaved edits to '\(paneA.relativePath)'. Save one pane individually to choose which version to keep."
+                )
+                return
+            }
+            _ = savePane(isA: true)
+            return
+        }
         if paneA.isDirty {
-            savePane(isA: true)
+            _ = savePane(isA: true)
         }
         if paneB.isDirty {
-            savePane(isA: false)
+            _ = savePane(isA: false)
         }
     }
 
-    private func savePane(isA: Bool) {
+    @discardableResult
+    private func savePane(isA: Bool) -> Bool {
+        guard !BiometricVaultService.shared.isLocked else { return false }
         let state = isA ? paneA : paneB
-        guard !state.relativePath.isEmpty, state.loadError == nil else { return }
+        guard !state.relativePath.isEmpty, state.loadError == nil else { return false }
         guard !workspace.isApplyingAgentCheckpoint else {
             errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lưu lại sau.", "A checkpoint operation is in progress; please wait before saving.")
-            return
+            return false
         }
         guard !capturedWorkspaceRoot.isEmpty,
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedWorkspaceRoot else {
             errorBanner = preferences.tr("Workspace đã thay đổi. Đóng và mở lại Split Editor để tránh ghi nhầm project.", "Workspace changed. Reopen Split Editor before saving.")
-            return
+            return false
         }
         guard let resolved = InspectorFileSecurity.resolveSafeOutputFile(relativePath: state.relativePath, workspace: workspace) else {
             errorBanner = preferences.tr("Đường dẫn không hợp lệ hoặc nhạy cảm.", "Rejected unsafe or sensitive target path.")
-            return
+            return false
         }
 
         let savedCanon = WorkspaceManager.canonicalPath(resolved.url)
@@ -648,7 +731,7 @@ public struct DualFileSplitEditorSheet: View {
                 "Không thể ghi đè file đang ở chế độ chỉ đọc hoặc chờ duyệt xung đột.",
                 "Cannot overwrite a file open in read-only large-file or disk-review mode."
             )
-            return
+            return false
         }
 
         do {
@@ -663,29 +746,51 @@ public struct DualFileSplitEditorSheet: View {
                 workspace.openTabs[tabIdx].selectedRangeLocation = min(workspace.openTabs[tabIdx].selectedRangeLocation, utf16Length)
                 workspace.openTabs[tabIdx].selectedRangeLength = 0
             }
+
+            let sameSibling = panesReferToSameFile(paneA, paneB)
+            var siblingPreservedWarning: String? = nil
             if isA {
                 paneA.savedContent = state.content
-                if paneB.relativePath == state.relativePath {
-                    paneB.content = state.content
-                    paneB.savedContent = state.content
+                if sameSibling {
+                    if paneB.isDirty && paneB.content != state.content {
+                        paneB.savedContent = state.content
+                        siblingPreservedWarning = preferences.tr(
+                            "Đã lưu Khung A. Khung B vẫn giữ bản sửa chưa lưu riêng của cùng file này.",
+                            "Saved Pane A. Pane B still holds separate unsaved edits to this file."
+                        )
+                    } else {
+                        paneB.content = state.content
+                        paneB.savedContent = state.content
+                    }
                 }
             } else {
                 paneB.savedContent = state.content
-                if paneA.relativePath == state.relativePath {
-                    paneA.content = state.content
-                    paneA.savedContent = state.content
+                if sameSibling {
+                    if paneA.isDirty && paneA.content != state.content {
+                        paneA.savedContent = state.content
+                        siblingPreservedWarning = preferences.tr(
+                            "Đã lưu Khung B. Khung A vẫn giữ bản sửa chưa lưu riêng của cùng file này.",
+                            "Saved Pane B. Pane A still holds separate unsaved edits to this file."
+                        )
+                    } else {
+                        paneA.content = state.content
+                        paneA.savedContent = state.content
+                    }
                 }
             }
-            workspace.onAnyTabSavedWithURL?(resolved.url, state.content)
+
+            // Emit single outbound workspace mutation (handles PC Sync + SFTP mirror once) without double SFTP upload.
             if !workspace.suppressOutboundSyncEvents {
                 workspace.onWorkspaceMutation?(.upsertFile(relativePath: resolved.relativePath, content: state.content))
             }
             workspace.recomputeAllFileStatuses()
             workspace.onFileSavedOrChanged?()
-            errorBanner = nil
+            errorBanner = siblingPreservedWarning
             statusBanner = preferences.tr("Đã lưu \(resolved.relativePath)", "Saved \(resolved.relativePath)")
+            return true
         } catch {
             errorBanner = error.localizedDescription
+            return false
         }
     }
 
@@ -729,6 +834,7 @@ public struct JupyterNotebookSheet: View {
     @State private var document = JupyterNotebookDocument(languageName: "python", cells: [])
     @State private var runningCellID: String? = nil
     @State private var isRunningAll: Bool = false
+    @State private var notebookRunTask: Task<Void, Never>? = nil
     @State private var nextExecutionCount: Int = 1
     @State private var editingMarkdownCellIDs: Set<String> = []
     @State private var hasUnsavedChanges: Bool = false
@@ -856,6 +962,14 @@ public struct JupyterNotebookSheet: View {
             .onAppear {
                 bootstrapNotebooks()
             }
+            .onDisappear {
+                notebookRunTask?.cancel()
+                notebookRunTask = nil
+            }
+            .onChange(of: workspace.rootURL) { _ in
+                notebookRunTask?.cancel()
+                notebookRunTask = nil
+            }
         }
     }
 
@@ -937,9 +1051,7 @@ public struct JupyterNotebookSheet: View {
                 .disabled(isExecutingNotebook)
 
                 IDEPillButton(prominence: .prominent, tint: .accentColor) {
-                    Task {
-                        await runAllCodeCells()
-                    }
+                    startNotebookRunAll()
                 } label: {
                     HStack(spacing: 4) {
                         if isRunningAll {
@@ -1048,10 +1160,7 @@ public struct JupyterNotebookSheet: View {
 
                 if cell.kind == .code {
                     IDEPillButton(prominence: .prominent, tint: .accentColor) {
-                        let targetID = cell.id
-                        Task {
-                            await runCodeCell(cellID: targetID)
-                        }
+                        startNotebookCellRun(cellID: cell.id)
                     } label: {
                         HStack(spacing: 4) {
                             if isRunningThis {
@@ -1305,8 +1414,29 @@ public struct JupyterNotebookSheet: View {
         hasUnsavedChanges = true
     }
 
+    private func startNotebookRunAll() {
+        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !isExecutingNotebook else { return }
+        notebookRunTask?.cancel()
+        notebookRunTask = Task { @MainActor in
+            await runAllCodeCells()
+            notebookRunTask = nil
+        }
+    }
+
+    private func startNotebookCellRun(cellID: String) {
+        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !isExecutingNotebook else { return }
+        notebookRunTask?.cancel()
+        notebookRunTask = Task { @MainActor in
+            await runCodeCell(cellID: cellID)
+            notebookRunTask = nil
+        }
+    }
+
     @MainActor
     private func runAllCodeCells() async {
+        guard !BiometricVaultService.shared.isLocked, !Task.isCancelled else { return }
         guard !isExecutingNotebook else { return }
         let capturedRoot = capturedWorkspaceRoot.isEmpty
             ? WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -1321,7 +1451,9 @@ public struct JupyterNotebookSheet: View {
         defer { isRunningAll = false }
         let codeCellIDs = document.cells.filter { $0.kind == .code }.map(\.id)
         for cellID in codeCellIDs {
-            guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
+            guard !Task.isCancelled,
+                  !BiometricVaultService.shared.isLocked,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
                   selectedRelativePath == capturedPath else {
                 break
             }
@@ -1331,6 +1463,7 @@ public struct JupyterNotebookSheet: View {
 
     @MainActor
     private func runCodeCell(cellID: String) async {
+        guard !BiometricVaultService.shared.isLocked, !Task.isCancelled else { return }
         guard runningCellID == nil else { return }
         let capturedRoot = capturedWorkspaceRoot.isEmpty
             ? WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -1369,7 +1502,9 @@ public struct JupyterNotebookSheet: View {
             bypassCache: true
         )
 
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
+        guard !Task.isCancelled,
+              !BiometricVaultService.shared.isLocked,
+              WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               selectedRelativePath == capturedPath,
               let currentIdx = document.cells.firstIndex(where: { $0.id == cell.id }) else {
             return
@@ -1382,6 +1517,7 @@ public struct JupyterNotebookSheet: View {
     }
 
     private func saveNotebook() {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !selectedRelativePath.isEmpty, !isExecutingNotebook else { return }
         guard !workspace.isApplyingAgentCheckpoint else {
             errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lưu lại sau.", "A checkpoint operation is in progress; please wait before saving.")
@@ -1423,7 +1559,6 @@ public struct JupyterNotebookSheet: View {
                 workspace.openTabs[tabIdx].selectedRangeLocation = min(workspace.openTabs[tabIdx].selectedRangeLocation, utf16Length)
                 workspace.openTabs[tabIdx].selectedRangeLength = 0
             }
-            workspace.onAnyTabSavedWithURL?(resolved.url, jsonText)
             if !workspace.suppressOutboundSyncEvents {
                 workspace.onWorkspaceMutation?(.upsertFile(relativePath: resolved.relativePath, content: jsonText))
             }
@@ -1492,6 +1627,11 @@ private struct SandboxedSVGPreviewView: UIViewRepresentable {
             context.coordinator.lastHTML = html
             webView.loadHTMLString(html, baseURL: nil)
         }
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
@@ -1583,6 +1723,10 @@ public struct HexAndAssetStudioSheet: View {
     @State private var hexQuery: String = ""
     @State private var loadedImage: UIImage? = nil
     @State private var cachedJPEGBytes: Int? = nil
+    @State private var isEstimatingJPEG: Bool = false
+    @State private var isExportingAsset: Bool = false
+    @State private var jpegEstimateTask: Task<Void, Never>? = nil
+    @State private var assetExportTask: Task<Void, Never>? = nil
     @State private var svgMarkup: String = ""
     @State private var imageZoom: CGFloat = 1.0
     @State private var baseImageZoom: CGFloat = 1.0
@@ -1724,6 +1868,12 @@ public struct HexAndAssetStudioSheet: View {
             }
             .onAppear {
                 bootstrapAssetStudio()
+            }
+            .onDisappear {
+                jpegEstimateTask?.cancel()
+                jpegEstimateTask = nil
+                assetExportTask?.cancel()
+                assetExportTask = nil
             }
         }
     }
@@ -1870,14 +2020,19 @@ public struct HexAndAssetStudioSheet: View {
                         Text(preferences.tr("Chất lượng JPEG: \(Int(round(jpegQuality * 100)))%", "JPEG Quality: \(Int(round(jpegQuality * 100)))%"))
                             .font(.system(size: 11.5, design: .monospaced))
                         Spacer()
-                        Text("≈ \(InspectorFileSecurity.humanReadableByteCount(jpegBytes))")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
+                        if isEstimatingJPEG {
+                            ProgressView()
+                                .scaleEffect(0.65)
+                        } else {
+                            Text("≈ \(InspectorFileSecurity.humanReadableByteCount(jpegBytes))")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
                     }
 
                     Slider(value: $jpegQuality, in: 0.30...0.95, step: 0.05)
                         .onChange(of: jpegQuality) { _ in
-                            recomputeJPEGByteEstimate()
+                            recomputeJPEGByteEstimate(debounced: true)
                         }
 
                     HStack(spacing: 10) {
@@ -1886,12 +2041,14 @@ public struct HexAndAssetStudioSheet: View {
                         } label: {
                             Label(preferences.tr("Xuất JPEG nén", "Export Compressed JPEG"), systemImage: "square.and.arrow.down")
                         }
+                        .disabled(isExportingAsset)
 
                         IDEActionButton(prominence: .secondary, tint: .green, compact: true) {
                             exportRasterImage(image: image, asJPEG: false)
                         } label: {
                             Label(preferences.tr("Xuất PNG", "Export PNG"), systemImage: "square.and.arrow.down")
                         }
+                        .disabled(isExportingAsset)
                     }
                 }
                 .padding(12)
@@ -2113,70 +2270,151 @@ public struct HexAndAssetStudioSheet: View {
         if InspectorFileSecurity.rasterImageExtensions.contains(ext) {
             loadedImage = UIImage(data: read.data)
             svgMarkup = ""
-            recomputeJPEGByteEstimate()
+            recomputeJPEGByteEstimate(debounced: false)
         } else if ext == "svg" {
+            jpegEstimateTask?.cancel()
+            jpegEstimateTask = nil
+            isEstimatingJPEG = false
             loadedImage = nil
             cachedJPEGBytes = nil
             svgMarkup = String(data: read.data, encoding: .utf8) ?? ""
         } else {
+            jpegEstimateTask?.cancel()
+            jpegEstimateTask = nil
+            isEstimatingJPEG = false
             loadedImage = nil
             cachedJPEGBytes = nil
             svgMarkup = ""
         }
     }
 
-    private func recomputeJPEGByteEstimate() {
-        cachedJPEGBytes = loadedImage?.jpegData(compressionQuality: CGFloat(jpegQuality))?.count
+    private func recomputeJPEGByteEstimate(debounced: Bool = false) {
+        jpegEstimateTask?.cancel()
+        jpegEstimateTask = nil
+
+        guard let image = loadedImage else {
+            cachedJPEGBytes = nil
+            isEstimatingJPEG = false
+            return
+        }
+
+        let targetPath = selectedRelativePath
+        let quality = CGFloat(jpegQuality)
+        let cgImage = image.cgImage
+        let scale = image.scale
+        let orientation = image.imageOrientation
+        let fallbackData = loadedData
+        isEstimatingJPEG = true
+
+        jpegEstimateTask = Task { @MainActor in
+            if debounced {
+                try? await Task.sleep(nanoseconds: 70_000_000)
+            }
+            guard !Task.isCancelled else { return }
+
+            let byteCount: Int? = await Task.detached(priority: .utility) { () -> Int? in
+                guard !Task.isCancelled else { return nil }
+                let img: UIImage?
+                if let cgImage {
+                    img = UIImage(cgImage: cgImage, scale: scale, orientation: orientation)
+                } else {
+                    img = UIImage(data: fallbackData)
+                }
+                return img?.jpegData(compressionQuality: quality)?.count
+            }.value
+
+            guard !Task.isCancelled, selectedRelativePath == targetPath else { return }
+            cachedJPEGBytes = byteCount
+            isEstimatingJPEG = false
+        }
     }
 
     private func exportRasterImage(image: UIImage, asJPEG: Bool) {
-        guard !selectedRelativePath.isEmpty else { return }
+        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !selectedRelativePath.isEmpty, !isExportingAsset else { return }
         guard !workspace.isApplyingAgentCheckpoint else {
             errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
             return
         }
-        guard !capturedWorkspaceRoot.isEmpty,
-              WorkspaceManager.canonicalPath(workspace.rootURL) == capturedWorkspaceRoot else {
+        let capturedRoot = capturedWorkspaceRoot
+        let capturedPath = selectedRelativePath
+        guard !capturedRoot.isEmpty,
+              WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot else {
             errorBanner = preferences.tr("Workspace đã thay đổi. Mở lại Asset Studio trước khi xuất.", "Workspace changed. Reopen Asset Studio before exporting.")
             return
         }
 
-        let outData: Data? = asJPEG
-            ? image.jpegData(compressionQuality: CGFloat(jpegQuality))
-            : image.pngData()
-        guard let data = outData else {
-            errorBanner = preferences.tr("Không thể mã hóa ảnh.", "Could not encode image.")
-            return
-        }
+        let quality = CGFloat(jpegQuality)
+        let cgImage = image.cgImage
+        let scale = image.scale
+        let orientation = image.imageOrientation
+        let fallbackData = loadedData
+        isExportingAsset = true
+        assetExportTask?.cancel()
 
-        let nsPath = selectedRelativePath as NSString
-        let dir = nsPath.deletingLastPathComponent
-        let stem = (nsPath.lastPathComponent as NSString).deletingPathExtension
-        let outRel = InspectorFileSecurity.uniqueExportRelativePath(
-            stem: stem,
-            suffix: asJPEG ? "_compressed" : "_export",
-            ext: asJPEG ? "jpg" : "png",
-            directory: dir,
-            workspaceRoot: workspace.rootURL
-        )
+        assetExportTask = Task { @MainActor in
+            defer {
+                isExportingAsset = false
+                assetExportTask = nil
+            }
+            let outData: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
+                guard !Task.isCancelled else { return nil }
+                let img: UIImage?
+                if let cgImage {
+                    img = UIImage(cgImage: cgImage, scale: scale, orientation: orientation)
+                } else {
+                    img = UIImage(data: fallbackData)
+                }
+                guard let img else { return nil }
+                return asJPEG
+                    ? img.jpegData(compressionQuality: quality)
+                    : img.pngData()
+            }.value
 
-        guard let resolved = InspectorFileSecurity.resolveSafeOutputFile(relativePath: outRel, workspace: workspace) else {
-            errorBanner = preferences.tr("Đường dẫn xuất không hợp lệ.", "Rejected unsafe export path.")
-            return
-        }
+            guard !Task.isCancelled, !BiometricVaultService.shared.isLocked else { return }
+            guard !workspace.isApplyingAgentCheckpoint else {
+                errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
+                return
+            }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
+                  selectedRelativePath == capturedPath else {
+                errorBanner = preferences.tr("Workspace hoặc file đã thay đổi trong lúc xuất ảnh.", "Workspace or selected file changed while exporting image.")
+                return
+            }
+            guard let data = outData else {
+                errorBanner = preferences.tr("Không thể mã hóa ảnh.", "Could not encode image.")
+                return
+            }
 
-        do {
-            try FileManager.default.createDirectory(at: resolved.url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: resolved.url, options: .atomic)
-            workspace.reloadTree()
-            allFiles = InspectorFileSecurity.listSafeWorkspaceFiles(workspace: workspace, includeBinaries: true)
-            errorBanner = nil
-            statusBanner = preferences.tr(
-                "Đã xuất \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))",
-                "Exported \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))"
+            let nsPath = capturedPath as NSString
+            let dir = nsPath.deletingLastPathComponent
+            let stem = (nsPath.lastPathComponent as NSString).deletingPathExtension
+            let outRel = InspectorFileSecurity.uniqueExportRelativePath(
+                stem: stem,
+                suffix: asJPEG ? "_compressed" : "_export",
+                ext: asJPEG ? "jpg" : "png",
+                directory: dir,
+                workspaceRoot: workspace.rootURL
             )
-        } catch {
-            errorBanner = error.localizedDescription
+
+            guard let resolved = InspectorFileSecurity.resolveSafeOutputFile(relativePath: outRel, workspace: workspace) else {
+                errorBanner = preferences.tr("Đường dẫn xuất không hợp lệ.", "Rejected unsafe export path.")
+                return
+            }
+
+            do {
+                try FileManager.default.createDirectory(at: resolved.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: resolved.url, options: .atomic)
+                workspace.reloadTree()
+                allFiles = InspectorFileSecurity.listSafeWorkspaceFiles(workspace: workspace, includeBinaries: true)
+                errorBanner = nil
+                statusBanner = preferences.tr(
+                    "Đã xuất \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))",
+                    "Exported \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))"
+                )
+            } catch {
+                errorBanner = error.localizedDescription
+            }
         }
     }
 

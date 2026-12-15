@@ -66,6 +66,7 @@ public struct OpenFolderHubSheet: View {
                     ForEach(workspace.availableWorkspaces, id: \.path) { folderURL in
                         let isActive = folderURL.standardizedFileURL.path == workspace.rootURL.standardizedFileURL.path
                         Button {
+                            guard !BiometricVaultService.shared.isLocked else { return }
                             workspace.switchWorkspaceFolder(to: folderURL, hasSecurityScope: false)
                             dismiss()
                         } label: {
@@ -109,9 +110,12 @@ public struct OpenFolderHubSheet: View {
                 if onOpenGitHubRepos != nil {
                     Section {
                         Button {
+                            guard !BiometricVaultService.shared.isLocked else { return }
+                            let openRepos = onOpenGitHubRepos
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                onOpenGitHubRepos?()
+                                guard !BiometricVaultService.shared.isLocked else { return }
+                                openRepos?()
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -227,6 +231,7 @@ public struct OpenFolderHubSheet: View {
                 placeholder: L10n.tr("Ví dụ: MyWebApp", "e.g. MyWebApp"),
                 confirmTitle: L10n.tr("Tạo & Mở", "Create & Open")
             ) {
+                guard !BiometricVaultService.shared.isLocked else { return }
                 let name = newFolderNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty {
                     workspace.createNewProjectWorkspace(named: name)
@@ -239,17 +244,33 @@ public struct OpenFolderHubSheet: View {
         }
     }
 
+    private func releaseLockedResources(_ resources: [PickedDocumentResource]) {
+        for resource in resources where resource.hasSecurityScope {
+            resource.url.stopAccessingSecurityScopedResource()
+        }
+    }
+
     private func startFolderFilesImport() {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let targetName = importFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         dismiss()
         NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folderFilesCopy, initialDelay: 0.32) { resources in
+            guard !BiometricVaultService.shared.isLocked else {
+                releaseLockedResources(resources)
+                return
+            }
             _ = workspace.importCopiedItemsIntoProjectFolder(folderName: targetName, resources: resources)
         }
     }
 
     private func startZipImport() {
+        guard !BiometricVaultService.shared.isLocked else { return }
         dismiss()
         NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .zip, initialDelay: 0.32) { resources in
+            guard !BiometricVaultService.shared.isLocked else {
+                releaseLockedResources(resources)
+                return
+            }
             if let first = resources.first {
                 _ = workspace.importAndOpenZip(from: first.url, hasSecurityScope: first.hasSecurityScope)
             }
@@ -257,9 +278,14 @@ public struct OpenFolderHubSheet: View {
     }
 
     private func startExternalSystemFolderPicker() {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let reopen = onRequestReopenHub
         dismiss()
         NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folder, initialDelay: 0.32) { resources in
+            guard !BiometricVaultService.shared.isLocked else {
+                releaseLockedResources(resources)
+                return
+            }
             guard let first = resources.first else { return }
             workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope)
             if !workspace.lastFolderOpenSucceeded && workspace.lastFolderOpenError != nil {

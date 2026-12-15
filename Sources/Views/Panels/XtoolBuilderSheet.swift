@@ -2,6 +2,76 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private final class XtoolTemporaryPickedFileTracker: ObservableObject, @unchecked Sendable {
+    private let lock = NSLock()
+    private var trackedURLs: Set<URL> = []
+    private var inUseURLs: Set<URL> = []
+    private var isDismissed: Bool = false
+
+    func track(_ url: URL) {
+        lock.lock()
+        isDismissed = false
+        trackedURLs.insert(url)
+        lock.unlock()
+    }
+
+    func releasePreviousIfUnused(_ url: URL?) {
+        guard let url else { return }
+        lock.lock()
+        let shouldRemove = !inUseURLs.contains(url) && trackedURLs.remove(url) != nil
+        lock.unlock()
+        if shouldRemove {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func beginUsing(_ urls: [URL]) {
+        lock.lock()
+        for url in urls {
+            inUseURLs.insert(url)
+        }
+        lock.unlock()
+    }
+
+    func endUsing(_ urls: [URL]) {
+        var toDelete: [URL] = []
+        lock.lock()
+        for url in urls {
+            inUseURLs.remove(url)
+            if isDismissed && trackedURLs.remove(url) != nil {
+                toDelete.append(url)
+            }
+        }
+        lock.unlock()
+        for url in toDelete {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func markDismissedAndCleanupUnused() {
+        lock.lock()
+        isDismissed = true
+        let toRemove = trackedURLs.subtracting(inUseURLs)
+        trackedURLs.subtract(toRemove)
+        lock.unlock()
+        for url in toRemove {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    deinit {
+        let remaining: Set<URL>
+        lock.lock()
+        remaining = trackedURLs
+        trackedURLs.removeAll()
+        inUseURLs.removeAll()
+        lock.unlock()
+        for url in remaining {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
 public struct XtoolBuilderSheet: View {
     @ObservedObject var xtoolService: XtoolBuildService
     @ObservedObject var workspace: WorkspaceManager
@@ -17,10 +87,16 @@ public struct XtoolBuilderSheet: View {
     @State private var templateNotice: String? = nil
     @State private var syncNotice: String? = nil
 
+    // Cached workspace inspection (avoids filesystem I/O in SwiftUI body)
+    @State private var isXtoolProject: Bool = false
+    @State private var manifest: XtoolManifestSummary = XtoolManifestSummary()
+    @State private var workspaceDylibs: [URL] = []
+
     // On-device IPA + Dylib Injection state
     @State private var pickedIPAURL: URL? = nil
     @State private var pickedDylibURL: URL? = nil
     @State private var injectNotice: String? = nil
+    @StateObject private var tempFileTracker = XtoolTemporaryPickedFileTracker()
 
     public init(
         xtoolService: XtoolBuildService,
@@ -37,9 +113,6 @@ public struct XtoolBuilderSheet: View {
     }
 
     public var body: some View {
-        let isXtoolProject = xtoolService.isXtoolWorkspace(workspace.rootURL)
-        let manifest = xtoolService.inspectWorkspace(workspace.rootURL)
-
         CompatibleNavigationContainer {
             Form {
                 // MARK: - 1. xtool Workspace Status & Build Action
@@ -133,7 +206,7 @@ public struct XtoolBuilderSheet: View {
                                     "Đã tạo dự án xtool '\(appNameInput)' trong \(workspace.rootURL.lastPathComponent).",
                                     "Created xtool project '\(appNameInput)' in \(workspace.rootURL.lastPathComponent)."
                                 )
-                                xtoolService.refreshLocalPackages(in: workspace.rootURL)
+                                refreshWorkspaceInspection()
                             }
                         } label: {
                             Label(preferences.tr("Khởi Tạo Dự Án xtool 1 Chạm", "1-Tap Scaffold xtool Project"), systemImage: "doc.badge.plus")
@@ -180,6 +253,7 @@ public struct XtoolBuilderSheet: View {
                             in: workspace,
                             isEnglish: preferences.appLanguage != .vietnamese
                         )
+                        refreshWorkspaceInspection()
                     } label: {
                         Label(
                             preferences.tr("Đồng bộ Package.swift <-> xtool.yml", "Sync Package.swift <-> xtool.yml"),
@@ -232,7 +306,12 @@ public struct XtoolBuilderSheet: View {
 
                     Button {
                         NativeDocumentPickerPresenter.shared.presentCustomFilePicker(allowedExtensions: ["ipa", "zip"]) { url in
+                            let previous = pickedIPAURL
+                            tempFileTracker.track(url)
                             pickedIPAURL = url
+                            if previous != url {
+                                tempFileTracker.releasePreviousIfUnused(previous)
+                            }
                         }
                     } label: {
                         HStack {
@@ -247,7 +326,12 @@ public struct XtoolBuilderSheet: View {
 
                     Button {
                         NativeDocumentPickerPresenter.shared.presentCustomFilePicker(allowedExtensions: ["dylib"]) { url in
+                            let previous = pickedDylibURL
+                            tempFileTracker.track(url)
                             pickedDylibURL = url
+                            if previous != url {
+                                tempFileTracker.releasePreviousIfUnused(previous)
+                            }
                         }
                     } label: {
                         HStack {
@@ -260,7 +344,6 @@ public struct XtoolBuilderSheet: View {
                         }
                     }
 
-                    let workspaceDylibs = discoverWorkspaceFiles(withExtension: "dylib")
                     if !workspaceDylibs.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -269,7 +352,11 @@ public struct XtoolBuilderSheet: View {
                                     .foregroundColor(.secondary)
                                 ForEach(workspaceDylibs, id: \.path) { url in
                                     Button(url.lastPathComponent) {
+                                        let previous = pickedDylibURL
                                         pickedDylibURL = url
+                                        if previous != url {
+                                            tempFileTracker.releasePreviousIfUnused(previous)
+                                        }
                                     }
                                     .font(.system(size: 11, design: .monospaced))
                                     .padding(.horizontal, 8)
@@ -299,7 +386,10 @@ public struct XtoolBuilderSheet: View {
                     Button {
                         guard let ipaURL = pickedIPAURL, let dylibURL = pickedDylibURL else { return }
                         injectNotice = nil
+                        let tracker = tempFileTracker
+                        tracker.beginUsing([ipaURL, dylibURL])
                         Task {
+                            defer { tracker.endUsing([ipaURL, dylibURL]) }
                             let resultURL = await xtoolService.injectDylibIntoIPA(
                                 ipaURL: ipaURL,
                                 dylibURL: dylibURL,
@@ -312,6 +402,7 @@ public struct XtoolBuilderSheet: View {
                                 runner: runner
                             )
                             workspace.reloadTree()
+                            refreshWorkspaceInspection()
                             if let resultURL {
                                 injectNotice = preferences.tr(
                                     "Đã xuất \(resultURL.lastPathComponent) vào packages/!",
@@ -365,7 +456,11 @@ public struct XtoolBuilderSheet: View {
                                 Spacer()
                                 if item.name.lowercased().hasSuffix(".ipa") {
                                     Button(preferences.tr("Chọn", "Use")) {
+                                        let previous = pickedIPAURL
                                         pickedIPAURL = item.localURL
+                                        if previous != item.localURL {
+                                            tempFileTracker.releasePreviousIfUnused(previous)
+                                        }
                                     }
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .padding(.horizontal, 10)
@@ -407,14 +502,38 @@ public struct XtoolBuilderSheet: View {
                 }
             }
             .onAppear {
-                xtoolService.refreshLocalPackages(in: workspace.rootURL)
+                refreshWorkspaceInspection()
                 if pickedIPAURL == nil {
                     pickedIPAURL = discoverWorkspaceFiles(withExtension: "ipa").first
                 }
                 if pickedDylibURL == nil {
-                    pickedDylibURL = discoverWorkspaceFiles(withExtension: "dylib").first
+                    pickedDylibURL = workspaceDylibs.first
                 }
             }
+            .onChange(of: workspace.rootURL) { _ in
+                refreshWorkspaceInspection()
+            }
+            .onChange(of: xtoolService.isBuilding) { building in
+                if !building {
+                    refreshWorkspaceInspection()
+                }
+            }
+            .onChange(of: xtoolService.downloadedArtifacts) { _ in
+                refreshWorkspaceInspection(refreshPackages: false)
+            }
+            .onDisappear {
+                tempFileTracker.markDismissedAndCleanupUnused()
+            }
+        }
+    }
+
+    private func refreshWorkspaceInspection(refreshPackages: Bool = true) {
+        let root = workspace.rootURL
+        isXtoolProject = xtoolService.isXtoolWorkspace(root)
+        manifest = xtoolService.inspectWorkspace(root)
+        workspaceDylibs = discoverWorkspaceFiles(withExtension: "dylib")
+        if refreshPackages {
+            xtoolService.refreshLocalPackages(in: root)
         }
     }
 

@@ -128,7 +128,12 @@ def install(root):
                     with (root.parent / 'runtime.lock').open('a') as shared:
                         fcntl.flock(shared, fcntl.LOCK_EX)
                         if not binary.exists():
-                            os.replace(unpack, binary.parents[4])
+                            runtime_dir = binary.parents[4]
+                            if runtime_dir.is_symlink() or runtime_dir.is_file():
+                                runtime_dir.unlink()
+                            elif runtime_dir.exists():
+                                shutil.rmtree(runtime_dir)
+                            os.replace(unpack, runtime_dir)
                 finally:
                     shutil.rmtree(stage, ignore_errors=True)
             atomic(root / 'install.json', dict(state='ready', version=VERSION))
@@ -179,7 +184,7 @@ class CodexRPC:
             self.process.stdin.flush()
 
     def request(self, method, params=None, timeout=30):
-        if self.process.poll() is not None:
+        if self.process.poll() is not None or not self.reader.is_alive():
             raise RuntimeError('Codex App Server stopped')
         with self.lock:
             self.sequence += 1
@@ -221,6 +226,11 @@ class CodexRPC:
         except Exception:
             pass
         finally:
+            try:
+                if self.process.poll() is None:
+                    self.process.terminate()
+            except OSError:
+                pass
             with self.lock:
                 for waiter in list(self.waiters.values()):
                     try:
@@ -326,7 +336,9 @@ class CodexRPC:
             target = request.get('workspaceId')
             if not isinstance(target, str) or not target or len(target) > 200:
                 raise ValueError('Invalid workspace selection')
-            if self.challenge or any(j['state'] in ('queued', 'running') for j in self.jobs.values()):
+            with self.lock:
+                busy = bool(self.challenge) or any(j['state'] in ('queued', 'running') for j in self.jobs.values())
+            if busy:
                 raise ValueError('Finish or cancel the active login/chat before switching workspace')
             current = self.workspaces(refresh=True)
             if current['selectedWorkspaceId'] != request.get('expectedWorkspaceId'):
@@ -358,12 +370,20 @@ class CodexRPC:
                 self.challenge = None
             return dict(cancelled=True)
         if action == 'logout':
-            for job in list(self.jobs.values()):
-                if job['state'] in ('queued', 'running'):
-                    self.interrupt(job['id'])
-            if self.challenge:
-                self.request('account/login/cancel', dict(loginId=self.challenge['loginId']))
+            with self.lock:
+                active_ids = [job['id'] for job in self.jobs.values() if job['state'] in ('queued', 'running')]
+                challenge = self.challenge
                 self.challenge = None
+            for job_id in active_ids:
+                try:
+                    self.interrupt(job_id)
+                except Exception:
+                    pass
+            if challenge:
+                try:
+                    self.request('account/login/cancel', dict(loginId=challenge['loginId']))
+                except Exception:
+                    pass
             self.request('account/logout')
             return dict(signedOut=True)
         if action == 'models':
@@ -442,30 +462,52 @@ class CodexRPC:
             if cancel:
                 self.interrupt(job['id'])
             deadline = time.monotonic() + 1200
-            while job['state'] in ('queued', 'running') and time.monotonic() < deadline:
-                time.sleep(0.3)
-            if job['state'] in ('queued', 'running'):
-                self.interrupt(job['id'])
+            while True:
                 with self.lock:
-                    job.update(state='failed', detail='Codex chat exceeded 20 minutes')
-                    self.save_job(job)
+                    still_active = job['state'] in ('queued', 'running')
+                if not still_active or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.3)
+            with self.lock:
+                timed_out = job['state'] in ('queued', 'running')
+            if timed_out:
+                try:
+                    self.interrupt(job['id'])
+                except Exception:
+                    pass
+                with self.lock:
+                    if job['state'] in ('queued', 'running'):
+                        job.update(state='failed', detail='Codex chat exceeded 20 minutes')
+                        self.save_job(job)
         except Exception as error:
             with self.lock:
                 job.update(state='failed', detail=str(error)[:1200])
                 self.save_job(job)
         finally:
-            if job.get('threadId'):
+            with self.lock:
+                thread_id = job.get('threadId')
+            if thread_id:
                 try:
-                    self.request('thread/archive', dict(threadId=job['threadId']), timeout=10)
+                    self.request('thread/archive', dict(threadId=thread_id), timeout=10)
                 except Exception:
                     pass
-            paths = sorted((self.root / 'jobs').glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
+            def safe_mtime(p):
+                try:
+                    return p.stat().st_mtime
+                except OSError:
+                    return -1
+            paths = sorted((self.root / 'jobs').glob('*.json'), key=safe_mtime, reverse=True)
             for path in paths[20:]:
-                active = self.jobs.get(path.stem)
-                if not active or active['state'] not in ('queued', 'running'):
-                    path.unlink(missing_ok=True)
-                    with self.lock:
+                with self.lock:
+                    active = self.jobs.get(path.stem)
+                    removable = not active or active['state'] not in ('queued', 'running')
+                    if removable:
                         self.jobs.pop(path.stem, None)
+                if removable:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def interrupt(self, operation):
         with self.lock:
@@ -516,27 +558,40 @@ def serve(root):
         path = root / 's'
         path.unlink(missing_ok=True)
         rpc = CodexRPC(root)
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
         try:
             with Server(str(path), Handler) as server:
                 path.chmod(0o600)
                 server.rpc = rpc
                 server.action_lock = threading.Lock()
+                shutting_down = threading.Event()
+                def handle_sigterm(*_):
+                    if not shutting_down.is_set():
+                        shutting_down.set()
+                        threading.Thread(target=server.shutdown, daemon=True).start()
+                signal.signal(signal.SIGTERM, handle_sigterm)
                 atomic(root / 'bridge-revision.json', dict(revision=BRIDGE_REVISION))
                 def monitor():
                     last_prune = time.monotonic()
-                    while True:
+                    while not shutting_down.is_set():
                         time.sleep(1)
+                        if shutting_down.is_set():
+                            return
                         now = time.monotonic()
                         if now - last_prune >= 60:
                             prune_stale_requests(root)
                             last_prune = now
-                        active = any(j['state'] in ('queued', 'running') for j in list(rpc.jobs.values()))
-                        if rpc.process.poll() is not None or (now - rpc.last_activity > 1800 and not active and rpc.challenge is None):
+                        with rpc.lock:
+                            active = any(j['state'] in ('queued', 'running') for j in rpc.jobs.values())
+                            has_challenge = rpc.challenge is not None
+                        if rpc.process.poll() is not None or not rpc.reader.is_alive() or (now - rpc.last_activity > 1800 and not active and not has_challenge):
+                            shutting_down.set()
                             server.shutdown()
                             return
                 threading.Thread(target=monitor, daemon=True).start()
                 server.serve_forever()
         finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
             rpc.close()
             path.unlink(missing_ok=True)
 

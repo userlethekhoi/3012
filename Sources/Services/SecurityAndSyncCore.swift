@@ -1834,6 +1834,7 @@ public enum CrossDeviceSyncCore {
         "3012.showInvisibles": .bool,
         "3012.codeFolding": .bool,
         "3012.codeCompletion": .bool,
+        "3012.editor.enableInlineGhostText.v1": .bool,
         "3012.liveDiagnostics": .bool,
         "3012.autoSave": .bool,
         "3012.formatOnSave": .bool,

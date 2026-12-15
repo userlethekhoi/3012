@@ -1,5 +1,6 @@
 """3012 foreground runner. No shell PID guessing or killing by program name."""
 import ctypes
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,114 +37,157 @@ def descendants():
         owned |= added
 
 
-def run(root):
-    # A child escaping its process group is adopted here on Linux, not by init.
-    if sys.platform.startswith('linux'):
-        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
-            raise RuntimeError('Linux child subreaper is required')
-    request = json.loads((root / 'request.json').read_text())
-    deadline = time.monotonic() + max(0.1, min(float(request['timeout']), 180))
-    lease = max(0.5, min(float(request.get('lease', 20)), 60))
-    stopped = []
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda *_: stopped.append(True))
-    process = None
-    output = bytearray()
-    truncated = False
-    reason = 'exited'
-    selector = selectors.DefaultSelector()
+def cleanup_inputs(root):
+    shutil.rmtree(root / 'project', ignore_errors=True)
+    for name in ('stdin', 'request.json'):
+        (root / name).unlink(missing_ok=True)
+
+
+def read_status(root):
+    status_path = root / 'status.json'
+    if not status_path.exists():
+        return None
     try:
-        if (root / 'cancel').exists():
-            reason = 'stopped'
-            returncode = 130
-        else:
-            with (root / 'stdin').open('rb') as source:
-                process = subprocess.Popen(['/bin/sh', '-c', request['command']], cwd=root / 'project',
-                    stdin=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-            os.set_blocking(process.stdout.fileno(), False)
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while True:
-                for key, _ in selector.select(0.04):
-                    try:
-                        data = os.read(key.fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if data:
-                        room = 262144 - len(output)
-                        output.extend(data[:room])
-                        truncated |= len(data) > room
-                    else:
-                        selector.unregister(key.fileobj)
-                if stopped or (root / 'cancel').exists():
+        parsed = json.loads(status_path.read_text())
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def run(root):
+    with (root / 'supervisor.lock').open('a') as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        lock_file.write(f'{os.getpid()}\n')
+        lock_file.flush()
+        try:
+            stopped = []
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, lambda *_: stopped.append(True))
+            process = None
+            output = bytearray()
+            truncated = False
+            reason = 'exited'
+            returncode = 1
+            selector = selectors.DefaultSelector()
+            try:
+                # A child escaping its process group is adopted here on Linux, not by init.
+                if sys.platform.startswith('linux'):
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+                    libc.prctl.restype = ctypes.c_int
+                    if libc.prctl(36, 1, 0, 0, 0) != 0:
+                        raise RuntimeError('Linux child subreaper is required')
+                request = json.loads((root / 'request.json').read_text())
+                deadline = time.monotonic() + max(0.1, min(float(request['timeout']), 180))
+                lease = max(0.5, min(float(request.get('lease', 20)), 60))
+                if (root / 'cancel').exists():
                     reason = 'stopped'
-                    break
-                if time.monotonic() >= deadline:
-                    reason = 'timeout'
-                    break
-                try:
-                    expired = time.time() - (root / 'lease').stat().st_mtime > lease
-                except FileNotFoundError:
-                    expired = True
-                if expired:
-                    reason = 'disconnected'
-                    break
-                if process.poll() is not None:
-                    # Drain all remaining buffered pipe bytes before closing stdout.
-                    if selector.get_map():
-                        fd = process.stdout.fileno()
-                        while True:
+                    returncode = 130
+                else:
+                    with (root / 'stdin').open('rb') as source:
+                        process = subprocess.Popen(['/bin/sh', '-c', request['command']], cwd=root / 'project',
+                            stdin=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                    os.set_blocking(process.stdout.fileno(), False)
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        for key, _ in selector.select(0.04):
                             try:
-                                data = os.read(fd, 65536)
+                                data = os.read(key.fd, 65536)
                             except BlockingIOError:
+                                continue
+                            if data:
+                                room = 262144 - len(output)
+                                output.extend(data[:room])
+                                truncated |= len(data) > room
+                            else:
+                                selector.unregister(key.fileobj)
+                        if stopped or (root / 'cancel').exists():
+                            reason = 'stopped'
+                            break
+                        if time.monotonic() >= deadline:
+                            reason = 'timeout'
+                            break
+                        try:
+                            expired = time.time() - (root / 'lease').stat().st_mtime > lease
+                        except FileNotFoundError:
+                            expired = True
+                        if expired:
+                            reason = 'disconnected'
+                            break
+                        if process.poll() is not None:
+                            # Drain remaining buffered pipe bytes with a hard bound so background writers cannot spin forever.
+                            if selector.get_map():
+                                fd = process.stdout.fileno()
+                                for _ in range(64):
+                                    if stopped or (root / 'cancel').exists() or time.monotonic() >= deadline:
+                                        break
+                                    try:
+                                        data = os.read(fd, 65536)
+                                    except BlockingIOError:
+                                        break
+                                    if not data:
+                                        break
+                                    room = 262144 - len(output)
+                                    output.extend(data[:room])
+                                    truncated |= len(data) > room
+                                    if truncated:
+                                        break
+                            break
+                    returncode = process.poll()
+            finally:
+                if process is not None:
+                    # Always clean children, including a background child of a successful shell.
+                    def terminate(sig):
+                        if process.returncode is None:
+                            try:
+                                os.killpg(process.pid, sig)
+                            except (ProcessLookupError, PermissionError):
+                                pass
+                        for pid in descendants():
+                            try:
+                                os.kill(pid, sig)
+                            except (ProcessLookupError, PermissionError):
+                                pass
+                    terminate(signal.SIGTERM)
+                    grace = time.monotonic() + 0.3
+                    while time.monotonic() < grace:
+                        if process.returncode is None:
+                            process.poll()
+                        if process.returncode is not None:
+                            try:
+                                while os.waitpid(-1, os.WNOHANG)[0] > 0:
+                                    pass
+                            except ChildProcessError:
+                                pass
+                            if not descendants():
                                 break
-                            if not data:
-                                break
-                            room = 262144 - len(output)
-                            output.extend(data[:room])
-                            truncated |= len(data) > room
-                    break
-            returncode = process.poll()
-    finally:
-        if process is not None:
-            # Always clean children, including a background child of a successful shell.
-            def terminate(sig):
-                try:
-                    os.killpg(process.pid, sig)
-                except ProcessLookupError:
-                    pass
-                for pid in descendants():
-                    try:
-                        os.kill(pid, sig)
-                    except ProcessLookupError:
-                        pass
-            terminate(signal.SIGTERM)
-            grace = time.monotonic() + 0.3
-            while time.monotonic() < grace:
-                process.poll()
-                time.sleep(0.02)
-            terminate(signal.SIGKILL)
-            process.wait()
-            # Reap adopted orphans. Keep the acknowledgment pending until none remain.
-            reap_deadline = time.monotonic() + 5.0
-            while time.monotonic() < reap_deadline:
-                try:
-                    pid, _ = os.waitpid(-1, os.WNOHANG)
-                    if pid == 0:
-                        terminate(signal.SIGKILL)
                         time.sleep(0.02)
-                    else:
-                        continue
-                except ChildProcessError:
-                    break
-            selector.close()
-            process.stdout.close()
-        # Delete the source/input before publishing the completion acknowledgment.
-        shutil.rmtree(root / 'project', ignore_errors=True)
-        for name in ('stdin', 'request.json'):
-            (root / name).unlink(missing_ok=True)
-    code = {'stopped': 130, 'timeout': 124, 'disconnected': 125}.get(reason, returncode)
-    atomic_json(root / 'status.json', dict(state='finished', reason=reason, exitCode=code,
-        output=output.decode('utf-8', errors='replace') + ('\n[Output truncated at 256 KiB]' if truncated else '')))
+                    if process.returncode is None or descendants():
+                        terminate(signal.SIGKILL)
+                    if process.returncode is None:
+                        process.wait()
+                    # Reap adopted orphans. Keep the acknowledgment pending until none remain.
+                    reap_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < reap_deadline:
+                        try:
+                            pid, _ = os.waitpid(-1, os.WNOHANG)
+                            if pid == 0:
+                                terminate(signal.SIGKILL)
+                                time.sleep(0.02)
+                            else:
+                                continue
+                        except ChildProcessError:
+                            break
+                selector.close()
+                if process is not None and process.stdout is not None:
+                    process.stdout.close()
+                # Delete the source/input before publishing the completion acknowledgment.
+                cleanup_inputs(root)
+            code = {'stopped': 130, 'timeout': 124, 'disconnected': 125}.get(reason, returncode)
+            atomic_json(root / 'status.json', dict(state='finished', reason=reason, exitCode=code,
+                output=output.decode('utf-8', errors='replace') + ('\n[Output truncated at 256 KiB]' if truncated else '')))
+        except Exception as error:
+            atomic_json(root / 'status.json', dict(state='finished', reason='error', exitCode=1, output=str(error)))
 
 
 def main():
@@ -158,7 +202,39 @@ def main():
         if action == 'cancel':
             (root / 'cancel').touch()
         (root / 'lease').touch()
-        print((root / 'status.json').read_text() if (root / 'status.json').exists() else '{"state":"running"}')
+        status = read_status(root)
+        if status is not None and status.get('state') != 'running':
+            print(json.dumps(status))
+            return
+        lock_path = root / 'supervisor.lock'
+        started = False
+        try:
+            started = lock_path.exists() and lock_path.stat().st_size > 0
+        except OSError:
+            started = False
+        if started or (status is not None and status.get('state') == 'running'):
+            with lock_path.open('a') as lock_file:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    print(json.dumps(status) if status is not None else '{"state":"running"}')
+                    return
+                status = read_status(root)
+                if status is not None and status.get('state') != 'running':
+                    print(json.dumps(status))
+                    return
+                cleanup_inputs(root)
+                cancelled = action == 'cancel' or (root / 'cancel').exists()
+                recovered = dict(
+                    state='finished',
+                    reason='stopped' if cancelled else 'error',
+                    exitCode=130 if cancelled else 1,
+                    output='Supervisor exited unexpectedly (process terminated or OOM-killed).'
+                )
+                atomic_json(root / 'status.json', recovered)
+                print(json.dumps(recovered))
+                return
+        print('{"state":"running"}')
     else:
         raise ValueError('Unknown operation')
 

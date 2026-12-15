@@ -50,6 +50,12 @@ public enum MCPServiceError: LocalizedError, Sendable {
 }
 
 private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let originalHost: String
     private let originalPort: Int
     private let authHeaderName: String
@@ -58,7 +64,7 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
     private var _didFinishMetrics = false
     private var _didConnectToNonPublicIP = false
     private var _blockedPeerIP: String?
-    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var didConnectToNonPublicIP: Bool {
         stateLock.lock()
@@ -78,23 +84,30 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         return _didFinishMetrics
     }
 
-    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
         stateLock.lock()
         if _didFinishMetrics {
             stateLock.unlock()
-            return false
+            return .alreadyFinished
         }
-        _metricsWaiter = continuation
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
         stateLock.unlock()
-        return true
+        return .installed
     }
 
-    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+    private func drainMetricsWaiters() {
         stateLock.lock()
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
         stateLock.unlock()
-        return waiter
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
     }
 
     private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
@@ -106,23 +119,33 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
             }
         }
         _didFinishMetrics = true
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
         stateLock.unlock()
-        waiter?.resume()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
-        if hasFinishedMetrics() { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if !installMetricsWaiter(continuation) {
-                continuation.resume()
-                return
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
             }
-            Task.detached(priority: .utility) { [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                self?.takeMetricsWaiter()?.resume()
-            }
+        } onCancel: {
+            self.drainMetricsWaiters()
         }
     }
 
@@ -191,6 +214,14 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
             }
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        drainMetricsWaiters()
     }
 }
 
@@ -693,8 +724,9 @@ public final class MCPClientService: ObservableObject {
                 break
             }
         }
-        await delegate.waitForMetricsIfNeeded()
-        if delegate.didConnectToNonPublicIP {
+        try Task.checkCancellation()
+        let metricsFinished = await delegate.waitForMetricsIfNeeded()
+        if !metricsFinished || delegate.didConnectToNonPublicIP {
             throw MCPServiceError.dnsBlocked(delegate.blockedPeerIP ?? host)
         }
 

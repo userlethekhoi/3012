@@ -190,6 +190,67 @@ private struct CASWorkspaceScan: Sendable {
 }
 
 private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let stateLock = NSLock()
+    private var _didConnectToBlockedPeerIP = false
+    private var _didFinishMetrics = false
+    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+
+    var didConnectToBlockedPeerIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToBlockedPeerIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if _didFinishMetrics {
+            return false
+        }
+        _metricsWaiter = continuation
+        return true
+    }
+
+    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+        stateLock.lock()
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        return waiter
+    }
+
+    private func recordMetricsCheck(blocked: Bool) {
+        stateLock.lock()
+        if blocked {
+            _didConnectToBlockedPeerIP = true
+        }
+        _didFinishMetrics = true
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        waiter?.resume()
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
+        if hasFinishedMetrics() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !installMetricsWaiter(continuation) {
+                continuation.resume()
+                return
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.takeMetricsWaiter()?.resume()
+            }
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -203,6 +264,28 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             newRequest: request,
             completionHandler: completionHandler
         )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var blocked = false
+        for tx in metrics.transactionMetrics {
+            guard let rawAddress = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !Self.isAllowedPeerIPAddress(rawAddress) {
+                blocked = true
+                break
+            }
+        }
+        if blocked {
+            task.cancel()
+        }
+        recordMetricsCheck(blocked: blocked)
     }
 
     private struct Origin: Equatable {
@@ -310,6 +393,34 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
         }
+        // IPv4-compatible IPv6 ::a.b.c.d (::/96, preserving ::1 loopback for local self-hosted builds)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            let isLoopback = bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1
+            if !isLoopback {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+            }
+        }
+        // NAT64 well-known prefix 64:ff9b::/96
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        return false
+    }
+
+    static func isAllowedPeerIPAddress(_ rawAddress: String) -> Bool {
+        let clean = cleanHostLiteral(rawAddress)
+        guard !clean.isEmpty else { return false }
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &v4) == 1 {
+            return !isBlockedMetadataOrLinkLocalIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &v6) == 1 {
+            return !isBlockedMetadataOrLinkLocalIPv6(v6)
+        }
         return false
     }
 
@@ -378,6 +489,7 @@ private final class TheosBoundedDownloadDelegate: NSObject, URLSessionDownloadDe
     private var pendingResult: Result<Outcome, Error>?
     private var isResolved = false
     private var exceededLimit = false
+    private var blockedPeerIP = false
     private var movedToStaging = false
     private var moveError: Error?
     private weak var activeTask: URLSessionDownloadTask?
@@ -433,6 +545,7 @@ private final class TheosBoundedDownloadDelegate: NSObject, URLSessionDownloadDe
         lock.lock()
         guard !isResolved else {
             lock.unlock()
+            try? FileManager.default.removeItem(at: stagingURL)
             return
         }
         isResolved = true
@@ -444,6 +557,26 @@ private final class TheosBoundedDownloadDelegate: NSObject, URLSessionDownloadDe
         }
         lock.unlock()
         cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        for tx in metrics.transactionMetrics {
+            guard let rawAddress = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !TheosRedirectValidatingDelegate.isAllowedPeerIPAddress(rawAddress) {
+                lock.lock()
+                blockedPeerIP = true
+                lock.unlock()
+                task.cancel()
+                return
+            }
+        }
     }
 
     func urlSession(
@@ -511,6 +644,11 @@ private final class TheosBoundedDownloadDelegate: NSObject, URLSessionDownloadDe
             }
             try fm.moveItem(at: location, to: stagingURL)
             lock.lock()
+            if isResolved {
+                lock.unlock()
+                try? fm.removeItem(at: stagingURL)
+                return
+            }
             movedToStaging = true
             lock.unlock()
         } catch {
@@ -523,10 +661,20 @@ private final class TheosBoundedDownloadDelegate: NSObject, URLSessionDownloadDe
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let wasExceeded = exceededLimit
+        let wasBlockedPeer = blockedPeerIP
         let didMove = movedToStaging
         let capturedMoveError = moveError
         lock.unlock()
 
+        if wasBlockedPeer {
+            try? FileManager.default.removeItem(at: stagingURL)
+            resolve(.failure(NSError(
+                domain: "TheosBuildService",
+                code: -1003,
+                userInfo: [NSLocalizedDescriptionKey: "Blocked download from link-local or cloud metadata address."]
+            )))
+            return
+        }
         if wasExceeded {
             try? FileManager.default.removeItem(at: stagingURL)
             resolve(.success(.exceededSizeLimit))
@@ -1271,6 +1419,7 @@ public final class TheosBuildService: ObservableObject {
     }
 
     public func cancelBuild() {
+        buildGeneration &+= 1
         let jobToCancel = activeJobID
         let cancelBase = activeBuildBaseURL ?? normalizedBaseURL()
         activeJobID = nil
@@ -1695,8 +1844,14 @@ public final class TheosBuildService: ObservableObject {
             // Poll job logs & status with resilient retry across transient drops
             var consecutivePollFailures = 0
             let maxConsecutivePollFailures = 8
+            let pollDeadline = Date().addingTimeInterval(20 * 60)
 
             while !Task.isCancelled && (job.state == "queued" || job.state == "running") {
+                if Date() >= pollDeadline {
+                    appendLog("\n[3012] Quá thời gian chờ build tối đa trên máy chủ (20 phút).\n", runner: runner)
+                    buildStatusText = "Build quá thời gian (20 phút)"
+                    return
+                }
                 if consecutivePollFailures == 0 {
                     if job.state == "queued" {
                         let pos = job.position ?? 1
@@ -1708,6 +1863,11 @@ public final class TheosBuildService: ObservableObject {
 
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if Task.isCancelled { return }
+                if Date() >= pollDeadline {
+                    appendLog("\n[3012] Quá thời gian chờ build tối đa trên máy chủ (20 phút).\n", runner: runner)
+                    buildStatusText = "Build quá thời gian (20 phút)"
+                    return
+                }
 
                 let pollBase = activeBuildBaseURL ?? primaryBase
                 do {
@@ -1725,7 +1885,9 @@ public final class TheosBuildService: ObservableObject {
 
                     let pHttp = pollResult.response
                     if !(200...299).contains(pHttp.statusCode) {
-                        if Self.isTransientGatewayStatus(pHttp.statusCode) && consecutivePollFailures < maxConsecutivePollFailures {
+                        if Self.isTransientGatewayStatus(pHttp.statusCode)
+                            && consecutivePollFailures < maxConsecutivePollFailures
+                            && Date() < pollDeadline {
                             consecutivePollFailures += 1
                             buildStatusText = "Mạng chập chờn — đang giữ phiên build (\(consecutivePollFailures)/\(maxConsecutivePollFailures))..."
                             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1761,7 +1923,9 @@ public final class TheosBuildService: ObservableObject {
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    if Self.isTransientNetworkError(error) && consecutivePollFailures < maxConsecutivePollFailures {
+                    if Self.isTransientNetworkError(error)
+                        && consecutivePollFailures < maxConsecutivePollFailures
+                        && Date() < pollDeadline {
                         consecutivePollFailures += 1
                         if consecutivePollFailures == 1 {
                             appendLog("\n[3012] Mạng tạm gián đoạn, đang giữ phiên build và kết nối lại...\n", runner: runner)
@@ -1783,10 +1947,10 @@ public final class TheosBuildService: ObservableObject {
 
                 var savedNames: [String] = []
                 for f in files {
+                    if Task.isCancelled { return }
                     let dlBase = activeBuildBaseURL ?? primaryBase
-                    let safeName = (f.name as NSString).lastPathComponent
-                    guard !safeName.isEmpty, safeName != ".", safeName != ".." else { continue }
-                    let outURL = packagesDir.appendingPathComponent(safeName)
+                    guard Self.isSafeSingleArtifactFileName(f.name) else { continue }
+                    let outURL = packagesDir.appendingPathComponent(f.name)
                     let ok = try await downloadTheosArtifactToFile(
                         baseURL: dlBase,
                         jobID: validatedJobID,
@@ -1795,7 +1959,7 @@ public final class TheosBuildService: ObservableObject {
                         runner: runner
                     )
                     if ok {
-                        savedNames.append(safeName)
+                        savedNames.append(f.name)
                     }
                 }
 
@@ -1846,6 +2010,7 @@ public final class TheosBuildService: ObservableObject {
         ) else {
             return
         }
+        guard !Task.isCancelled else { return }
 
         let remoteDir = prepared.remoteDir
         lastRemoteBuildDir = remoteDir
@@ -1979,6 +2144,7 @@ public final class TheosBuildService: ObservableObject {
         ) else {
             return
         }
+        guard !Task.isCancelled else { return }
 
         let remoteDir = prepared.remoteDir
         lastRemoteBuildDir = remoteDir
@@ -2002,6 +2168,7 @@ public final class TheosBuildService: ObservableObject {
         make -j2 package FINALPACKAGE=1 \(schemeArg) 2>&1
         """
         let vpsOutput = await sshService.executeCommandOnVPS(buildScript)
+        guard !Task.isCancelled else { return }
         appendLog(vpsOutput + "\n", runner: runner)
 
         if vpsOutput.hasPrefix("[SSH Error]")
@@ -2026,6 +2193,7 @@ public final class TheosBuildService: ObservableObject {
         runner: CodeRunnerService,
         workspace: WorkspaceManager?
     ) async -> (remoteDir: String, mountedLive: Bool)? {
+        guard !Task.isCancelled else { return nil }
         let dirtyBeforeSave: [(URL, String)] = workspace?.openTabs
             .filter(\.isDirty)
             .map { ($0.fileURL, $0.content) } ?? []
@@ -2038,6 +2206,7 @@ public final class TheosBuildService: ObservableObject {
         if let mountedRemote = sshService.remoteDirectoryBound(to: workspaceRoot) {
             buildStatusText = "Đang đồng bộ SFTP tab vừa lưu..."
             await sshService.flushPendingSFTPWrites(extraDirtyFiles: dirtyBeforeSave)
+            guard !Task.isCancelled else { return nil }
             lastRemoteBuildDir = mountedRemote
             appendLog("[3012] Dự án đang mở trực tiếp từ VPS (\(mountedRemote)) — không cần gửi file zip.\n", runner: runner)
             return (mountedRemote, true)
@@ -2046,11 +2215,13 @@ public final class TheosBuildService: ObservableObject {
         buildStatusText = "Đang kiểm tra file thay đổi (SHA-256 delta)..."
         let slug = Self.sanitizeRemoteSlug(workspaceRoot.lastPathComponent)
         let homeOut = await sshService.executeCommandOnVPS("printf '%s' \"$HOME\"").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Task.isCancelled else { return nil }
         let homeBase = (homeOut.isEmpty || homeOut.contains("[SSH Error]") || !homeOut.hasPrefix("/")) ? "/tmp" : homeOut
         let remoteProjDir = "\(homeBase)/3012-Workspaces/\(slug)"
         let quotedProjDir = SSHWorkspaceService.shellQuote(remoteProjDir)
 
         let mkdirOut = await sshService.executeCommandOnVPS("mkdir -p \(quotedProjDir)")
+        guard !Task.isCancelled else { return nil }
         if mkdirOut.contains("[Process exited with code") || mkdirOut.hasPrefix("[SSH Error]") {
             appendLog(mkdirOut + "\n", runner: runner)
             buildStatusText = "Không tạo được workspace trên VPS"
@@ -2060,9 +2231,11 @@ public final class TheosBuildService: ObservableObject {
         let localFiles = await Task.detached(priority: .userInitiated) {
             Self.collectCleanLocalFiles(in: workspaceRoot)
         }.value
+        guard !Task.isCancelled else { return nil }
 
         let hashCmd = "cd \(quotedProjDir) && find . -type f ! -path './.theos/*' ! -path './packages/*' ! -path './.git/*' -exec sha256sum {} + 2>/dev/null || true"
         let hashOut = await sshService.executeCommandOnVPS(hashCmd)
+        guard !Task.isCancelled else { return nil }
         var remoteHashes: [String: String] = [:]
         for line in hashOut.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2083,6 +2256,7 @@ public final class TheosBuildService: ObservableObject {
         if !staleRemoteFiles.isEmpty {
             var idx = 0
             while idx < staleRemoteFiles.count {
+                guard !Task.isCancelled else { return nil }
                 let slice = staleRemoteFiles[idx..<min(idx + 40, staleRemoteFiles.count)]
                 let joinedArgs = slice.map { SSHWorkspaceService.shellQuote("./\($0)") }.joined(separator: " ")
                 _ = await sshService.executeCommandOnVPS("cd \(quotedProjDir) && rm -f \(joinedArgs)")
@@ -2101,6 +2275,7 @@ public final class TheosBuildService: ObservableObject {
             if !neededDirs.isEmpty {
                 var dIdx = 0
                 while dIdx < neededDirs.count {
+                    guard !Task.isCancelled else { return nil }
                     let slice = neededDirs[dIdx..<min(dIdx + 40, neededDirs.count)]
                     let joinedDirs = slice.map { SSHWorkspaceService.shellQuote($0) }.joined(separator: " ")
                     _ = await sshService.executeCommandOnVPS("cd \(quotedProjDir) && mkdir -p \(joinedDirs)")
@@ -2108,15 +2283,18 @@ public final class TheosBuildService: ObservableObject {
                 }
             }
 
-            let totalBytes = changedFiles.reduce(0) { $0 + $1.data.count }
-            let kb = max(1, totalBytes / 1024)
+            let totalBytes = changedFiles.reduce(Int64(0)) { $0 + $1.sizeBytes }
+            let kb = max(1, Int(totalBytes / 1024))
             appendLog("[3012] Đồng bộ delta \(changedFiles.count)/\(localFiles.count) file thay đổi (\(kb) KB) -> \(remoteProjDir)...\n", runner: runner)
             buildStatusText = "Đang đồng bộ \(changedFiles.count) file thay đổi..."
 
             for file in changedFiles {
+                guard !Task.isCancelled else { return nil }
                 do {
-                    try await sshService.uploadDataViaSFTP(data: file.data, remotePath: "\(remoteProjDir)/\(file.relPath)")
+                    let fileData = try Data(contentsOf: file.fileURL)
+                    try await sshService.uploadDataViaSFTP(data: fileData, remotePath: "\(remoteProjDir)/\(file.relPath)")
                 } catch {
+                    if Task.isCancelled { return nil }
                     appendLog("[3012] Lỗi upload SFTP (\(file.relPath)): \(error.localizedDescription)\n", runner: runner)
                     buildStatusText = "Lỗi đồng bộ SFTP"
                     return nil
@@ -2124,6 +2302,7 @@ public final class TheosBuildService: ObservableObject {
             }
         }
 
+        guard !Task.isCancelled else { return nil }
         lastRemoteBuildDir = remoteProjDir
         return (remoteProjDir, false)
     }
@@ -2135,6 +2314,7 @@ public final class TheosBuildService: ObservableObject {
         runner: CodeRunnerService,
         onWorkspaceChanged: @escaping () -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         guard sshService.isConnected else {
             buildStatusText = "Chưa kết nối SSH VPS"
             return
@@ -2159,6 +2339,7 @@ public final class TheosBuildService: ObservableObject {
         }
         """
         let listOut = await sshService.executeCommandOnVPS(findCmd)
+        guard !Task.isCancelled else { return }
         let baseRemote = searchDir.hasSuffix("/") ? String(searchDir.dropLast()) : searchDir
         var seenNames: Set<String> = []
         let remoteArtifacts: [String] = listOut
@@ -2195,14 +2376,21 @@ public final class TheosBuildService: ObservableObject {
 
         var fetched: [String] = []
         for path in remoteArtifacts {
+            if Task.isCancelled { return }
             let fileName = (path as NSString).lastPathComponent
             guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
             if let decoded = try? await sshService.downloadDataViaSFTP(remotePath: path) {
-                try? decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
-                fetched.append(fileName)
+                if Task.isCancelled { return }
+                do {
+                    try decoded.write(to: packagesDir.appendingPathComponent(fileName), options: .atomic)
+                    fetched.append(fileName)
+                } catch {
+                    appendLog("[3012] Không ghi được \(fileName): \(error.localizedDescription)\n", runner: runner)
+                }
             }
         }
 
+        guard !Task.isCancelled else { return }
         refreshLocalPackages(in: localWorkspaceRoot)
         if fetched.isEmpty {
             buildStatusText = "Không tải được .deb/.dylib từ VPS"
@@ -2220,6 +2408,7 @@ public final class TheosBuildService: ObservableObject {
         runner: CodeRunnerService,
         onWorkspaceChanged: @escaping () -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         let fm = FileManager.default
         let workflowPath = workspaceRoot.appendingPathComponent(".github/workflows/theos-build.yml")
         try? fm.createDirectory(at: workflowPath.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -2228,10 +2417,13 @@ public final class TheosBuildService: ObservableObject {
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanTheosZipData(workspaceRoot: workspaceRoot)
         }).value else {
-            appendLog("[3012] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
-            buildStatusText = "Lỗi nén .zip"
+            if !Task.isCancelled {
+                appendLog("[3012] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
+                buildStatusText = "Lỗi nén .zip"
+            }
             return
         }
+        guard !Task.isCancelled else { return }
 
         let packagesDir = workspaceRoot.appendingPathComponent("packages", isDirectory: true)
         try? fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
@@ -2579,9 +2771,11 @@ public final class TheosBuildService: ObservableObject {
                 }
             }
 
+            let redirectDelegate = TheosRedirectValidatingDelegate()
             let session = Self.makeEphemeralTheosSession(
                 requestTimeout: requestTimeout,
-                resourceTimeout: resourceTimeout
+                resourceTimeout: resourceTimeout,
+                delegate: redirectDelegate
             )
             var sessionCompletedCleanly = false
             defer {
@@ -2593,11 +2787,45 @@ public final class TheosBuildService: ObservableObject {
             }
 
             do {
+                let maxResponseBytes = 8 * 1024 * 1024
                 let (data, resp): (Data, URLResponse)
                 if let resolvedUploadURL {
                     (data, resp) = try await session.upload(for: req, fromFile: resolvedUploadURL)
                 } else {
-                    (data, resp) = try await session.data(for: req)
+                    let (asyncBytes, response) = try await session.bytes(for: req)
+                    if response.expectedContentLength > Int64(maxResponseBytes) {
+                        asyncBytes.task.cancel()
+                        throw NSError(
+                            domain: "TheosBuildService",
+                            code: 413,
+                            userInfo: [NSLocalizedDescriptionKey: "Build server response exceeds 8 MiB limit."]
+                        )
+                    }
+                    var collected = Data()
+                    if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxResponseBytes) {
+                        collected.reserveCapacity(Int(response.expectedContentLength))
+                    }
+                    for try await byte in asyncBytes {
+                        try Task.checkCancellation()
+                        if collected.count >= maxResponseBytes {
+                            asyncBytes.task.cancel()
+                            throw NSError(
+                                domain: "TheosBuildService",
+                                code: 413,
+                                userInfo: [NSLocalizedDescriptionKey: "Build server response exceeds 8 MiB limit."]
+                            )
+                        }
+                        collected.append(byte)
+                    }
+                    (data, resp) = (collected, response)
+                }
+                await redirectDelegate.waitForMetricsIfNeeded()
+                if redirectDelegate.didConnectToBlockedPeerIP {
+                    throw NSError(
+                        domain: "TheosBuildService",
+                        code: -1003,
+                        userInfo: [NSLocalizedDescriptionKey: "Blocked connection to link-local or cloud metadata address."]
+                    )
                 }
                 guard let http = resp as? HTTPURLResponse else {
                     throw URLError(.badServerResponse)
@@ -2649,10 +2877,15 @@ public final class TheosBuildService: ObservableObject {
         destinationURL: URL,
         runner: CodeRunnerService
     ) async throws -> Bool {
-        guard Self.isValidJobID(jobID) else {
+        guard Self.isValidJobID(jobID),
+              Self.isSafeSingleArtifactFileName(fileName) else {
             return false
         }
-        let encodedFile = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+        let segmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let encodedFile = fileName.addingPercentEncoding(withAllowedCharacters: segmentAllowed),
+              !encodedFile.isEmpty else {
+            return false
+        }
         var rawBase = baseURL.absoluteString
         while rawBase.hasSuffix("/") { rawBase.removeLast() }
         guard let url = URL(string: "\(rawBase)/v1/builds/\(jobID)/files/\(encodedFile)") else {
@@ -2768,6 +3001,18 @@ public final class TheosBuildService: ObservableObject {
     }
 
     // MARK: - Helpers & Streaming CAS Scanner
+    nonisolated private static func isSafeSingleArtifactFileName(_ fileName: String) -> Bool {
+        guard !fileName.isEmpty,
+              fileName != ".",
+              fileName != "..",
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains("\0") else {
+            return false
+        }
+        return true
+    }
+
     nonisolated private static func isValidJobID(_ raw: String) -> Bool {
         guard !raw.isEmpty, raw.count <= 128 else { return false }
         return raw.unicodeScalars.allSatisfy { scalar in
@@ -3120,8 +3365,9 @@ public final class TheosBuildService: ObservableObject {
 
     private struct LocalDeltaFile: Sendable {
         let relPath: String
+        let fileURL: URL
+        let sizeBytes: Int64
         let sha256Hex: String
-        let data: Data
     }
 
     nonisolated private static func sanitizeRemoteSlug(_ raw: String) -> String {
@@ -3168,6 +3414,7 @@ public final class TheosBuildService: ObservableObject {
         }
 
         for case let url as URL in enumerator {
+            if Task.isCancelled { break }
             let name = url.lastPathComponent
             let lowerName = name.lowercased()
             if isSymbolicLinkViaLstat(url) {
@@ -3195,10 +3442,31 @@ public final class TheosBuildService: ObservableObject {
             if isSensitiveTheosPackagingPath(relPath: rel, itemName: name, isDirectory: false) {
                 continue
             }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let digest = SHA256.hash(data: data)
+            guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
+            var hasher = SHA256()
+            var fileSize: Int64 = 0
+            var readFailed = false
+            do {
+                defer { try? fh.close() }
+                while true {
+                    if Task.isCancelled {
+                        readFailed = true
+                        break
+                    }
+                    let chunk: Data? = try autoreleasepool {
+                        try fh.read(upToCount: 262_144)
+                    }
+                    guard let slice = chunk, !slice.isEmpty else { break }
+                    hasher.update(data: slice)
+                    fileSize += Int64(slice.count)
+                }
+            } catch {
+                readFailed = true
+            }
+            if readFailed { continue }
+            let digest = hasher.finalize()
             let hex = digest.map { String(format: "%02x", $0) }.joined()
-            results.append(LocalDeltaFile(relPath: rel, sha256Hex: hex, data: data))
+            results.append(LocalDeltaFile(relPath: rel, fileURL: url, sizeBytes: fileSize, sha256Hex: hex))
         }
         return results
     }

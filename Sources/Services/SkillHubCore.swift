@@ -142,12 +142,10 @@ public enum SkillHubCore {
 
         let lines = normalized.components(separatedBy: "\n")
         var idx = 0
-        if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
-            idx = 1
-            while idx < lines.count {
-                let line = lines[idx].trimmingCharacters(in: .whitespaces)
-                idx += 1
-                if line == "---" { break }
+        if lines.first?.trimmingCharacters(in: .whitespaces) == "---",
+           let closingIdx = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {
+            for fmIdx in 1..<closingIdx {
+                let line = lines[fmIdx].trimmingCharacters(in: .whitespaces)
                 guard let colon = line.firstIndex(of: ":") else { continue }
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let val = line[line.index(after: colon)...].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
@@ -166,6 +164,7 @@ public enum SkillHubCore {
                     break
                 }
             }
+            idx = closingIdx + 1
         }
 
         if idx < lines.count {

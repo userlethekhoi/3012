@@ -1218,6 +1218,99 @@ public enum MultiDBQueryCore {
         return devOpsPipeCappedPreservingExit(timed, bytes: 524288)
     }
 
+    /// Builds a shell command that reads any non-empty database password from stdin (`_3012_DB_PWD`)
+    /// so plaintext credentials are NEVER embedded into the remote shell command string or `/proc/*/cmdline`.
+    /// When a password is supplied, the caller must write `stdinSecretLine` to the remote process stdin.
+    public static func buildQueryCommandWithStdinPassword(
+        config: DBConnectionConfig,
+        query: String,
+        password: String? = nil
+    ) -> (command: String, stdinSecretLine: String?)? {
+        guard isValidHost(config.host),
+              (1...65535).contains(config.port),
+              isValidField(config.username, allowEmpty: config.engine == .redis),
+              isValidField(config.database, allowEmpty: config.engine != .postgres) else {
+            return nil
+        }
+
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty,
+              trimmedQuery.utf8.count <= maxQueryBytes,
+              !trimmedQuery.unicodeScalars.contains(where: { $0.value == 0 }) else {
+            return nil
+        }
+
+        let effectivePassword = password ?? ""
+        if !effectivePassword.isEmpty {
+            if effectivePassword.unicodeScalars.contains(where: { $0.value == 0 || $0.value == 10 || $0.value == 13 }) {
+                return nil
+            }
+        }
+
+        let qHost = devOpsShellSingleQuote(config.host)
+        let qUser = devOpsShellSingleQuote(config.username)
+        let qDb = devOpsShellSingleQuote(config.database)
+        let hasPassword = !effectivePassword.isEmpty
+
+        let envVarName: String
+        let innerCommand: String
+
+        switch config.engine {
+        case .postgres:
+            envVarName = "PGPASSWORD"
+            let qQuery = devOpsShellSingleQuote(trimmedQuery)
+            innerCommand = "psql -v ON_ERROR_STOP=1 -h \(qHost) -p \(config.port) -U \(qUser) -d \(qDb) -A -F \"$(printf '\\t')\" --pset=footer=off -c \(qQuery) < /dev/null"
+
+        case .mysql:
+            envVarName = "MYSQL_PWD"
+            let qQuery = devOpsShellSingleQuote(trimmedQuery)
+            if config.database.isEmpty {
+                innerCommand = "mysql --batch -h \(qHost) -P \(config.port) -u \(qUser) -e \(qQuery) < /dev/null"
+            } else {
+                innerCommand = "mysql --batch -h \(qHost) -P \(config.port) -u \(qUser) \(qDb) -e \(qQuery) < /dev/null"
+            }
+
+        case .redis:
+            guard let tokens = tokenizeRedisCommand(trimmedQuery),
+                  let commandName = tokens.first,
+                  isValidRedisCommandName(commandName) else {
+                return nil
+            }
+            if !config.database.isEmpty {
+                guard config.database.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                      let dbIndex = Int(config.database),
+                      (0...255).contains(dbIndex) else {
+                    return nil
+                }
+            }
+            envVarName = "REDISCLI_AUTH"
+            var parts: [String] = [
+                "redis-cli",
+                "--no-auth-warning",
+                "-h", qHost,
+                "-p", "\(config.port)"
+            ]
+            if !config.database.isEmpty {
+                parts.append(contentsOf: ["-n", config.database])
+            }
+            if !config.username.isEmpty {
+                parts.append(contentsOf: ["--user", qUser])
+            }
+            for token in tokens {
+                parts.append(devOpsShellSingleQuote(token))
+            }
+            innerCommand = parts.joined(separator: " ") + " < /dev/null"
+        }
+
+        let timed = devOpsWrapWithTimeout(innerCommand, envPrefix: "", seconds: 15)
+        let capped = devOpsPipeCappedPreservingExit(timed, bytes: 524288)
+        if hasPassword {
+            let fullCommand = "IFS= read -r _3012_DB_PWD || exit 1; export \(envVarName)=\"$_3012_DB_PWD\"; unset _3012_DB_PWD; \(capped)"
+            return (command: fullCommand, stdinSecretLine: effectivePassword + "\n")
+        }
+        return (command: capped, stdinSecretLine: nil)
+    }
+
     public static func parseTabularOutput(_ output: String, engine: DBEngineKind) -> DBQueryResult {
         let normalized = devOpsStripANSI(output).replacingOccurrences(of: "\r\n", with: "\n")
         var rawLines = normalized.components(separatedBy: "\n")

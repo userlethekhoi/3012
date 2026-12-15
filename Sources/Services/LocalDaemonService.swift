@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import UIKit
@@ -777,6 +778,12 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     private final class DaemonHTTPRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private enum WaiterInstallResult {
+            case installed
+            case alreadyFinished
+            case cancelled
+        }
+
         let initialWasLocalhost: Bool
         let allowedLiveServerPort: Int?
         let originalScheme: String
@@ -786,6 +793,8 @@ public final class LocalDaemonService: ObservableObject {
         private let stateLock = NSLock()
         private var _didBlockUnsafeRedirect = false
         private var _didConnectToNonPublicIP = false
+        private var _didFinishMetrics = false
+        private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
         var didBlockUnsafeRedirect: Bool {
             stateLock.lock()
@@ -809,6 +818,82 @@ public final class LocalDaemonService: ObservableObject {
             stateLock.lock()
             _didConnectToNonPublicIP = true
             stateLock.unlock()
+        }
+
+        private func hasFinishedMetrics() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _didFinishMetrics
+        }
+
+        private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
+            stateLock.lock()
+            if _didFinishMetrics {
+                stateLock.unlock()
+                return .alreadyFinished
+            }
+            if Task.isCancelled {
+                stateLock.unlock()
+                return .cancelled
+            }
+            _metricsWaiters.append(continuation)
+            stateLock.unlock()
+            return .installed
+        }
+
+        private func markMetricsFinished() {
+            stateLock.lock()
+            _didFinishMetrics = true
+            let waiters = _metricsWaiters
+            _metricsWaiters.removeAll()
+            stateLock.unlock()
+            for waiter in waiters {
+                waiter.resume(returning: true)
+            }
+        }
+
+        private func drainMetricsWaiters() {
+            stateLock.lock()
+            let waiters = _metricsWaiters
+            _metricsWaiters.removeAll()
+            let finished = _didFinishMetrics
+            stateLock.unlock()
+            for waiter in waiters {
+                waiter.resume(returning: finished)
+            }
+        }
+
+        func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+            if hasFinishedMetrics() { return true }
+            if Task.isCancelled { return hasFinishedMetrics() }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    switch installMetricsWaiter(continuation) {
+                    case .installed:
+                        Task.detached(priority: .utility) { [weak self] in
+                            try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                            self?.drainMetricsWaiters()
+                        }
+                    case .alreadyFinished:
+                        continuation.resume(returning: true)
+                    case .cancelled:
+                        continuation.resume(returning: false)
+                    }
+                }
+            } onCancel: {
+                self.drainMetricsWaiters()
+            }
+        }
+
+        private static func normalizedIPString(_ raw: String) -> String {
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
+                cleaned = String(cleaned.dropFirst().dropLast())
+            }
+            if let pct = cleaned.firstIndex(of: "%") {
+                cleaned = String(cleaned[..<pct])
+            }
+            return cleaned
         }
 
         private static func effectivePort(for url: URL) -> Int? {
@@ -891,15 +976,45 @@ public final class LocalDaemonService: ObservableObject {
             task: URLSessionTask,
             didFinishCollecting metrics: URLSessionTaskMetrics
         ) {
-            guard !initialWasLocalhost else { return }
+            defer { markMetricsFinished() }
             for tx in metrics.transactionMetrics {
-                if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
-                    if !LocalDaemonService.isPublicRemoteIPAddress(remoteIP) {
+                guard let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !remoteIP.isEmpty else {
+                    continue
+                }
+                let txURL = tx.request.url
+                let txHost = txURL?.host?.lowercased() ?? ""
+                let txIsAllowedLoopback = initialWasLocalhost
+                    && txURL?.scheme?.lowercased() == "http"
+                    && (txHost == "127.0.0.1" || txHost == "localhost")
+                    && allowedLiveServerPort != nil
+                    && txURL?.port == allowedLiveServerPort
+                if txIsAllowedLoopback {
+                    let normalized = Self.normalizedIPString(remoteIP)
+                    if normalized != "127.0.0.1" && normalized != "::1" && normalized != "::ffff:127.0.0.1" {
                         markUnsafeRemoteIP()
                         task.cancel()
                         return
                     }
+                    continue
                 }
+                if !LocalDaemonService.isPublicRemoteIPAddress(remoteIP) {
+                    markUnsafeRemoteIP()
+                    task.cancel()
+                    return
+                }
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            if error == nil {
+                markMetricsFinished()
+            } else {
+                drainMetricsWaiters()
             }
         }
     }
@@ -1048,7 +1163,9 @@ public final class LocalDaemonService: ObservableObject {
             }
             data.append(byte)
         }
-        if redirectGuard.didBlockUnsafeRedirect || redirectGuard.didConnectToNonPublicIP {
+        try Task.checkCancellation()
+        let metricsOK = await redirectGuard.waitForMetricsIfNeeded()
+        if !metricsOK || redirectGuard.didBlockUnsafeRedirect || redirectGuard.didConnectToNonPublicIP {
             throw DaemonHTTPError.blockedURL
         }
         return (data, response)

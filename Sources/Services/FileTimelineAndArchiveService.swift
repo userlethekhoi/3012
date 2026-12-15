@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -141,6 +142,7 @@ public enum SafeZipExtractor {
             do {
                 defer { try? handle.close() }
                 _ = try archive.extract(entry, skipCRC32: false) { chunk in
+                    try Task.checkCancellation()
                     let chunkLen = Int64(chunk.count)
                     entryBytes += chunkLen
                     if entryBytes > maxSingleFileBytes {
@@ -653,8 +655,14 @@ public final class FileTimelineAndArchiveService: ObservableObject {
             let parentPrefix = parentCanon == "/" ? "/" : parentCanon + "/"
 
             var targetFolder = parentDir.appendingPathComponent(preferredFolderName, isDirectory: true)
-            if fm.fileExists(atPath: targetFolder.path) {
-                targetFolder = parentDir.appendingPathComponent("\(preferredFolderName)-\(Int(Date().timeIntervalSince1970) % 10000)", isDirectory: true)
+            var suffixCounter = 0
+            while SafeZipExtractor.fileTypeViaLstat(targetFolder.path) != nil {
+                suffixCounter += 1
+                let shortTag = String(UUID().uuidString.prefix(6)).lowercased()
+                targetFolder = parentDir.appendingPathComponent(
+                    "\(preferredFolderName)-\(suffixCounter)-\(shortTag)",
+                    isDirectory: true
+                )
             }
             guard WorkspaceManager.canonicalPath(targetFolder).hasPrefix(parentPrefix) else {
                 throw SafeZipExtractor.ExtractionError.pathEscapesDestination(preferredFolderName)
@@ -680,54 +688,60 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         guard SafeZipExtractor.fileTypeViaLstat(sourceRoot.path) == UInt32(S_IFDIR) else {
             throw SafeZipExtractor.ExtractionError.invalidArchive
         }
-        try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: false)
 
-        let srcCanon = WorkspaceManager.canonicalPath(sourceRoot)
-        let srcPrefix = srcCanon == "/" ? "/" : srcCanon + "/"
-        let dstCanon = WorkspaceManager.canonicalPath(destinationRoot)
-        let dstPrefix = dstCanon == "/" ? "/" : dstCanon + "/"
+        do {
+            let srcCanon = WorkspaceManager.canonicalPath(sourceRoot)
+            let srcPrefix = srcCanon == "/" ? "/" : srcCanon + "/"
+            let dstCanon = WorkspaceManager.canonicalPath(destinationRoot)
+            let dstPrefix = dstCanon == "/" ? "/" : dstCanon + "/"
 
-        guard let enumerator = fm.enumerator(
-            at: sourceRoot,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        ) else {
-            throw SafeZipExtractor.ExtractionError.invalidArchive
-        }
-
-        for case let itemURL as URL in enumerator {
-            guard let fileType = SafeZipExtractor.fileTypeViaLstat(itemURL.path) else { continue }
-            if fileType == UInt32(S_IFLNK) {
-                throw SafeZipExtractor.ExtractionError.symlinkNotAllowed(itemURL.lastPathComponent)
-            }
-            let name = itemURL.lastPathComponent
-            let isDir = (fileType == UInt32(S_IFDIR))
-            if name == "__MACOSX" || name == ".DS_Store" {
-                if isDir { enumerator.skipDescendants() }
-                continue
+            guard let enumerator = fm.enumerator(
+                at: sourceRoot,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            ) else {
+                throw SafeZipExtractor.ExtractionError.invalidArchive
             }
 
-            let itemCanon = WorkspaceManager.canonicalPath(itemURL)
-            guard itemCanon.hasPrefix(srcPrefix) else {
-                throw SafeZipExtractor.ExtractionError.pathEscapesDestination(name)
-            }
-            let relPath = String(itemCanon.dropFirst(srcPrefix.count))
-            guard AgentFilePatchEngine.isSafeRelativePath(relPath) else {
-                throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
-            }
+            for case let itemURL as URL in enumerator {
+                try Task.checkCancellation()
+                guard let fileType = SafeZipExtractor.fileTypeViaLstat(itemURL.path) else { continue }
+                if fileType == UInt32(S_IFLNK) {
+                    throw SafeZipExtractor.ExtractionError.symlinkNotAllowed(itemURL.lastPathComponent)
+                }
+                let name = itemURL.lastPathComponent
+                let isDir = (fileType == UInt32(S_IFDIR))
+                if name == "__MACOSX" || name == ".DS_Store" {
+                    if isDir { enumerator.skipDescendants() }
+                    continue
+                }
 
-            let targetURL = destinationRoot.appendingPathComponent(relPath, isDirectory: isDir)
-            let targetCanon = WorkspaceManager.canonicalPath(targetURL)
-            guard targetCanon.hasPrefix(dstPrefix) else {
-                throw SafeZipExtractor.ExtractionError.pathEscapesDestination(relPath)
-            }
+                let itemCanon = WorkspaceManager.canonicalPath(itemURL)
+                guard itemCanon.hasPrefix(srcPrefix) else {
+                    throw SafeZipExtractor.ExtractionError.pathEscapesDestination(name)
+                }
+                let relPath = String(itemCanon.dropFirst(srcPrefix.count))
+                guard AgentFilePatchEngine.isSafeRelativePath(relPath) else {
+                    throw SafeZipExtractor.ExtractionError.unsafeEntryPath(relPath)
+                }
 
-            if isDir {
-                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
-            } else if fileType == UInt32(S_IFREG) {
-                try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                _ = try streamCopySingleFile(from: itemURL, to: targetURL, maxBytes: 50 * 1024 * 1024)
+                let targetURL = destinationRoot.appendingPathComponent(relPath, isDirectory: isDir)
+                let targetCanon = WorkspaceManager.canonicalPath(targetURL)
+                guard targetCanon.hasPrefix(dstPrefix) else {
+                    throw SafeZipExtractor.ExtractionError.pathEscapesDestination(relPath)
+                }
+
+                if isDir {
+                    try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                } else if fileType == UInt32(S_IFREG) {
+                    try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    _ = try streamCopySingleFile(from: itemURL, to: targetURL, maxBytes: 50 * 1024 * 1024)
+                }
             }
+        } catch {
+            try? fm.removeItem(at: destinationRoot)
+            throw error
         }
     }
 

@@ -1645,7 +1645,7 @@ public struct SecurityVaultSyncSheet: View {
 
     private func generateSyncBundleExport() {
         let rawMap = readCandidateDefaultsMapForExport()
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.8.0"
         let (bundle, scrubbedCount) = CrossDeviceSyncCore.exportBundle(
             from: rawMap,
             appVersion: appVersion

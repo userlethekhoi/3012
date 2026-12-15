@@ -2,9 +2,18 @@ import SafariServices
 import SwiftUI
 import UIKit
 
-private struct GitHubSafariURLItem: Identifiable {
-    let id = UUID()
-    let url: URL
+private enum GitHubSheetRoute: Identifiable {
+    case safari(URL)
+    case prReview(owner: String, repo: String, pr: GitHubPullRequestItem)
+
+    var id: String {
+        switch self {
+        case .safari(let url):
+            return "safari:\(url.absoluteString)"
+        case .prReview(let owner, let repo, let pr):
+            return "pr:\(owner)/\(repo)#\(pr.id)"
+        }
+    }
 }
 
 private struct InAppSafariBrowserView: UIViewControllerRepresentable {
@@ -60,7 +69,7 @@ public struct GitHubAccountAndReposSheet: View {
     @State private var selectedTab: Int
     @State private var patInput: String = ""
     @State private var showCustomOAuthConfig: Bool = false
-    @State private var safariTarget: GitHubSafariURLItem? = nil
+    @State private var activeSheet: GitHubSheetRoute? = nil
 
     // Repositories Tab State
     @State private var repoSearchText: String = ""
@@ -84,6 +93,9 @@ public struct GitHubAccountAndReposSheet: View {
 
     // Actions CI & Releases Tab State
     @State private var ciRepoInput: String = ""
+    @State private var lastRepoInputForReset: String = ""
+    @State private var ciLoadedRepo: (owner: String, repo: String)? = nil
+    @State private var ciFetchGeneration: Int = 0
     @State private var ciRuns: [GitHubWorkflowRun] = []
     @State private var ciReleases: [GitHubReleaseItem] = []
     @State private var isLoadingCI: Bool = false
@@ -93,12 +105,15 @@ public struct GitHubAccountAndReposSheet: View {
     // Pull Requests & Issues Pro Tab State
     @State private var prSubMode: Int = 0 // 0 = PRs, 1 = Issues
     @State private var prStateFilter: String = "open"
+    @State private var prLoadedRepo: (owner: String, repo: String)? = nil
+    @State private var prFetchGeneration: Int = 0
+    @State private var issueFetchGeneration: Int = 0
+    @State private var prFilesFetchGeneration: Int = 0
     @State private var pullRequests: [GitHubPullRequestItem] = []
     @State private var issues: [GitHubIssueItem] = []
     @State private var isLoadingPRs: Bool = false
     @State private var prStatusMessage: String? = nil
     @State private var prErrorMessage: String? = nil
-    @State private var selectedPRForReview: GitHubPullRequestItem? = nil
     @State private var selectedPRFiles: [GitHubPRFileChange] = []
     @State private var isLoadingPRFiles: Bool = false
     @State private var prReviewComment: String = ""
@@ -168,12 +183,14 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                 }
             }
-            .sheet(item: $safariTarget) { item in
-                InAppSafariBrowserView(url: item.url)
-                    .ignoresSafeArea()
-            }
-            .sheet(item: $selectedPRForReview) { pr in
-                prReviewDetailSheet(pr: pr)
+            .sheet(item: $activeSheet) { route in
+                switch route {
+                case .safari(let url):
+                    InAppSafariBrowserView(url: url)
+                        .ignoresSafeArea()
+                case .prReview(let owner, let repo, let pr):
+                    prReviewDetailSheet(owner: owner, repo: repo, pr: pr)
+                }
             }
             .onAppear {
                 if publishRepoName.isEmpty {
@@ -190,7 +207,9 @@ public struct GitHubAccountAndReposSheet: View {
                 Task { @MainActor () -> Void in
                     await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: nil)
                     if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
-                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                        let detected = "\(parsed.0)/\(parsed.1)"
+                        lastRepoInputForReset = detected
+                        ciRepoInput = detected
                     }
                     if selectedTab == 3 && !ciRepoInput.isEmpty && ciRuns.isEmpty {
                         await loadActionsAndReleases()
@@ -199,17 +218,29 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                 }
             }
+            .onChange(of: ciRepoInput) { newValue in
+                guard newValue != lastRepoInputForReset else { return }
+                lastRepoInputForReset = newValue
+                clearCachedRepoData()
+            }
+            .onChange(of: githubAuth.activeAccountID) { _ in
+                clearCachedRepoData()
+            }
             .onChange(of: selectedTab) { tab in
                 if tab == 3 {
                     if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
-                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                        let detected = "\(parsed.0)/\(parsed.1)"
+                        lastRepoInputForReset = detected
+                        ciRepoInput = detected
                     }
                     if !ciRepoInput.isEmpty && ciRuns.isEmpty && !isLoadingCI {
                         Task { await loadActionsAndReleases() }
                     }
                 } else if tab == 4 {
                     if ciRepoInput.isEmpty, let parsed = parseOwnerRepo(gitService.remoteOriginURL) {
-                        ciRepoInput = "\(parsed.0)/\(parsed.1)"
+                        let detected = "\(parsed.0)/\(parsed.1)"
+                        lastRepoInputForReset = detected
+                        ciRepoInput = detected
                     }
                     if !ciRepoInput.isEmpty && pullRequests.isEmpty && issues.isEmpty && !isLoadingPRs {
                         Task { await loadPRsAndIssues() }
@@ -377,9 +408,7 @@ public struct GitHubAccountAndReposSheet: View {
 
                         HStack(spacing: 8) {
                             IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true, compact: true) {
-                                if let target = URL(string: verificationURI) {
-                                    safariTarget = GitHubSafariURLItem(url: target)
-                                }
+                                openInSafariIfHTTP(verificationURI)
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "safari")
@@ -481,9 +510,7 @@ public struct GitHubAccountAndReposSheet: View {
                     .disabled(githubAuth.isAuthenticating || patInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
-                        if let createTokenURL = URL(string: "https://github.com/settings/tokens/new?description=3012%20Mobile%20IDE&scopes=repo,read:org,user:email,workflow,gist") {
-                            safariTarget = GitHubSafariURLItem(url: createTokenURL)
-                        }
+                        openInSafariIfHTTP("https://github.com/settings/tokens/new?description=3012%20Mobile%20IDE&scopes=repo,read:org,user:email,workflow,gist")
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "safari")
@@ -931,9 +958,9 @@ public struct GitHubAccountAndReposSheet: View {
                     .padding(.vertical, 2)
                     .disabled(gitService.isBusy || publishRepoName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    if let repoLink = publishedRepoURLString, let url = URL(string: repoLink) {
+                    if let repoLink = publishedRepoURLString, validSafariHTTPURL(repoLink) != nil {
                         IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
-                            safariTarget = GitHubSafariURLItem(url: url)
+                            openInSafariIfHTTP(repoLink)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "safari")
@@ -994,9 +1021,9 @@ public struct GitHubAccountAndReposSheet: View {
                     .padding(.vertical, 2)
                     .disabled(gitService.isBusy || !githubAuth.isSignedIn || prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    if let prLink = createdPRURLString, let url = URL(string: prLink) {
+                    if let prLink = createdPRURLString, validSafariHTTPURL(prLink) != nil {
                         IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
-                            safariTarget = GitHubSafariURLItem(url: url)
+                            openInSafariIfHTTP(prLink)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "safari")
@@ -1048,7 +1075,12 @@ public struct GitHubAccountAndReposSheet: View {
                         HStack(spacing: 6) {
                             ForEach(githubAuth.repositories.prefix(8)) { repo in
                                 Button {
-                                    ciRepoInput = repo.fullName
+                                    let targetFullName = repo.fullName
+                                    if ciRepoInput != targetFullName {
+                                        clearCachedRepoData()
+                                        ciRepoInput = targetFullName
+                                    }
+                                    lastRepoInputForReset = targetFullName
                                     Task { await loadActionsAndReleases() }
                                 } label: {
                                     Text(repo.name)
@@ -1119,9 +1151,9 @@ public struct GitHubAccountAndReposSheet: View {
 
                             Spacer()
 
-                            if let url = URL(string: run.htmlURL) {
+                            if validSafariHTTPURL(run.htmlURL) != nil {
                                 Button {
-                                    safariTarget = GitHubSafariURLItem(url: url)
+                                    openInSafariIfHTTP(run.htmlURL)
                                 } label: {
                                     Label("Logs ↗", systemImage: "safari")
                                         .font(.system(size: 11, weight: .semibold))
@@ -1177,9 +1209,9 @@ public struct GitHubAccountAndReposSheet: View {
                                 .lineLimit(2)
                         }
                         ForEach(rel.assets) { asset in
-                            if let url = URL(string: asset.downloadURL) {
+                            if validSafariHTTPURL(asset.downloadURL) != nil {
                                 Button {
-                                    safariTarget = GitHubSafariURLItem(url: url)
+                                    openInSafariIfHTTP(asset.downloadURL)
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: "arrow.down.circle.fill")
@@ -1204,17 +1236,102 @@ public struct GitHubAccountAndReposSheet: View {
         }
     }
 
-    private func parseOwnerRepo(_ raw: String) -> (String, String)? {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasSuffix(".git") { cleaned = String(cleaned.dropLast(4)) }
-        if let range = cleaned.range(of: "github.com/") {
-            cleaned = String(cleaned[range.upperBound...])
-        } else if let range = cleaned.range(of: "github.com:") {
-            cleaned = String(cleaned[range.upperBound...])
+    private func validSafariHTTPURL(_ urlString: String) -> URL? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host,
+              !host.isEmpty,
+              let url = comps.url else {
+            return nil
         }
-        let comps = cleaned.split(separator: "/").map(String.init)
-        guard comps.count >= 2, !comps[0].isEmpty, !comps[1].isEmpty else { return nil }
-        return (comps[0], comps[1])
+        return url
+    }
+
+    private func openInSafariIfHTTP(_ urlString: String) {
+        guard let url = validSafariHTTPURL(urlString) else { return }
+        activeSheet = .safari(url)
+    }
+
+    private func clearCachedRepoData(invalidateActivePRSheet: Bool = true) {
+        ciFetchGeneration &+= 1
+        prFetchGeneration &+= 1
+        issueFetchGeneration &+= 1
+        prFilesFetchGeneration &+= 1
+        ciLoadedRepo = nil
+        ciRuns = []
+        ciReleases = []
+        isLoadingCI = false
+        ciStatusMessage = nil
+        ciErrorMessage = nil
+
+        prLoadedRepo = nil
+        pullRequests = []
+        issues = []
+        isLoadingPRs = false
+        prStatusMessage = nil
+        prErrorMessage = nil
+        selectedPRFiles = []
+        isLoadingPRFiles = false
+        if invalidateActivePRSheet, case .prReview = activeSheet {
+            activeSheet = nil
+        }
+    }
+
+    private func parseOwnerRepo(_ raw: String) -> (owner: String, repo: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let allowedHosts: Set<String> = ["github.com", "www.github.com"]
+        let pathSegment: String
+
+        if trimmed.contains("://") {
+            guard let comps = URLComponents(string: trimmed),
+                  let host = comps.host?.lowercased(),
+                  allowedHosts.contains(host) else {
+                return nil
+            }
+            pathSegment = comps.path
+        } else if let colonIdx = trimmed.firstIndex(of: ":"), !trimmed[..<colonIdx].contains("/") {
+            let hostPart = trimmed[..<colonIdx]
+            let hostOnly: Substring
+            if let atIdx = hostPart.lastIndex(of: "@") {
+                hostOnly = hostPart[hostPart.index(after: atIdx)...]
+            } else {
+                hostOnly = hostPart
+            }
+            guard allowedHosts.contains(hostOnly.lowercased()) else { return nil }
+            pathSegment = String(trimmed[trimmed.index(after: colonIdx)...])
+        } else {
+            let firstSlash = trimmed.firstIndex(of: "/")
+            let firstComponent = firstSlash.map { String(trimmed[..<$0]) } ?? trimmed
+            if firstComponent.contains(".") {
+                guard allowedHosts.contains(firstComponent.lowercased()), let slash = firstSlash else {
+                    return nil
+                }
+                pathSegment = String(trimmed[trimmed.index(after: slash)...])
+            } else {
+                pathSegment = trimmed
+            }
+        }
+
+        let comps = pathSegment
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .split(separator: "/")
+            .map(String.init)
+        guard comps.count >= 2 else { return nil }
+        let owner = comps[0]
+        var repo = comps[1]
+        if repo.lowercased().hasSuffix(".git") {
+            repo = String(repo.dropLast(4))
+        }
+        let isValidSegment: (String) -> Bool = { s in
+            !s.isEmpty && s != "." && s != ".." && !s.contains(" ") && !s.contains("\\")
+        }
+        guard isValidSegment(owner), isValidSegment(repo) else { return nil }
+        return (owner: owner, repo: repo)
     }
 
     private func ciStatusIcon(_ run: GitHubWorkflowRun) -> String {
@@ -1241,29 +1358,45 @@ public struct GitHubAccountAndReposSheet: View {
             ciErrorMessage = preferences.tr("Nhập đúng dạng owner/repo.", "Enter a valid owner/repo.")
             return
         }
+        ciFetchGeneration &+= 1
+        let generation = ciFetchGeneration
+        let accountSnapshot = githubAuth.activeAccountID
         isLoadingCI = true
         ciErrorMessage = nil
         ciStatusMessage = nil
-        defer { isLoadingCI = false }
+        defer {
+            if ciFetchGeneration == generation {
+                isLoadingCI = false
+            }
+        }
         do {
             async let fetchedRuns = githubAuth.fetchWorkflowRuns(owner: owner, repo: repo)
             async let fetchedReleases = githubAuth.fetchReleases(owner: owner, repo: repo)
-            ciRuns = try await fetchedRuns
-            ciReleases = (try? await fetchedReleases) ?? []
+            let runs = try await fetchedRuns
+            let releases = (try? await fetchedReleases) ?? []
+            guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
+            ciLoadedRepo = (owner: owner, repo: repo)
+            ciRuns = runs
+            ciReleases = releases
         } catch {
+            guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
             ciErrorMessage = error.localizedDescription
         }
     }
 
     private func rerunFailedRun(_ run: GitHubWorkflowRun) async {
-        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+        guard let (owner, repo) = ciLoadedRepo ?? parseOwnerRepo(ciRepoInput) else { return }
+        let generation = ciFetchGeneration
+        let accountSnapshot = githubAuth.activeAccountID
         ciErrorMessage = nil
         ciStatusMessage = nil
         do {
             try await githubAuth.rerunFailedJobs(owner: owner, repo: repo, runID: run.id)
+            guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
             ciStatusMessage = preferences.tr("Đã gửi yêu cầu chạy lại #\(run.runNumber).", "Requested re-run for #\(run.runNumber).")
             await loadActionsAndReleases()
         } catch {
+            guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
             ciErrorMessage = error.localizedDescription
         }
     }
@@ -1348,11 +1481,12 @@ public struct GitHubAccountAndReposSheet: View {
 
                             HStack(spacing: 8) {
                                 Button {
+                                    guard let targetRepo = prLoadedRepo ?? parseOwnerRepo(ciRepoInput) else { return }
                                     prErrorMessage = nil
                                     selectedPRFiles = []
                                     prReviewComment = ""
-                                    selectedPRForReview = pr
-                                    Task { await loadFilesForPR(pr) }
+                                    activeSheet = .prReview(owner: targetRepo.owner, repo: targetRepo.repo, pr: pr)
+                                    Task { await loadFilesForPR(pr, owner: targetRepo.owner, repo: targetRepo.repo) }
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "doc.text.magnifyingglass")
@@ -1362,9 +1496,9 @@ public struct GitHubAccountAndReposSheet: View {
                                 }
                                 .buttonStyle(.borderedProminent)
 
-                                if let url = URL(string: pr.htmlURL) {
+                                if validSafariHTTPURL(pr.htmlURL) != nil {
                                     Button {
-                                        safariTarget = GitHubSafariURLItem(url: url)
+                                        openInSafariIfHTTP(pr.htmlURL)
                                     } label: {
                                         Text("Web ↗")
                                             .font(.system(size: 11.5, weight: .semibold))
@@ -1413,9 +1547,9 @@ public struct GitHubAccountAndReposSheet: View {
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
-                                if let url = URL(string: issue.htmlURL) {
+                                if validSafariHTTPURL(issue.htmlURL) != nil {
                                     Button("Web ↗") {
-                                        safariTarget = GitHubSafariURLItem(url: url)
+                                        openInSafariIfHTTP(issue.htmlURL)
                                     }
                                     .font(.caption)
                                     .buttonStyle(.bordered)
@@ -1449,7 +1583,7 @@ public struct GitHubAccountAndReposSheet: View {
         }
     }
 
-    private func prReviewDetailSheet(pr: GitHubPullRequestItem) -> some View {
+    private func prReviewDetailSheet(owner: String, repo: String, pr: GitHubPullRequestItem) -> some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
                 if let err = prErrorMessage, !err.isEmpty {
@@ -1499,7 +1633,7 @@ public struct GitHubAccountAndReposSheet: View {
 
                         HStack(spacing: 8) {
                             Button {
-                                Task { await sendPRReview(pr: pr, event: .approve) }
+                                Task { await sendPRReview(owner: owner, repo: repo, pr: pr, event: .approve) }
                             } label: {
                                 Text("Approve")
                                     .font(.system(size: 12, weight: .bold))
@@ -1510,7 +1644,7 @@ public struct GitHubAccountAndReposSheet: View {
                             .disabled(isSubmittingPROrIssue)
 
                             Button {
-                                Task { await sendPRReview(pr: pr, event: .comment) }
+                                Task { await sendPRReview(owner: owner, repo: repo, pr: pr, event: .comment) }
                             } label: {
                                 Text("Comment")
                                     .font(.system(size: 12, weight: .semibold))
@@ -1528,7 +1662,7 @@ public struct GitHubAccountAndReposSheet: View {
                         .pickerStyle(.segmented)
 
                         Button {
-                            Task { await performPRMerge(pr: pr) }
+                            Task { await performPRMerge(owner: owner, repo: repo, pr: pr) }
                         } label: {
                             HStack {
                                 Image(systemName: "arrow.triangle.merge")
@@ -1592,7 +1726,7 @@ public struct GitHubAccountAndReposSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(preferences.tr("Đóng", "Done")) {
-                        selectedPRForReview = nil
+                        activeSheet = nil
                     }
                 }
             }
@@ -1628,53 +1762,87 @@ public struct GitHubAccountAndReposSheet: View {
             prErrorMessage = preferences.tr("Nhập đúng dạng owner/repo.", "Enter a valid owner/repo.")
             return
         }
+        prFetchGeneration &+= 1
+        issueFetchGeneration &+= 1
+        let prGen = prFetchGeneration
+        let issueGen = issueFetchGeneration
+        let accountSnapshot = githubAuth.activeAccountID
         isLoadingPRs = true
         prErrorMessage = nil
         prStatusMessage = nil
-        defer { isLoadingPRs = false }
+        defer {
+            if prFetchGeneration == prGen && issueFetchGeneration == issueGen {
+                isLoadingPRs = false
+            }
+        }
         do {
             async let fetchedPRs = githubAuth.fetchPullRequests(owner: owner, repo: repo, state: prStateFilter)
             async let fetchedIssues = githubAuth.fetchIssues(owner: owner, repo: repo, state: prStateFilter)
-            pullRequests = try await fetchedPRs
-            issues = (try? await fetchedIssues) ?? []
+            let prs = try await fetchedPRs
+            let issueList = (try? await fetchedIssues) ?? []
+            guard prFetchGeneration == prGen,
+                  issueFetchGeneration == issueGen,
+                  githubAuth.activeAccountID == accountSnapshot else {
+                return
+            }
+            prLoadedRepo = (owner: owner, repo: repo)
+            pullRequests = prs
+            issues = issueList
         } catch {
+            guard prFetchGeneration == prGen,
+                  issueFetchGeneration == issueGen,
+                  githubAuth.activeAccountID == accountSnapshot else {
+                return
+            }
             prErrorMessage = error.localizedDescription
         }
     }
 
-    private func loadFilesForPR(_ pr: GitHubPullRequestItem) async {
-        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+    private func loadFilesForPR(_ pr: GitHubPullRequestItem, owner: String, repo: String) async {
+        prFilesFetchGeneration &+= 1
+        let generation = prFilesFetchGeneration
+        let accountSnapshot = githubAuth.activeAccountID
         isLoadingPRFiles = true
-        defer { isLoadingPRFiles = false }
-        selectedPRFiles = (try? await githubAuth.fetchPullRequestFiles(owner: owner, repo: repo, number: pr.number)) ?? []
+        defer {
+            if prFilesFetchGeneration == generation {
+                isLoadingPRFiles = false
+            }
+        }
+        let files = (try? await githubAuth.fetchPullRequestFiles(owner: owner, repo: repo, number: pr.number)) ?? []
+        guard prFilesFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
+        selectedPRFiles = files
     }
 
-    private func sendPRReview(pr: GitHubPullRequestItem, event: GitHubReviewEvent) async {
-        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+    private func sendPRReview(owner: String, repo: String, pr: GitHubPullRequestItem, event: GitHubReviewEvent) async {
+        let accountSnapshot = githubAuth.activeAccountID
         isSubmittingPROrIssue = true
         prErrorMessage = nil
         defer { isSubmittingPROrIssue = false }
         do {
             try await githubAuth.submitPullRequestReview(owner: owner, repo: repo, number: pr.number, event: event, body: prReviewComment)
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prStatusMessage = preferences.tr("Đã gửi \(event.rawValue) cho PR #\(pr.number).", "Submitted \(event.rawValue) on PR #\(pr.number).")
             prReviewComment = ""
-            selectedPRForReview = nil
+            activeSheet = nil
         } catch {
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prErrorMessage = error.localizedDescription
         }
     }
 
-    private func performPRMerge(pr: GitHubPullRequestItem) async {
-        guard let (owner, repo) = parseOwnerRepo(ciRepoInput) else { return }
+    private func performPRMerge(owner: String, repo: String, pr: GitHubPullRequestItem) async {
+        let accountSnapshot = githubAuth.activeAccountID
         isSubmittingPROrIssue = true
         prErrorMessage = nil
         defer { isSubmittingPROrIssue = false }
         do {
             let msg = try await githubAuth.mergePullRequest(owner: owner, repo: repo, number: pr.number, method: prMergeMethod)
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prStatusMessage = msg
-            selectedPRForReview = nil
+            activeSheet = nil
             await loadPRsAndIssues()
         } catch {
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prErrorMessage = error.localizedDescription
         }
     }
@@ -1686,16 +1854,19 @@ public struct GitHubAccountAndReposSheet: View {
         }
         let title = newIssueTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
+        let accountSnapshot = githubAuth.activeAccountID
         isSubmittingPROrIssue = true
         prErrorMessage = nil
         defer { isSubmittingPROrIssue = false }
         do {
             let created = try await githubAuth.createIssue(owner: owner, repo: repo, title: title, body: newIssueBody)
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prStatusMessage = preferences.tr("Đã tạo Issue #\(created.number).", "Created Issue #\(created.number).")
             newIssueTitle = ""
             newIssueBody = ""
             await loadPRsAndIssues()
         } catch {
+            guard githubAuth.activeAccountID == accountSnapshot else { return }
             prErrorMessage = error.localizedDescription
         }
     }

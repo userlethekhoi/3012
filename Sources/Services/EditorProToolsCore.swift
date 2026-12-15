@@ -1574,7 +1574,7 @@ public enum VimMotionCore {
             curMode = .normal
             curCol = clampNormalCol(lineIdx: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1590,7 +1590,7 @@ public enum VimMotionCore {
             curMode = .normal
             curCol = clampNormalCol(lineIdx: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1666,7 +1666,7 @@ public enum VimMotionCore {
             let trimmedCmd = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmedCmd == "w" || trimmedCmd == "wq" || trimmedCmd == "write" {
                 return VimEditOutcome(
-                    text: lines.joined(separator: "\n"),
+                    text: text,
                     cursorLine: curLine,
                     cursorColumn: clampNormalCol(lineIdx: curLine, col: curCol),
                     mode: .normal,
@@ -1676,7 +1676,7 @@ public enum VimMotionCore {
                 )
             }
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: clampNormalCol(lineIdx: curLine, col: curCol),
                 mode: .normal,
@@ -1701,7 +1701,7 @@ public enum VimMotionCore {
         } else if key == "g" || key == "d" || key == "y" {
             pendingOperator = key
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1716,7 +1716,7 @@ public enum VimMotionCore {
         switch effectiveCommand {
         case ":":
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: .command,
@@ -1728,7 +1728,7 @@ public enum VimMotionCore {
         case "h":
             curCol = max(0, curCol - 1)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1739,7 +1739,7 @@ public enum VimMotionCore {
         case "l":
             curCol = clampNormalCol(lineIdx: curLine, col: curCol + 1)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1751,7 +1751,7 @@ public enum VimMotionCore {
             curLine = min(lines.count - 1, curLine + 1)
             curCol = clampNormalCol(lineIdx: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1763,7 +1763,7 @@ public enum VimMotionCore {
             curLine = max(0, curLine - 1)
             curCol = clampNormalCol(lineIdx: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1774,7 +1774,7 @@ public enum VimMotionCore {
         case "0":
             curCol = 0
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1785,7 +1785,7 @@ public enum VimMotionCore {
         case "$":
             curCol = max(0, lines[curLine].count - 1)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,
@@ -1796,7 +1796,7 @@ public enum VimMotionCore {
         case "w":
             let nextPos = moveWordForward(lines: lines, line: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: nextPos.line,
                 cursorColumn: nextPos.col,
                 mode: curMode,
@@ -1807,7 +1807,7 @@ public enum VimMotionCore {
         case "b":
             let prevPos = moveWordBackward(lines: lines, line: curLine, col: curCol)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: prevPos.line,
                 cursorColumn: prevPos.col,
                 mode: curMode,
@@ -1817,7 +1817,7 @@ public enum VimMotionCore {
 
         case "gg":
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: 0,
                 cursorColumn: 0,
                 mode: curMode,
@@ -1828,7 +1828,7 @@ public enum VimMotionCore {
         case "G":
             let lastLine = max(0, lines.count - 1)
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: lastLine,
                 cursorColumn: 0,
                 mode: curMode,
@@ -1838,7 +1838,7 @@ public enum VimMotionCore {
 
         case "i":
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: .insert,
@@ -1849,7 +1849,7 @@ public enum VimMotionCore {
         case "a":
             let insertCol = min(lines[curLine].count, curCol + (lines[curLine].isEmpty ? 0 : 1))
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: insertCol,
                 mode: .insert,
@@ -1871,7 +1871,7 @@ public enum VimMotionCore {
         case "v":
             let toggledMode: VimMode = (curMode == .visual) ? .normal : .visual
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: toggledMode,
@@ -1880,14 +1880,16 @@ public enum VimMotionCore {
             )
 
         case "x":
+            var didDelete = false
             if !lines[curLine].isEmpty && curCol < lines[curLine].count {
                 var chars = Array(lines[curLine])
                 curYank = String(chars.remove(at: curCol))
                 lines[curLine] = String(chars)
                 curCol = clampNormalCol(lineIdx: curLine, col: curCol)
+                didDelete = true
             }
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: didDelete ? lines.joined(separator: "\n") : text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: .normal,
@@ -1917,7 +1919,7 @@ public enum VimMotionCore {
         case "yy":
             curYank = lines[curLine]
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: .normal,
@@ -1928,7 +1930,7 @@ public enum VimMotionCore {
         case "p":
             guard !curYank.isEmpty else {
                 return VimEditOutcome(
-                    text: lines.joined(separator: "\n"),
+                    text: text,
                     cursorLine: curLine,
                     cursorColumn: curCol,
                     mode: .normal,
@@ -1951,7 +1953,7 @@ public enum VimMotionCore {
 
         default:
             return VimEditOutcome(
-                text: lines.joined(separator: "\n"),
+                text: text,
                 cursorLine: curLine,
                 cursorColumn: curCol,
                 mode: curMode,

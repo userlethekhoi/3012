@@ -897,6 +897,9 @@ public struct AIAgentSidePanel: View {
     @State private var activeSheet: AgentPanelSheet? = nil
     @State private var pendingPostSheetAction: (() -> Void)? = nil
     @State private var activeAlert: AgentPanelAlert? = nil
+    @State private var pendingFollowUpAlert: AgentPanelAlert? = nil
+    @State private var lastAlertDismissedAt: Date = .distantPast
+    @State private var followUpAlertTask: Task<Void, Never>? = nil
     @State private var newSkillCmd: String = ""
     @State private var newSkillTitle: String = ""
     @State private var newSkillInstruction: String = ""
@@ -1053,6 +1056,9 @@ public struct AIAgentSidePanel: View {
                         isVietnamese: isVN,
                         onSelectSession: { sessionID in
                             dismissKeyboard()
+                            if aiService.activeSessionID != sessionID {
+                                stopActiveGeneration()
+                            }
                             aiService.switchSession(to: sessionID)
                             onDeviceAgent.activePlan = nil
                             onDeviceAgent.clearLastRunSummary()
@@ -1064,9 +1070,16 @@ public struct AIAgentSidePanel: View {
                             startFreshChat()
                         },
                         onDeleteSession: { sessionID in
+                            let deletingActive = (aiService.activeSessionID == sessionID)
+                            if deletingActive {
+                                stopActiveGeneration()
+                            }
                             aiService.deleteSession(id: sessionID)
-                            onDeviceAgent.activePlan = nil
-                            onDeviceAgent.clearLiveTodoItems()
+                            if deletingActive {
+                                onDeviceAgent.activePlan = nil
+                                onDeviceAgent.clearLastRunSummary()
+                                onDeviceAgent.clearLiveTodoItems()
+                            }
                             refreshContextBudget()
                         },
                         onOpenQuotaUsage: {
@@ -1138,6 +1151,9 @@ public struct AIAgentSidePanel: View {
             }
         }
         .onDisappear {
+            followUpAlertTask?.cancel()
+            followUpAlertTask = nil
+            pendingFollowUpAlert = nil
             AISpeechService.shared.stop()
         }
         .task {
@@ -1154,6 +1170,10 @@ public struct AIAgentSidePanel: View {
         .onChange(of: workspace.rootURL) { newRoot in
             activeSheet = nil
             pendingPostSheetAction = nil
+            activeAlert = nil
+            pendingFollowUpAlert = nil
+            followUpAlertTask?.cancel()
+            followUpAlertTask = nil
             showHistoryDrawer = false
             onDeviceAgent.stop()
             onDeviceAgent.clearLiveTodoItems()
@@ -1224,8 +1244,9 @@ public struct AIAgentSidePanel: View {
                     edits: edits,
                     palette: palette,
                     isVietnamese: isVN,
-                    onApplyPartialEdits: { pairs in
-                        applyPartialHunkEdits(pairs, messageID: messageID)
+                    isApplyingDisabled: projectAgent.isApplying || workspace.isApplyingAgentCheckpoint,
+                    onApplyPartialEdits: { selections in
+                        applyPartialHunkEdits(selections, messageID: messageID)
                     },
                     onRejectAll: {
                         let liveEdits = aiService.messages.first(where: { $0.id == messageID })?.proposedEdits
@@ -1336,15 +1357,7 @@ public struct AIAgentSidePanel: View {
                                 )
                             }
                             if rulesTab.isDirty && !rulesTab.isReadOnlyLargeFile {
-                                let didSave: Bool
-                                if workspace.activeTabID == rulesTab.id {
-                                    didSave = workspace.saveActiveTab()
-                                } else {
-                                    let previousActiveID = workspace.activeTabID
-                                    workspace.activeTabID = rulesTab.id
-                                    didSave = workspace.saveActiveTab()
-                                    workspace.activeTabID = previousActiveID
-                                }
+                                let didSave = workspace.saveTab(rulesTab.id)
                                 if !didSave {
                                     return preferences.tr(
                                         "Không thể lưu thay đổi chưa lưu trong tab .3012rules — đã hủy đồng bộ để bảo vệ dữ liệu.",
@@ -1371,7 +1384,13 @@ public struct AIAgentSidePanel: View {
             activeAlertTitle,
             isPresented: Binding(
                 get: { activeAlert != nil },
-                set: { if !$0 { activeAlert = nil } }
+                set: { isPresented in
+                    if !isPresented {
+                        activeAlert = nil
+                        lastAlertDismissedAt = Date()
+                        schedulePendingFollowUpAlertFlush()
+                    }
+                }
             ),
             presenting: activeAlert
         ) { alert in
@@ -1871,6 +1890,7 @@ public struct AIAgentSidePanel: View {
                 }
                 .disabled(aiService.activeSessionID == nil)
                 Button(role: .destructive) {
+                    stopActiveGeneration()
                     aiService.clearConversation()
                     onDeviceAgent.activePlan = nil
                     onDeviceAgent.clearLastRunSummary()
@@ -2470,7 +2490,10 @@ public struct AIAgentSidePanel: View {
                                             forkThread(from: msg)
                                         },
                                         onReviewHunks: { edits in
-                                            activeSheet = .hunkDiff(messageID: msg.id, edits: edits)
+                                            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
+                                            let livePending = livePendingEdits(matching: edits, in: msg.id)
+                                            guard !livePending.isEmpty else { return }
+                                            activeSheet = .hunkDiff(messageID: msg.id, edits: livePending)
                                         },
                                         onAcceptEdits: { edits in
                                             applyEditsSafely(edits, messageID: msg.id)
@@ -2646,6 +2669,7 @@ public struct AIAgentSidePanel: View {
     ) -> some View {
         let totalAdded = edits.reduce(0) { $0 + $1.addedCount }
         let totalRemoved = edits.reduce(0) { $0 + $1.removedCount }
+        let isApplyingEdits = projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
 
         return HStack(spacing: 6) {
             Image(systemName: "doc.badge.gearshape")
@@ -2677,9 +2701,13 @@ public struct AIAgentSidePanel: View {
                 tone: .accent,
                 theme: theme,
                 height: 26,
-                horizontalPadding: 8
+                horizontalPadding: 8,
+                isDisabled: isApplyingEdits
             ) {
-                activeSheet = .hunkDiff(messageID: messageID, edits: edits)
+                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
+                let livePending = livePendingEdits(matching: edits, in: messageID)
+                guard !livePending.isEmpty else { return }
+                activeSheet = .hunkDiff(messageID: messageID, edits: livePending)
             }
 
             StudioMicroPillButton(
@@ -2689,7 +2717,7 @@ public struct AIAgentSidePanel: View {
                 theme: theme,
                 height: 26,
                 horizontalPadding: 8,
-                isDisabled: projectAgent.isApplying
+                isDisabled: isApplyingEdits
             ) {
                 AgentBackgroundCoordinator.shared.triggerLightHaptic()
                 applyEditsSafely(edits, messageID: messageID)
@@ -2704,8 +2732,10 @@ public struct AIAgentSidePanel: View {
                 tint: theme.destructive,
                 fill: theme.destructive.opacity(theme.isDark ? 0.16 : 0.10),
                 borderColor: theme.destructive.opacity(0.30),
+                isDisabled: isApplyingEdits,
                 accessibilityLabel: preferences.tr("Từ chối tất cả thay đổi", "Reject All Changes")
             ) {
+                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                 aiService.rejectAllEdits(in: messageID)
             }
         }
@@ -3140,15 +3170,46 @@ public struct AIAgentSidePanel: View {
     }
 
     private func stopActiveGeneration() {
-        if onDeviceAgent.isRunning || aiService.isThinking {
+        if onDeviceAgent.isRunning || aiService.isThinking || aiService.streamState.isStreaming {
             suppressNextQueueDrain = true
         }
         AISpeechService.shared.stop()
         if onDeviceAgent.isRunning {
             onDeviceAgent.stop()
         }
-        if aiService.isThinking {
-            aiService.stopGenerating()
+        aiService.stopGenerating()
+    }
+
+    private func queueOrPresentNoticeAlert(title: String, message: String) {
+        let alert = AgentPanelAlert.notice(title: title, message: message)
+        let elapsedSinceDismiss = Date().timeIntervalSince(lastAlertDismissedAt)
+        if activeAlert == nil && elapsedSinceDismiss >= 0.35 {
+            activeAlert = alert
+            return
+        }
+        pendingFollowUpAlert = alert
+        if activeAlert == nil {
+            schedulePendingFollowUpAlertFlush()
+        }
+    }
+
+    private func schedulePendingFollowUpAlertFlush() {
+        guard pendingFollowUpAlert != nil else { return }
+        followUpAlertTask?.cancel()
+        let originRoot = workspace.rootURL
+        let remainingDelay = max(0.05, 0.35 - Date().timeIntervalSince(lastAlertDismissedAt))
+        let delayNs = UInt64(remainingDelay * 1_000_000_000)
+        followUpAlertTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: delayNs) } catch { return }
+            guard !Task.isCancelled,
+                  workspace.rootURL == originRoot,
+                  activeAlert == nil,
+                  let nextAlert = pendingFollowUpAlert else {
+                return
+            }
+            pendingFollowUpAlert = nil
+            followUpAlertTask = nil
+            activeAlert = nextAlert
         }
     }
 
@@ -3380,15 +3441,54 @@ public struct AIAgentSidePanel: View {
         }
     }
 
+    private func safeActiveTabContext(expectedRoot: URL) -> (path: String, content: String?, snippet: String?)? {
+        guard workspace.rootURL == expectedRoot,
+              let tab = workspace.activeTab,
+              let insideRel = workspace.relativePathIfInsideRoot(tab.fileURL) else {
+            return nil
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: tab.fileURL.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return nil
+        }
+        let stdRoot = expectedRoot.standardizedFileURL.path
+        let stdPrefix = stdRoot.hasSuffix("/") ? stdRoot : (stdRoot + "/")
+        let stdTarget = tab.fileURL.standardizedFileURL.path
+        if stdTarget.hasPrefix(stdPrefix) {
+            let lexRel = String(stdTarget.dropFirst(stdPrefix.count))
+            if !lexRel.isEmpty {
+                if WorkspaceManager.hasSymlinkInRelativeChain(lexRel, under: expectedRoot)
+                    || AgentContextSecretGuard.isSensitivePath(lexRel) {
+                    return nil
+                }
+            }
+        }
+        guard !WorkspaceManager.hasSymlinkInRelativeChain(insideRel, under: expectedRoot) else {
+            return nil
+        }
+        let canonTarget = WorkspaceManager.canonicalPath(tab.fileURL)
+        guard !AgentContextSecretGuard.isSensitivePath(insideRel),
+              !AgentContextSecretGuard.isSensitivePath(canonTarget),
+              !AgentContextSecretGuard.isSensitivePath(tab.fileURL.path),
+              !AgentContextSecretGuard.isSensitivePath(tab.title) else {
+            return nil
+        }
+        if tab.isReadOnlyLargeFile {
+            return (path: insideRel, content: nil, snippet: nil)
+        }
+        return (
+            path: insideRel,
+            content: tab.content,
+            snippet: workspace.selectedSnippetInActiveTab()
+        )
+    }
+
     private func submitDirectChatPrompt(_ text: String, images: [AIAttachmentImage] = []) {
         let generationRoot = workspace.rootURL
-        let activePath = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
-        let activeCode: String? = {
-            guard let tab = workspace.activeTab, !tab.isReadOnlyLargeFile else { return nil }
-            if let activePath, AgentContextSecretGuard.isSensitivePath(activePath) { return nil }
-            return tab.content
-        }()
-        let snippet = workspace.selectedSnippetInActiveTab()
+        let safeActive = safeActiveTabContext(expectedRoot: generationRoot)
+        let activePath = safeActive?.path
+        let activeCode = safeActive?.content
+        let snippet = safeActive?.snippet
         let tree = cachedWorkspaceTree.isEmpty ? workspace.workspaceSummaryTree() : cachedWorkspaceTree
         let lastOut = runner.consoleOutput
         let diagText = buildDiagnosticsSummary()
@@ -3449,15 +3549,31 @@ public struct AIAgentSidePanel: View {
     }
 
     private func safeExistingFileReader(_ relPath: String, expectedRoot: URL) -> String? {
-        guard workspace.rootURL == expectedRoot,
-              WorkspaceManager.isSafeRelativeSyncPath(relPath),
-              !AgentContextSecretGuard.isSensitivePath(relPath) else { return nil }
+        guard workspace.rootURL == expectedRoot else { return nil }
         let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !clean.isEmpty,
+              WorkspaceManager.isSafeRelativeSyncPath(relPath),
+              WorkspaceManager.isSafeRelativeSyncPath(clean),
+              !WorkspaceManager.hasSymlinkInRelativeChain(clean, under: workspace.rootURL),
+              !AgentContextSecretGuard.isSensitivePath(relPath),
+              !AgentContextSecretGuard.isSensitivePath(clean) else {
+            return nil
+        }
         let url = workspace.rootURL.appendingPathComponent(clean)
         let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
         let canonTarget = WorkspaceManager.canonicalPath(url)
-        guard canonTarget == canonRoot || canonTarget.hasPrefix(canonRoot + "/") else { return nil }
-        if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+        let rootPrefix = canonRoot.hasSuffix("/") ? canonRoot : (canonRoot + "/")
+        guard canonTarget.hasPrefix(rootPrefix) else { return nil }
+        let canonicalRel = String(canonTarget.dropFirst(rootPrefix.count))
+        guard !canonicalRel.isEmpty,
+              !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+              !AgentContextSecretGuard.isSensitivePath(canonTarget) else {
+            return nil
+        }
+        if let tab = workspace.openTabs.first(where: {
+            $0.fileURL.standardizedFileURL == url.standardizedFileURL
+                || WorkspaceManager.canonicalPath($0.fileURL) == canonTarget
+        }) {
             return tab.isReadOnlyLargeFile ? nil : tab.content
         }
         return TextFileTransaction.readSnapshot(at: url, maxBytes: 256 * 1024)
@@ -3465,14 +3581,25 @@ public struct AIAgentSidePanel: View {
 
     // MARK: - 9. Checkpoint-Safe Apply, Partial Hunk Apply, Undo, Time-Travel, Fork & Cross-Model Review
 
+    private func livePendingEdits(matching requested: [AgentProposedEdit], in messageID: UUID) -> [AgentProposedEdit] {
+        guard let targetMsg = aiService.messages.first(where: { $0.id == messageID }) else {
+            return requested.filter { $0.state == .pending }
+        }
+        let requestedIDs = Set(requested.map(\.id))
+        return targetMsg.proposedEdits.filter { requestedIDs.contains($0.id) && $0.state == .pending }
+    }
+
     private func applyEditsSafely(_ edits: [AgentProposedEdit], messageID: UUID) {
         guard !edits.isEmpty, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
+        let livePending = livePendingEdits(matching: edits, in: messageID)
+        guard !livePending.isEmpty else { return }
         let priorCheckpointID = projectAgent.checkpoints.first?.id
-        let appliedIDs = Set(edits.map(\.id))
+        let appliedIDs = Set(livePending.map(\.id))
 
         Task {
+            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
             projectAgent.errorMessage = nil
-            await projectAgent.apply(edits, messageID: messageID, workspace: workspace, ai: aiService)
+            await projectAgent.apply(livePending, messageID: messageID, workspace: workspace, ai: aiService)
             if projectAgent.errorMessage == nil,
                let latestCP = projectAgent.checkpoints.first,
                latestCP.id != priorCheckpointID,
@@ -3490,29 +3617,69 @@ public struct AIAgentSidePanel: View {
     }
 
     private func applyPartialHunkEdits(
-        _ pairs: [(originalEditID: UUID, resolvedEdit: AgentProposedEdit)],
+        _ selections: [AgentPartialHunkSelection],
         messageID: UUID
     ) {
-        guard !pairs.isEmpty, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
+        guard !selections.isEmpty, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
         let targetMsg = aiService.messages.first(where: { $0.id == messageID })
         let canonicalRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
 
-        var resolvedPairs: [(originalEditID: UUID, resolvedEdit: AgentProposedEdit)] = []
-        for pair in pairs {
-            var updated = pair.resolvedEdit
-            if let existing = targetMsg?.proposedEdits.first(where: { $0.id == pair.originalEditID }),
-               updated.workspacePath == nil {
-                updated.workspacePath = existing.workspacePath
-            } else if updated.workspacePath == nil {
-                updated.workspacePath = canonicalRoot
+        var filteredSelections: [AgentPartialHunkSelection] = []
+        for selection in selections {
+            if let targetMsg {
+                guard let liveExisting = targetMsg.proposedEdits.first(where: { $0.id == selection.originalEditID }),
+                      liveExisting.state == .pending,
+                      liveExisting.previousContent == selection.resolvedEdit.previousContent,
+                      (liveExisting.workspacePath == nil || liveExisting.workspacePath == canonicalRoot) else {
+                    continue
+                }
+                var updated = selection.resolvedEdit
+                if updated.workspacePath == nil {
+                    updated.workspacePath = liveExisting.workspacePath ?? canonicalRoot
+                }
+                var updatedRemaining = selection.remainingPendingEdit
+                if var remaining = updatedRemaining, remaining.workspacePath == nil {
+                    remaining.workspacePath = liveExisting.workspacePath ?? canonicalRoot
+                    updatedRemaining = remaining
+                }
+                filteredSelections.append(AgentPartialHunkSelection(
+                    originalEditID: selection.originalEditID,
+                    resolvedEdit: updated,
+                    remainingPendingEdit: updatedRemaining,
+                    acceptedHunkCount: selection.acceptedHunkCount,
+                    totalHunkCount: selection.totalHunkCount
+                ))
+            } else {
+                guard selection.resolvedEdit.state == .pending,
+                      (selection.resolvedEdit.workspacePath == nil || selection.resolvedEdit.workspacePath == canonicalRoot) else {
+                    continue
+                }
+                var updated = selection.resolvedEdit
+                if updated.workspacePath == nil {
+                    updated.workspacePath = canonicalRoot
+                }
+                filteredSelections.append(AgentPartialHunkSelection(
+                    originalEditID: selection.originalEditID,
+                    resolvedEdit: updated,
+                    remainingPendingEdit: nil,
+                    acceptedHunkCount: selection.acceptedHunkCount,
+                    totalHunkCount: selection.totalHunkCount
+                ))
             }
-            resolvedPairs.append((originalEditID: pair.originalEditID, resolvedEdit: updated))
         }
-        let editsToApply = resolvedPairs.map(\.resolvedEdit)
-        guard !editsToApply.isEmpty else { return }
+
+        let editsToApply = filteredSelections.map(\.resolvedEdit)
+        guard !editsToApply.isEmpty else {
+            statusNotice = preferences.tr(
+                "Không còn đề xuất hợp lệ đang chờ áp dụng.",
+                "No live pending edits remain to apply."
+            )
+            return
+        }
 
         let priorCheckpointID = projectAgent.checkpoints.first?.id
         Task {
+            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
             projectAgent.errorMessage = nil
             await projectAgent.apply(editsToApply, messageID: messageID, workspace: workspace, ai: aiService)
             if projectAgent.errorMessage == nil,
@@ -3520,16 +3687,33 @@ public struct AIAgentSidePanel: View {
                latestCP.id != priorCheckpointID,
                latestCP.state == .applied {
                 if targetMsg != nil {
+                    var partialRemainingFiles = 0
                     aiService.mutateMessage(messageID) { msg in
                         msg.recordCheckpoint(latestCP.id)
-                        for pair in resolvedPairs {
-                            var appliedEdit = pair.resolvedEdit
-                            appliedEdit.state = .applied
-                            appliedEdit.checkpointID = latestCP.id
-                            if let idx = msg.proposedEdits.firstIndex(where: { $0.id == pair.originalEditID }) {
+                        for selection in filteredSelections {
+                            guard let idx = msg.proposedEdits.firstIndex(where: {
+                                $0.id == selection.originalEditID && $0.state == .pending
+                            }) else {
+                                continue
+                            }
+                            if var remaining = selection.remainingPendingEdit {
+                                remaining.state = .pending
+                                remaining.workspacePath = remaining.workspacePath ?? canonicalRoot
+                                msg.proposedEdits[idx] = remaining
+                                partialRemainingFiles += 1
+                            } else {
+                                var appliedEdit = selection.resolvedEdit
+                                appliedEdit.state = .applied
+                                appliedEdit.checkpointID = latestCP.id
                                 msg.proposedEdits[idx] = appliedEdit
                             }
                         }
+                    }
+                    if partialRemainingFiles > 0 {
+                        statusNotice = preferences.tr(
+                            "Đã áp dụng các hunk đã chọn kèm Checkpoint — các hunk chưa chọn vẫn giữ trạng thái chờ duyệt.",
+                            "Applied selected hunks with Checkpoint — unapplied hunks remain pending review."
+                        )
                     }
                 } else {
                     let fileLabel = editsToApply.map(\.relativePath).joined(separator: ", ")
@@ -3764,20 +3948,26 @@ public struct AIAgentSidePanel: View {
             return
         }
 
-        let exportsDir = workspace.rootURL.appendingPathComponent("exports", isDirectory: true)
-        let targetURL = uniqueExportURL(in: exportsDir, filename: exported.filename)
+        guard !workspace.isApplyingAgentCheckpoint else {
+            UIPasteboard.general.string = exported.markdown
+            statusNotice = preferences.tr(
+                "Đã sao chép Markdown vào bộ nhớ tạm (workspace đang áp dụng Checkpoint).",
+                "Copied Markdown to clipboard (workspace is currently applying a Checkpoint)."
+            )
+            return
+        }
 
         do {
-            try TextFileTransaction.write(exported.markdown, to: targetURL)
+            let safeTarget = try uniqueSafeExportTarget(filename: exported.filename, in: workspace.rootURL)
+            try TextFileTransaction.write(exported.markdown, to: safeTarget.url)
             workspace.reloadTree()
             UIPasteboard.general.string = exported.markdown
-            let relPath = workspace.relativePath(for: targetURL)
             statusNotice = preferences.tr(
-                "Đã xuất \(relPath) và sao chép Markdown vào bộ nhớ tạm.",
-                "Exported \(relPath) and copied Markdown to clipboard."
+                "Đã xuất \(safeTarget.relativePath) và sao chép Markdown vào bộ nhớ tạm.",
+                "Exported \(safeTarget.relativePath) and copied Markdown to clipboard."
             )
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                presentMarkdownShareSheet(fileURL: targetURL)
+                presentMarkdownShareSheet(fileURL: safeTarget.url)
             }
         } catch {
             UIPasteboard.general.string = exported.markdown
@@ -3788,21 +3978,61 @@ public struct AIAgentSidePanel: View {
         }
     }
 
-    private func uniqueExportURL(in directory: URL, filename: String) -> URL {
-        let fm = FileManager.default
-        let initialURL = directory.appendingPathComponent(filename)
-        guard fm.fileExists(atPath: initialURL.path) else {
-            return initialURL
+    private func sanitizedExportFilename(_ raw: String) -> String {
+        let leaf = (raw.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        let filteredScalars = leaf.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F && scalar != "/" && scalar != "\\" && scalar != ":"
         }
-        let baseName = initialURL.deletingPathExtension().lastPathComponent
-        let ext = initialURL.pathExtension.isEmpty ? "md" : initialURL.pathExtension
+        var cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            cleaned = "chat-export.md"
+        }
+        if (cleaned as NSString).pathExtension.isEmpty {
+            cleaned += ".md"
+        }
+        return cleaned
+    }
+
+    private func uniqueSafeExportTarget(filename: String, in root: URL) throws -> (url: URL, relativePath: String) {
+        let fm = FileManager.default
+        let safeFile = sanitizedExportFilename(filename)
+        let exportsDirRel = "exports"
+        guard !WorkspaceManager.hasSymlinkInRelativeChain(exportsDirRel, under: root) else {
+            throw ProjectAgentFailure.invalidPath(exportsDirRel)
+        }
+        let exportsDirURL = try ProjectFileAccess.target(exportsDirRel, root: root)
+        if let attrs = try? fm.attributesOfItem(atPath: exportsDirURL.path),
+           (attrs[.type] as? FileAttributeType) != .typeDirectory {
+            throw ProjectAgentFailure.invalidPath(exportsDirRel)
+        }
+
+        let baseName = (safeFile as NSString).deletingPathExtension
+        let ext = (safeFile as NSString).pathExtension.isEmpty ? "md" : (safeFile as NSString).pathExtension
+        var candidates: [String] = ["\(exportsDirRel)/\(safeFile)"]
         for suffix in 2...999 {
-            let candidate = directory.appendingPathComponent("\(baseName)-\(suffix).\(ext)")
-            if !fm.fileExists(atPath: candidate.path) {
-                return candidate
+            candidates.append("\(exportsDirRel)/\(baseName)-\(suffix).\(ext)")
+        }
+        candidates.append("\(exportsDirRel)/\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+
+        for candidateRel in candidates {
+            guard WorkspaceManager.isSafeRelativeSyncPath(candidateRel),
+                  !WorkspaceManager.hasSymlinkInRelativeChain(candidateRel, under: root),
+                  !AgentContextSecretGuard.isSensitivePath(candidateRel) else {
+                continue
+            }
+            let candidateURL = try ProjectFileAccess.target(candidateRel, root: root)
+            let alreadyExists = fm.fileExists(atPath: candidateURL.path)
+                || (try? fm.attributesOfItem(atPath: candidateURL.path)) != nil
+            if !alreadyExists {
+                return (url: candidateURL, relativePath: candidateRel)
             }
         }
-        return directory.appendingPathComponent("\(baseName)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+        throw ProjectAgentFailure.invalidPath("\(exportsDirRel)/\(safeFile)")
     }
 
     private func presentMarkdownShareSheet(fileURL: URL, attempt: Int = 0) {
@@ -3935,7 +4165,7 @@ public struct AIAgentSidePanel: View {
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
                 if let err = projectAgent.errorMessage, !err.isEmpty {
-                    activeAlert = .notice(
+                    queueOrPresentNoticeAlert(
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: preferences.tr(
                             "Đã dừng Time-Travel để bảo vệ lịch sử hội thoại và dữ liệu:\n\(err)",
@@ -3950,7 +4180,7 @@ public struct AIAgentSidePanel: View {
                         "Không thể khôi phục một checkpoint (chưa lưu được tab hoặc dự án đang bận). Đã hủy Time-Travel để giữ nguyên lịch sử.",
                         "Could not restore a checkpoint (unsaved tab or project busy). Time-Travel aborted to preserve chat history."
                     )
-                    activeAlert = .notice(
+                    queueOrPresentNoticeAlert(
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: msg
                     )

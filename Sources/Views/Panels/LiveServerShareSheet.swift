@@ -8,6 +8,8 @@ public struct LiveServerShareSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var copiedLinkNotice: String? = nil
+    @State private var cachedQRURL: String? = nil
+    @State private var cachedQRImage: UIImage? = nil
 
     public init(
         liveServer: LiveServerService,
@@ -73,7 +75,7 @@ public struct LiveServerShareSheet: View {
                                 }
                             }
 
-                            if let qr = LiveServerService.generateQRCodeImage(from: lanURL) {
+                            if cachedQRURL == lanURL, let qr = cachedQRImage {
                                 HStack {
                                     Spacer()
                                     VStack(spacing: 6) {
@@ -150,7 +152,23 @@ public struct LiveServerShareSheet: View {
                 if !liveServer.isRunning {
                     liveServer.start(serving: workspace.rootURL, preferredPort: 5500, keepAliveInBackground: preferences.keepServerInBackground)
                 }
+                refreshQRCodeIfNeeded(for: liveServer.shareableLANURLString)
             }
+            .onChange(of: liveServer.shareableLANURLString) { newURL in
+                refreshQRCodeIfNeeded(for: newURL)
+            }
+        }
+    }
+
+    private func refreshQRCodeIfNeeded(for url: String?) {
+        if url == cachedQRURL && (url == nil || cachedQRImage != nil) {
+            return
+        }
+        cachedQRURL = url
+        if let url, !url.isEmpty {
+            cachedQRImage = LiveServerService.generateQRCodeImage(from: url)
+        } else {
+            cachedQRImage = nil
         }
     }
 }

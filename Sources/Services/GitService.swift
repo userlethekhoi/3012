@@ -5,6 +5,138 @@ import Foundation
 import ZIPFoundation
 
 private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let stateLock = NSLock()
+    private var _didConnectToNonPublicIP = false
+    private var _didFinishMetrics = false
+    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+
+    var didConnectToNonPublicIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToNonPublicIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if _didFinishMetrics {
+            return false
+        }
+        _metricsWaiter = continuation
+        return true
+    }
+
+    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+        stateLock.lock()
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        return waiter
+    }
+
+    private func recordMetricsPeerIPCheck(isNonPublic: Bool) {
+        stateLock.lock()
+        if isNonPublic {
+            _didConnectToNonPublicIP = true
+        }
+        _didFinishMetrics = true
+        let waiter = _metricsWaiter
+        _metricsWaiter = nil
+        stateLock.unlock()
+        waiter?.resume()
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
+        if hasFinishedMetrics() { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !installMetricsWaiter(continuation) {
+                continuation.resume()
+                return
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                self?.takeMetricsWaiter()?.resume()
+            }
+        }
+    }
+
+    static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+        if clean.contains(":") {
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+        }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+    }
+
+    static func resolveAndValidatePublicHost(_ host: String) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, "443", &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/") else {
+                    return false
+                }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -17,7 +149,9 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
               newURL.port == nil || newURL.port == 443,
               newURL.user == nil,
               newURL.password == nil,
-              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(newURL.absoluteString) else {
+              OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(newURL.absoluteString),
+              let targetHost = newURL.host,
+              Self.resolveAndValidatePublicHost(targetHost) else {
             completionHandler(nil)
             return
         }
@@ -34,6 +168,28 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        var foundNonPublic = false
+        for transaction in metrics.transactionMetrics {
+            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !Self.isPublicRemoteIPAddress(rawAddress) {
+                foundNonPublic = true
+                break
+            }
+        }
+        if foundNonPublic {
+            task.cancel()
+        }
+        recordMetricsPeerIPCheck(isNonPublic: foundNonPublic)
     }
 }
 
@@ -275,9 +431,6 @@ public final class GitService: ObservableObject {
     private var lastLoadedMetaWorkspacePath: String = ""
 
     private let archiveSessionBox = GitArchiveSessionBox()
-    private var archiveDownloadSession: URLSession {
-        archiveSessionBox.getOrCreate()
-    }
 
     public var githubToken: String {
         get { KeychainVault.loadString(forKey: "git.github.pat") ?? "" }
@@ -310,14 +463,17 @@ public final class GitService: ObservableObject {
         maxBytes: Int = 10 * 1024 * 1024
     ) async throws -> (Data, URLResponse) {
         let session = archiveSessionBox.getOrCreate()
-        let (asyncBytes, response) = try await session.bytes(for: request)
+        let taskDelegate = GitHubRedirectSanitizerDelegate()
+        let (asyncBytes, response) = try await session.bytes(for: request, delegate: taskDelegate)
         if let finalURL = response.url,
            !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            asyncBytes.task.cancel()
             throw NSError(domain: "GitService", code: -1003, userInfo: [
                 NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
             ])
         }
         if response.expectedContentLength > Int64(maxBytes) {
+            asyncBytes.task.cancel()
             throw NSError(domain: "GitService", code: -1004, userInfo: [
                 NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
             ])
@@ -329,13 +485,103 @@ public final class GitService: ObservableObject {
         for try await byte in asyncBytes {
             try Task.checkCancellation()
             if data.count >= maxBytes {
+                asyncBytes.task.cancel()
                 throw NSError(domain: "GitService", code: -1004, userInfo: [
                     NSLocalizedDescriptionKey: "GitHub API response exceeds \(maxBytes / (1024 * 1024)) MiB limit."
                 ])
             }
             data.append(byte)
         }
+        await taskDelegate.waitForMetricsIfNeeded()
+        if taskDelegate.didConnectToNonPublicIP {
+            throw NSError(domain: "GitService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked connection to non-public peer IP address."
+            ])
+        }
         return (data, response)
+    }
+
+    private nonisolated func performBoundedGitHubDownloadToTempFile(
+        _ request: URLRequest,
+        maxBytes: Int64 = 150 * 1024 * 1024
+    ) async throws -> (URL?, URLResponse) {
+        let session = archiveSessionBox.getOrCreate()
+        let taskDelegate = GitHubRedirectSanitizerDelegate()
+        let (asyncBytes, response) = try await session.bytes(for: request, delegate: taskDelegate)
+        if let finalURL = response.url,
+           !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL.absoluteString) {
+            asyncBytes.task.cancel()
+            throw NSError(domain: "GitService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked redirect to untrusted or non-public URL."
+            ])
+        }
+        if response.expectedContentLength > maxBytes {
+            asyncBytes.task.cancel()
+            throw NSError(domain: "GitService", code: -1004, userInfo: [
+                NSLocalizedDescriptionKey: "GitHub archive exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+            ])
+        }
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            asyncBytes.task.cancel()
+            await taskDelegate.waitForMetricsIfNeeded()
+            if taskDelegate.didConnectToNonPublicIP {
+                throw NSError(domain: "GitService", code: -1003, userInfo: [
+                    NSLocalizedDescriptionKey: "Blocked connection to non-public peer IP address."
+                ])
+            }
+            return (nil, response)
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("3012_gh_zip_\(UUID().uuidString).zip")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            asyncBytes.task.cancel()
+            throw NSError(domain: "GitService", code: -1005, userInfo: [
+                NSLocalizedDescriptionKey: "Could not create temporary download file."
+            ])
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var totalWritten: Int64 = 0
+        var chunk = Data()
+        chunk.reserveCapacity(65_536)
+        do {
+            defer { try? handle.close() }
+            for try await byte in asyncBytes {
+                if (totalWritten & 0xFFF) == 0 {
+                    try Task.checkCancellation()
+                }
+                if totalWritten >= maxBytes {
+                    asyncBytes.task.cancel()
+                    throw NSError(domain: "GitService", code: -1004, userInfo: [
+                        NSLocalizedDescriptionKey: "GitHub archive exceeds \(maxBytes / (1024 * 1024)) MiB limit."
+                    ])
+                }
+                chunk.append(byte)
+                totalWritten += 1
+                if chunk.count >= 65_536 {
+                    try Task.checkCancellation()
+                    try handle.write(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            if !chunk.isEmpty {
+                try handle.write(contentsOf: chunk)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
+
+        await taskDelegate.waitForMetricsIfNeeded()
+        if taskDelegate.didConnectToNonPublicIP {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw NSError(domain: "GitService", code: -1003, userInfo: [
+                NSLocalizedDescriptionKey: "Blocked connection to non-public peer IP address."
+            ])
+        }
+        return (tempURL, response)
     }
 
     private static func readBoundedRegularWorkspaceFile(
@@ -613,18 +859,19 @@ public final class GitService: ObservableObject {
         )
     }
 
+    @discardableResult
     public func commitAll(
         message: String,
         workspaceRoot: URL,
         sshService: SSHWorkspaceService?,
         selectedPaths: Set<String>? = nil,
         bypassSecretGuard: Bool = false
-    ) async {
-        guard !isBusy else { return }
+    ) async -> Bool {
+        guard !isBusy else { return false }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else {
             statusBanner = L10n.tr("Vui lòng nhập nội dung commit.", "Please enter a commit message.")
-            return
+            return false
         }
         isBusy = true
         defer { isBusy = false }
@@ -644,7 +891,7 @@ public final class GitService: ObservableObject {
                     actionEn: "Commit",
                     findings: secretFindings
                 )
-                return
+                return false
             }
         } else {
             lastSecretGuardFindings = []
@@ -662,9 +909,13 @@ public final class GitService: ObservableObject {
                 addClause = "git add -A"
             }
             let out = await ssh.executeCommandOnVPS("cd '\(safeDir)' && \(addClause) && git commit -m '\(safeMsg)' 2>&1")
-            statusBanner = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedOut = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            statusBanner = trimmedOut
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: sshService)
-            return
+            let succeeded = !trimmedOut.hasPrefix("[SSH Error]")
+                && !trimmedOut.hasPrefix("Chưa kết nối SSH")
+                && !trimmedOut.contains("[Process exited with code")
+            return succeeded
         }
 
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
@@ -723,6 +974,7 @@ public final class GitService: ObservableObject {
         statusBanner = activeFilter != nil
             ? "Committed [\(shortSHA)] (\(activeFilter?.count ?? 0) files): \(msg)"
             : "Committed [\(shortSHA)]: \(msg)"
+        return true
     }
 
     public func discardChanges(for filePath: String, workspaceRoot: URL) async {
@@ -1018,9 +1270,15 @@ public final class GitService: ObservableObject {
             }
 
             let zipReq = makeGitHubRequest(url: zipEndpoint, pat: pat)
-            let (tempZipURL, response) = try await archiveDownloadSession.download(for: zipReq)
-            defer { try? FileManager.default.removeItem(at: tempZipURL) }
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let (tempZipURLOpt, response) = try await performBoundedGitHubDownloadToTempFile(zipReq, maxBytes: 150 * 1024 * 1024)
+            defer {
+                if let tempZipURLOpt {
+                    try? FileManager.default.removeItem(at: tempZipURLOpt)
+                }
+            }
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let tempZipURL = tempZipURLOpt else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 404 {
                     statusBanner = L10n.tr("Repo \(owner)/\(repo) đang trống (chưa có commit trên nhánh '\(targetBranch)').", "Repository branch '\(targetBranch)' is empty or missing (HTTP 404).")
@@ -1633,9 +1891,15 @@ public final class GitService: ObservableObject {
                 return false
             }
             let zipReq = makeGitHubRequest(url: zipEndpoint, pat: pat)
-            let (tempZipURL, response) = try await archiveDownloadSession.download(for: zipReq)
-            defer { try? FileManager.default.removeItem(at: tempZipURL) }
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let (tempZipURLOpt, response) = try await performBoundedGitHubDownloadToTempFile(zipReq, maxBytes: 150 * 1024 * 1024)
+            defer {
+                if let tempZipURLOpt {
+                    try? FileManager.default.removeItem(at: tempZipURLOpt)
+                }
+            }
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let tempZipURL = tempZipURLOpt else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 401 || code == 403 || code == 404 {
                     statusBanner = L10n.tr(

@@ -13,6 +13,7 @@ public struct GitMergeConflictSheet: View {
     @State private var document: GitMergeConflictDocument
     @State private var expandedCustomIDs: Set<String> = []
     @State private var customDrafts: [String: String] = [:]
+    @State private var dirtyCustomDraftIDs: Set<String> = []
 
     public init(
         fileName: String,
@@ -33,6 +34,14 @@ public struct GitMergeConflictSheet: View {
 
     private var resolvedCount: Int {
         totalCount - document.unresolvedCount
+    }
+
+    private var effectiveResolvedCount: Int {
+        document.conflicts.reduce(0) { acc, block in
+            let hasChoice = block.choice != nil
+            let hasDirtyDraft = dirtyCustomDraftIDs.contains(block.id) && customDrafts[block.id] != nil
+            return acc + ((hasChoice || hasDirtyDraft) ? 1 : 0)
+        }
     }
 
     public var body: some View {
@@ -126,6 +135,7 @@ public struct GitMergeConflictSheet: View {
     private var bulkActionsMenu: some View {
         Menu {
             Button {
+                dirtyCustomDraftIDs.removeAll()
                 document = GitMergeConflictCore.resolveAll(in: document, choice: .keepCurrent)
             } label: {
                 Label(
@@ -135,6 +145,7 @@ public struct GitMergeConflictSheet: View {
             }
 
             Button {
+                dirtyCustomDraftIDs.removeAll()
                 document = GitMergeConflictCore.resolveAll(in: document, choice: .keepIncoming)
             } label: {
                 Label(
@@ -144,6 +155,7 @@ public struct GitMergeConflictSheet: View {
             }
 
             Button {
+                dirtyCustomDraftIDs.removeAll()
                 document = GitMergeConflictCore.resolveAll(in: document, choice: .keepBoth)
             } label: {
                 Label(
@@ -155,6 +167,8 @@ public struct GitMergeConflictSheet: View {
             Divider()
 
             Button(role: .destructive) {
+                dirtyCustomDraftIDs.removeAll()
+                customDrafts.removeAll()
                 for idx in document.conflicts.indices {
                     document.conflicts[idx].choice = nil
                     document.conflicts[idx].customResolution = nil
@@ -289,7 +303,7 @@ public struct GitMergeConflictSheet: View {
                         title: L10n.tr("AI Smart Merge", "AI Smart Merge"),
                         systemImage: "arrow.triangle.merge",
                         tint: .teal,
-                        isSelected: block.choice == .custom && isCustomExpanded
+                        isSelected: onAskAIMerge == nil && block.choice == .custom
                     ) {
                         if let onAskAIMerge {
                             onAskAIMerge(block)
@@ -460,12 +474,15 @@ public struct GitMergeConflictSheet: View {
     // MARK: - Bottom Apply Bar
 
     private var bottomApplyBar: some View {
-        VStack(spacing: 8) {
-            if !document.conflicts.isEmpty && !document.isFullyResolved {
+        let isEffectivelyFullyResolved = !document.conflicts.isEmpty && effectiveResolvedCount == totalCount
+        let effectiveUnresolved = max(0, totalCount - effectiveResolvedCount)
+
+        return VStack(spacing: 8) {
+            if !document.conflicts.isEmpty && effectiveUnresolved > 0 {
                 Text(
                     L10n.tr(
-                        "Còn \(document.unresolvedCount) xung đột chưa chọn — các khối chưa chọn sẽ giữ nguyên marker Git.",
-                        "\(document.unresolvedCount) unresolved block(s) remaining — unresolved markers will stay intact."
+                        "Còn \(effectiveUnresolved) xung đột chưa chọn — các khối chưa chọn sẽ giữ nguyên marker Git.",
+                        "\(effectiveUnresolved) unresolved block(s) remaining — unresolved markers will stay intact."
                     )
                 )
                 .font(.caption2)
@@ -475,21 +492,33 @@ public struct GitMergeConflictSheet: View {
 
             IDEActionButton(
                 prominence: .prominent,
-                tint: document.isFullyResolved ? .green : .accentColor,
+                tint: isEffectivelyFullyResolved ? .green : .accentColor,
                 fullWidth: true
             ) {
-                let resolvedText = GitMergeConflictCore.applyResolutions(in: document)
+                var finalDoc = document
+                for idx in finalDoc.conflicts.indices {
+                    let id = finalDoc.conflicts[idx].id
+                    if dirtyCustomDraftIDs.contains(id), let draft = customDrafts[id] {
+                        finalDoc.conflicts[idx].customResolution = draft
+                        finalDoc.conflicts[idx].choice = .custom
+                    } else if finalDoc.conflicts[idx].choice == .custom, let draft = customDrafts[id] {
+                        finalDoc.conflicts[idx].customResolution = draft
+                    }
+                }
+                document = finalDoc
+                dirtyCustomDraftIDs.removeAll()
+                let resolvedText = GitMergeConflictCore.applyResolutions(in: finalDoc)
                 onApplyResolved(resolvedText)
                 dismiss()
             } label: {
                 Image(systemName: "checkmark.circle.fill")
                 Text(
-                    document.isFullyResolved || document.conflicts.isEmpty
+                    isEffectivelyFullyResolved || document.conflicts.isEmpty
                         ? L10n.tr("Áp dụng vào file", "Apply Resolved File")
-                        : L10n.tr("Áp dụng vào file (\(resolvedCount)/\(totalCount))", "Apply Resolved File (\(resolvedCount)/\(totalCount))")
+                        : L10n.tr("Áp dụng vào file (\(effectiveResolvedCount)/\(totalCount))", "Apply Resolved File (\(effectiveResolvedCount)/\(totalCount))")
                 )
             }
-            .disabled(!document.conflicts.isEmpty && resolvedCount == 0)
+            .disabled(document.conflicts.isEmpty || effectiveResolvedCount == 0)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -515,6 +544,7 @@ public struct GitMergeConflictSheet: View {
 
     private func setChoice(_ choice: MergeConflictChoice, for blockID: String) {
         guard let idx = document.conflicts.firstIndex(where: { $0.id == blockID }) else { return }
+        dirtyCustomDraftIDs.remove(blockID)
         document.conflicts[idx].choice = choice
     }
 
@@ -557,6 +587,7 @@ public struct GitMergeConflictSheet: View {
             },
             set: { newValue in
                 customDrafts[block.id] = newValue
+                dirtyCustomDraftIDs.insert(block.id)
             }
         )
     }
@@ -566,5 +597,6 @@ public struct GitMergeConflictSheet: View {
         let draft = customDrafts[blockID] ?? document.conflicts[idx].resolvedText ?? ""
         document.conflicts[idx].customResolution = draft
         document.conflicts[idx].choice = .custom
+        dirtyCustomDraftIDs.remove(blockID)
     }
 }

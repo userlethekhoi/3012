@@ -206,7 +206,8 @@ public struct DevOpsCloudStudioSheet: View {
         var id: String { rawValue }
     }
 
-    private struct ConfirmationEnvelope {
+    private struct ConfirmationEnvelope: Identifiable {
+        let id = UUID()
         let action: PendingConfirmation
         let expectedSSHEpoch: UInt64
         let expectedRoot: URL
@@ -300,7 +301,6 @@ public struct DevOpsCloudStudioSheet: View {
     @State private var actionNotice: String? = nil
     @State private var errorNotice: String? = nil
     @State private var pendingConfirmation: ConfirmationEnvelope? = nil
-    @State private var showConfirmationAlert: Bool = false
 
     // Tab 0 — Docker (#25)
     @State private var dockerContainers: [DockerContainerInfo] = []
@@ -517,24 +517,21 @@ public struct DevOpsCloudStudioSheet: View {
             .onChange(of: pjIdentityFile) { _ in refreshProxyJumpPreview() }
             .alert(
                 pendingConfirmation?.action.title ?? L10n.tr("Xác nhận thao tác", "Confirm Action"),
-                isPresented: $showConfirmationAlert
-            ) {
+                isPresented: Binding(
+                    get: { pendingConfirmation != nil },
+                    set: { if !$0 { pendingConfirmation = nil } }
+                ),
+                presenting: pendingConfirmation
+            ) { envelope in
                 Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {
                     pendingConfirmation = nil
                 }
-                Button(
-                    pendingConfirmation?.action.confirmButtonLabel ?? L10n.tr("Xác nhận", "Confirm"),
-                    role: .destructive
-                ) {
-                    if let confirmed = pendingConfirmation {
-                        pendingConfirmation = nil
-                        executeConfirmedAction(confirmed)
-                    }
+                Button(envelope.action.confirmButtonLabel, role: .destructive) {
+                    pendingConfirmation = nil
+                    executeConfirmedAction(envelope)
                 }
-            } message: {
-                if let pending = pendingConfirmation {
-                    Text(pending.action.message)
-                }
+            } message: { envelope in
+                Text(envelope.action.message)
             }
         }
     }
@@ -624,7 +621,6 @@ public struct DevOpsCloudStudioSheet: View {
             expectedSSHEpoch: sshService.connectionEpoch,
             expectedRoot: workspace.rootURL.standardizedFileURL
         )
-        showConfirmationAlert = true
     }
 
     private func executeConfirmedAction(_ envelope: ConfirmationEnvelope) {
@@ -662,7 +658,6 @@ public struct DevOpsCloudStudioSheet: View {
 
     private func clearStaleConfirmationAndRemoteOutputs() {
         pendingConfirmation = nil
-        showConfirmationAlert = false
         chmodTargetPath = ""
         dockerLogTarget = ""
         dockerLogsOutput = ""
@@ -1898,12 +1893,30 @@ public struct DevOpsCloudStudioSheet: View {
             errorNotice = L10n.tr("Chưa kết nối SSH tới VPS.", "Not connected to SSH VPS.")
             return
         }
-        guard let config = currentDBConfig(),
-              let cmd = MultiDBQueryCore.buildListTablesCommand(config: config, password: effectiveDBPassword(for: config.engine)) else {
+        guard let config = currentDBConfig() else {
             errorNotice = L10n.tr("Cấu hình kết nối DB không hợp lệ.", "Invalid DB connection parameters.")
             return
         }
-        executeBuiltDBCommand(cmd, engine: config.engine)
+        let listQuery: String
+        switch config.engine {
+        case .postgres:
+            listQuery = "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name LIMIT 200;"
+        case .mysql:
+            listQuery = config.database.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "SHOW DATABASES;"
+                : "SHOW FULL TABLES;"
+        case .redis:
+            listQuery = "SCAN 0 COUNT 100"
+        }
+        guard let built = MultiDBQueryCore.buildQueryCommandWithStdinPassword(
+            config: config,
+            query: listQuery,
+            password: effectiveDBPassword(for: config.engine)
+        ) else {
+            errorNotice = L10n.tr("Cấu hình kết nối DB không hợp lệ.", "Invalid DB connection parameters.")
+            return
+        }
+        executeBuiltDBCommand(built.command, stdinSecretLine: built.stdinSecretLine, engine: config.engine)
     }
 
     private func submitDBQuery() {
@@ -1916,7 +1929,11 @@ public struct DevOpsCloudStudioSheet: View {
             return
         }
         let query = dbQueryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard MultiDBQueryCore.buildQueryCommand(config: config, query: query, password: effectiveDBPassword(for: config.engine)) != nil else {
+        guard MultiDBQueryCore.buildQueryCommandWithStdinPassword(
+            config: config,
+            query: query,
+            password: effectiveDBPassword(for: config.engine)
+        ) != nil else {
             errorNotice = L10n.tr("Truy vấn hoặc cấu hình DB không hợp lệ.", "Invalid DB query or connection parameters.")
             return
         }
@@ -1928,7 +1945,7 @@ public struct DevOpsCloudStudioSheet: View {
     }
 
     private func executeDBQueryNow(config: DBConnectionConfig, query: String) {
-        guard let cmd = MultiDBQueryCore.buildQueryCommand(
+        guard let built = MultiDBQueryCore.buildQueryCommandWithStdinPassword(
             config: config,
             query: query,
             password: effectiveDBPassword(for: config.engine)
@@ -1936,33 +1953,46 @@ public struct DevOpsCloudStudioSheet: View {
             errorNotice = L10n.tr("Không thể tạo lệnh DB an toàn.", "Could not construct safe DB command.")
             return
         }
-        executeBuiltDBCommand(cmd, engine: config.engine)
+        executeBuiltDBCommand(built.command, stdinSecretLine: built.stdinSecretLine, engine: config.engine)
     }
 
-    private func executeBuiltDBCommand(_ command: String, engine: DBEngineKind) {
+    private func executeBuiltDBCommand(
+        _ command: String,
+        stdinSecretLine: String?,
+        engine: DBEngineKind
+    ) {
         dbRunID &+= 1
         let runID = dbRunID
         let capturedEpoch = sshService.connectionEpoch
         let capturedRoot = workspace.rootURL.standardizedFileURL
+        let stdinData = stdinSecretLine.flatMap { $0.data(using: .utf8) } ?? Data()
         isRunningDB = true
         errorNotice = nil
 
         Task {
-            let output = await sshService.executeCommandOnVPS(command)
+            let result = await sshService.executeCommandOnVPSWithStdin(
+                command,
+                stdinData: stdinData,
+                in: nil,
+                timeoutSeconds: 30
+            )
             guard runID == dbRunID,
                   capturedEpoch == sshService.connectionEpoch,
                   capturedRoot == workspace.rootURL.standardizedFileURL else {
                 return
             }
             isRunningDB = false
+            let output = result.output
             if DevOpsCloudStudioSheet.isSSHErrorOutput(output) {
                 errorNotice = output
                 return
             }
             let parsed = MultiDBQueryCore.parseTabularOutput(output, engine: engine)
             dbResult = parsed
-            if output.contains("[Process exited with code") {
-                errorNotice = output
+            if result.exitCode != 0 || output.contains("[Process exited with code") {
+                errorNotice = output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "[Process exited with code \(result.exitCode)]"
+                    : output
             } else {
                 actionNotice = L10n.tr(
                     "Hoàn tất \(engine.displayName): \(parsed.rowCount) dòng.",

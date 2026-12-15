@@ -7,15 +7,44 @@ struct ProjectAgentToolsSheet: View {
     @ObservedObject var ssh: SSHWorkspaceService
     let initialCommand: String?
     var onTestResult: (AgentSSHTestResult) -> Void
+    private enum ActiveAlert {
+        case confirmTest(command: String)
+        case restoreCheckpoint(UUID)
+
+        var title: String {
+            switch self {
+            case .confirmTest:
+                return "Chạy lệnh trên VPS? / Run on VPS?"
+            case .restoreCheckpoint:
+                return "Khôi phục checkpoint? / Restore checkpoint?"
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ProjectMemory()
     @State private var draftRoot: URL?
     @State private var command = ""
     @State private var sendResultToAgent = true
-    @State private var confirmTest = false
-    @State private var restoreID: UUID?
+    @State private var activeAlert: ActiveAlert? = nil
     @State private var memorySaved = false
     @State private var commandPresets: [ProjectTestPreset] = []
+
+    init(
+        projectAgent: ProjectAgentService,
+        workspace: WorkspaceManager,
+        ai: AIAgentService,
+        ssh: SSHWorkspaceService,
+        initialCommand: String? = nil,
+        onTestResult: @escaping (AgentSSHTestResult) -> Void
+    ) {
+        self.projectAgent = projectAgent
+        self.workspace = workspace
+        self.ai = ai
+        self.ssh = ssh
+        self.initialCommand = initialCommand
+        self.onTestResult = onTestResult
+    }
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -46,7 +75,7 @@ struct ProjectAgentToolsSheet: View {
                             Text("\(item.count) files • \(checkpointStatus(item.state))").font(.caption).foregroundColor(.secondary)
                             Text(item.date, style: .date).font(.caption2)
                             if item.state != .restored {
-                                Button("Khôi phục cả lượt / Restore batch") { restoreID = item.id }
+                                Button("Khôi phục cả lượt / Restore batch") { activeAlert = .restoreCheckpoint(item.id) }
                                     .disabled(projectAgent.isApplying)
                             }
                         }
@@ -79,7 +108,7 @@ struct ProjectAgentToolsSheet: View {
                     Text("Chạy bản sao source trong thư mục tạm trên VPS, bằng quyền tài khoản SSH. Lệnh tối đa 180 giây; tự loại cache, .env và một số tệp khóa. Kiểm tra source trước khi gửi. Phụ thuộc cần được cài qua lệnh bạn duyệt.")
                         .font(.caption).foregroundColor(.secondary)
                     Toggle("Gửi kết quả cho Agent / Send result to Agent", isOn: $sendResultToAgent)
-                    Button(projectAgent.isRunningTest ? "Đang chạy / Running…" : "Duyệt và chạy SSH test / Review and run") { confirmTest = true }
+                    Button(projectAgent.isRunningTest ? "Đang chạy / Running…" : "Duyệt và chạy SSH test / Review and run") { activeAlert = .confirmTest(command: command) }
                         .disabled(!ssh.isConnected || projectAgent.isRunningTest || projectAgent.isApplying || command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if projectAgent.isRunningTest { Text(projectAgent.testStatus).font(.caption).foregroundColor(.secondary) }
                     if let result = projectAgent.lastTest {
@@ -110,24 +139,39 @@ struct ProjectAgentToolsSheet: View {
                 commandPresets = ProjectTestPresets.detect(in: root)
                 command = initialCommand ?? commandPresets.first?.command ?? AgentTestSnapshot.suggestedCommand(root: root)
             }
-            .alert("Chạy lệnh trên VPS? / Run on VPS?", isPresented: $confirmTest) {
-                Button("Chạy / Run") {
-                    let approved = command
-                    Task {
-                        if let result = await projectAgent.runTest(command: approved, workspace: workspace, ssh: ssh), sendResultToAgent {
-                            dismiss()
-                            onTestResult(result)
+            .alert(
+                activeAlert?.title ?? "",
+                isPresented: Binding(
+                    get: { activeAlert != nil },
+                    set: { if !$0 { activeAlert = nil } }
+                ),
+                presenting: activeAlert
+            ) { alert in
+                switch alert {
+                case .confirmTest(let approved):
+                    Button("Chạy / Run") {
+                        Task {
+                            if let result = await projectAgent.runTest(command: approved, workspace: workspace, ssh: ssh), sendResultToAgent {
+                                dismiss()
+                                onTestResult(result)
+                            }
                         }
                     }
+                    Button("Hủy / Cancel", role: .cancel) {}
+                case .restoreCheckpoint(let id):
+                    Button("Khôi phục / Restore", role: .destructive) {
+                        Task { await projectAgent.restore(id, workspace: workspace, ai: ai) }
+                    }
+                    Button("Hủy / Cancel", role: .cancel) {}
                 }
-                Button("Hủy / Cancel", role: .cancel) {}
-            } message: { Text(command) }
-            .alert("Khôi phục checkpoint? / Restore checkpoint?", isPresented: Binding(get: { restoreID != nil }, set: { if !$0 { restoreID = nil } }), presenting: restoreID) { id in
-                Button("Khôi phục / Restore", role: .destructive) {
-                    Task { await projectAgent.restore(id, workspace: workspace, ai: ai) }
+            } message: { alert in
+                switch alert {
+                case .confirmTest(let approved):
+                    Text(approved)
+                case .restoreCheckpoint:
+                    Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.")
                 }
-                Button("Hủy / Cancel", role: .cancel) {}
-            } message: { _ in Text("Giữ lại thay đổi mới nếu phát hiện xung đột. / Newer edits are protected by conflict checks.") }
+            }
         }
     }
 

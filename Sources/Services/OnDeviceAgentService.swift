@@ -81,11 +81,17 @@ private struct SemanticCandidateFile: Sendable {
 }
 
 private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let stateLock = NSLock()
     private var _didFinishMetrics = false
     private var _didConnectToNonPublicIP = false
     private var _blockedPeerIP: String?
-    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var didConnectToNonPublicIP: Bool {
         stateLock.lock()
@@ -105,23 +111,30 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         return _didFinishMetrics
     }
 
-    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
         stateLock.lock()
         if _didFinishMetrics {
             stateLock.unlock()
-            return false
+            return .alreadyFinished
         }
-        _metricsWaiter = continuation
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
         stateLock.unlock()
-        return true
+        return .installed
     }
 
-    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+    private func drainMetricsWaiters() {
         stateLock.lock()
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
         stateLock.unlock()
-        return waiter
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
     }
 
     private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
@@ -133,23 +146,33 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
             }
         }
         _didFinishMetrics = true
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
         stateLock.unlock()
-        waiter?.resume()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
-        if hasFinishedMetrics() { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if !installMetricsWaiter(continuation) {
-                continuation.resume()
-                return
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
             }
-            Task.detached(priority: .utility) { [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                self?.takeMetricsWaiter()?.resume()
-            }
+        } onCancel: {
+            self.drainMetricsWaiters()
         }
     }
 
@@ -191,9 +214,23 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        drainMetricsWaiters()
+    }
 }
 
 private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     let allowedLiveServerPort: Int?
     let originalScheme: String
     let originalHost: String
@@ -206,7 +243,7 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
     private var _didFinishMetrics = false
     private var _didConnectToNonPublicIP = false
     private var _blockedPeerIP: String?
-    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var didBlockUnsafeRedirect: Bool {
         stateLock.lock()
@@ -245,23 +282,30 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         return _didFinishMetrics
     }
 
-    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
         stateLock.lock()
         if _didFinishMetrics {
             stateLock.unlock()
-            return false
+            return .alreadyFinished
         }
-        _metricsWaiter = continuation
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
         stateLock.unlock()
-        return true
+        return .installed
     }
 
-    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+    private func drainMetricsWaiters() {
         stateLock.lock()
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
         stateLock.unlock()
-        return waiter
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
     }
 
     private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
@@ -273,23 +317,33 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
             }
         }
         _didFinishMetrics = true
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
         stateLock.unlock()
-        waiter?.resume()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
-        if hasFinishedMetrics() { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if !installMetricsWaiter(continuation) {
-                continuation.resume()
-                return
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
             }
-            Task.detached(priority: .utility) { [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                self?.takeMetricsWaiter()?.resume()
-            }
+        } onCancel: {
+            self.drainMetricsWaiters()
         }
     }
 
@@ -393,6 +447,14 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
             }
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        drainMetricsWaiters()
     }
 }
 
@@ -3809,10 +3871,17 @@ public final class OnDeviceAgentService: ObservableObject {
                     break
                 }
             }
-            await delegate.waitForMetricsIfNeeded()
-            if delegate.didConnectToNonPublicIP {
-                let peer = delegate.blockedPeerIP ?? "(non-public IP)"
-                return (false, "Blocked response from non-public or private peer IP (SSRF DNS rebinding guard): \(peer)", [])
+            try Task.checkCancellation()
+            let metricsFinished = await delegate.waitForMetricsIfNeeded()
+            let finalHost = response.url?.host?.lowercased() ?? ""
+            let finalIsLocalLiveServer = isLocalLiveServer
+                && response.url?.scheme?.lowercased() == "http"
+                && (finalHost == "127.0.0.1" || finalHost == "localhost")
+                && allowedLiveServerPort != nil
+                && response.url?.port == allowedLiveServerPort
+            if (!finalIsLocalLiveServer && !metricsFinished) || delegate.didConnectToNonPublicIP {
+                let peer = delegate.blockedPeerIP ?? (metricsFinished ? "(non-public IP)" : "(unverified peer IP)")
+                return (false, "Blocked response from non-public or unverified peer IP (SSRF DNS rebinding guard): \(peer)", [])
             }
 
             let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
@@ -3950,10 +4019,11 @@ public final class OnDeviceAgentService: ObservableObject {
                         break
                     }
                 }
-                await delegate.waitForMetricsIfNeeded()
-                if delegate.didConnectToNonPublicIP {
-                    let peer = delegate.blockedPeerIP ?? "(non-public IP)"
-                    lastErrorDescription = "Blocked web search response from non-public peer IP (SSRF guard): \(peer)"
+                try Task.checkCancellation()
+                let metricsFinished = await delegate.waitForMetricsIfNeeded()
+                if !metricsFinished || delegate.didConnectToNonPublicIP {
+                    let peer = delegate.blockedPeerIP ?? (metricsFinished ? "(non-public IP)" : "(unverified peer IP)")
+                    lastErrorDescription = "Blocked web search response from non-public or unverified peer IP (SSRF guard): \(peer)"
                     continue
                 }
 
@@ -4028,10 +4098,11 @@ public final class OnDeviceAgentService: ObservableObject {
                     break
                 }
             }
-            await delegate.waitForMetricsIfNeeded()
-            if delegate.didConnectToNonPublicIP {
-                let peer = delegate.blockedPeerIP ?? "(non-public IP)"
-                return (false, "Blocked docs response from non-public or private peer IP (SSRF DNS rebinding guard): \(peer)", [])
+            try Task.checkCancellation()
+            let metricsFinished = await delegate.waitForMetricsIfNeeded()
+            if !metricsFinished || delegate.didConnectToNonPublicIP {
+                let peer = delegate.blockedPeerIP ?? (metricsFinished ? "(non-public IP)" : "(unverified peer IP)")
+                return (false, "Blocked docs response from non-public or unverified peer IP (SSRF DNS rebinding guard): \(peer)", [])
             }
             let rawText = String(decoding: data, as: UTF8.self)
             let cleaned = Self.stripHTMLToPlainText(rawText)

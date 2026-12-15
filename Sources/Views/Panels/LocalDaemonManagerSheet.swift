@@ -135,7 +135,9 @@ public struct LocalDaemonManagerSheet: View {
                             in: workspace,
                             startImmediately: true
                         )
-                        if let latest = daemonService.jobs.first(where: { $0.name == botURL.lastPathComponent }) {
+                        if let latest = daemonService.jobs
+                            .filter({ $0.name == botURL.lastPathComponent })
+                            .max(by: { $0.startedAt == $1.startedAt ? $0.pid < $1.pid : $0.startedAt < $1.startedAt }) {
                             selectedLogPID = latest.pid
                         }
                     } label: {
@@ -255,7 +257,8 @@ public struct LocalDaemonManagerSheet: View {
                     telegramTokenInput = LocalDaemonService.savedTelegramToken(in: workspace.rootURL)
                 }
                 if selectedLogPID == nil {
-                    selectedLogPID = daemonService.jobs.first?.pid
+                    selectedLogPID = daemonService.jobs
+                        .max(by: { $0.startedAt == $1.startedAt ? $0.pid < $1.pid : $0.startedAt < $1.startedAt })?.pid
                 }
             }
         }

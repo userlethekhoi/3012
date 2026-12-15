@@ -223,7 +223,7 @@ public func ecosystemIsSafePublicHTTPSURL(_ raw: String) -> Bool {
     return URL(string: raw) != nil
 }
 
-// MARK: - #39 3012 AI Gateway Connector (Open-Core Self-Hostable)
+// MARK: - #39 Custom AI Gateway Connector (Open-Core Self-Hostable)
 
 /// Non-secret gateway configuration persisted locally. API keys MUST live strictly in `KeychainVault`.
 public struct AIGatewayConfig: Codable, Equatable, Sendable {
@@ -233,7 +233,7 @@ public struct AIGatewayConfig: Codable, Equatable, Sendable {
     public var organizationID: String?
 
     public init(
-        displayName: String = "3012 AI Gateway",
+        displayName: String = "Custom AI Gateway",
         baseURLString: String = "",
         defaultModel: String = "",
         organizationID: String? = nil

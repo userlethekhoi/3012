@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -63,6 +64,28 @@ public struct EditorProToolsSheet: View {
     @State private var errorNotice: String? = nil
     @State private var activeViewerSheet: ActiveViewerSheet? = nil
 
+    private struct CachedReplaceDiff {
+        let lines: [String]
+        let addedCount: Int
+        let removedCount: Int
+    }
+
+    private struct DocumentParseKey: Equatable {
+        let tabID: URL?
+        let content: String
+        let langHint: String
+        let isSensitive: Bool
+        let needsDecorations: Bool
+    }
+
+    private struct CursorScopeKey: Equatable {
+        let tabID: URL?
+        let cursorLocation: Int
+        let contentLength: Int
+        let isSensitive: Bool
+        let needsDecorations: Bool
+    }
+
     // Tab 0 — Search & Replace (#10)
     @State private var searchQuery: String = ""
     @State private var replaceQuery: String = ""
@@ -71,6 +94,7 @@ public struct EditorProToolsSheet: View {
     @State private var isCaseSensitive: Bool = false
     @State private var searchMatches: [ProjectSearchMatch] = []
     @State private var replacePreviews: [ProjectReplacePreview] = []
+    @State private var cachedReplaceDiffs: [String: CachedReplaceDiff] = [:]
     @State private var selectedReplacePaths: Set<String> = []
     @State private var expandedPreviewPaths: Set<String> = []
     @State private var capturedWorkspaceRoot: String = ""
@@ -89,6 +113,14 @@ public struct EditorProToolsSheet: View {
 
     // Tab 2 — Fold, Colors & Vim (#8, #9, #15)
     @State private var foldedStartLines: Set<Int> = []
+    @State private var cachedCurrentLine: Int = 1
+    @State private var cachedFoldRegions: [CodeFoldRegion] = []
+    @State private var cachedStickyChain: [CodeFoldRegion] = []
+    @State private var cachedBrackets: [BracketPairSpan] = []
+    @State private var cachedInlineColors: [InlineColorLiteral] = []
+    @State private var cachedImageRefs: [InlineImageReference] = []
+    @State private var cachedCollapsedPreview: String = ""
+    @State private var cachedContentLines: [String] = []
     @State private var thumbnailCache: [String: UIImage] = [:]
     @State private var resolvedInlineImageCache: [String: ResolvedInlineImage] = [:]
     @State private var cachedSafeRelativePaths: [String] = []
@@ -129,6 +161,23 @@ public struct EditorProToolsSheet: View {
 
     public var body: some View {
         let palette = preferences.activePalette
+        let activeTab = workspace.activeTab
+        let activeSensitive = activeTab.map { isSensitiveTab($0) } ?? false
+        let needsDecorations = (selectedTab == .foldColorsVim)
+        let docParseKey = DocumentParseKey(
+            tabID: activeTab?.id,
+            content: activeSensitive ? "" : (activeTab?.content ?? ""),
+            langHint: activeTab?.language.defaultExtension ?? "",
+            isSensitive: activeSensitive,
+            needsDecorations: needsDecorations
+        )
+        let cursorScopeKey = CursorScopeKey(
+            tabID: activeTab?.id,
+            cursorLocation: activeTab?.selectedRangeLocation ?? 0,
+            contentLength: activeSensitive ? 0 : (activeTab?.content.utf16.count ?? 0),
+            isSensitive: activeSensitive,
+            needsDecorations: needsDecorations
+        )
 
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
@@ -179,20 +228,41 @@ public struct EditorProToolsSheet: View {
                 loadBookmarksForCurrentWorkspace()
                 refreshTodos()
                 syncVimCursorFromActiveTab()
+                refreshActiveDecorations()
+                refreshCursorScope()
                 refreshInlineThumbnails()
                 refreshSafeRelativePaths()
             }
             .onChange(of: selectedTab) { newTab in
                 if newTab == .foldColorsVim {
+                    refreshActiveDecorations()
+                    refreshCursorScope()
                     refreshInlineThumbnails()
                 } else if newTab == .splitViewers {
                     refreshSafeRelativePaths()
+                } else if newTab == .bookmarksTodos {
+                    refreshCursorScope()
                 }
             }
+            .onChange(of: docParseKey) { _ in
+                refreshActiveDecorations()
+                if selectedTab == .foldColorsVim {
+                    refreshInlineThumbnails()
+                }
+            }
+            .onChange(of: cursorScopeKey) { _ in
+                refreshCursorScope()
+            }
+            .onChange(of: foldedStartLines) { _ in
+                refreshCollapsedPreview()
+            }
             .onChange(of: workspace.activeTabID) { _ in
+                foldedStartLines.removeAll()
                 thumbnailCache.removeAll()
                 resolvedInlineImageCache.removeAll()
                 syncVimCursorFromActiveTab()
+                refreshActiveDecorations()
+                refreshCursorScope()
                 if selectedTab == .foldColorsVim {
                     refreshInlineThumbnails()
                 }
@@ -200,6 +270,7 @@ public struct EditorProToolsSheet: View {
             .onChange(of: workspace.rootURL) { _ in
                 searchMatches = []
                 replacePreviews = []
+                cachedReplaceDiffs = [:]
                 selectedReplacePaths.removeAll()
                 expandedPreviewPaths.removeAll()
                 capturedWorkspaceRoot = ""
@@ -211,6 +282,8 @@ public struct EditorProToolsSheet: View {
                 loadBookmarksForCurrentWorkspace()
                 refreshTodos()
                 syncVimCursorFromActiveTab()
+                refreshActiveDecorations()
+                refreshCursorScope()
                 refreshInlineThumbnails()
                 refreshSafeRelativePaths()
             }
@@ -432,9 +505,8 @@ public struct EditorProToolsSheet: View {
 
                                 Spacer()
 
-                                if let preview {
-                                    let diffStats = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent)
-                                    Text("+\(diffStats.1)/-\(diffStats.2)")
+                                if let cachedDiff = cachedReplaceDiffs[filePath] {
+                                    Text("+\(cachedDiff.addedCount)/-\(cachedDiff.removedCount)")
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .foregroundColor(.green)
                                 }
@@ -449,7 +521,7 @@ public struct EditorProToolsSheet: View {
                                     .cornerRadius(5)
                             }
 
-                            if let preview {
+                            if preview != nil {
                                 Button {
                                     if isExpanded {
                                         expandedPreviewPaths.remove(filePath)
@@ -467,10 +539,9 @@ public struct EditorProToolsSheet: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                if isExpanded {
-                                    let diffLines = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent).0
+                                if isExpanded, let cachedDiff = cachedReplaceDiffs[filePath] {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        ForEach(Array(diffLines.prefix(24).enumerated()), id: \.offset) { _, dLine in
+                                        ForEach(Array(cachedDiff.lines.prefix(24).enumerated()), id: \.offset) { _, dLine in
                                             Text(dLine)
                                                 .font(.system(size: 10.5, design: .monospaced))
                                                 .foregroundColor(dLine.hasPrefix("+") ? Color.green : (dLine.hasPrefix("-") ? Color.red : Color(hex: palette.foreground)))
@@ -537,16 +608,13 @@ public struct EditorProToolsSheet: View {
     private var bookmarksAndTodosTab: some View {
         let activeSafeRel: String? = {
             guard let tab = workspace.activeTab,
-                  let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
+                  !isSensitiveTab(tab),
+                  let rel = workspace.relativePathIfInsideRoot(tab.fileURL) else {
                 return nil
             }
             return rel
         }()
-        let activeCursorLine: Int = {
-            guard let tab = workspace.activeTab else { return 1 }
-            return VimMotionCore.lineAndColumn(forUTF16Offset: tab.selectedRangeLocation, in: tab.content).line + 1
-        }()
+        let activeCursorLine = cachedCurrentLine
         let todoTags = ["ALL", "TODO", "FIXME", "HACK", "BUG", "NOTE"]
         let filteredTodos = selectedTodoTag == "ALL"
             ? todoItems
@@ -740,35 +808,25 @@ public struct EditorProToolsSheet: View {
     @ViewBuilder
     private func foldColorsAndVimTab(palette: IDEColorPalette) -> some View {
         let activeTab = workspace.activeTab
-        let activeRelPath = activeTab.flatMap { workspace.relativePathIfInsideRoot($0.fileURL) }
-        let isActiveSensitive = activeRelPath.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false
+        let isActiveSensitive = activeTab.map { isSensitiveTab($0) } ?? false
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let tab = activeTab, !isActiveSensitive {
-                    let langHint = tab.language.defaultExtension
-                    let currentLine = VimMotionCore.lineAndColumn(forUTF16Offset: tab.selectedRangeLocation, in: tab.content).line + 1
-                    let foldRegions = CodeFoldingAndStickyCore.detectFoldRegions(in: tab.content, languageHint: langHint)
-                    let stickyChain = CodeFoldingAndStickyCore.stickyHeaderChain(in: tab.content, atLine: currentLine, languageHint: langHint)
-                    let brackets = EditorVisualDecorationCore.matchRainbowBrackets(in: tab.content)
-                    let inlineColors = EditorVisualDecorationCore.detectInlineColors(in: tab.content)
-                    let imageRefs = EditorVisualDecorationCore.detectInlineImageReferences(in: tab.content)
-
                     // #8 Sticky Scroll & Fold Navigator
                     foldAndStickySection(
-                        tab: tab,
-                        currentLine: currentLine,
-                        stickyChain: stickyChain,
-                        regions: foldRegions,
+                        currentLine: cachedCurrentLine,
+                        stickyChain: cachedStickyChain,
+                        regions: cachedFoldRegions,
                         palette: palette
                     )
 
                     // #9 Rainbow Brackets, Inline Color Swatches & Local Image Refs
                     visualDecorationsSection(
                         tab: tab,
-                        brackets: brackets,
-                        inlineColors: inlineColors,
-                        imageRefs: imageRefs
+                        brackets: cachedBrackets,
+                        inlineColors: cachedInlineColors,
+                        imageRefs: cachedImageRefs
                     )
 
                     // #15 Interactive Vim Modal Pad
@@ -817,7 +875,6 @@ public struct EditorProToolsSheet: View {
 
     @ViewBuilder
     private func foldAndStickySection(
-        tab: OpenTab,
         currentLine: Int,
         stickyChain: [CodeFoldRegion],
         regions: [CodeFoldRegion],
@@ -926,17 +983,12 @@ public struct EditorProToolsSheet: View {
                 }
 
                 if !foldedStartLines.isEmpty {
-                    let previewText = CodeFoldingAndStickyCore.collapsedPreview(
-                        of: tab.content,
-                        foldedStartLines: foldedStartLines,
-                        regions: regions
-                    )
                     VStack(alignment: .leading, spacing: 4) {
                         Text(preferences.tr("Xem trước mã sau khi thu gọn:", "Collapsed Preview:"))
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(.secondary)
                         ScrollView {
-                            Text(previewText)
+                            Text(cachedCollapsedPreview)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundColor(Color(hex: palette.foreground))
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1118,7 +1170,7 @@ public struct EditorProToolsSheet: View {
 
     @ViewBuilder
     private func vimInteractivePadSection(tab: OpenTab, palette: IDEColorPalette) -> some View {
-        let lines = tab.content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let lines = cachedContentLines
         let safeLineIdx = max(0, min(vimLine, max(0, lines.count - 1)))
         let currentLinePreview = lines.indices.contains(safeLineIdx) ? lines[safeLineIdx] : ""
 
@@ -1370,6 +1422,85 @@ public struct EditorProToolsSheet: View {
 
     // MARK: - Actions & Security Helpers
 
+    private func isSensitiveTab(_ tab: OpenTab) -> Bool {
+        if let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
+           AgentContextSecretGuard.isSensitivePath(rel) {
+            return true
+        }
+        if AgentContextSecretGuard.isSensitivePath(tab.fileURL.path) {
+            return true
+        }
+        let canonPath = WorkspaceManager.canonicalPath(tab.fileURL)
+        if AgentContextSecretGuard.isSensitivePath(canonPath) {
+            return true
+        }
+        if AgentContextSecretGuard.isSensitivePath(tab.fileURL.lastPathComponent) {
+            return true
+        }
+        if AgentContextSecretGuard.isSensitivePath(tab.title) {
+            return true
+        }
+        return false
+    }
+
+    private func refreshActiveDecorations() {
+        guard let tab = workspace.activeTab, !isSensitiveTab(tab) else {
+            cachedFoldRegions = []
+            cachedStickyChain = []
+            cachedBrackets = []
+            cachedInlineColors = []
+            cachedImageRefs = []
+            cachedCollapsedPreview = ""
+            cachedContentLines = []
+            return
+        }
+        guard selectedTab == .foldColorsVim else {
+            return
+        }
+        let langHint = tab.language.defaultExtension
+        let content = tab.content
+        let regions = CodeFoldingAndStickyCore.detectFoldRegions(in: content, languageHint: langHint)
+        cachedFoldRegions = regions
+        cachedBrackets = EditorVisualDecorationCore.matchRainbowBrackets(in: content)
+        cachedInlineColors = EditorVisualDecorationCore.detectInlineColors(in: content)
+        cachedImageRefs = EditorVisualDecorationCore.detectInlineImageReferences(in: content)
+        cachedContentLines = content.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        refreshCursorScope()
+        refreshCollapsedPreview()
+    }
+
+    private func refreshCursorScope() {
+        guard let tab = workspace.activeTab, !isSensitiveTab(tab) else {
+            cachedCurrentLine = 1
+            cachedStickyChain = []
+            return
+        }
+        let line = VimMotionCore.lineAndColumn(forUTF16Offset: tab.selectedRangeLocation, in: tab.content).line + 1
+        cachedCurrentLine = line
+        if selectedTab == .foldColorsVim {
+            cachedStickyChain = CodeFoldingAndStickyCore.stickyHeaderChain(
+                in: tab.content,
+                atLine: line,
+                languageHint: tab.language.defaultExtension
+            )
+        }
+    }
+
+    private func refreshCollapsedPreview() {
+        guard selectedTab == .foldColorsVim,
+              !foldedStartLines.isEmpty,
+              let tab = workspace.activeTab,
+              !isSensitiveTab(tab) else {
+            cachedCollapsedPreview = ""
+            return
+        }
+        cachedCollapsedPreview = CodeFoldingAndStickyCore.collapsedPreview(
+            of: tab.content,
+            foldedStartLines: foldedStartLines,
+            regions: cachedFoldRegions
+        )
+    }
+
     private func collectSafeWorkspaceTextFiles(
         maxFiles: Int = 300,
         maxBytesPerFile: Int = 512 * 1024
@@ -1438,6 +1569,7 @@ public struct EditorProToolsSheet: View {
             maxMatches: 400
         )
         replacePreviews = []
+        cachedReplaceDiffs = [:]
         selectedReplacePaths.removeAll()
         actionNotice = preferences.tr(
             "Tìm thấy \(searchMatches.count) dòng khớp.",
@@ -1457,7 +1589,7 @@ public struct EditorProToolsSheet: View {
             globPattern: globPattern,
             maxMatches: 400
         )
-        replacePreviews = ProjectSearchReplaceCore.previewReplace(
+        let previews = ProjectSearchReplaceCore.previewReplace(
             files: files,
             query: searchQuery,
             replacement: replaceQuery,
@@ -1465,10 +1597,22 @@ public struct EditorProToolsSheet: View {
             caseSensitive: isCaseSensitive,
             globPattern: globPattern
         )
-        selectedReplacePaths = Set(replacePreviews.prefix(100).map(\.filePath))
+        replacePreviews = previews
+        var diffs: [String: CachedReplaceDiff] = [:]
+        diffs.reserveCapacity(previews.count)
+        for preview in previews {
+            let computed = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent)
+            diffs[preview.filePath] = CachedReplaceDiff(
+                lines: computed.0,
+                addedCount: computed.1,
+                removedCount: computed.2
+            )
+        }
+        cachedReplaceDiffs = diffs
+        selectedReplacePaths = Set(previews.prefix(100).map(\.filePath))
         actionNotice = preferences.tr(
-            "Xem trước thay thế trên \(replacePreviews.count) file.",
-            "Prepared replace preview for \(replacePreviews.count) files."
+            "Xem trước thay thế trên \(previews.count) file.",
+            "Prepared replace preview for \(previews.count) files."
         )
     }
 
@@ -1503,15 +1647,28 @@ public struct EditorProToolsSheet: View {
                 errorNotice = preferences.tr("Từ chối đường dẫn không an toàn: \(preview.filePath)", "Rejected unsafe path: \(preview.filePath)")
                 return
             }
+            guard !WorkspaceManager.hasSymlinkInRelativeChain(preview.filePath, under: workspace.rootURL) else {
+                errorNotice = preferences.tr("Từ chối liên kết mềm (symlink): \(preview.filePath)", "Rejected symbolic link in path: \(preview.filePath)")
+                return
+            }
             let targetURL = workspace.rootURL.appendingPathComponent(preview.filePath)
+            var st = Darwin.stat()
+            guard Darwin.lstat(targetURL.path, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+                errorNotice = preferences.tr("Từ chối file không hợp lệ hoặc liên kết mềm: \(preview.filePath)", "Rejected non-regular file or symbolic link: \(preview.filePath)")
+                return
+            }
             let targetCanon = WorkspaceManager.canonicalPath(targetURL)
             guard targetCanon.hasPrefix(rootPrefix) else {
                 errorNotice = preferences.tr("Đường dẫn vượt ngoài thư mục gốc workspace: \(preview.filePath)", "Path escapes canonical workspace root: \(preview.filePath)")
                 return
             }
             let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
-            guard !resolvedRel.isEmpty, !AgentContextSecretGuard.isSensitivePath(resolvedRel) else {
-                errorNotice = preferences.tr("Từ chối file nhạy cảm: \(preview.filePath)", "Blocked sensitive file: \(preview.filePath)")
+            guard !resolvedRel.isEmpty,
+                  !WorkspaceManager.hasSymlinkInRelativeChain(resolvedRel, under: workspace.rootURL),
+                  !AgentContextSecretGuard.isSensitivePath(resolvedRel),
+                  !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
+                errorNotice = preferences.tr("Từ chối file nhạy cảm hoặc liên kết mềm: \(preview.filePath)", "Blocked sensitive file or symbolic link: \(preview.filePath)")
                 return
             }
             guard seenResolvedPaths.insert(resolvedRel).inserted else { continue }
@@ -1533,6 +1690,7 @@ public struct EditorProToolsSheet: View {
             )
             let count = verifiedChanges.count
             replacePreviews = []
+            cachedReplaceDiffs = [:]
             searchMatches = []
             selectedReplacePaths.removeAll()
             errorNotice = nil
@@ -1710,18 +1868,14 @@ public struct EditorProToolsSheet: View {
     }
 
     private func refreshInlineThumbnails() {
-        guard let tab = workspace.activeTab else {
+        guard let tab = workspace.activeTab, !isSensitiveTab(tab) else {
             thumbnailCache.removeAll()
             resolvedInlineImageCache.removeAll()
             return
         }
-        if let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
-           AgentContextSecretGuard.isSensitivePath(rel) {
-            thumbnailCache.removeAll()
-            resolvedInlineImageCache.removeAll()
-            return
-        }
-        let refs = EditorVisualDecorationCore.detectInlineImageReferences(in: tab.content)
+        let refs = cachedImageRefs.isEmpty
+            ? EditorVisualDecorationCore.detectInlineImageReferences(in: tab.content)
+            : cachedImageRefs
         var updatedResolved: [String: ResolvedInlineImage] = [:]
         var updatedThumbs: [String: UIImage] = [:]
         for ref in refs.prefix(15) {
@@ -1810,13 +1964,19 @@ public struct EditorProToolsSheet: View {
     }
 
     private func applyActiveTextChange(_ updatedText: String, cursorUTF16Offset: Int) {
+        let clampedOffset = max(0, min(cursorUTF16Offset, (updatedText as NSString).length))
+        let targetRange = NSRange(location: clampedOffset, length: 0)
         if let onReplaceActiveContent {
+            // Sync target cursor offset BEFORE invoking onReplaceActiveContent so downstream
+            // replacement handlers (e.g. Runestone completionRequest) preserve the new Vim cursor
+            // instead of clamping and restoring the stale pre-edit offset.
+            workspace.updateSelectionOnly(targetRange)
             onReplaceActiveContent(updatedText)
-            workspace.updateSelectionOnly(NSRange(location: cursorUTF16Offset, length: 0))
+            workspace.updateSelectionOnly(targetRange)
         } else {
             workspace.updateActiveContent(
                 updatedText,
-                selectedRange: NSRange(location: cursorUTF16Offset, length: 0),
+                selectedRange: targetRange,
                 autoSave: preferences.enableAutoSave
             )
         }

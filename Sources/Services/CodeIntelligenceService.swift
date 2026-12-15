@@ -1355,7 +1355,16 @@ public final class CodeIntelligenceService: ObservableObject {
 
             guard let self, !Task.isCancelled, self.analysisGeneration == gen else { return }
 
-            if let ssh = sshService, ssh.isConnected,
+            let isSensitiveRemoteTarget = AgentContextSecretGuard.isSensitivePath(fileName)
+                || AIWebSearchCore.containsSecretLikeToken(code)
+                || !PreCommitSecretScanner.scanFile(
+                    relativePath: fileName.isEmpty ? "buffer.\(language.defaultExtension)" : fileName,
+                    content: code,
+                    maxFindings: 1
+                ).isEmpty
+
+            if !isSensitiveRemoteTarget,
+               let ssh = sshService, ssh.isConnected,
                [.c, .cpp, .python, .rust, .php, .ruby, .shell].contains(language) {
                 let remoteDiags = await Self.runRemoteCompilerDiagnostics(
                     code: code,

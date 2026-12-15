@@ -68,7 +68,9 @@ public struct CommandPaletteSheet: View {
             .onDisappear {
                 guard let action = pendingDismissAction else { return }
                 pendingDismissAction = nil
+                guard !BiometricVaultService.shared.isLocked else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard !BiometricVaultService.shared.isLocked else { return }
                     action()
                 }
             }

@@ -1,11 +1,12 @@
 import SwiftUI
 import UIKit
 
-private enum CodexAccountAlert: Identifiable {
+enum CodexAccountAlert: Identifiable {
     case install
     case logout
     case switchWorkspace(CodexWorkspace)
     case relogin
+    case notice(title: String, message: String)
 
     var id: String {
         switch self {
@@ -13,6 +14,7 @@ private enum CodexAccountAlert: Identifiable {
         case .logout: return "logout"
         case .switchWorkspace(let ws): return "switch-\(ws.id)"
         case .relogin: return "relogin"
+        case .notice(let title, let message): return "notice-\(title)-\(message.prefix(24))"
         }
     }
 
@@ -26,6 +28,79 @@ private enum CodexAccountAlert: Identifiable {
             return L10n.tr("Chuyển workspace Codex?", "Switch Codex Workspace?")
         case .relogin:
             return L10n.tr("Đăng nhập lại để chọn workspace?", "Re-sign in to pick workspace?")
+        case .notice(let title, _):
+            return title
+        }
+    }
+
+    func message(hostLabel: String) -> String {
+        switch self {
+        case .install:
+            return "Tải Codex 0.177.3 từ npm OpenAI, kiểm tra SHA512, lưu trong thư mục riêng trên \(hostLabel). Không sửa bản Codex có sẵn. Credential và hội thoại của kết nối này nằm trên VPS bạn chọn."
+        case .logout:
+            return "Dừng phản hồi đang chạy và đăng xuất Codex của kết nối 3012 này. Không đăng xuất ChatGPT trong Safari hoặc trên các thiết bị khác."
+        case .switchWorkspace(let target):
+            return "Chuyển sang \(target.label). Bắt đầu chat mới, giữ lịch sử cũ ở local và tải lại model. Ngữ cảnh project bạn chọn vẫn được gửi theo yêu cầu."
+        case .relogin:
+            return "Đăng xuất phiên Codex trên VPS và bắt đầu mã thiết bị mới. Chọn tài khoản/workspace mong muốn trên trang OpenAI. Bắt đầu chat mới; lịch sử cũ vẫn lưu local."
+        case .notice(_, let message):
+            return message
+        }
+    }
+}
+
+@MainActor
+enum CodexAccountAlertHelper {
+    @ViewBuilder
+    static func actions(
+        for alert: CodexAccountAlert,
+        ai: AIAgentService,
+        service: CodexAccountService,
+        onBusyChanged: @escaping @MainActor (Bool) -> Void
+    ) -> some View {
+        switch alert {
+        case .install:
+            Button(L10n.tr("Thiết lập", "Set up")) {
+                onBusyChanged(true)
+                Task { @MainActor in
+                    defer { onBusyChanged(false) }
+                    await service.setup()
+                }
+            }
+            Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+        case .logout:
+            Button(L10n.tr("Đăng xuất", "Sign out"), role: .destructive) {
+                onBusyChanged(true)
+                Task { @MainActor in
+                    defer { onBusyChanged(false) }
+                    await ai.signOutCodexAccount()
+                }
+            }
+            Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+        case .switchWorkspace(let target):
+            Button(L10n.tr("Chuyển workspace", "Switch Workspace")) {
+                onBusyChanged(true)
+                Task { @MainActor in
+                    defer { onBusyChanged(false) }
+                    await ai.switchCodexWorkspace(to: target.id)
+                }
+            }
+            Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+        case .relogin:
+            Button(L10n.tr("Đăng nhập lại", "Re-sign in")) {
+                onBusyChanged(true)
+                Task { @MainActor in
+                    defer { onBusyChanged(false) }
+                    await ai.reloginCodexAccount()
+                }
+            }
+            Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
+
+        case .notice:
+            Button(L10n.tr("Đã hiểu", "OK"), role: .cancel) {}
         }
     }
 }
@@ -35,92 +110,36 @@ struct CodexAccountSection: View {
     @ObservedObject var service: CodexAccountService
     var profileID: UUID? = nil
     var embedded: Bool = false
+    var externalBusy: Bool = false
+    var onRequestAlert: (CodexAccountAlert) -> Void
 
-    @State private var activeAlert: CodexAccountAlert? = nil
     @State private var selecting = false
 
     private var hasSSHConnection: Bool {
         service.currentHostKey != nil
     }
 
+    private var isActionBusy: Bool {
+        service.busy || selecting || externalBusy
+    }
+
     private var mutatingRPCDisabled: Bool {
-        !hasSSHConnection || service.busy || selecting || ai.isThinking
+        !hasSSHConnection || isActionBusy || ai.isThinking
     }
 
     var body: some View {
-        Group {
-            if embedded {
+        if embedded {
+            sectionRows
+        } else {
+            Section {
                 sectionRows
-            } else {
-                Section {
-                    sectionRows
-                } header: {
-                    HStack {
-                        AIProviderLogo(brand: .codex)
-                        Text("ChatGPT / Codex account (VPS SSH)")
-                    }
-                } footer: {
-                    Text("Cần VPS Linux x64/arm64, Python 3.10+, còn ít nhất 1 GB đĩa. Runtime riêng ~420 MB, không yêu cầu root/Node/npm. Dùng tài khoản SSH riêng trên VPS tin cậy. Chat dùng ngữ cảnh bạn gửi và đề xuất diff để duyệt; quyền Agent chạy lệnh là tính năng riêng.")
+            } header: {
+                HStack {
+                    AIProviderLogo(brand: .codex)
+                    Text("ChatGPT / Codex account (VPS SSH)")
                 }
-            }
-        }
-        .alert(
-            activeAlert?.title ?? "",
-            isPresented: Binding(
-                get: { activeAlert != nil },
-                set: { if !$0 { activeAlert = nil } }
-            ),
-            presenting: activeAlert
-        ) { alert in
-            switch alert {
-            case .install:
-                Button(L10n.tr("Thiết lập", "Set up")) {
-                    Task { await service.setup() }
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-
-            case .logout:
-                Button(L10n.tr("Đăng xuất", "Sign out"), role: .destructive) {
-                    Task { await ai.signOutCodexAccount() }
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-
-            case .switchWorkspace(let target):
-                Button(L10n.tr("Chuyển workspace", "Switch Workspace")) {
-                    selecting = true
-                    Task {
-                        await ai.switchCodexWorkspace(to: target.id)
-                        selecting = false
-                    }
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-
-            case .relogin:
-                Button(L10n.tr("Đăng nhập lại", "Re-sign in")) {
-                    selecting = true
-                    Task {
-                        await ai.reloginCodexAccount()
-                        selecting = false
-                    }
-                }
-                Button(L10n.tr("Huỷ", "Cancel"), role: .cancel) {}
-            }
-        } message: { alert in
-            switch alert {
-            case .install:
-                Text("Tải Codex 0.177.3 từ npm OpenAI, kiểm tra SHA512, lưu trong thư mục riêng trên \(service.hostLabel). Không sửa bản Codex có sẵn. Credential và hội thoại của kết nối này nằm trên VPS bạn chọn.")
-            case .logout:
-                Text("Dừng phản hồi đang chạy và đăng xuất Codex của kết nối 3012 này. Không đăng xuất ChatGPT trong Safari hoặc trên các thiết bị khác.")
-            case .switchWorkspace(let target):
-                Text("Chuyển sang \(target.label). Bắt đầu chat mới, giữ lịch sử cũ ở local và tải lại model. Ngữ cảnh project bạn chọn vẫn được gửi theo yêu cầu.")
-            case .relogin:
-                Text("Đăng xuất phiên Codex trên VPS và bắt đầu mã thiết bị mới. Chọn tài khoản/workspace mong muốn trên trang OpenAI. Bắt đầu chat mới; lịch sử cũ vẫn lưu local.")
-            }
-        }
-        .task(id: service.challenge?.loginId) {
-            while service.challenge != nil && !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
-                await service.refresh()
+            } footer: {
+                Text("Cần VPS Linux x64/arm64, Python 3.10+, còn ít nhất 1 GB đĩa. Runtime riêng ~420 MB, không yêu cầu root/Node/npm. Dùng tài khoản SSH riêng trên VPS tin cậy. Chat dùng ngữ cảnh bạn gửi và đề xuất diff để duyệt; quyền Agent chạy lệnh là tính năng riêng.")
             }
         }
     }
@@ -130,6 +149,12 @@ struct CodexAccountSection: View {
         Text(service.hostLabel)
             .font(.caption)
             .foregroundColor(hasSSHConnection ? .secondary : .orange)
+            .task(id: service.challenge?.loginId) {
+                while service.challenge != nil && !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return }
+                    await service.refresh()
+                }
+            }
         Text("Tuỳ chọn nâng cao: chạy Codex CLI trên VPS qua SSH. (Để đăng nhập ChatGPT trực tiếp trên iPhone không cần VPS, dùng mục Tài khoản AI trên iPhone ở trên cùng.)")
             .font(.caption)
             .foregroundColor(.secondary)
@@ -161,7 +186,7 @@ struct CodexAccountSection: View {
             if let catalog = service.workspaceCatalog {
                 ForEach(catalog.workspaces) { workspace in
                     Button {
-                        activeAlert = .switchWorkspace(workspace)
+                        onRequestAlert(.switchWorkspace(workspace))
                     } label: {
                         HStack {
                             Text(workspace.label)
@@ -180,20 +205,20 @@ struct CodexAccountSection: View {
 
             Button(L10n.tr("Dùng trong AI Chat", "Use in AI Chat")) {
                 selecting = true
-                Task {
+                Task { @MainActor in
+                    defer { selecting = false }
                     await ai.useCodexAccount(profileID: profileID)
-                    selecting = false
                 }
             }
             .disabled(mutatingRPCDisabled)
 
             Button(L10n.tr("Đăng xuất Codex trên VPS", "Sign Out Codex on VPS"), role: .destructive) {
-                activeAlert = .logout
+                onRequestAlert(.logout)
             }
-            .disabled(!hasSSHConnection || service.busy || selecting)
+            .disabled(!hasSSHConnection || isActionBusy)
 
             Button(L10n.tr("Đăng nhập lại / Đổi tài khoản hoặc workspace", "Re-sign In / Switch Account or Workspace")) {
-                activeAlert = .relogin
+                onRequestAlert(.relogin)
             }
             .disabled(mutatingRPCDisabled)
         } else if service.status?.ready == true, service.challenge == nil {
@@ -235,14 +260,14 @@ struct CodexAccountSection: View {
         Button(L10n.tr("Cập nhật tài khoản VPS", "Refresh VPS Account")) {
             Task { await service.refresh() }
         }
-        .disabled(!hasSSHConnection || service.busy || selecting)
+        .disabled(!hasSSHConnection || isActionBusy)
 
         Button(L10n.tr("Thiết lập Codex trên VPS", "Set Up Codex Runtime on VPS")) {
-            activeAlert = .install
+            onRequestAlert(.install)
         }
         .disabled(mutatingRPCDisabled)
 
-        if service.busy || selecting {
+        if isActionBusy {
             ProgressView()
         }
     }

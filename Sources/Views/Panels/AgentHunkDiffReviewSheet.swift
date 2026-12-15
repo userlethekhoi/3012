@@ -1,11 +1,34 @@
 import Foundation
 import SwiftUI
 
+public struct AgentPartialHunkSelection: Equatable, Sendable {
+    public let originalEditID: UUID
+    public let resolvedEdit: AgentProposedEdit
+    public let remainingPendingEdit: AgentProposedEdit?
+    public let acceptedHunkCount: Int
+    public let totalHunkCount: Int
+
+    public init(
+        originalEditID: UUID,
+        resolvedEdit: AgentProposedEdit,
+        remainingPendingEdit: AgentProposedEdit?,
+        acceptedHunkCount: Int,
+        totalHunkCount: Int
+    ) {
+        self.originalEditID = originalEditID
+        self.resolvedEdit = resolvedEdit
+        self.remainingPendingEdit = remainingPendingEdit
+        self.acceptedHunkCount = acceptedHunkCount
+        self.totalHunkCount = totalHunkCount
+    }
+}
+
 public struct AgentHunkDiffReviewSheet: View {
     public let edits: [AgentProposedEdit]
     public let palette: IDEColorPalette
     public let isVietnamese: Bool
-    public let onApplyPartialEdits: ([(originalEditID: UUID, resolvedEdit: AgentProposedEdit)]) -> Void
+    public let isApplyingDisabled: Bool
+    public let onApplyPartialEdits: ([AgentPartialHunkSelection]) -> Void
     public let onRejectAll: (() -> Void)?
     public let onDismiss: () -> Void
 
@@ -16,26 +39,29 @@ public struct AgentHunkDiffReviewSheet: View {
         edits: [AgentProposedEdit],
         palette: IDEColorPalette,
         isVietnamese: Bool,
-        onApplyPartialEdits: @escaping ([(originalEditID: UUID, resolvedEdit: AgentProposedEdit)]) -> Void,
+        isApplyingDisabled: Bool = false,
+        onApplyPartialEdits: @escaping ([AgentPartialHunkSelection]) -> Void,
         onRejectAll: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
-        self.edits = edits
+        let pendingEdits = edits.filter { $0.state == .pending }
+        self.edits = pendingEdits
         self.palette = palette
         self.isVietnamese = isVietnamese
+        self.isApplyingDisabled = isApplyingDisabled
         self.onApplyPartialEdits = onApplyPartialEdits
         self.onRejectAll = onRejectAll
         self.onDismiss = onDismiss
 
         var initialHunks: [UUID: [DiffHunk]] = [:]
-        for edit in edits {
+        for edit in pendingEdits {
             initialHunks[edit.id] = HunkDiffEngine.computeHunks(
                 oldText: edit.previousContent ?? "",
                 newText: edit.newContent
             )
         }
         _hunksByEditID = State(initialValue: initialHunks)
-        _selectedEditID = State(initialValue: edits.first?.id)
+        _selectedEditID = State(initialValue: pendingEdits.first?.id)
     }
 
     private func tr(_ vi: String, _ en: String) -> String {
@@ -557,6 +583,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     .foregroundColor(Color(hex: palette.gutterForeground))
             }
 
+            let canApply = totalAcceptedHunkCount > 0 && !isApplyingDisabled
             Button {
                 applySelectedHunks()
             } label: {
@@ -571,12 +598,12 @@ public struct AgentHunkDiffReviewSheet: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background(totalAcceptedHunkCount > 0 ? Color.green : Color.secondary.opacity(0.22))
-                .foregroundColor(totalAcceptedHunkCount > 0 ? .white : .secondary)
+                .background(canApply ? Color.green : Color.secondary.opacity(0.22))
+                .foregroundColor(canApply ? .white : .secondary)
                 .cornerRadius(9)
             }
             .buttonStyle(.plain)
-            .disabled(totalAcceptedHunkCount == 0)
+            .disabled(!canApply)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -607,10 +634,14 @@ public struct AgentHunkDiffReviewSheet: View {
     }
 
     private func applySelectedHunks() {
-        var resolvedPairs: [(originalEditID: UUID, resolvedEdit: AgentProposedEdit)] = []
-        for edit in edits {
-            guard let hunks = hunksByEditID[edit.id],
-                  hunks.contains(where: { $0.decision == .accepted }) else {
+        guard !isApplyingDisabled else { return }
+        var selections: [AgentPartialHunkSelection] = []
+        for edit in edits where edit.state == .pending {
+            guard let hunks = hunksByEditID[edit.id], !hunks.isEmpty else {
+                continue
+            }
+            let acceptedCount = hunks.filter { $0.decision == .accepted }.count
+            guard acceptedCount > 0 else {
                 continue
             }
             let partialContent = HunkDiffEngine.apply(
@@ -625,10 +656,43 @@ public struct AgentHunkDiffReviewSheet: View {
                 checkpointID: edit.checkpointID
             )
             partialEdit.workspacePath = edit.workspacePath
-            resolvedPairs.append((originalEditID: edit.id, resolvedEdit: partialEdit))
+
+            var remainingEdit: AgentProposedEdit? = nil
+            if hunks.contains(where: { $0.decision == .pending }) {
+                let hunksWithPendingAccepted = hunks.map { hunk -> DiffHunk in
+                    var copy = hunk
+                    if copy.decision == .pending {
+                        copy.decision = .accepted
+                    }
+                    return copy
+                }
+                let remainingTarget = HunkDiffEngine.apply(
+                    hunks: hunksWithPendingAccepted,
+                    to: edit.previousContent ?? "",
+                    targetHadTrailingNewline: edit.newContent.hasSuffix("\n")
+                )
+                if remainingTarget != partialContent {
+                    var pendingCopy = AgentProposedEdit(
+                        relativePath: edit.relativePath,
+                        oldContent: partialContent,
+                        newContent: remainingTarget,
+                        checkpointID: nil
+                    )
+                    pendingCopy.workspacePath = edit.workspacePath
+                    remainingEdit = pendingCopy
+                }
+            }
+
+            selections.append(AgentPartialHunkSelection(
+                originalEditID: edit.id,
+                resolvedEdit: partialEdit,
+                remainingPendingEdit: remainingEdit,
+                acceptedHunkCount: acceptedCount,
+                totalHunkCount: hunks.count
+            ))
         }
-        guard !resolvedPairs.isEmpty else { return }
-        onApplyPartialEdits(resolvedPairs)
+        guard !selections.isEmpty else { return }
+        onApplyPartialEdits(selections)
         onDismiss()
     }
 }

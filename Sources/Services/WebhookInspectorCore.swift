@@ -40,13 +40,26 @@ public enum WebhookInspectorParser {
         pathOnly == "/__webhook" || pathOnly.hasPrefix("/__webhook/")
     }
 
+    public static let maxContentLengthBytes: Int = 64 * 1024 * 1024
+
     public static func extractContentLength(from headerText: String) -> Int {
         for line in headerText.components(separatedBy: "\r\n").dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             if key == "content-length" {
                 let raw = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                return max(0, Int(raw) ?? 0)
+                guard !raw.isEmpty,
+                      raw.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else {
+                    return 0
+                }
+                let trimmedDigits = raw.drop(while: { $0 == "0" })
+                if trimmedDigits.isEmpty {
+                    return 0
+                }
+                guard trimmedDigits.count <= 9, let parsed = Int(trimmedDigits) else {
+                    return maxContentLengthBytes
+                }
+                return min(parsed, maxContentLengthBytes)
             }
         }
         return 0
@@ -70,7 +83,17 @@ public enum WebhookInspectorParser {
         let tokens = requestLine.split(separator: " ", omittingEmptySubsequences: true)
         guard tokens.count >= 2 else { return nil }
 
-        let method = String(tokens[0]).uppercased()
+        let rawMethod = String(tokens[0]).uppercased()
+        let isValidMethod = !rawMethod.isEmpty
+            && rawMethod.count <= 16
+            && rawMethod.unicodeScalars.allSatisfy { scalar in
+                let v = scalar.value
+                return (v >= 65 && v <= 90)
+                    || (v >= 48 && v <= 57)
+                    || v == 95
+                    || v == 45
+            }
+        let method = isValidMethod ? rawMethod : "UNKNOWN"
         let rawTarget = String(tokens[1])
         let comps = rawTarget.components(separatedBy: "?")
         let path = comps.first ?? "/"

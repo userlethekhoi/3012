@@ -43,7 +43,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.7.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.8.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -374,11 +374,29 @@ public struct SettingsAndThemesSheet: View {
 
                     Button {
                         NativeDocumentPickerPresenter.shared.presentPicker(mode: .themeJSON) { pickedURL in
+                            defer { try? FileManager.default.removeItem(at: pickedURL) }
+                            let maxThemeBytes = 5 * 1024 * 1024
+                            if let fileSize = (try? pickedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                                ?? ((try? FileManager.default.attributesOfItem(atPath: pickedURL.path)[.size] as? NSNumber)?.intValue),
+                               fileSize > maxThemeBytes {
+                                themeImportMessage = preferences.tr(
+                                    "File theme .json vượt quá giới hạn 5 MB.",
+                                    "Selected theme .json exceeds the 5 MB limit."
+                                )
+                                return
+                            }
                             let fallbackName = pickedURL.deletingPathExtension().lastPathComponent
                             guard let raw = try? Data(contentsOf: pickedURL) else {
                                 themeImportMessage = preferences.tr(
                                     "Không đọc được file theme .json đã chọn.",
                                     "Could not read the selected theme .json file."
+                                )
+                                return
+                            }
+                            guard raw.count <= maxThemeBytes else {
+                                themeImportMessage = preferences.tr(
+                                    "File theme .json vượt quá giới hạn 5 MB.",
+                                    "Selected theme .json exceeds the 5 MB limit."
                                 )
                                 return
                             }

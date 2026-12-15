@@ -9,9 +9,28 @@ public enum CodeFormatterService {
         _ code: String,
         language: CodeLanguage,
         tabWidth: Int,
-        sshService: SSHWorkspaceService?
+        sshService: SSHWorkspaceService?,
+        filePath: String? = nil
     ) async -> String {
-        if let ssh = sshService, ssh.isConnected, let remoteCmd = vpsFormatterCommand(for: language, code: code),
+        let isSensitiveFile: Bool
+        if let filePath, !filePath.isEmpty {
+            let fileURL = URL(fileURLWithPath: filePath)
+            let canon = WorkspaceManager.canonicalPath(fileURL)
+            isSensitiveFile = AgentContextSecretGuard.isSensitivePath(filePath)
+                || AgentContextSecretGuard.isSensitivePath(canon)
+        } else {
+            isSensitiveFile = false
+        }
+        let hasSensitiveContent = AIWebSearchCore.containsSecretLikeToken(code)
+            || !PreCommitSecretScanner.scanFile(
+                relativePath: filePath ?? "buffer.\(language.defaultExtension)",
+                content: code,
+                maxFindings: 1
+            ).isEmpty
+        if !isSensitiveFile,
+           !hasSensitiveContent,
+           let ssh = sshService, ssh.isConnected,
+           let remoteCmd = vpsFormatterCommand(for: language, code: code),
            let res = await ssh.executeCommandStdoutOnZeroExit(remoteCmd),
            !res.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return res
@@ -118,11 +137,79 @@ public enum CodeFormatterService {
         ]
         var depth = 0
         var inScriptOrStyle = false
+        var inHTMLComment = false
+        var pendingEmbeddedOpenTag: String? = nil
+        var inPendingOpenTag = false
+        var pendingAttrQuote: Character? = nil
         var embeddedLines: [String] = []
         var embeddedIsCSS = false
         var rawBlockTag: String? = nil
         var out: [String] = []
         let tagRx = try? NSRegularExpression(pattern: #"<\s*(/?)\s*([a-zA-Z0-9!-]+)([^>]*?)(/?)>"#)
+
+        func stripCommentsAndQuotedAttrs(
+            from line: String,
+            inComment: inout Bool,
+            inTag: inout Bool,
+            attrQuote: inout Character?
+        ) -> String {
+            let chars = Array(line)
+            var result = ""
+            result.reserveCapacity(chars.count)
+            var i = 0
+            while i < chars.count {
+                if inComment {
+                    if i + 2 < chars.count && chars[i] == "-" && chars[i + 1] == "-" && chars[i + 2] == ">" {
+                        inComment = false
+                        i += 3
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if !inTag {
+                    if i + 3 < chars.count
+                        && chars[i] == "<" && chars[i + 1] == "!" && chars[i + 2] == "-" && chars[i + 3] == "-" {
+                        inComment = true
+                        i += 4
+                        continue
+                    }
+                    if chars[i] == "<", i + 1 < chars.count {
+                        let next = chars[i + 1]
+                        if next.isLetter || next == "/" || next == "!" || next == "?" {
+                            inTag = true
+                        }
+                    }
+                    result.append(chars[i])
+                    i += 1
+                    continue
+                }
+                let ch = chars[i]
+                if let q = attrQuote {
+                    if ch == q {
+                        attrQuote = nil
+                        result.append(ch)
+                    }
+                    i += 1
+                    continue
+                }
+                if ch == "\"" || ch == "'" {
+                    attrQuote = ch
+                    result.append(ch)
+                    i += 1
+                    continue
+                }
+                if ch == ">" {
+                    inTag = false
+                    result.append(ch)
+                    i += 1
+                    continue
+                }
+                result.append(ch)
+                i += 1
+            }
+            return result
+        }
 
         func isBoundaryChar(_ ch: Character) -> Bool {
             ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == ">" || ch == "/"
@@ -233,7 +320,56 @@ public enum CodeFormatterService {
                     rawBlockTag = nil
                     depth = max(0, depth - 1)
                     let tail = String(rawLine[closeRange.lowerBound...])
-                    depth = max(0, depth + tagBalanceDelta(in: tail, skipFirstClosingTag: true))
+                    var tailInTag = false
+                    var tailAttrQuote: Character? = nil
+                    let cleanedTail = stripCommentsAndQuotedAttrs(
+                        from: tail,
+                        inComment: &inHTMLComment,
+                        inTag: &tailInTag,
+                        attrQuote: &tailAttrQuote
+                    )
+                    depth = max(0, depth + tagBalanceDelta(in: cleanedTail, skipFirstClosingTag: true))
+                }
+                continue
+            }
+
+            if let pendingTag = pendingEmbeddedOpenTag {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    if out.last != "" {
+                        out.append("")
+                    }
+                    continue
+                }
+                out.append(String(repeating: unit, count: depth) + trimmed)
+                let cleaned = stripCommentsAndQuotedAttrs(
+                    from: trimmed,
+                    inComment: &inHTMLComment,
+                    inTag: &inPendingOpenTag,
+                    attrQuote: &pendingAttrQuote
+                )
+                if !inPendingOpenTag {
+                    pendingEmbeddedOpenTag = nil
+                    pendingAttrQuote = nil
+                    if let gtIdx = cleaned.firstIndex(of: ">") {
+                        let beforeGT = cleaned[..<gtIdx].trimmingCharacters(in: .whitespaces)
+                        if beforeGT.hasSuffix("/") {
+                            depth = max(0, depth - 1)
+                        } else {
+                            let tail = String(cleaned[cleaned.index(after: gtIdx)...])
+                            if let closeRange = findClosingTagRange(in: tail, tag: pendingTag) {
+                                depth = max(0, depth - 1)
+                                let afterClose = String(tail[closeRange.lowerBound...])
+                                depth = max(0, depth + tagBalanceDelta(in: afterClose, skipFirstClosingTag: true))
+                            } else {
+                                embeddedIsCSS = (pendingTag == "style")
+                                inScriptOrStyle = true
+                            }
+                        }
+                    } else {
+                        embeddedIsCSS = (pendingTag == "style")
+                        inScriptOrStyle = true
+                    }
                 }
                 continue
             }
@@ -250,7 +386,15 @@ public enum CodeFormatterService {
                     inScriptOrStyle = false
                     depth = max(0, depth - 1)
                     out.append(String(repeating: unit, count: depth) + closeAndAfter)
-                    depth = max(0, depth + tagBalanceDelta(in: closeAndAfter, skipFirstClosingTag: true))
+                    var closeInTag = false
+                    var closeAttrQuote: Character? = nil
+                    let cleanedCloseAndAfter = stripCommentsAndQuotedAttrs(
+                        from: closeAndAfter,
+                        inComment: &inHTMLComment,
+                        inTag: &closeInTag,
+                        attrQuote: &closeAttrQuote
+                    )
+                    depth = max(0, depth + tagBalanceDelta(in: cleanedCloseAndAfter, skipFirstClosingTag: true))
                 } else {
                     embeddedLines.append(rawLine)
                 }
@@ -265,39 +409,59 @@ public enum CodeFormatterService {
                 continue
             }
 
-            let lower = trimmed.lowercased()
-            let startsWithCloseTag = lower.hasPrefix("</")
+            var lineInTag = false
+            var lineAttrQuote: Character? = nil
+            let cleaned = stripCommentsAndQuotedAttrs(
+                from: trimmed,
+                inComment: &inHTMLComment,
+                inTag: &lineInTag,
+                attrQuote: &lineAttrQuote
+            )
+            let cleanedTrimmed = cleaned.trimmingCharacters(in: .whitespaces)
+            let startsWithCloseTag = cleanedTrimmed.lowercased().hasPrefix("</")
             if startsWithCloseTag {
                 depth = max(0, depth - 1)
             }
 
             out.append(String(repeating: unit, count: depth) + trimmed)
-            depth = max(0, depth + tagBalanceDelta(in: trimmed, skipFirstClosingTag: startsWithCloseTag))
+            depth = max(0, depth + tagBalanceDelta(in: cleaned, skipFirstClosingTag: startsWithCloseTag))
 
-            let preOpen = opensUnclosedTag(trimmed, tag: "pre")
+            let preOpen = opensUnclosedTag(cleaned, tag: "pre")
             if preOpen.opened {
                 rawBlockTag = "pre"
                 if !preOpen.hadClosingBracket { depth += 1 }
                 continue
             }
-            let textareaOpen = opensUnclosedTag(trimmed, tag: "textarea")
+            let textareaOpen = opensUnclosedTag(cleaned, tag: "textarea")
             if textareaOpen.opened {
                 rawBlockTag = "textarea"
                 if !textareaOpen.hadClosingBracket { depth += 1 }
                 continue
             }
-            let scriptOpen = opensUnclosedTag(trimmed, tag: "script")
+            let scriptOpen = opensUnclosedTag(cleaned, tag: "script")
             if scriptOpen.opened {
                 embeddedIsCSS = false
-                inScriptOrStyle = true
-                if !scriptOpen.hadClosingBracket { depth += 1 }
+                if scriptOpen.hadClosingBracket {
+                    inScriptOrStyle = true
+                } else {
+                    pendingEmbeddedOpenTag = "script"
+                    inPendingOpenTag = true
+                    pendingAttrQuote = lineAttrQuote
+                    depth += 1
+                }
                 continue
             }
-            let styleOpen = opensUnclosedTag(trimmed, tag: "style")
+            let styleOpen = opensUnclosedTag(cleaned, tag: "style")
             if styleOpen.opened {
                 embeddedIsCSS = true
-                inScriptOrStyle = true
-                if !styleOpen.hadClosingBracket { depth += 1 }
+                if styleOpen.hadClosingBracket {
+                    inScriptOrStyle = true
+                } else {
+                    pendingEmbeddedOpenTag = "style"
+                    inPendingOpenTag = true
+                    pendingAttrQuote = lineAttrQuote
+                    depth += 1
+                }
                 continue
             }
         }
@@ -748,10 +912,16 @@ public enum CodeFormatterService {
 
     // MARK: - 6. Keyword-Block Formatter (Ruby / Lua / Elixir / Shell / Fish / Pascal / CMake)
     private static func formatKeywordBlockLanguage(_ code: String, indentUnit: String, language: CodeLanguage) -> String {
+        enum HeredocIndentMode {
+            case exact
+            case tabsOnly
+            case anyWhitespace
+        }
+
         var depth = 0
         var out: [String] = []
         var blankRun = 0
-        var activeHeredoc: (delimiter: String, allowLeadingIndent: Bool)? = nil
+        var activeHeredoc: (delimiter: String, indentMode: HeredocIndentMode)? = nil
 
         let hashCommentLanguages: Set<CodeLanguage> = [.ruby, .crystal, .elixir, .shell, .fish, .powershell, .cmake]
         let heredocLanguages: Set<CodeLanguage> = [.shell, .fish, .ruby, .crystal]
@@ -821,7 +991,7 @@ public enum CodeFormatterService {
             return line.trimmingCharacters(in: .whitespaces)
         }
 
-        func extractHeredocDelimiter(from codeLine: String) -> (delimiter: String, allowLeadingIndent: Bool)? {
+        func extractHeredocDelimiter(from codeLine: String) -> (delimiter: String, indentMode: HeredocIndentMode)? {
             guard heredocLanguages.contains(language) else { return nil }
             let chars = Array(codeLine)
             var quote: Character? = nil
@@ -862,11 +1032,24 @@ public enum CodeFormatterService {
                         while i < chars.count && chars[i] == "<" { i += 1 }
                         continue
                     }
+                    if (language == .ruby || language == .crystal), i > 0 {
+                        let prev = chars[i - 1]
+                        if prev.isLetter || prev.isNumber || prev == "_"
+                            || prev == ")" || prev == "]" || prev == "}" || prev == "\"" || prev == "'" {
+                            i += 2
+                            continue
+                        }
+                    }
                     var j = i + 2
-                    var allowIndent = false
-                    if j < chars.count && (chars[j] == "-" || ((language == .ruby || language == .crystal) && chars[j] == "~")) {
-                        allowIndent = true
-                        j += 1
+                    var indentMode: HeredocIndentMode = .exact
+                    if j < chars.count {
+                        if chars[j] == "-" {
+                            indentMode = (language == .shell || language == .fish) ? .tabsOnly : .anyWhitespace
+                            j += 1
+                        } else if (language == .ruby || language == .crystal) && chars[j] == "~" {
+                            indentMode = .anyWhitespace
+                            j += 1
+                        }
                     }
                     if language == .shell || language == .fish {
                         while j < chars.count && (chars[j] == " " || chars[j] == "\t") {
@@ -882,7 +1065,7 @@ public enum CodeFormatterService {
                             j += 1
                         }
                         if j < chars.count, j > start {
-                            return (String(chars[start..<j]), allowIndent)
+                            return (String(chars[start..<j]), indentMode)
                         }
                     } else {
                         if chars[j] == "\\" {
@@ -895,7 +1078,7 @@ public enum CodeFormatterService {
                         if j > start {
                             let delim = String(chars[start..<j])
                             if let first = delim.first, first.isLetter || first == "_" {
-                                return (delim, allowIndent)
+                                return (delim, indentMode)
                             }
                         }
                     }
@@ -908,9 +1091,15 @@ public enum CodeFormatterService {
         for rawLine in code.components(separatedBy: "\n") {
             if let heredoc = activeHeredoc {
                 out.append(rawLine)
-                let closesHeredoc = heredoc.allowLeadingIndent
-                    ? (rawLine.trimmingCharacters(in: .whitespaces) == heredoc.delimiter)
-                    : (rawLine == heredoc.delimiter)
+                let closesHeredoc: Bool
+                switch heredoc.indentMode {
+                case .exact:
+                    closesHeredoc = (rawLine == heredoc.delimiter)
+                case .tabsOnly:
+                    closesHeredoc = (String(rawLine.drop(while: { $0 == "\t" })) == heredoc.delimiter)
+                case .anyWhitespace:
+                    closesHeredoc = (rawLine.trimmingCharacters(in: .whitespaces) == heredoc.delimiter)
+                }
                 if closesHeredoc {
                     activeHeredoc = nil
                 }

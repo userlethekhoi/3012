@@ -235,21 +235,15 @@ class CASStore:
     def commit_temp_blob(self, sha: str, tmp_path: str) -> None:
         final_path = self.blob_path(sha)
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
-        if os.path.exists(final_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        else:
-            try:
-                os.chmod(tmp_path, 0o444)
-            except OSError:
-                pass
-            os.replace(tmp_path, final_path)
+        try:
+            os.chmod(tmp_path, 0o444)
+        except OSError:
+            pass
         with self.lock:
+            os.replace(tmp_path, final_path)
             self.last_used[sha] = time.time()
 
-    def prune(self, protected_hashes=None, target_bytes=None, is_protected=None) -> int:
+    def prune(self, protected_hashes=None, target_bytes=None) -> int:
         cas_root = self.root()
         if not os.path.isdir(cas_root):
             return 0
@@ -286,8 +280,6 @@ class CASStore:
             with self.lock:
                 if sha in protected or self.pinned_counts.get(sha, 0) > 0:
                     continue
-                if is_protected is not None and is_protected(sha):
-                    continue
                 try:
                     os.chmod(fpath, 0o644)
                 except OSError:
@@ -306,6 +298,17 @@ CAS_STORE = CASStore()
 
 
 # --------------------------------------------------------------------------- Jobs
+
+
+def _manifest_blob_hashes(manifest) -> set:
+    if not manifest:
+        return set()
+    blobs = set()
+    for f in manifest.get("files", ()):
+        for sha in f.get("chunks", ()):
+            if sha and sha != EMPTY_SHA256:
+                blobs.add(sha)
+    return blobs
 
 
 class Job:
@@ -342,6 +345,7 @@ class Job:
         self.finished = None
         self.cancel_requested = False
         self.proc = None
+        self._pinned_blobs = set()
         self.lock = threading.Lock()
 
     @property
@@ -488,34 +492,52 @@ class BuildQueue:
         clean_build: bool = False,
         project_slug: str = "project",
     ):
+        job_blobs = _manifest_blob_hashes(manifest)
+        if job_blobs:
+            CAS_STORE.pin(job_blobs)
+        replaced_unpins = []
+        err = None
+        job = None
         with self.cond:
             replaced = [j for j in list(self.pending) if j.device == device]
             if len(self.pending) - len(replaced) >= CFG["max_queue"]:
-                return None, ("queue_full", "Máy chủ đang quá tải. Vui lòng thử lại sau hoặc dùng phương thức build khác.")
-            rate_msg = self._check_rate_limits(device, ip)
-            if rate_msg:
-                return None, ("rate_limited", rate_msg)
-            # Anti-spam: cancel any older queued (not yet started) job from the same device
-            for old in replaced:
-                self.pending.remove(old)
-                old.cancel_requested = True
-                old.state = "cancelled"
-                old.finished = time.time()
-                remove_queue_file(old.id)
-            job = Job(
-                job_id,
-                device,
-                ip,
-                scheme,
-                payload_path=payload_path,
-                manifest=manifest,
-                clean_build=clean_build,
-                project_slug=project_slug,
-            )
-            self.jobs[job.id] = job
-            self.pending.append(job)
-            self.cond.notify()
-            return job, None
+                err = ("queue_full", "Máy chủ đang quá tải. Vui lòng thử lại sau hoặc dùng phương thức build khác.")
+            else:
+                rate_msg = self._check_rate_limits(device, ip)
+                if rate_msg:
+                    err = ("rate_limited", rate_msg)
+                else:
+                    # Anti-spam: cancel any older queued (not yet started) job from the same device
+                    for old in replaced:
+                        self.pending.remove(old)
+                        old.cancel_requested = True
+                        old.state = "cancelled"
+                        old.finished = time.time()
+                        if old._pinned_blobs:
+                            replaced_unpins.append(old._pinned_blobs)
+                            old._pinned_blobs = set()
+                        remove_queue_file(old.id)
+                    job = Job(
+                        job_id,
+                        device,
+                        ip,
+                        scheme,
+                        payload_path=payload_path,
+                        manifest=manifest,
+                        clean_build=clean_build,
+                        project_slug=project_slug,
+                    )
+                    job._pinned_blobs = job_blobs
+                    self.jobs[job.id] = job
+                    self.pending.append(job)
+                    self.cond.notify()
+        if err is not None:
+            if job_blobs:
+                CAS_STORE.unpin(job_blobs)
+            return None, err
+        for old_blobs in replaced_unpins:
+            CAS_STORE.unpin(old_blobs)
+        return job, None
 
     def position(self, job: Job) -> int:
         with self.cond:
@@ -555,8 +577,12 @@ class BuildQueue:
             return job
 
     def done(self, job: Job) -> None:
+        unpin_set = None
         with self.cond:
             self.running.discard(job.id)
+            if job._pinned_blobs:
+                unpin_set = job._pinned_blobs
+                job._pinned_blobs = set()
             if job.manifest is not None:
                 still_queued = any(
                     j.manifest is not None and j.workspace_key == job.workspace_key
@@ -569,6 +595,8 @@ class BuildQueue:
                 if not still_queued and not still_running:
                     self.active_ws_keys.discard(job.workspace_key)
             self.cond.notify_all()
+        if unpin_set:
+            CAS_STORE.unpin(unpin_set)
 
     def running_count(self) -> int:
         with self.cond:
@@ -618,17 +646,26 @@ class BuildQueue:
     def cancel(self, job: Job) -> None:
         should_kill = False
         proc = None
+        unpin_set = None
+        cancelled_pending = False
         with self.cond:
             job.cancel_requested = True
             if job in self.pending:
                 self.pending.remove(job)
                 job.state = "cancelled"
                 job.finished = time.time()
+                if job._pinned_blobs:
+                    unpin_set = job._pinned_blobs
+                    job._pinned_blobs = set()
                 remove_queue_file(job.id)
-                return
-            if job.state == "running":
+                cancelled_pending = True
+            elif job.state == "running":
                 should_kill = True
                 proc = job.proc
+        if cancelled_pending:
+            if unpin_set:
+                CAS_STORE.unpin(unpin_set)
+            return
         if should_kill:
             killed_container = False
             try:
@@ -715,14 +752,29 @@ def prune_storage(force: bool = False, extra_protected_blobs: set[str] | None = 
             is_expired = (now - mtime) > CFG["workspace_ttl"]
             if not is_expired and total_ws <= limit_ws:
                 continue
-            shutil.rmtree(wpath, ignore_errors=True)
-            total_ws = max(0, total_ws - sz)
+            ws_lock = QUEUE.workspace_lock(name)
+            if not ws_lock.acquire(blocking=False):
+                continue
+            try:
+                if name in QUEUE.protected_state()[0]:
+                    continue
+                marker = os.path.join(wpath, ".last_used")
+                try:
+                    fresh_mtime = os.path.getmtime(marker if os.path.exists(marker) else wpath)
+                except OSError:
+                    continue
+                fresh_expired = (time.time() - fresh_mtime) > CFG["workspace_ttl"]
+                if not fresh_expired and (total_ws <= limit_ws or fresh_mtime > mtime):
+                    continue
+                shutil.rmtree(wpath, ignore_errors=True)
+                total_ws = max(0, total_ws - sz)
+            finally:
+                ws_lock.release()
 
     cas_target = CFG["cas_max_bytes"] // 2 if force else CFG["cas_max_bytes"]
     CAS_STORE.prune(
         protected_hashes=protected_blobs,
         target_bytes=cas_target,
-        is_protected=QUEUE.is_blob_protected,
     )
     QUEUE.prune_workspace_locks()
 
@@ -1606,13 +1658,21 @@ import { spawn } from "node:child_process";
 function makeSyncReview(fsMod, pathMod, cryptoMod, root, canWrite = () => true) {
   const base = fsMod.realpathSync(root);
   const basePrefix = base.endsWith(pathMod.sep) ? base : base + pathMod.sep;
+  const isWin = typeof process !== "undefined" && process.platform === "win32";
   const LIMIT = 8 * 1024 * 1024;
+  function isUnsafeSegment(x) {
+    if (!x || x === "." || x === ".." || x.includes(":")) return true;
+    const norm = x.toLowerCase().replace(/[. ]+$/, "");
+    return !norm || norm === ".git" || norm === ".3012" || norm === ".3012meta";
+  }
   function resolve(rel) {
     if (typeof rel !== "string" || !rel || rel.includes("\\") || rel.includes("\0") ||
-        rel.startsWith("/") || rel.split("/").some(x => !x || x === "." || x === ".." ||
-          [".git", ".3012", ".3012meta"].includes(x))) throw new Error("Unsafe sync path");
+        rel.startsWith("/") || rel.split("/").some(isUnsafeSegment)) throw new Error("Unsafe sync path");
     const target = pathMod.resolve(base, rel);
-    if (!target.startsWith(basePrefix)) throw new Error("Outside workspace");
+    const inside = isWin
+      ? target.toLowerCase().startsWith(basePrefix.toLowerCase())
+      : target.startsWith(basePrefix);
+    if (!inside) throw new Error("Outside workspace");
     let current = base;
     for (const part of rel.split("/")) {
       current = pathMod.join(current, part);
@@ -1863,7 +1923,11 @@ function safeResolve(relPath) {
   const clean = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!clean) return null;
   const parts = clean.split("/");
-  if (parts.some((s) => !s || s === "." || s === ".." || s === ".git" || s === ".3012" || s === ".3012meta")) {
+  if (parts.some((s) => {
+    if (!s || s === "." || s === ".." || s.includes(":")) return true;
+    const norm = s.toLowerCase().replace(/[. ]+$/, "");
+    return !norm || norm === ".git" || norm === ".3012" || norm === ".3012meta";
+  })) {
     return null;
   }
   let realRoot;
@@ -1874,7 +1938,10 @@ function safeResolve(relPath) {
   }
   const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
   const abs = path.resolve(realRoot, ...parts);
-  if (!abs.startsWith(rootPrefix)) return null;
+  const inside = process.platform === "win32"
+    ? abs.toLowerCase().startsWith(rootPrefix.toLowerCase())
+    : abs.startsWith(rootPrefix);
+  if (!inside) return null;
   let current = realRoot;
   for (const part of parts) {
     current = path.join(current, part);
@@ -1951,6 +2018,19 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
   let collecting = false;
   let frags = [];
   let fragLen = 0;
+  let ended = false;
+
+  function fireClose() {
+    if (ended) return;
+    ended = true;
+    onClose();
+  }
+
+  function dispatchMessage(data) {
+    try {
+      Promise.resolve(onMessage(data)).catch(() => {});
+    } catch {}
+  }
 
   socket.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
@@ -1968,7 +2048,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
         if (buf.length < 10) return;
         payloadLen = Number(buf.readBigUInt64BE(2)); offset = 10;
       }
-      if (payloadLen > MAX_WS_MESSAGE) { socket.destroy(); return; }
+      if (payloadLen > MAX_WS_MESSAGE) { socket.destroy(); fireClose(); return; }
       const maskSize = masked ? 4 : 0;
       if (buf.length < offset + maskSize + payloadLen) return;
       const mask = masked ? buf.subarray(offset, offset + 4) : null;
@@ -1979,7 +2059,7 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
         for (let i = 0; i < payload.length; i++) dec[i] = payload[i] ^ mask[i & 3];
         payload = dec;
       }
-      if (opcode === 0x8) { socket.end(); return; }
+      if (opcode === 0x8) { try { socket.destroy(); } catch {} fireClose(); return; }
       if (opcode === 0x9) {
         try { socket.write(encodeWsFrame(0x0a, payload.subarray(0, 125), isClient)); } catch {}
         continue;
@@ -1989,18 +2069,18 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
         frags = [payload];
         fragLen = payload.length;
         collecting = !fin;
-        if (fin) onMessage(Buffer.concat(frags));
+        if (fin) dispatchMessage(Buffer.concat(frags));
       } else if (opcode === 0x0 && collecting) {
         fragLen += payload.length;
-        if (fragLen > MAX_WS_MESSAGE) { socket.destroy(); return; }
+        if (fragLen > MAX_WS_MESSAGE) { socket.destroy(); fireClose(); return; }
         frags.push(payload);
-        if (fin) { collecting = false; onMessage(Buffer.concat(frags)); }
+        if (fin) { collecting = false; dispatchMessage(Buffer.concat(frags)); }
       }
     }
   });
   socket.on("end", () => { try { socket.destroy(); } catch {} });
-  socket.on("close", onClose);
-  socket.on("error", onClose);
+  socket.on("close", fireClose);
+  socket.on("error", fireClose);
 }
 
 const lanClients = new Set();
@@ -2244,10 +2324,31 @@ lanServer.on("upgrade", (req, socket) => {
     "\r\n"
   ].join("\r\n"));
 
-  const client = { socket, authenticated: false };
+  const client = { socket, authenticated: false, authTimer: null };
   lanClients.add(client);
-  const replyFn = (o) => {
-    if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false));
+  const clearAuthTimer = () => {
+    if (client.authTimer) {
+      clearTimeout(client.authTimer);
+      client.authTimer = null;
+    }
+  };
+  client.authTimer = setTimeout(() => {
+    client.authTimer = null;
+    if (!client.authenticated) {
+      try { socket.destroy(); } catch {}
+    }
+  }, 10000);
+  const replyFn = (o, cb) => {
+    if (!socket.destroyed) socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false), cb);
+    else if (cb) cb();
+  };
+  const rejectAndClose = (message) => {
+    clearAuthTimer();
+    const killTimer = setTimeout(() => { try { socket.destroy(); } catch {} }, 250);
+    replyFn({ type: "error", message }, () => {
+      clearTimeout(killTimer);
+      try { socket.destroy(); } catch {}
+    });
   };
 
   attachWsDecoder(socket, (rawBuf) => {
@@ -2255,8 +2356,7 @@ lanServer.on("upgrade", (req, socket) => {
     try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
     if (!client.authenticated) {
       if (isIpAuthThrottled(remoteIp)) {
-        replyFn({ type: "error", message: "Qua nhieu lan thu sai, vui long doi" });
-        socket.end();
+        rejectAndClose("Qua nhieu lan thu sai, vui long doi");
         return;
       }
       const matchedPerm = constantTimeTokenMatch(msg.token, PERMANENT_KEY);
@@ -2264,6 +2364,7 @@ lanServer.on("upgrade", (req, socket) => {
       const matchedPin = !matchedPerm && matchedPinRaw;
       if (msg.type === "hello" && (matchedPerm || matchedPin)) {
         client.authenticated = true;
+        clearAuthTimer();
         lanAuthFailures.delete(remoteIp);
         replyFn({
           type: "welcome",
@@ -2278,13 +2379,15 @@ lanServer.on("upgrade", (req, socket) => {
         if (matchedPin) invalidateQuickPin();
       } else {
         recordLanAuthFailure(remoteIp);
-        replyFn({ type: "error", message: "Sai Khoa Dong Bo" });
-        socket.end();
+        rejectAndClose("Sai Khoa Dong Bo");
       }
       return;
     }
     handleProtocolMessage(msg, replyFn, (o) => broadcastEverywhere(o, client));
-  }, () => lanClients.delete(client), false);
+  }, () => {
+    clearAuthTimer();
+    lanClients.delete(client);
+  }, false);
 });
 
 // Outbound Relay Connector (Zero-Knowledge AES-256-GCM via build.kaydus.xyz)
@@ -2961,7 +3064,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "bad_stream", "Dữ liệu thừa cuối luồng CAS.")
 
         _, protected_blobs = QUEUE.protected_state()
-        CAS_STORE.prune(protected_hashes=protected_blobs, is_protected=QUEUE.is_blob_protected)
+        CAS_STORE.prune(protected_hashes=protected_blobs)
         return self.send_json(200, {"ok": True, "stored": count, "bytes": total_bytes})
 
     def handle_cas_build(self, device: str):

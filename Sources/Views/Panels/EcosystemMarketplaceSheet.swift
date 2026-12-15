@@ -963,7 +963,7 @@ public struct EcosystemMarketplaceSheet: View {
         }
     }
 
-    // MARK: - Tab 0: 3012 AI Gateway Connector (#39)
+    // MARK: - Tab 0: Custom AI Gateway Connector (#39)
 
     private var aiGatewayTab: some View {
         ScrollView {

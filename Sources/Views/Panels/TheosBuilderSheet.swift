@@ -16,6 +16,8 @@ public struct TheosBuilderSheet: View {
     @State private var showTemplateCreator: Bool = false
     @State private var showPrivacyAlert: Bool = false
     @State private var showSSHQuickSheet: Bool = false
+    @State private var pendingOpenTerminalAfterSSH: Bool = false
+    @State private var pendingDismissAction: (() -> Void)? = nil
     @State private var templateCreatedNotice: String? = nil
     @State private var makefileSyncNotice: String? = nil
     @State private var cachedProjectRoot: URL? = nil
@@ -447,7 +449,13 @@ public struct TheosBuilderSheet: View {
             .onChange(of: workspace.activeTabID) { _ in
                 refreshTheosProjectDetection()
             }
-            .sheet(isPresented: $showSSHQuickSheet) {
+            .sheet(isPresented: $showSSHQuickSheet, onDismiss: {
+                guard pendingOpenTerminalAfterSSH else { return }
+                pendingOpenTerminalAfterSSH = false
+                let openTerminal = theosService.onOpenTerminalForLiveMake
+                pendingDismissAction = { openTerminal?() }
+                dismiss()
+            }) {
                 SSHQuickTerminalSheet(
                     sshService: sshService,
                     workspace: workspace,
@@ -455,9 +463,14 @@ public struct TheosBuilderSheet: View {
                     runner: runner,
                     preferences: preferences
                 ) {
-                    dismiss()
-                    theosService.onOpenTerminalForLiveMake?()
+                    pendingOpenTerminalAfterSSH = true
+                    showSSHQuickSheet = false
                 }
+            }
+            .onDisappear {
+                guard let action = pendingDismissAction else { return }
+                pendingDismissAction = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
             }
             .alert(preferences.tr("Quyền Riêng Tư Khi Build Từ Xa", "Remote Build Privacy Notice"), isPresented: $showPrivacyAlert) {
                 Button(preferences.tr("Đồng ý & Build", "Agree & Build")) {
@@ -508,7 +521,10 @@ public struct TheosBuilderSheet: View {
     private var hasTheosBuildError: Bool {
         guard !theosService.isBuilding else { return false }
         let status = theosService.buildStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if status.hasPrefix("Thành công:") || status.localizedCaseInsensitiveContains("succeeded") {
+        if status.hasPrefix("Thành công (VPS):")
+            || status.hasPrefix("Thành công")
+            || status.hasPrefix("Đã xuất ")
+            || status.localizedCaseInsensitiveContains("succeeded") {
             return false
         }
         let statusFailureMarkers = ["thất bại", "báo lỗi", "lỗi", "failed", "error", "exit "]
@@ -539,8 +555,7 @@ public struct TheosBuilderSheet: View {
         Diagnose the compiler, Logos, linker, or Makefile error, fix the Tweak/source/Makefile files in the workspace, and re-verify the Theos build.
         """
         let workspaceRootPath = workspace.rootURL.path
-        dismiss()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        pendingDismissAction = {
             NotificationCenter.default.post(
                 name: Notification.Name("3012.fixWithAI"),
                 object: prompt,
@@ -550,5 +565,6 @@ public struct TheosBuilderSheet: View {
                 ]
             )
         }
+        dismiss()
     }
 }

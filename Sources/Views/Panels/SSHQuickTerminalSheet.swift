@@ -23,7 +23,6 @@ public struct SSHQuickTerminalSheet: View {
     @State private var draftPassword: String = ""
     @State private var cachedDevicePublicKey: String = ""
     @State private var provisionOutput: String = ""
-    @State private var isInstallingCompiler: Bool = false
 
     public init(
         sshService: SSHWorkspaceService,
@@ -171,7 +170,7 @@ public struct SSHQuickTerminalSheet: View {
                 } else {
                     let targetDir = sshService.currentRemoteDirectory
                     let schemeEnv = theosService.packageScheme == .rootful ? "" : " THEOS_PACKAGE_SCHEME=\(theosService.packageScheme.rawValue)"
-                    let cmd = "cd \(SSHWorkspaceService.shellQuote(targetDir)) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && make -j2 package FINALPACKAGE=1\(schemeEnv)"
+                    let cmd = "cd \(SSHWorkspaceService.shellQuote(targetDir)) && { [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done; } && make -j2 package FINALPACKAGE=1\(schemeEnv)"
                     dismiss()
                     onOpenTerminalTab()
                     sshService.sendPTYCommand(cmd)
@@ -306,7 +305,11 @@ public struct SSHQuickTerminalSheet: View {
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(.green)
                         } else {
+                            let isProfileValid = !profile.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && !profile.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && (1...65535).contains(profile.port)
                             IDEPillButton(prominence: .prominent, tint: .accentColor) {
+                                guard isProfileValid else { return }
                                 Task {
                                     await sshService.connect(to: profile)
                                     sshService.refreshActiveMountedStatus(for: workspace.rootURL)
@@ -314,7 +317,7 @@ public struct SSHQuickTerminalSheet: View {
                             } label: {
                                 Text(sshService.isConnecting ? "..." : preferences.tr("Kết nối", "Connect"))
                             }
-                            .disabled(sshService.isConnecting)
+                            .disabled(sshService.isConnecting || !isProfileValid)
                         }
                         Button {
                             sshService.deleteProfile(profile)
@@ -405,8 +408,30 @@ public struct SSHQuickTerminalSheet: View {
                     }
                 }
 
+                let trimmedDraftHost = draftProfile.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedDraftUsername = draftProfile.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isDraftPortValid = (1...65535).contains(draftProfile.port)
+                let isDraftValid = !trimmedDraftHost.isEmpty && !trimmedDraftUsername.isEmpty && isDraftPortValid
+
+                if !trimmedDraftHost.isEmpty && !isDraftValid {
+                    Text(
+                        !isDraftPortValid
+                            ? preferences.tr("Port SSH phải nằm trong khoảng 1–65535.", "SSH port must be between 1 and 65535.")
+                            : preferences.tr("Vui lòng nhập Username SSH.", "Please enter an SSH username.")
+                    )
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                }
+
                 IDEActionButton(prominence: .prominent, tint: .accentColor) {
-                    let saved = draftProfile
+                    let host = draftProfile.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let username = draftProfile.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !host.isEmpty, !username.isEmpty, (1...65535).contains(draftProfile.port) else {
+                        return
+                    }
+                    var saved = draftProfile
+                    saved.host = host
+                    saved.username = username
                     let pwd = draftPassword
                     sshService.saveOrUpdateProfile(saved, password: pwd)
                     draftProfile = VPSHostProfile(
@@ -427,7 +452,7 @@ public struct SSHQuickTerminalSheet: View {
                     Image(systemName: "play.fill")
                     Text(preferences.tr("Lưu & Kết Nối VPS Ngay", "Save & Connect VPS Now"))
                 }
-                .disabled(draftProfile.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sshService.isConnecting)
+                .disabled(!isDraftValid || sshService.isConnecting)
             }
         }
     }
@@ -449,18 +474,16 @@ public struct SSHQuickTerminalSheet: View {
 
             IDEActionButton(prominence: .secondary, tint: .purple) {
                 Task {
-                    isInstallingCompiler = true
                     provisionOutput = preferences.tr("Đang cài gcc/g++, Python3, Node.js trên VPS...", "Installing gcc/g++, Python3, Node.js on VPS...")
                     provisionOutput = await sshService.provisionVPSToolchain()
-                    isInstallingCompiler = false
                 }
             } label: {
                 Image(systemName: "wrench.and.screwdriver.fill")
-                Text(isInstallingCompiler
+                Text(sshService.isInstallingCompiler
                      ? preferences.tr("Đang cài compiler...", "Installing compilers...")
                      : preferences.tr("Cài C/C++ (gcc/g++), Python3 & Node.js", "Install C/C++ (gcc/g++), Python3 & Node.js"))
             }
-            .disabled(isInstallingCompiler)
+            .disabled(sshService.isInstallingCompiler)
 
             if !provisionOutput.isEmpty {
                 ScrollView(.vertical) {

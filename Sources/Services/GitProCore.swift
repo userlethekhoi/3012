@@ -1363,10 +1363,12 @@ public final class PairRoomStore: @unchecked Sendable {
     private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let aBytes = Array(a.utf8)
         let bBytes = Array(b.utf8)
-        guard aBytes.count == bBytes.count else { return false }
-        var diff: UInt8 = 0
-        for idx in 0..<aBytes.count {
-            diff |= aBytes[idx] ^ bBytes[idx]
+        var diff = aBytes.count ^ bBytes.count
+        let maxLen = max(aBytes.count, bBytes.count)
+        for idx in 0..<maxLen {
+            let aVal: UInt8 = idx < aBytes.count ? aBytes[idx] : 0
+            let bVal: UInt8 = idx < bBytes.count ? bBytes[idx] : 0
+            diff |= Int(aVal ^ bVal)
         }
         return diff == 0
     }

@@ -464,11 +464,12 @@ public final class WorkspaceManager: ObservableObject {
             existingNamesLower.insert(name.lowercased())
             let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             let isDir = vals?.isDirectory ?? false
-            let isSym = vals?.isSymbolicLink ?? false
-            if isDir && !isSym {
+            let isSym = (vals?.isSymbolicLink ?? false) || Self.isSymbolicLinkViaLstat(url.path)
+            if isSym { continue }
+            if isDir {
                 let children = depth < 10 ? buildNodes(at: url, depth: depth + 1, remainingBudget: &remainingBudget) : []
                 dirs.append(FileNode(url: url, isDirectory: true, children: children))
-            } else if !isDir {
+            } else {
                 files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
             }
         }
@@ -521,6 +522,29 @@ public final class WorkspaceManager: ObservableObject {
         Self.canonicalPath(url)
     }
 
+    private func normalizedLexicalPath(_ url: URL) -> String {
+        var path = url.standardizedFileURL.path
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
+            path = String(path.dropFirst("/private".count))
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private func lexicalRelativePathIfUnderRoot(_ url: URL) -> String? {
+        let lex = normalizedLexicalPath(url)
+        for base in [normalizedLexicalPath(rootURL), canonicalPath(rootURL)] {
+            let prefix = base == "/" ? "/" : (base + "/")
+            if lex.hasPrefix(prefix) {
+                let rel = String(lex.dropFirst(prefix.count))
+                return rel.isEmpty ? nil : rel
+            }
+        }
+        return nil
+    }
+
     public func relativePathIfInsideRoot(_ url: URL) -> String? {
         let rootCanonical = canonicalPath(rootURL)
         let targetCanonical = canonicalPath(url)
@@ -548,6 +572,18 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func openFile(at url: URL) {
+        guard !Self.isSymbolicLinkViaLstat(url.path) else { return }
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : (rootCanon + "/")
+        if let lexRel = lexicalRelativePathIfUnderRoot(url) {
+            guard !Self.hasSymlinkInRelativeChain(lexRel, under: rootURL) else { return }
+            let targetCanon = canonicalPath(url)
+            guard targetCanon.hasPrefix(rootPrefix) else { return }
+            let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
+            guard !Self.hasSymlinkInRelativeChain(resolvedRel, under: rootURL) else { return }
+        } else if let insideRel = relativePathIfInsideRoot(url) {
+            guard !Self.hasSymlinkInRelativeChain(insideRel, under: rootURL) else { return }
+        }
         let ext = url.pathExtension.lowercased()
         if ext == "zip" {
             extractZipAtURL(url)
@@ -679,7 +715,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     @discardableResult
-    private func saveTab(_ id: URL) -> Bool {
+    public func saveTab(_ id: URL) -> Bool {
         guard !isApplyingAgentCheckpoint else { return false }
         pendingAutoSaves[id]?.cancel()
         pendingAutoSaves[id] = nil
@@ -856,14 +892,40 @@ public final class WorkspaceManager: ObservableObject {
     public func createFile(named rawName: String, in directory: URL? = nil, initialContent: String? = nil) -> URL? {
         guard let safeName = sanitizedSafeRelativePath(rawName) else { return nil }
         let parent = directory ?? rootURL
-        let target = parent.appendingPathComponent(safeName)
-        let targetCanonical = canonicalPath(target)
         let rootCanonical = canonicalPath(rootURL)
+        let rootPrefix = rootCanonical == "/" ? "/" : (rootCanonical + "/")
         let parentCanonical = canonicalPath(parent)
-        guard targetCanonical.hasPrefix(rootCanonical + "/") || targetCanonical.hasPrefix(parentCanonical + "/") else {
+        guard parentCanonical == rootCanonical || parentCanonical.hasPrefix(rootPrefix) else {
+            return nil
+        }
+        guard !Self.isSymbolicLinkViaLstat(parent.path) else { return nil }
+        if parentCanonical.hasPrefix(rootPrefix) {
+            let parentRel = String(parentCanonical.dropFirst(rootPrefix.count))
+            guard !Self.hasSymlinkInRelativeChain(parentRel, under: rootURL) else { return nil }
+        }
+        if let parentLexRel = lexicalRelativePathIfUnderRoot(parent),
+           Self.hasSymlinkInRelativeChain(parentLexRel, under: rootURL) {
+            return nil
+        }
+
+        let target = parent.appendingPathComponent(safeName)
+        guard !Self.isSymbolicLinkViaLstat(target.path),
+              !Self.hasSymlinkInRelativeChain(safeName, under: parent) else {
+            return nil
+        }
+        let targetCanonical = canonicalPath(target)
+        guard targetCanonical.hasPrefix(rootPrefix) else {
+            return nil
+        }
+        let targetRel = String(targetCanonical.dropFirst(rootPrefix.count))
+        guard !Self.hasSymlinkInRelativeChain(targetRel, under: rootURL) else {
             return nil
         }
         try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard !Self.isSymbolicLinkViaLstat(target.path),
+              canonicalPath(target).hasPrefix(rootPrefix) else {
+            return nil
+        }
         var targetIsDir: ObjCBool = false
         if initialContent == nil,
            FileManager.default.fileExists(atPath: target.path, isDirectory: &targetIsDir) {
@@ -1152,12 +1214,44 @@ public final class WorkspaceManager: ObservableObject {
               trimmed != "..",
               trimmed != url.lastPathComponent,
               !trimmed.contains("/"),
-              !trimmed.contains("\\") else { return }
-        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        let dest = url.deletingLastPathComponent().appendingPathComponent(trimmed)
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else { return }
+
+        var srcStat = Darwin.stat()
+        guard Darwin.lstat(url.path, &srcStat) == 0 else { return }
+        let srcType = UInt32(srcStat.st_mode) & UInt32(S_IFMT)
+        guard srcType != UInt32(S_IFLNK) else { return }
+        let isDir = (srcType == UInt32(S_IFDIR))
+
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : (rootCanon + "/")
+        let srcCanon = canonicalPath(url)
+        guard srcCanon.hasPrefix(rootPrefix) else { return }
+        let srcRel = String(srcCanon.dropFirst(rootPrefix.count))
+        guard !Self.hasSymlinkInRelativeChain(srcRel, under: rootURL) else { return }
+        if let srcLexRel = lexicalRelativePathIfUnderRoot(url),
+           Self.hasSymlinkInRelativeChain(srcLexRel, under: rootURL) {
+            return
+        }
+
+        let parentURL = url.deletingLastPathComponent()
+        guard !Self.isSymbolicLinkViaLstat(parentURL.path) else { return }
+        let dest = parentURL.appendingPathComponent(trimmed)
+        let destCanon = canonicalPath(dest)
+        guard destCanon.hasPrefix(rootPrefix) else { return }
+        let destRel = String(destCanon.dropFirst(rootPrefix.count))
+        guard !Self.hasSymlinkInRelativeChain(destRel, under: rootURL) else { return }
+        if let destLexRel = lexicalRelativePathIfUnderRoot(dest),
+           Self.hasSymlinkInRelativeChain(destLexRel, under: rootURL) {
+            return
+        }
+
         let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
-        if !isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+        if !isCaseOnlyRename && (Self.lstatFileType(atPath: dest.path) != nil || FileManager.default.fileExists(atPath: dest.path)) {
             reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
+            return
+        }
+        if isCaseOnlyRename && Self.isSymbolicLinkViaLstat(dest.path) {
             return
         }
         let oldStd = url.standardizedFileURL.path
@@ -1952,6 +2046,13 @@ public final class WorkspaceManager: ObservableObject {
             let ext = fileURL.pathExtension.lowercased()
             guard !isArchiveOrBinaryExtension(ext) else { continue }
             guard !Self.isSymbolicLinkViaLstat(fileURL.path) else { continue }
+            let fileCanon = canonicalPath(fileURL)
+            let fileRel = relativePathIfInsideRoot(fileURL) ?? fileURL.lastPathComponent
+            if AgentContextSecretGuard.isSensitivePath(fileURL.path)
+                || AgentContextSecretGuard.isSensitivePath(fileCanon)
+                || AgentContextSecretGuard.isSensitivePath(fileRel) {
+                continue
+            }
             let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
             if vals?.isSymbolicLink == true { continue }
             if let fileSize = vals?.fileSize, fileSize > Self.maxEditableFileBytes { continue }
@@ -1998,9 +2099,16 @@ public final class WorkspaceManager: ObservableObject {
                   st.st_size <= Int64(Self.maxEditableFileBytes) else {
                 continue
             }
-            guard canonicalPath(fileURL).hasPrefix(rootPrefix) else { continue }
-            if let relCheck = relativePathIfInsideRoot(fileURL),
+            let fileCanon = canonicalPath(fileURL)
+            guard fileCanon.hasPrefix(rootPrefix) else { continue }
+            let relCheck = relativePathIfInsideRoot(fileURL)
+            if let relCheck,
                Self.hasSymlinkInRelativeChain(relCheck, under: rootURL) {
+                continue
+            }
+            if AgentContextSecretGuard.isSensitivePath(fileURL.path)
+                || AgentContextSecretGuard.isSensitivePath(fileCanon)
+                || (relCheck.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false) {
                 continue
             }
             let stdURL = fileURL.standardizedFileURL

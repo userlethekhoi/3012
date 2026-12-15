@@ -56,6 +56,68 @@ private enum V7StudioSheetRoute: Identifiable, Equatable {
     }
 }
 
+private enum ActiveRootSheet: Identifiable, Equatable {
+    case syncReview
+    case filesSync
+    case settings
+    case daemonManager
+    case themeStudio
+    case theosBuilder
+    case xtoolBuilder
+    case commandPalette
+    case symbolOutline
+    case languagePicker
+    case timeline
+    case codeSnap
+    case inlineAIEdit
+    case mergeConflict
+    case serverKiosk
+    case aiArena
+    case skillHub
+    case pcSync
+    case liveShare
+    case powerTools
+    case openFolderHub
+    case github(initialTab: Int)
+    case sshQuick
+    case connectionsHub
+    case projectAgentTools
+    case aiConfig
+    case v7Studio(V7StudioSheetRoute)
+
+    var id: String {
+        switch self {
+        case .syncReview: return "syncReview"
+        case .filesSync: return "filesSync"
+        case .settings: return "settings"
+        case .daemonManager: return "daemonManager"
+        case .themeStudio: return "themeStudio"
+        case .theosBuilder: return "theosBuilder"
+        case .xtoolBuilder: return "xtoolBuilder"
+        case .commandPalette: return "commandPalette"
+        case .symbolOutline: return "symbolOutline"
+        case .languagePicker: return "languagePicker"
+        case .timeline: return "timeline"
+        case .codeSnap: return "codeSnap"
+        case .inlineAIEdit: return "inlineAIEdit"
+        case .mergeConflict: return "mergeConflict"
+        case .serverKiosk: return "serverKiosk"
+        case .aiArena: return "aiArena"
+        case .skillHub: return "skillHub"
+        case .pcSync: return "pcSync"
+        case .liveShare: return "liveShare"
+        case .powerTools: return "powerTools"
+        case .openFolderHub: return "openFolderHub"
+        case .github(let initialTab): return "github:\(initialTab)"
+        case .sshQuick: return "sshQuick"
+        case .connectionsHub: return "connectionsHub"
+        case .projectAgentTools: return "projectAgentTools"
+        case .aiConfig: return "aiConfig"
+        case .v7Studio(let route): return "v7Studio:\(route.id)"
+        }
+    }
+}
+
 private struct App3012RootVaultContainer<Content: View>: View {
     @ObservedObject private var vaultService = BiometricVaultService.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -226,34 +288,20 @@ public struct MainIDEWorkspaceView: View {
     @State private var showBottomPanel: Bool = false
     @State private var bottomTab: BottomPanelTab = .terminal
     @State private var bottomDetent: BottomPanelDetent = .half
-    @State private var showSettingsSheet: Bool = false
-    @State private var showCommandPalette: Bool = false
-    @State private var showSymbolOutlineSheet: Bool = false
-    @State private var showLanguagePickerSheet: Bool = false
-    @State private var showTimelineSheet: Bool = false
-    @State private var showCodeSnapSheet: Bool = false
-    @State private var showInlineAIEditSheet: Bool = false
-    @State private var showServerKioskSheet: Bool = false
-    @State private var showAIArenaSheet: Bool = false
-    @State private var showSkillHubSheet: Bool = false
-    @State private var showThemeStudioDirect: Bool = false
-    @State private var showTheosBuilderSheet: Bool = false
-    @State private var showXtoolBuilderSheet: Bool = false
-    @State private var showSSHQuickSheet: Bool = false
-    @State private var showDaemonManagerSheet: Bool = false
-    @State private var showPCSyncSheet: Bool = false
-    @State private var showSyncReviewSheet = false
-    @State private var showFilesSyncSheet = false
-    @State private var showLiveShareSheet: Bool = false
-    @State private var showPowerToolsSheet: Bool = false
-    @State private var showOpenFolderHubSheet: Bool = false
-    @State private var showGitHubSheet: Bool = false
-    @State private var githubSheetInitialTab: Int = 0
-    @State private var showConnectionsHubSheet: Bool = false
-    @State private var showProjectAgentToolsSheet: Bool = false
-    @State private var showAIConfigSheet: Bool = false
-    @State private var showMergeConflictSheet: Bool = false
-    @State private var activeV7StudioSheet: V7StudioSheetRoute? = nil
+    @State private var activeRootSheet: ActiveRootSheet? = nil
+    @State private var pendingRootSheet: ActiveRootSheet? = nil
+    @State private var pendingSyncPairingProposal: PendingSyncPairingProposal? = nil
+
+    @State private var cachedActiveLineCount: Int = 1
+    @State private var cachedHasMergeConflicts: Bool = false
+    @State private var cachedCursorLine: Int = 1
+    @State private var cachedCursorColumn: Int = 1
+    @State private var editorMetricsUpdateTask: Task<Void, Never>? = nil
+    @State private var editorMetricsRunID: UInt64 = 0
+
+    @State private var workspaceActivationTask: Task<Void, Never>? = nil
+    @State private var gitStatusRefreshTask: Task<Void, Never>? = nil
+    @State private var isExportingWorkspaceZip: Bool = false
 
     @State private var inlineGhostSuggestion: String? = nil
     @State private var ghostCompletionTask: Task<Void, Never>? = nil
@@ -305,11 +353,11 @@ public struct MainIDEWorkspaceView: View {
 
     public var body: some View {
         let palette = preferences.activePalette
-        return applyToolAndV7Sheets(
-            to: applyWorkspaceSheets(
-                to: applyLifecycleModifiers(to: mainWorkspaceContent(palette: palette)),
-                palette: palette
-            )
+        return applyRootPresentation(
+            to: applyPreferenceAndEventModifiers(
+                to: applyWorkspaceLifecycleModifiers(to: mainWorkspaceContent(palette: palette))
+            ),
+            palette: palette
         )
     }
 
@@ -496,51 +544,61 @@ public struct MainIDEWorkspaceView: View {
                             },
                             onOpenTheosBuilder: {
                                 showLeftExplorer = false
-                                showTheosBuilderSheet = true
+                                presentRootSheet(.theosBuilder)
                             },
                             onOpenXtoolBuilder: {
                                 showLeftExplorer = false
-                                showXtoolBuilderSheet = true
+                                presentRootSheet(.xtoolBuilder)
                             },
                             onRequestOpenSingleFile: {
                                 presentWorkspaceDocumentPicker(.singleFile)
                             },
                             onRequestOpenFolder: {
                                 showLeftExplorer = false
-                                showOpenFolderHubSheet = true
+                                presentRootSheet(.openFolderHub)
                             },
                             onRequestImportZip: {
                                 presentWorkspaceDocumentPicker(.zip)
                             },
                             onOpenPCSyncSheet: {
                                 showLeftExplorer = false
-                                showPCSyncSheet = true
+                                presentRootSheet(.pcSync)
                             },
                             onOpenLiveShareSheet: {
                                 showLeftExplorer = false
                                 liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
-                                showLiveShareSheet = true
+                                presentRootSheet(.liveShare)
                             },
                             onOpenPowerToolsSheet: {
                                 showLeftExplorer = false
-                                showPowerToolsSheet = true
+                                presentRootSheet(.powerTools)
                             },
                             onOpenGitHubSheet: { tab in
                                 showLeftExplorer = false
-                                githubSheetInitialTab = tab
-                                showGitHubSheet = true
+                                presentRootSheet(.github(initialTab: tab))
                             },
                             onJumpToSearchHit: { url, line in
+                                guard !vaultService.isLocked else { return }
+                                let targetCanon = WorkspaceManager.canonicalPath(url).lowercased()
                                 workspace.openFile(at: url)
                                 showLeftExplorer = false
+                                guard let opened = workspace.activeTab,
+                                      WorkspaceManager.canonicalPath(opened.fileURL).lowercased() == targetCanon else { return }
+                                let targetTabID = opened.id
+                                if opened.language == .markdown && markdownMode == .preview {
+                                    markdownMode = .editor
+                                }
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    guard !vaultService.isLocked else { return }
-                                    triggerJumpToLine(line)
+                                    guard !vaultService.isLocked,
+                                          let current = workspace.activeTab,
+                                          current.id == targetTabID,
+                                          WorkspaceManager.canonicalPath(current.fileURL).lowercased() == targetCanon else { return }
+                                    triggerJumpToLine(max(1, line))
                                 }
                             },
                             onOpenSettings: {
                                 showLeftExplorer = false
-                                showSettingsSheet = true
+                                presentRootSheet(.settings)
                             },
                             onCloseDrawer: {
                                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -592,7 +650,7 @@ public struct MainIDEWorkspaceView: View {
         }
     }
 
-    private func applyLifecycleModifiers<Content: View>(to content: Content) -> some View {
+    private func applyWorkspaceLifecycleModifiers<Content: View>(to content: Content) -> some View {
         content
             .onDrop(of: [UTType.fileURL, UTType.item], isTargeted: $isRootDropTargeted) { providers in
                 handleRootFileDrop(providers)
@@ -602,6 +660,13 @@ public struct MainIDEWorkspaceView: View {
                 stickyScopeRunID &+= 1
                 stickyScopeUpdateTask?.cancel()
                 stickyScopeUpdateTask = nil
+                editorMetricsRunID &+= 1
+                editorMetricsUpdateTask?.cancel()
+                editorMetricsUpdateTask = nil
+                workspaceActivationTask?.cancel()
+                workspaceActivationTask = nil
+                gitStatusRefreshTask?.cancel()
+                gitStatusRefreshTask = nil
                 rootDropRunID &+= 1
                 rootDropImportTask?.cancel()
                 rootDropImportTask = nil
@@ -610,13 +675,14 @@ public struct MainIDEWorkspaceView: View {
                 rootDropToastDismissTask = nil
                 pendingSaveSideEffectTask?.cancel()
                 pendingSaveSideEffectTask = nil
+                pendingSavedTabs.removeAll()
             }
             .onAppear {
                 PerformanceWatchdogService.shared.start()
                 PerformanceWatchdogService.shared.setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
                 aiService.codexAccount.attach(sshService)
                 aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
-                Task { await projectAgent.activate(workspace.rootURL) }
+                scheduleProjectAgentActivation(for: workspace.rootURL)
                 workspace.onFileSavedOrChanged = { [weak liveServer] in
                     liveServer?.notifyFileChanged()
                 }
@@ -647,9 +713,7 @@ public struct MainIDEWorkspaceView: View {
                     }
                 }
                 pcSyncService.autoConnectIfConfigured()
-                Task { @MainActor () -> Void in
-                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-                }
+                scheduleGitStatusRefresh(for: workspace.rootURL)
                 liveServer.start(
                     serving: workspace.rootURL,
                     keepAliveInBackground: false
@@ -659,13 +723,25 @@ public struct MainIDEWorkspaceView: View {
                     var sections: [String] = []
 
                     if let intelligence, !intelligence.diagnostics.isEmpty {
-                        let activePath = workspace?.activeTab.map { tab in
-                            workspace?.relativePath(for: tab.fileURL) ?? tab.title
-                        } ?? "(active)"
-                        let diagLines = intelligence.diagnostics.prefix(25).map { diag in
-                            "\(activePath):\(diag.line):\(diag.column) [\(diag.severity.rawValue)] \(diag.message)"
+                        let activeTab = workspace?.activeTab
+                        let isSensitiveActive: Bool = {
+                            guard let tab = activeTab else { return false }
+                            let rel = workspace?.relativePath(for: tab.fileURL) ?? tab.title
+                            let canon = WorkspaceManager.canonicalPath(tab.fileURL)
+                            return AgentContextSecretGuard.isSensitivePath(rel)
+                                || AgentContextSecretGuard.isSensitivePath(tab.fileURL.path)
+                                || AgentContextSecretGuard.isSensitivePath(canon)
+                                || AgentContextSecretGuard.isSensitivePath(tab.title)
+                        }()
+                        if !isSensitiveActive {
+                            let activePath = activeTab.map { tab in
+                                workspace?.relativePath(for: tab.fileURL) ?? tab.title
+                            } ?? "(active)"
+                            let diagLines = intelligence.diagnostics.prefix(25).map { diag in
+                                "\(activePath):\(diag.line):\(diag.column) [\(diag.severity.rawValue)] \(diag.message)"
+                            }
+                            sections.append("Editor Diagnostics (\(intelligence.diagnostics.count)):\n" + diagLines.joined(separator: "\n"))
                         }
-                        sections.append("Editor Diagnostics (\(intelligence.diagnostics.count)):\n" + diagLines.joined(separator: "\n"))
                     }
 
                     if let theosService {
@@ -705,6 +781,7 @@ public struct MainIDEWorkspaceView: View {
                 onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
                 refreshIntelligenceForActiveTab()
                 scheduleStickyScopeUpdate(immediate: true)
+                scheduleActiveTabMetricsUpdate(immediate: true)
                 if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
                     guard !vaultService.isLocked else { return }
                     App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
@@ -743,6 +820,9 @@ public struct MainIDEWorkspaceView: View {
             }
             .onChange(of: workspace.rootURL) { newRoot in
                 dismissInlineGhostSuggestion()
+                pendingSaveSideEffectTask?.cancel()
+                pendingSaveSideEffectTask = nil
+                pendingSavedTabs.removeAll()
                 if onDeviceAgent.isRunning || onDeviceAgent.pendingApproval != nil {
                     onDeviceAgent.stop()
                 }
@@ -752,13 +832,11 @@ public struct MainIDEWorkspaceView: View {
                 rootDropImportTask?.cancel()
                 rootDropImportTask = nil
                 aiService.activateProject(WorkspaceManager.canonicalPath(newRoot))
-                Task { await projectAgent.activate(newRoot) }
+                scheduleProjectAgentActivation(for: newRoot)
                 liveServer.updateRootDirectory(newRoot)
                 pcSyncService.handleWorkspaceRootChanged(to: newRoot)
                 sshService.refreshActiveMountedStatus(for: newRoot)
-                Task { @MainActor () -> Void in
-                    await gitService.refreshStatus(workspaceRoot: newRoot, sshService: sshService)
-                }
+                scheduleGitStatusRefresh(for: newRoot)
                 intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: workspace.fileTree))
                 onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
                 if workspace.activeTab?.language != .markdown {
@@ -766,6 +844,7 @@ public struct MainIDEWorkspaceView: View {
                 }
                 refreshIntelligenceForActiveTab()
                 scheduleStickyScopeUpdate(immediate: true)
+                scheduleActiveTabMetricsUpdate(immediate: true)
             }
             .onChange(of: workspace.activeTabID) { _ in
                 dismissInlineGhostSuggestion()
@@ -779,7 +858,12 @@ public struct MainIDEWorkspaceView: View {
                 }
                 refreshIntelligenceForActiveTab()
                 scheduleStickyScopeUpdate(immediate: true)
+                scheduleActiveTabMetricsUpdate(immediate: true)
             }
+    }
+
+    private func applyPreferenceAndEventModifiers<Content: View>(to content: Content) -> some View {
+        content
             .onChange(of: stickyScrollEnabled) { _ in
                 scheduleStickyScopeUpdate(immediate: true)
             }
@@ -789,11 +873,15 @@ public struct MainIDEWorkspaceView: View {
                         onDeviceAgent.stop()
                     }
                     aiService.stopGenerating()
+                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
                     stickyScopeRunID &+= 1
                     stickyScopeUpdateTask?.cancel()
                     stickyScopeUpdateTask = nil
                     stickyScopeText = ""
                     stickyScopeLine = 1
+                    editorMetricsRunID &+= 1
+                    editorMetricsUpdateTask?.cancel()
+                    editorMetricsUpdateTask = nil
                     rootDropRunID &+= 1
                     rootDropImportTask?.cancel()
                     rootDropImportTask = nil
@@ -805,6 +893,7 @@ public struct MainIDEWorkspaceView: View {
                     dismissAllPresentedSheetsForVaultLock()
                 } else {
                     scheduleStickyScopeUpdate(immediate: true)
+                    scheduleActiveTabMetricsUpdate(immediate: true)
                     if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
                         App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -819,17 +908,17 @@ public struct MainIDEWorkspaceView: View {
             }
             .onChange(of: sshService.activeTunnels) { tunnels in
                 AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
-                    preferences.keepServerInBackground && sshService.isConnected && !tunnels.isEmpty
+                    !vaultService.isLocked && preferences.keepServerInBackground && sshService.isConnected && !tunnels.isEmpty
                 )
             }
             .onChange(of: sshService.isConnected) { connected in
-                if !connected {
+                if !connected || vaultService.isLocked {
                     AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
                 }
             }
             .onChange(of: preferences.keepServerInBackground) { enabled in
                 AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
-                    enabled && sshService.isConnected && !sshService.activeTunnels.isEmpty
+                    !vaultService.isLocked && enabled && sshService.isConnected && !sshService.activeTunnels.isEmpty
                 )
             }
             .onChange(of: preferences.enableLiveDiagnostics) { enabled in
@@ -868,16 +957,17 @@ public struct MainIDEWorkspaceView: View {
                     return
                 }
                 if githubAuth.handleIncomingURL(url) {
-                    githubSheetInitialTab = 0
-                    showGitHubSheet = true
+                    presentRootSheet(.github(initialTab: 0))
                     return
                 }
                 if url.scheme?.lowercased() == "3012sync" {
-                    if pcSyncService.applyPairingString(url.absoluteString) {
-                        showPCSyncSheet = true
+                    if let proposal = PendingSyncPairingProposal.parse(from: url) {
+                        pendingSyncPairingProposal = proposal
+                        presentRootSheet(.pcSync)
                     }
                     return
                 }
+                guard url.isFileURL else { return }
                 workspace.handleIncomingURL(url)
                 liveServer.updateRootDirectory(workspace.rootURL)
             }
@@ -908,327 +998,36 @@ public struct MainIDEWorkspaceView: View {
             }
     }
 
-    private func applyWorkspaceSheets<Content: View>(to content: Content, palette: IDEColorPalette) -> some View {
-        content
-            .sheet(isPresented: $showSyncReviewSheet) {
-                SyncReviewSheet(workspace: workspace)
-            }
-            .sheet(isPresented: $showFilesSyncSheet) { FileProviderSyncSheet(workspace: workspace) }
-            .sheet(isPresented: $showSettingsSheet) {
-                SettingsAndThemesSheet(
-                    preferences: preferences,
-                    liveServer: liveServer,
-                    runner: runner,
-                    daemonService: daemonService,
-                    onOpenDaemonManager: {
-                        showDaemonManagerSheet = true
-                    }
-                )
-            }
-            .sheet(isPresented: $showDaemonManagerSheet) {
-                LocalDaemonManagerSheet(
-                    daemonService: daemonService,
-                    workspace: workspace,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showThemeStudioDirect) {
-                ThemeStudioEditorSheet(preferences: preferences)
-            }
-            .sheet(isPresented: $showTheosBuilderSheet) {
-                TheosBuilderSheet(
-                    theosService: theosService,
-                    workspace: workspace,
-                    sshService: sshService,
-                    runner: runner,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showXtoolBuilderSheet) {
-                XtoolBuilderSheet(
-                    xtoolService: xtoolService,
-                    workspace: workspace,
-                    sshService: sshService,
-                    runner: runner,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showCommandPalette) {
-                CommandPaletteSheet(
-                    workspace: workspace,
-                    preferences: preferences,
-                    commands: buildPaletteCommands()
-                )
-            }
-            .sheet(isPresented: $showSymbolOutlineSheet) {
-                if let activeTab = workspace.activeTab {
-                    SymbolOutlineSheet(
-                        fileName: activeTab.title,
-                        symbols: intelligence.symbols,
-                        palette: palette,
-                        onSelectLine: { line in
-                            triggerJumpToLine(line)
-                        }
-                    )
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showSymbolOutlineSheet = false
-                    }
-                }
-            }
-            .sheet(isPresented: $showLanguagePickerSheet) {
-                if let activeTab = workspace.activeTab {
-                    LanguageModePickerSheet(
-                        fileName: activeTab.title,
-                        autoDetectedLanguage: CodeLanguage.detect(
-                            from: activeTab.fileURL,
-                            contentSample: String(activeTab.content.prefix(1200))
-                        ),
-                        currentOverride: activeTab.languageOverride,
-                        palette: palette,
-                        onSelectOverride: { overrideLang in
-                            workspace.setLanguageOverrideForActiveTab(overrideLang)
-                            refreshIntelligenceForActiveTab()
-                            scheduleStickyScopeUpdate(immediate: true)
-                        }
-                    )
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showLanguagePickerSheet = false
-                    }
-                }
-            }
-            .sheet(isPresented: $showTimelineSheet) {
-                if let activeTab = workspace.activeTab {
-                    FileTimelineSheet(
-                        fileURL: activeTab.fileURL,
-                        currentContent: activeTab.content,
-                        timelineService: timelineService,
-                        onRestoreContent: { restored in
-                            guard workspace.activeTab?.id == activeTab.id else { return }
-                            let docLen = (activeTab.content as NSString).length
-                            let nextToken = (completionRequest?.token ?? 0) + 1
-                            completionRequest = CompletionReplacementRequest(
-                                token: nextToken,
-                                range: NSRange(location: 0, length: docLen),
-                                replacement: restored,
-                                cursorOffset: min(activeTab.selectedRangeLocation, (restored as NSString).length)
-                            )
-                            timelineService.recordSnapshot(for: activeTab.fileURL, content: restored, label: "Restored Snapshot")
-                            refreshIntelligenceForActiveTab()
-                        }
-                    )
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showTimelineSheet = false
-                    }
-                }
-            }
-            .sheet(isPresented: $showCodeSnapSheet) {
-                if let activeTab = workspace.activeTab {
-                    CodeSnapPreviewSheet(
-                        fileName: activeTab.title,
-                        fullCode: activeTab.content,
-                        selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
-                        language: activeTab.language,
-                        preferences: preferences
-                    )
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showCodeSnapSheet = false
-                    }
-                }
-            }
-            .sheet(isPresented: $showInlineAIEditSheet) {
-                if let activeTab = workspace.activeTab {
-                    InlineAIEditSheet(
-                        fileName: activeTab.title,
-                        languageName: activeTab.language.rawValue,
-                        fullCode: activeTab.content,
-                        selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
-                        aiService: aiService,
-                        preferences: preferences
-                    ) { range, replacement in
-                        let nextToken = (completionRequest?.token ?? 0) + 1
-                        completionRequest = CompletionReplacementRequest(
-                            token: nextToken,
-                            range: range,
-                            replacement: replacement,
-                            cursorOffset: (replacement as NSString).length
-                        )
-                        refreshIntelligenceForActiveTab()
-                    }
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showInlineAIEditSheet = false
-                    }
-                }
-            }
-            .sheet(isPresented: $showMergeConflictSheet) {
-                if let activeTab = workspace.activeTab {
-                    let relPath = workspace.relativePath(for: activeTab.fileURL)
-                    let displayFileName = workspace.relativePathIfInsideRoot(activeTab.fileURL) ?? activeTab.title
-                    let isSensitive = AgentContextSecretGuard.isSensitivePath(relPath)
-                        || AgentContextSecretGuard.isSensitivePath(activeTab.fileURL.path)
-                        || AgentContextSecretGuard.isSensitivePath(activeTab.title)
-                    GitMergeConflictSheet(
-                        fileName: displayFileName,
-                        initialContent: activeTab.content,
-                        onApplyResolved: { resolvedText in
-                            applyMergeConflictResolution(resolvedText, for: activeTab)
-                        },
-                        onAskAIMerge: isSensitive ? nil : { block in
-                            askAIToResolveMergeConflict(fileName: displayFileName, block: block)
-                        }
-                    )
-                } else {
-                    missingActiveFileSheetFallback(palette: palette) {
-                        showMergeConflictSheet = false
-                    }
-                }
-            }
+    private func presentRootSheet(_ target: ActiveRootSheet) {
+        guard !vaultService.isLocked else { return }
+        if activeRootSheet == target {
+            return
+        }
+        if activeRootSheet != nil {
+            pendingRootSheet = target
+            activeRootSheet = nil
+        } else {
+            pendingRootSheet = nil
+            activeRootSheet = target
+        }
     }
 
-    private func applyToolAndV7Sheets<Content: View>(to content: Content) -> some View {
+    private func presentQueuedRootSheetIfAny() {
+        guard !vaultService.isLocked, activeRootSheet == nil, let next = pendingRootSheet else {
+            pendingRootSheet = nil
+            return
+        }
+        pendingRootSheet = nil
+        DispatchQueue.main.async {
+            guard !vaultService.isLocked, activeRootSheet == nil else { return }
+            activeRootSheet = next
+        }
+    }
+
+    private func applyRootPresentation<Content: View>(to content: Content, palette: IDEColorPalette) -> some View {
         content
-            .sheet(isPresented: $showServerKioskSheet) {
-                ServerKioskModeSheet(
-                    liveServer: liveServer,
-                    daemonService: daemonService,
-                    workspace: workspace,
-                    preferences: preferences,
-                    onOpenSSH: { showSSHQuickSheet = true },
-                    onOpenDaemonManager: { showDaemonManagerSheet = true }
-                )
-            }
-            .sheet(isPresented: $showAIArenaSheet) {
-                AIArenaSheet(
-                    aiService: aiService,
-                    workspace: workspace,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showSkillHubSheet) {
-                SkillHubSheet(
-                    aiService: aiService,
-                    workspace: workspace,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showPCSyncSheet) {
-                PCSyncCompanionSheet(
-                    pcSync: pcSyncService,
-                    workspace: workspace,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showLiveShareSheet) {
-                LiveServerShareSheet(
-                    liveServer: liveServer,
-                    workspace: workspace,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showPowerToolsSheet) {
-                DeveloperPowerToolsSheet(
-                    workspace: workspace,
-                    runner: runner,
-                    sshService: sshService,
-                    preferences: preferences
-                )
-            }
-            .sheet(isPresented: $showOpenFolderHubSheet) {
-                OpenFolderHubSheet(
-                    workspace: workspace,
-                    onRequestReopenHub: {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            guard !vaultService.isLocked else { return }
-                            showOpenFolderHubSheet = true
-                        }
-                    },
-                    onOpenGitHubRepos: {
-                        githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
-                        showGitHubSheet = true
-                    }
-                )
-                .onDisappear {
-                    liveServer.updateRootDirectory(workspace.rootURL)
-                }
-            }
-            .sheet(isPresented: $showGitHubSheet) {
-                GitHubAccountAndReposSheet(
-                    githubAuth: githubAuth,
-                    gitService: gitService,
-                    workspace: workspace,
-                    liveServer: liveServer,
-                    preferences: preferences,
-                    initialTab: githubSheetInitialTab
-                )
-                .onDisappear {
-                    liveServer.updateRootDirectory(workspace.rootURL)
-                }
-            }
-            .sheet(isPresented: $showSSHQuickSheet) {
-                SSHQuickTerminalSheet(
-                    sshService: sshService,
-                    workspace: workspace,
-                    theosService: theosService,
-                    runner: runner,
-                    preferences: preferences
-                ) {
-                    bottomTab = .terminal
-                    withAnimation { showBottomPanel = true }
-                }
-            }
-            .sheet(isPresented: $showConnectionsHubSheet) {
-                ConnectionsHubSheet(
-                    workspace: workspace,
-                    preferences: preferences,
-                    sshService: sshService,
-                    pcSyncService: pcSyncService,
-                    liveServer: liveServer,
-                    aiService: aiService,
-                    codexAccount: aiService.codexAccount,
-                    projectAgent: projectAgent,
-                    vpsAgent: projectAgent.vpsAgent,
-                    daemonService: daemonService,
-                    theosService: theosService,
-                    xtoolService: xtoolService,
-                    onOpenSSH: { showSSHQuickSheet = true },
-                    onOpenGitHub: { tab in
-                        githubSheetInitialTab = tab
-                        showGitHubSheet = true
-                    },
-                    onOpenPCSync: { showPCSyncSheet = true },
-                    onOpenSyncReview: { showSyncReviewSheet = true },
-                    onOpenFilesSync: { showFilesSyncSheet = true },
-                    onOpenLiveShare: { showLiveShareSheet = true },
-                    onOpenAIConfig: { showAIConfigSheet = true },
-                    onOpenProjectAgentTools: { showProjectAgentToolsSheet = true },
-                    onOpenDaemonManager: { showDaemonManagerSheet = true },
-                    onOpenTheos: { showTheosBuilderSheet = true },
-                    onOpenXtool: { showXtoolBuilderSheet = true }
-                )
-            }
-            .sheet(isPresented: $showProjectAgentToolsSheet) {
-                ProjectAgentToolsSheet(
-                    projectAgent: projectAgent,
-                    workspace: workspace,
-                    ai: aiService,
-                    ssh: sshService,
-                    initialCommand: nil
-                ) { result in
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        showRightAIPanel = true
-                    }
-                    fixRawErrorWithAgent("SSH Test Exit \(result.exitCode):\n" + result.evidence)
-                }
-            }
-            .sheet(isPresented: $showAIConfigSheet) {
-                AIProviderSettingsSheet(aiService: aiService)
-            }
-            .sheet(item: $activeV7StudioSheet) { route in
-                v7StudioSheetContent(for: route)
+            .sheet(item: $activeRootSheet, onDismiss: presentQueuedRootSheetIfAny) { sheet in
+                rootSheetContent(for: sheet, palette: palette)
             }
             .compatibleTextInputAlert(
                 preferences.tr("Tạo File Mới", "New File"),
@@ -1250,10 +1049,9 @@ public struct MainIDEWorkspaceView: View {
                 isPresented: $showGoToLineAlert,
                 text: $goToLineInput,
                 placeholder: preferences.tr("Số dòng (vd: 42)", "Line number (e.g. 42)"),
-                message: workspace.activeTab.map { tab in
-                    let totalLines = max(1, tab.content.reduce(1) { $1 == "\n" ? $0 + 1 : $0 })
-                    return preferences.tr("File hiện có \(totalLines) dòng.", "File has \(totalLines) lines.")
-                },
+                message: workspace.activeTab != nil
+                    ? preferences.tr("File hiện có \(cachedActiveLineCount) dòng.", "File has \(cachedActiveLineCount) lines.")
+                    : nil,
                 confirmTitle: preferences.tr("Đi tới", "Go"),
                 cancelTitle: preferences.tr("Hủy", "Cancel"),
                 keyboardType: .numberPad,
@@ -1266,6 +1064,383 @@ public struct MainIDEWorkspaceView: View {
             )
     }
 
+    @ViewBuilder
+    private func rootSheetContent(for sheet: ActiveRootSheet, palette: IDEColorPalette) -> some View {
+        switch sheet {
+        case .syncReview, .filesSync, .settings, .daemonManager, .themeStudio,
+             .commandPalette, .openFolderHub, .connectionsHub, .powerTools:
+            coreWorkspaceSheetContent(for: sheet, palette: palette)
+        case .symbolOutline, .languagePicker, .timeline, .codeSnap, .inlineAIEdit,
+             .mergeConflict, .theosBuilder, .xtoolBuilder, .serverKiosk:
+            editorAndBuildSheetContent(for: sheet, palette: palette)
+        case .aiArena, .skillHub, .pcSync, .liveShare, .github,
+             .sshQuick, .projectAgentTools, .aiConfig, .v7Studio:
+            aiGitAndSyncSheetContent(for: sheet)
+        }
+    }
+
+    @ViewBuilder
+    private func coreWorkspaceSheetContent(for sheet: ActiveRootSheet, palette: IDEColorPalette) -> some View {
+        switch sheet {
+        case .syncReview:
+            SyncReviewSheet(workspace: workspace)
+        case .filesSync:
+            FileProviderSyncSheet(workspace: workspace)
+        case .settings:
+            SettingsAndThemesSheet(
+                preferences: preferences,
+                liveServer: liveServer,
+                runner: runner,
+                daemonService: daemonService,
+                onOpenDaemonManager: {
+                    presentRootSheet(.daemonManager)
+                }
+            )
+        case .daemonManager:
+            LocalDaemonManagerSheet(
+                daemonService: daemonService,
+                workspace: workspace,
+                preferences: preferences
+            )
+        case .themeStudio:
+            ThemeStudioEditorSheet(preferences: preferences)
+        case .commandPalette:
+            CommandPaletteSheet(
+                workspace: workspace,
+                preferences: preferences,
+                commands: buildPaletteCommands()
+            )
+        case .openFolderHub:
+            OpenFolderHubSheet(
+                workspace: workspace,
+                onRequestReopenHub: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        guard !vaultService.isLocked else { return }
+                        presentRootSheet(.openFolderHub)
+                    }
+                },
+                onOpenGitHubRepos: {
+                    presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
+                }
+            )
+            .onDisappear {
+                liveServer.updateRootDirectory(workspace.rootURL)
+            }
+        case .connectionsHub:
+            ConnectionsHubSheet(
+                workspace: workspace,
+                preferences: preferences,
+                sshService: sshService,
+                pcSyncService: pcSyncService,
+                liveServer: liveServer,
+                aiService: aiService,
+                codexAccount: aiService.codexAccount,
+                projectAgent: projectAgent,
+                vpsAgent: projectAgent.vpsAgent,
+                daemonService: daemonService,
+                theosService: theosService,
+                xtoolService: xtoolService,
+                onOpenSSH: { presentRootSheet(.sshQuick) },
+                onOpenGitHub: { tab in
+                    presentRootSheet(.github(initialTab: tab))
+                },
+                onOpenPCSync: { presentRootSheet(.pcSync) },
+                onOpenSyncReview: { presentRootSheet(.syncReview) },
+                onOpenFilesSync: { presentRootSheet(.filesSync) },
+                onOpenLiveShare: { presentRootSheet(.liveShare) },
+                onOpenAIConfig: { presentRootSheet(.aiConfig) },
+                onOpenProjectAgentTools: { presentRootSheet(.projectAgentTools) },
+                onOpenDaemonManager: { presentRootSheet(.daemonManager) },
+                onOpenTheos: { presentRootSheet(.theosBuilder) },
+                onOpenXtool: { presentRootSheet(.xtoolBuilder) }
+            )
+        case .powerTools:
+            DeveloperPowerToolsSheet(
+                workspace: workspace,
+                runner: runner,
+                sshService: sshService,
+                preferences: preferences
+            )
+        default:
+            missingActiveFileSheetFallback(palette: palette) {
+                activeRootSheet = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func editorAndBuildSheetContent(for sheet: ActiveRootSheet, palette: IDEColorPalette) -> some View {
+        switch sheet {
+        case .symbolOutline:
+            if let activeTab = workspace.activeTab {
+                SymbolOutlineSheet(
+                    fileName: activeTab.title,
+                    symbols: intelligence.symbols,
+                    palette: palette,
+                    onSelectLine: { line in
+                        triggerJumpToLine(line)
+                    }
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .languagePicker:
+            if let activeTab = workspace.activeTab {
+                LanguageModePickerSheet(
+                    fileName: activeTab.title,
+                    autoDetectedLanguage: CodeLanguage.detect(
+                        from: activeTab.fileURL,
+                        contentSample: String(activeTab.content.prefix(1200))
+                    ),
+                    currentOverride: activeTab.languageOverride,
+                    palette: palette,
+                    onSelectOverride: { overrideLang in
+                        workspace.setLanguageOverrideForActiveTab(overrideLang)
+                        refreshIntelligenceForActiveTab()
+                        scheduleStickyScopeUpdate(immediate: true)
+                    }
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .timeline:
+            if let activeTab = workspace.activeTab {
+                FileTimelineSheet(
+                    fileURL: activeTab.fileURL,
+                    currentContent: activeTab.content,
+                    timelineService: timelineService,
+                    onRestoreContent: { restored in
+                        guard !vaultService.isLocked,
+                              !workspace.isApplyingAgentCheckpoint,
+                              let current = workspace.activeTab,
+                              current.id == activeTab.id,
+                              !current.isReadOnlyLargeFile,
+                              !current.requiresDiskReview else { return }
+                        let wasPreview = (current.language == .markdown && markdownMode == .preview)
+                        if wasPreview { markdownMode = .editor }
+                        let docLen = (current.content as NSString).length
+                        let cursorTarget = min(current.selectedRangeLocation, (restored as NSString).length)
+                        if wasPreview {
+                            workspace.updateActiveContent(
+                                restored,
+                                selectedRange: NSRange(location: cursorTarget, length: 0),
+                                autoSave: preferences.enableAutoSave
+                            )
+                        } else {
+                            completionRequest = CompletionReplacementRequest(
+                                token: EditorRequestTokenGenerator.next(),
+                                range: NSRange(location: 0, length: docLen),
+                                replacement: restored,
+                                cursorOffset: cursorTarget
+                            )
+                        }
+                        timelineService.recordSnapshot(for: current.fileURL, content: restored, label: "Restored Snapshot")
+                        refreshIntelligenceForActiveTab()
+                        scheduleActiveTabMetricsUpdate(immediate: true, textOverride: restored, cursorOverride: cursorTarget)
+                    }
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .codeSnap:
+            if let activeTab = workspace.activeTab {
+                CodeSnapPreviewSheet(
+                    fileName: activeTab.title,
+                    fullCode: activeTab.content,
+                    selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
+                    language: activeTab.language,
+                    preferences: preferences
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .inlineAIEdit:
+            if let activeTab = workspace.activeTab,
+               !activeTab.isReadOnlyLargeFile,
+               !activeTab.requiresDiskReview,
+               !isSensitiveFileURL(activeTab.fileURL) {
+                let capturedTabID = activeTab.id
+                InlineAIEditSheet(
+                    fileName: activeTab.title,
+                    languageName: activeTab.language.rawValue,
+                    fullCode: activeTab.content,
+                    selectedRange: NSRange(location: activeTab.selectedRangeLocation, length: activeTab.selectedRangeLength),
+                    aiService: aiService,
+                    preferences: preferences,
+                    workspace: workspace,
+                    fileURL: activeTab.fileURL,
+                    targetTabID: activeTab.id
+                ) { range, replacement in
+                    guard !vaultService.isLocked,
+                          !workspace.isApplyingAgentCheckpoint,
+                          let current = workspace.activeTab,
+                          current.id == capturedTabID,
+                          !current.isReadOnlyLargeFile,
+                          !current.requiresDiskReview,
+                          !isSensitiveFileURL(current.fileURL) else { return }
+                    let nsCurrent = current.content as NSString
+                    guard range.location >= 0,
+                          range.length >= 0,
+                          range.location <= nsCurrent.length,
+                          range.length <= nsCurrent.length - range.location else { return }
+                    let wasPreview = (current.language == .markdown && markdownMode == .preview)
+                    if wasPreview {
+                        markdownMode = .editor
+                        let updated = nsCurrent.replacingCharacters(in: range, with: replacement)
+                        let cursorTarget = range.location + (replacement as NSString).length
+                        workspace.updateActiveContent(
+                            updated,
+                            selectedRange: NSRange(location: cursorTarget, length: 0),
+                            autoSave: preferences.enableAutoSave
+                        )
+                        scheduleActiveTabMetricsUpdate(immediate: true, textOverride: updated, cursorOverride: cursorTarget)
+                    } else {
+                        completionRequest = CompletionReplacementRequest(
+                            token: EditorRequestTokenGenerator.next(),
+                            range: range,
+                            replacement: replacement,
+                            cursorOffset: (replacement as NSString).length
+                        )
+                    }
+                    refreshIntelligenceForActiveTab()
+                }
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .mergeConflict:
+            if let activeTab = workspace.activeTab {
+                let displayFileName = workspace.relativePathIfInsideRoot(activeTab.fileURL) ?? activeTab.title
+                let isSensitive = isSensitiveFileURL(activeTab.fileURL)
+                GitMergeConflictSheet(
+                    fileName: displayFileName,
+                    initialContent: activeTab.content,
+                    onApplyResolved: { resolvedText in
+                        applyMergeConflictResolution(resolvedText, for: activeTab)
+                    },
+                    onAskAIMerge: isSensitive ? nil : { block in
+                        askAIToResolveMergeConflict(fileName: displayFileName, fileURL: activeTab.fileURL, block: block)
+                    }
+                )
+            } else {
+                missingActiveFileSheetFallback(palette: palette) {
+                    activeRootSheet = nil
+                }
+            }
+        case .theosBuilder:
+            TheosBuilderSheet(
+                theosService: theosService,
+                workspace: workspace,
+                sshService: sshService,
+                runner: runner,
+                preferences: preferences
+            )
+        case .xtoolBuilder:
+            XtoolBuilderSheet(
+                xtoolService: xtoolService,
+                workspace: workspace,
+                sshService: sshService,
+                runner: runner,
+                preferences: preferences
+            )
+        case .serverKiosk:
+            ServerKioskModeSheet(
+                liveServer: liveServer,
+                daemonService: daemonService,
+                workspace: workspace,
+                preferences: preferences,
+                onOpenSSH: { presentRootSheet(.sshQuick) },
+                onOpenDaemonManager: { presentRootSheet(.daemonManager) }
+            )
+        default:
+            missingActiveFileSheetFallback(palette: palette) {
+                activeRootSheet = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aiGitAndSyncSheetContent(for sheet: ActiveRootSheet) -> some View {
+        switch sheet {
+        case .aiArena:
+            AIArenaSheet(
+                aiService: aiService,
+                workspace: workspace,
+                preferences: preferences
+            )
+        case .skillHub:
+            SkillHubSheet(
+                aiService: aiService,
+                workspace: workspace,
+                preferences: preferences
+            )
+        case .pcSync:
+            PCSyncCompanionSheet(
+                pcSync: pcSyncService,
+                workspace: workspace,
+                preferences: preferences,
+                pendingPairingProposal: $pendingSyncPairingProposal
+            )
+        case .liveShare:
+            LiveServerShareSheet(
+                liveServer: liveServer,
+                workspace: workspace,
+                preferences: preferences
+            )
+        case .github(let initialTab):
+            GitHubAccountAndReposSheet(
+                githubAuth: githubAuth,
+                gitService: gitService,
+                workspace: workspace,
+                liveServer: liveServer,
+                preferences: preferences,
+                initialTab: initialTab
+            )
+            .onDisappear {
+                liveServer.updateRootDirectory(workspace.rootURL)
+            }
+        case .sshQuick:
+            SSHQuickTerminalSheet(
+                sshService: sshService,
+                workspace: workspace,
+                theosService: theosService,
+                runner: runner,
+                preferences: preferences
+            ) {
+                bottomTab = .terminal
+                withAnimation { showBottomPanel = true }
+            }
+        case .projectAgentTools:
+            ProjectAgentToolsSheet(
+                projectAgent: projectAgent,
+                workspace: workspace,
+                ai: aiService,
+                ssh: sshService,
+                initialCommand: nil
+            ) { result in
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    showRightAIPanel = true
+                }
+                fixRawErrorWithAgent("SSH Test Exit \(result.exitCode):\n" + result.evidence)
+            }
+        case .aiConfig:
+            AIProviderSettingsSheet(aiService: aiService)
+        case .v7Studio(let route):
+            v7StudioSheetContent(for: route)
+        default:
+            EmptyView()
+        }
+    }
+
     // MARK: - Central Editor + Floating Live Autocomplete + Markdown/Mermaid View
     @ViewBuilder
     private var continuityStatusBar: some View {
@@ -1275,8 +1450,8 @@ public struct MainIDEWorkspaceView: View {
             if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || showPendingOutbox {
                 HStack(spacing: 8) {
                     Button {
-                        if workspace.syncReviews.isEmpty && showPendingOutbox { showPCSyncSheet = true }
-                        else { showSyncReviewSheet = true }
+                        if workspace.syncReviews.isEmpty && showPendingOutbox { presentRootSheet(.pcSync) }
+                        else { presentRootSheet(.syncReview) }
                     } label: {
                         Label(
                             workspace.syncReviews.isEmpty
@@ -1291,7 +1466,7 @@ public struct MainIDEWorkspaceView: View {
                     }
                     Spacer(minLength: 0)
                     if !workspace.fileProviderLinks.isEmpty {
-                        Button("Files/iCloud") { showFilesSyncSheet = true }.font(.system(size: 12, weight: .semibold))
+                        Button("Files/iCloud") { presentRootSheet(.filesSync) }.font(.system(size: 12, weight: .semibold))
                     }
                     if workspace.syncReviews.isEmpty && showPendingOutbox {
                         Button {
@@ -1447,16 +1622,16 @@ public struct MainIDEWorkspaceView: View {
                 fixDiagnosticWithAgent(diag)
             },
             onOpenDaemonManager: {
-                showDaemonManagerSheet = true
+                presentRootSheet(.daemonManager)
             },
             onOpenShareSheet: {
-                showLiveShareSheet = true
+                presentRootSheet(.liveShare)
             },
             onFixRawErrorWithAgent: { rawError in
                 fixRawErrorWithAgent(rawError)
             },
             onOpenSSHQuickSheet: {
-                showSSHQuickSheet = true
+                presentRootSheet(.sshQuick)
             },
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -1572,7 +1747,7 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private func editorWithAutocompleteOverlay(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
-            if !activeTab.isReadOnlyLargeFile && GitMergeConflictCore.hasConflictMarkers(activeTab.content) {
+            if !activeTab.isReadOnlyLargeFile && cachedHasMergeConflicts {
                 mergeConflictInlineBanner(activeTab: activeTab, palette: palette)
             }
 
@@ -1638,6 +1813,7 @@ public struct MainIDEWorkspaceView: View {
                     recomputeFindMatches(in: updatedCode, jumpToFirst: false)
                 }
                 scheduleStickyScopeUpdate(immediate: false)
+                scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updatedCode, cursorOverride: range.location)
                 scheduleInlineGhostCompletion(
                     for: activeTab.id,
                     text: updatedCode,
@@ -1664,6 +1840,7 @@ public struct MainIDEWorkspaceView: View {
                     intelligence.clearCompletions()
                 }
                 scheduleStickyScopeUpdate(immediate: false)
+                scheduleActiveTabMetricsUpdate(immediate: false, textOverride: liveText, cursorOverride: range.location)
             },
             onToggleAI: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -1671,8 +1848,7 @@ public struct MainIDEWorkspaceView: View {
                 }
             },
             onTriggerGoToLine: {
-                let cursor = cursorLineAndColumn(in: activeTab.content, location: activeTab.selectedRangeLocation)
-                goToLineInput = "\(cursor.line)"
+                goToLineInput = "\(cachedCursorLine)"
                 showGoToLineAlert = true
             },
             onTriggerFindBar: {
@@ -1712,7 +1888,7 @@ public struct MainIDEWorkspaceView: View {
             Spacer(minLength: 4)
 
             Button {
-                showMergeConflictSheet = true
+                presentRootSheet(.mergeConflict)
             } label: {
                 Text(preferences.tr("Giải quyết 3-Way", "Resolve 3-Way"))
                     .font(.system(size: 11, weight: .bold))
@@ -1851,7 +2027,7 @@ public struct MainIDEWorkspaceView: View {
     private func editorSubToolbar(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Button { showFilesSyncSheet = true } label: {
+                Button { presentRootSheet(.filesSync) } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "icloud.and.arrow.up").font(.system(size: 13)).frame(width: 30, height: 26)
                         if !workspace.fileProviderLinks.isEmpty {
@@ -1865,7 +2041,7 @@ public struct MainIDEWorkspaceView: View {
 
                 // Connections & Live Task Pill
                 Button {
-                    showConnectionsHubSheet = true
+                    presentRootSheet(.connectionsHub)
                 } label: {
                     HStack(spacing: 4) {
                         let anyConnected = sshService.isConnected || pcSyncService.isConnected || liveServer.isRunning
@@ -1886,7 +2062,7 @@ public struct MainIDEWorkspaceView: View {
                 if let vpsState = projectAgent.vpsAgent.status?.state,
                    ["queued", "running", "uploading"].contains(vpsState) {
                     Button {
-                        showProjectAgentToolsSheet = true
+                        presentRootSheet(.projectAgentTools)
                     } label: {
                         HStack(spacing: 4) {
                             ProgressView().scaleEffect(0.55)
@@ -1914,7 +2090,7 @@ public struct MainIDEWorkspaceView: View {
                 // 1. Breadcrumb & Symbol Outline Trigger
                 if preferences.showBreadcrumbs {
                     Button {
-                        showSymbolOutlineSheet = true
+                        presentRootSheet(.symbolOutline)
                     } label: {
                         HStack(spacing: 4) {
                             Text(workspace.relativePath(for: activeTab.fileURL))
@@ -1941,12 +2117,11 @@ public struct MainIDEWorkspaceView: View {
                 }
 
                 // 1.5 Live Cursor Position (Ln, Col) + 1-Tap Go to Line
-                let cursorPos = cursorLineAndColumn(in: activeTab.content, location: activeTab.selectedRangeLocation)
                 Button {
-                    goToLineInput = "\(cursorPos.line)"
+                    goToLineInput = "\(cachedCursorLine)"
                     showGoToLineAlert = true
                 } label: {
-                    Text("Ln \(cursorPos.line), Col \(cursorPos.column)")
+                    Text("Ln \(cachedCursorLine), Col \(cachedCursorColumn)")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -1980,7 +2155,7 @@ public struct MainIDEWorkspaceView: View {
 
                 // 3. VS Code Language Mode Selector Badge (64 Languages + Auto-Detect)
                 Button {
-                    showLanguagePickerSheet = true
+                    presentRootSheet(.languagePicker)
                 } label: {
                     HStack(spacing: 3) {
                         FileLanguageIconView(language: activeTab.language, fileName: activeTab.title, size: 9.5)
@@ -2016,7 +2191,7 @@ public struct MainIDEWorkspaceView: View {
 
                 // 4.1 1-Tap Toggle Comment & Inline Find/Replace Pills
                 Button {
-                    toggleCommentToken += 1
+                    triggerToggleComment()
                 } label: {
                     Text("//")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -2100,7 +2275,7 @@ public struct MainIDEWorkspaceView: View {
                     }
 
                     Button {
-                        showInlineAIEditSheet = true
+                        openInlineAIEditIfAllowed()
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "square.and.pencil")
@@ -2117,7 +2292,7 @@ public struct MainIDEWorkspaceView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        showCodeSnapSheet = true
+                        presentRootSheet(.codeSnap)
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "camera.viewfinder")
@@ -2155,7 +2330,7 @@ public struct MainIDEWorkspaceView: View {
                         Label(preferences.tr("Chọn tất cả (Ctrl+A)", "Select All (Ctrl+A)"), systemImage: "selection.pin.in.out")
                     }
                     Divider()
-                    Button { toggleCommentToken += 1 } label: {
+                    Button { triggerToggleComment() } label: {
                         Label(preferences.tr("Chú thích dòng (Cmd+/)", "Toggle Comment (Cmd+/)"), systemImage: "number")
                     }
                     Button { triggerQuickAction(.moveLineUp) } label: {
@@ -2175,7 +2350,7 @@ public struct MainIDEWorkspaceView: View {
                         Label(preferences.tr("Tìm & Thay thế (Cmd+F)", "Find & Replace (Cmd+F)"), systemImage: "magnifyingglass")
                     }
                     Button {
-                        goToLineInput = "\(cursorPos.line)"
+                        goToLineInput = "\(cachedCursorLine)"
                         showGoToLineAlert = true
                     } label: {
                         Label(preferences.tr("Đi tới dòng... (Ctrl+G)", "Go to Line... (Ctrl+G)"), systemImage: "arrow.right.to.line")
@@ -2185,10 +2360,10 @@ public struct MainIDEWorkspaceView: View {
                     }
                     .disabled(!workspace.canReopenClosedTab)
                     Divider()
-                    Button { showInlineAIEditSheet = true } label: {
+                    Button { openInlineAIEditIfAllowed() } label: {
                         Label(preferences.tr("Sửa nhanh AI tại chỗ (⌘K)", "Inline AI Edit (Cmd+K)"), systemImage: "square.and.pencil")
                     }
-                    Button { showCodeSnapSheet = true } label: {
+                    Button { presentRootSheet(.codeSnap) } label: {
                         Label(preferences.tr("Chụp ảnh Code (SnapCode)", "SnapCode Screenshot"), systemImage: "camera.viewfinder")
                     }
                 } label: {
@@ -2208,7 +2383,7 @@ public struct MainIDEWorkspaceView: View {
                 // 4.5 Theos Build Pill (when inside a Theos project or Logos/control file)
                 if isTheosBuildContext(activeTab: activeTab) {
                     Button {
-                        showTheosBuilderSheet = true
+                        presentRootSheet(.theosBuilder)
                     } label: {
                         HStack(spacing: 3) {
                             if theosService.isBuilding {
@@ -2232,7 +2407,7 @@ public struct MainIDEWorkspaceView: View {
                 // 4.6 xtool SwiftPM / .ipa Pill
                 if isXtoolBuildContext(activeTab: activeTab) {
                     Button {
-                        showXtoolBuilderSheet = true
+                        presentRootSheet(.xtoolBuilder)
                     } label: {
                         HStack(spacing: 3) {
                             if xtoolService.isBuilding || xtoolService.isInjecting {
@@ -2316,7 +2491,7 @@ public struct MainIDEWorkspaceView: View {
 
                 // 7. Local File Version Timeline Button
                 Button {
-                    showTimelineSheet = true
+                    presentRootSheet(.timeline)
                 } label: {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 11, weight: .medium))
@@ -2326,7 +2501,7 @@ public struct MainIDEWorkspaceView: View {
                 // 7.5 1-Tap SnapCode (CodeSnap-style Preview & PNG Export — hidden while selection pill already shows Snap)
                 if activeTab.selectedRangeLength == 0 {
                     Button {
-                        showCodeSnapSheet = true
+                        presentRootSheet(.codeSnap)
                     } label: {
                         Image(systemName: "camera.viewfinder")
                             .font(.system(size: 11, weight: .semibold))
@@ -2567,7 +2742,7 @@ public struct MainIDEWorkspaceView: View {
 
             // Current Workspace Badge (Tap for Command Palette & Quick Open)
             Button {
-                showCommandPalette = true
+                presentRootSheet(.commandPalette)
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "folder.fill")
@@ -2659,49 +2834,46 @@ public struct MainIDEWorkspaceView: View {
                 isFullScreenZen: isFullScreenZenMode,
                 foregroundHex: palette.foreground,
                 accentHex: palette.accent,
-                onOpenConnectionsHub: { showConnectionsHubSheet = true },
-                onCommandPalette: { showCommandPalette = true },
+                onOpenConnectionsHub: { presentRootSheet(.connectionsHub) },
+                onCommandPalette: { presentRootSheet(.commandPalette) },
                 onSaveSnapshot: { saveActiveTabWithCheckpoint() },
                 onSymbolOutline: {
                     if workspace.activeTab != nil {
-                        showSymbolOutlineSheet = true
+                        presentRootSheet(.symbolOutline)
                     }
                 },
                 onTimeline: {
                     if workspace.activeTab != nil {
-                        showTimelineSheet = true
+                        presentRootSheet(.timeline)
                     }
                 },
                 onOpenCodeSnap: {
                     if workspace.activeTab != nil {
-                        showCodeSnapSheet = true
+                        presentRootSheet(.codeSnap)
                     }
                 },
                 onOpenInlineAIEdit: {
-                    if workspace.activeTab != nil {
-                        showInlineAIEditSheet = true
-                    }
+                    openInlineAIEditIfAllowed()
                 },
-                onOpenServerKiosk: { showServerKioskSheet = true },
+                onOpenServerKiosk: { presentRootSheet(.serverKiosk) },
                 onOpenAIAgentChat: {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                         isFullScreenZenMode = false
                         showRightAIPanel = true
                     }
                 },
-                onOpenLocalAIAccountHub: { showAIConfigSheet = true },
-                onOpenAIArena: { showAIArenaSheet = true },
-                onOpenSkillHub: { showSkillHubSheet = true },
+                onOpenLocalAIAccountHub: { presentRootSheet(.aiConfig) },
+                onOpenAIArena: { presentRootSheet(.aiArena) },
+                onOpenSkillHub: { presentRootSheet(.skillHub) },
                 onOpenGitHubPRs: {
-                    githubSheetInitialTab = 4
-                    showGitHubSheet = true
+                    presentRootSheet(.github(initialTab: 4))
                 },
                 onSetCodeCompletion: { preferences.enableCodeCompletion = $0 },
                 onSetLiveDiagnostics: { preferences.enableLiveDiagnostics = $0 },
                 onSetFormatOnSave: { preferences.formatOnSave = $0 },
                 onLanguagePicker: {
                     if workspace.activeTab != nil {
-                        showLanguagePickerSheet = true
+                        presentRootSheet(.languagePicker)
                     }
                 },
                 onFormatDocument: { formatActiveFile() },
@@ -2731,7 +2903,7 @@ public struct MainIDEWorkspaceView: View {
                         liveServer.updateBackgroundKeepAlive(enabled: true)
                     }
                     liveServer.refreshLANAddress()
-                    showLiveShareSheet = true
+                    presentRootSheet(.liveShare)
                 },
                 onOpenSplitPreview: {
                     bottomTab = .livePreview
@@ -2742,29 +2914,27 @@ public struct MainIDEWorkspaceView: View {
                     withAnimation { showBottomPanel.toggle() }
                 },
                 onOpenFindBar: { openInlineFindBar() },
-                onOpenPCSync: { showPCSyncSheet = true },
+                onOpenPCSync: { presentRootSheet(.pcSync) },
                 onOpenGitHub: {
-                    githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
-                    showGitHubSheet = true
+                    presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
                 },
-                onOpenPowerTools: { showPowerToolsSheet = true },
+                onOpenPowerTools: { presentRootSheet(.powerTools) },
                 onScaffoldStarter: { kind in
                     _ = workspace.scaffoldStarterTemplate(kind: kind)
                     liveServer.updateRootDirectory(workspace.rootURL)
                 },
-                onOpenDaemonManager: { showDaemonManagerSheet = true },
-                onOpenTheos: { showTheosBuilderSheet = true },
-                onOpenXtool: { showXtoolBuilderSheet = true },
+                onOpenDaemonManager: { presentRootSheet(.daemonManager) },
+                onOpenTheos: { presentRootSheet(.theosBuilder) },
+                onOpenXtool: { presentRootSheet(.xtoolBuilder) },
                 onPickFile: { presentWorkspaceDocumentPicker(.singleFile) },
-                onPickFolder: { showOpenFolderHubSheet = true },
+                onPickFolder: { presentRootSheet(.openFolderHub) },
                 onPickZip: { presentWorkspaceDocumentPicker(.zip) },
                 onExportZip: { exportWorkspaceAsZipAndShare() },
-                onOpenThemeStudio: { showThemeStudioDirect = true },
+                onOpenThemeStudio: { presentRootSheet(.themeStudio) },
                 onSelectLanguage: { preferences.appLanguage = $0 },
-                onOpenSettings: { showSettingsSheet = true },
+                onOpenSettings: { presentRootSheet(.settings) },
                 onOpenV7Studio: { route in
-                    guard !vaultService.isLocked else { return }
-                    activeV7StudioSheet = route
+                    presentRootSheet(.v7Studio(route))
                 },
                 tr: { vi, en, zh, ja, ko, ru, es in
                     preferences.tr(vi, en, zh: zh, ja: ja, ko: ko, ru: ru, es: es)
@@ -3008,9 +3178,9 @@ public struct MainIDEWorkspaceView: View {
                 .keyboardShortcut("s", modifiers: .command)
             Button("") { triggerSmartRun() }
                 .keyboardShortcut("r", modifiers: .command)
-            Button("") { showCommandPalette = true }
+            Button("") { presentRootSheet(.commandPalette) }
                 .keyboardShortcut("p", modifiers: .command)
-            Button("") { toggleCommentToken += 1 }
+            Button("") { triggerToggleComment() }
                 .keyboardShortcut("/", modifiers: .command)
             Button("") { openInlineFindBar() }
                 .keyboardShortcut("f", modifiers: .command)
@@ -3075,9 +3245,7 @@ public struct MainIDEWorkspaceView: View {
             Button("") { formatActiveFile() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
             Button("") {
-                if workspace.activeTab != nil {
-                    showInlineAIEditSheet = true
-                }
+                openInlineAIEditIfAllowed()
             }
             .keyboardShortcut("k", modifiers: .command)
             Button("") { cycleOpenTab(step: -1) }
@@ -3138,7 +3306,7 @@ public struct MainIDEWorkspaceView: View {
                         }
 
                         Button {
-                            showCommandPalette = true
+                            presentRootSheet(.commandPalette)
                         } label: {
                             Label("Command Palette", systemImage: "command")
                                 .font(.system(size: 13, weight: .semibold))
@@ -3165,7 +3333,7 @@ public struct MainIDEWorkspaceView: View {
 
                         HStack(spacing: 10) {
                             Button {
-                                showOpenFolderHubSheet = true
+                                presentRootSheet(.openFolderHub)
                             } label: {
                                 Label(preferences.tr("Mở Thư mục (Folder)", "Open Folder (Folder)"), systemImage: "folder")
                                     .font(.system(size: 12, weight: .semibold))
@@ -3195,7 +3363,7 @@ public struct MainIDEWorkspaceView: View {
 
                         HStack(spacing: 10) {
                             Button {
-                                showPCSyncSheet = true
+                                presentRootSheet(.pcSync)
                             } label: {
                                 Label(preferences.tr("Đồng bộ PC (Wi-Fi / 4G)", "PC Sync (Wi-Fi / 4G)"), systemImage: "desktopcomputer")
                                     .font(.system(size: 12, weight: .semibold))
@@ -3209,7 +3377,7 @@ public struct MainIDEWorkspaceView: View {
                             }
 
                             Button {
-                                showPowerToolsSheet = true
+                                presentRootSheet(.powerTools)
                             } label: {
                                 Label(preferences.tr("Công cụ Dev", "Dev Tools"), systemImage: "wrench.and.screwdriver")
                                     .font(.system(size: 12, weight: .semibold))
@@ -3224,8 +3392,7 @@ public struct MainIDEWorkspaceView: View {
                         }
 
                         Button {
-                            githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
-                            showGitHubSheet = true
+                            presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
                         } label: {
                             Label(
                                 githubAuth.activeAccount.map { acc in
@@ -3284,7 +3451,7 @@ public struct MainIDEWorkspaceView: View {
                         }
 
                         Button {
-                            showSettingsSheet = true
+                            presentRootSheet(.settings)
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "slider.horizontal.3")
@@ -3309,11 +3476,146 @@ public struct MainIDEWorkspaceView: View {
     }
 
     // MARK: - Actions & Intelligence Wiring
+    private func isSensitiveFileURL(_ fileURL: URL) -> Bool {
+        let relPath = workspace.relativePath(for: fileURL)
+        let canonical = WorkspaceManager.canonicalPath(fileURL)
+        return AgentContextSecretGuard.isSensitivePath(relPath)
+            || AgentContextSecretGuard.isSensitivePath(fileURL.path)
+            || AgentContextSecretGuard.isSensitivePath(canonical)
+            || AgentContextSecretGuard.isSensitivePath(fileURL.lastPathComponent)
+    }
+
+    private func openInlineAIEditIfAllowed() {
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
+        if isSensitiveFileURL(active.fileURL) {
+            workspace.statusBannerMessage = preferences.tr(
+                "Đã chặn sửa AI trực tiếp trên tệp chứa bí mật (.env/key/cert).",
+                "Inline AI Edit is blocked on sensitive files (.env/key/cert)."
+            )
+            return
+        }
+        presentRootSheet(.inlineAIEdit)
+    }
+
+    private func scheduleProjectAgentActivation(for root: URL) {
+        workspaceActivationTask?.cancel()
+        let targetCanon = WorkspaceManager.canonicalPath(root)
+        workspaceActivationTask = Task { @MainActor () -> Void in
+            guard !Task.isCancelled,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == targetCanon else { return }
+            await projectAgent.activate(root)
+        }
+    }
+
+    private func scheduleGitStatusRefresh(for root: URL) {
+        gitStatusRefreshTask?.cancel()
+        let targetCanon = WorkspaceManager.canonicalPath(root)
+        gitStatusRefreshTask = Task { @MainActor () -> Void in
+            guard !Task.isCancelled,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == targetCanon else { return }
+            await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
+        }
+    }
+
+    nonisolated private static func computeActiveTabMetrics(
+        content: String,
+        cursorLocation: Int,
+        isReadOnlyLargeFile: Bool
+    ) -> (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool) {
+        var lineCount = 1
+        for byte in content.utf8 where byte == 0x0A {
+            lineCount += 1
+        }
+        let cursor = cursorLineAndColumn(in: content, location: cursorLocation)
+        let hasConflicts = !isReadOnlyLargeFile && GitMergeConflictCore.hasConflictMarkers(content)
+        return (lineCount, cursor.line, cursor.column, hasConflicts)
+    }
+
+    private func scheduleActiveTabMetricsUpdate(
+        immediate: Bool,
+        textOverride: String? = nil,
+        cursorOverride: Int? = nil
+    ) {
+        editorMetricsRunID &+= 1
+        let runID = editorMetricsRunID
+        editorMetricsUpdateTask?.cancel()
+        editorMetricsUpdateTask = nil
+        guard !vaultService.isLocked, let active = workspace.activeTab else {
+            cachedActiveLineCount = 1
+            cachedHasMergeConflicts = false
+            cachedCursorLine = 1
+            cachedCursorColumn = 1
+            return
+        }
+        let tabID = active.id
+        let content = textOverride ?? active.content
+        let cursorLocation = cursorOverride ?? active.selectedRangeLocation
+        let isReadOnlyLarge = active.isReadOnlyLargeFile
+
+        if immediate && content.utf8.count <= 64 * 1024 {
+            let computed = Self.computeActiveTabMetrics(
+                content: content,
+                cursorLocation: cursorLocation,
+                isReadOnlyLargeFile: isReadOnlyLarge
+            )
+            cachedActiveLineCount = computed.lineCount
+            cachedCursorLine = computed.cursorLine
+            cachedCursorColumn = computed.cursorColumn
+            cachedHasMergeConflicts = computed.hasConflicts
+            return
+        }
+
+        editorMetricsUpdateTask = Task { @MainActor () -> Void in
+            defer {
+                if editorMetricsRunID == runID {
+                    editorMetricsUpdateTask = nil
+                }
+            }
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 75_000_000)
+                guard !Task.isCancelled, editorMetricsRunID == runID, !vaultService.isLocked else { return }
+            }
+            let worker = Task.detached(priority: .utility) { () -> (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool) in
+                Self.computeActiveTabMetrics(
+                    content: content,
+                    cursorLocation: cursorLocation,
+                    isReadOnlyLargeFile: isReadOnlyLarge
+                )
+            }
+            let computed = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled,
+                  editorMetricsRunID == runID,
+                  !vaultService.isLocked,
+                  workspace.activeTabID == tabID else { return }
+            cachedActiveLineCount = computed.lineCount
+            cachedCursorLine = computed.cursorLine
+            cachedCursorColumn = computed.cursorColumn
+            cachedHasMergeConflicts = computed.hasConflicts
+        }
+    }
+
     private func applyCompletionCandidate(_ item: CompletionCandidate) {
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
+        if active.language == .markdown && markdownMode == .preview {
+            markdownMode = .editor
+        }
         intelligence.recordAcceptedCompletion(item.label)
-        let nextToken = (completionRequest?.token ?? 0) + 1
         completionRequest = CompletionReplacementRequest(
-            token: nextToken,
+            token: EditorRequestTokenGenerator.next(),
             range: item.replaceRange,
             replacement: item.insertText,
             cursorOffset: item.cursorOffsetInInsert
@@ -3322,18 +3624,55 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func triggerJumpToLine(_ line: Int) {
-        let nextToken = (jumpRequest?.token ?? 0) + 1
-        jumpRequest = JumpToLineRequest(token: nextToken, line: line)
+        guard !vaultService.isLocked else { return }
+        if workspace.activeTab?.language == .markdown && markdownMode == .preview {
+            markdownMode = .editor
+        }
+        jumpRequest = JumpToLineRequest(
+            token: EditorRequestTokenGenerator.next(),
+            line: max(1, line)
+        )
     }
 
     private func triggerSelectRange(_ range: NSRange) {
-        let nextToken = (selectRangeRequest?.token ?? 0) + 1
-        selectRangeRequest = SelectRangeRequest(token: nextToken, range: range)
+        guard !vaultService.isLocked else { return }
+        if workspace.activeTab?.language == .markdown && markdownMode == .preview {
+            markdownMode = .editor
+        }
+        selectRangeRequest = SelectRangeRequest(
+            token: EditorRequestTokenGenerator.next(),
+            range: range
+        )
+    }
+
+    private func triggerToggleComment() {
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
+        if active.language == .markdown && markdownMode == .preview {
+            markdownMode = .editor
+        }
+        toggleCommentToken = EditorRequestTokenGenerator.next()
     }
 
     private func triggerQuickAction(_ kind: EditorQuickActionKind) {
-        let nextToken = (quickActionRequest?.token ?? 0) + 1
-        quickActionRequest = EditorQuickActionRequest(token: nextToken, kind: kind)
+        guard !vaultService.isLocked, let active = workspace.activeTab else { return }
+        if kind.isMutating {
+            guard !workspace.isApplyingAgentCheckpoint,
+                  active.id == workspace.activeTabID,
+                  !active.isReadOnlyLargeFile,
+                  !active.requiresDiskReview else { return }
+            if active.language == .markdown && markdownMode == .preview {
+                markdownMode = .editor
+            }
+        }
+        quickActionRequest = EditorQuickActionRequest(
+            token: EditorRequestTokenGenerator.next(),
+            kind: kind
+        )
     }
 
     private func cycleOpenTab(step: Int) {
@@ -3348,7 +3687,7 @@ public struct MainIDEWorkspaceView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    private func cursorLineAndColumn(in text: String, location: Int) -> (line: Int, column: Int) {
+    nonisolated private static func cursorLineAndColumn(in text: String, location: Int) -> (line: Int, column: Int) {
         let utf16 = text.utf16
         let clamped = max(0, min(location, utf16.count))
         var line = 1
@@ -3393,6 +3732,10 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func openInlineFindBar() {
+        guard !vaultService.isLocked else { return }
+        if workspace.activeTab?.language == .markdown && markdownMode == .preview {
+            markdownMode = .editor
+        }
         withAnimation(.easeInOut(duration: 0.16)) {
             showInlineFindBar = true
         }
@@ -3463,41 +3806,78 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func replaceCurrentFindMatch() {
-        guard !findMatchRanges.isEmpty,
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              !findMatchRanges.isEmpty,
               let tab = workspace.activeTab,
+              tab.id == workspace.activeTabID,
+              !tab.isReadOnlyLargeFile,
+              !tab.requiresDiskReview,
               currentFindMatchIndex >= 0,
               currentFindMatchIndex < findMatchRanges.count else { return }
         let targetRange = findMatchRanges[currentFindMatchIndex]
-        let docLen = (tab.content as NSString).length
+        let nsText = tab.content as NSString
+        let docLen = nsText.length
         guard targetRange.location >= 0, targetRange.upperBound <= docLen else {
             recomputeFindMatches(jumpToFirst: false)
             return
         }
-        findAdvanceMinLocation = targetRange.location + (replaceQuery as NSString).length
-        let nextToken = (completionRequest?.token ?? 0) + 1
-        completionRequest = CompletionReplacementRequest(
-            token: nextToken,
-            range: targetRange,
-            replacement: replaceQuery,
-            cursorOffset: (replaceQuery as NSString).length
-        )
+        let replacementLen = (replaceQuery as NSString).length
+        findAdvanceMinLocation = targetRange.location + replacementLen
+        let wasPreview = (tab.language == .markdown && markdownMode == .preview)
+        if wasPreview {
+            markdownMode = .editor
+            let updated = nsText.replacingCharacters(in: targetRange, with: replaceQuery)
+            let nextCursor = targetRange.location + replacementLen
+            workspace.updateActiveContent(
+                updated,
+                selectedRange: NSRange(location: nextCursor, length: 0),
+                autoSave: preferences.enableAutoSave
+            )
+            recomputeFindMatches(in: updated, jumpToFirst: false)
+            scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updated, cursorOverride: nextCursor)
+        } else {
+            completionRequest = CompletionReplacementRequest(
+                token: EditorRequestTokenGenerator.next(),
+                range: targetRange,
+                replacement: replaceQuery,
+                cursorOffset: replacementLen
+            )
+        }
     }
 
     private func replaceAllFindMatches() {
-        guard !findQuery.isEmpty, let tab = workspace.activeTab else { return }
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              !findQuery.isEmpty,
+              let tab = workspace.activeTab,
+              tab.id == workspace.activeTabID,
+              !tab.isReadOnlyLargeFile,
+              !tab.requiresDiskReview else { return }
         findAdvanceMinLocation = nil
         let nsText = tab.content as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         let options: NSString.CompareOptions = findCaseSensitive ? [] : [.caseInsensitive]
         let updated = nsText.replacingOccurrences(of: findQuery, with: replaceQuery, options: options, range: fullRange)
         guard updated != tab.content else { return }
-        let nextToken = (completionRequest?.token ?? 0) + 1
-        completionRequest = CompletionReplacementRequest(
-            token: nextToken,
-            range: fullRange,
-            replacement: updated,
-            cursorOffset: min((updated as NSString).length, tab.selectedRangeLocation)
-        )
+        let targetCursor = min((updated as NSString).length, tab.selectedRangeLocation)
+        let wasPreview = (tab.language == .markdown && markdownMode == .preview)
+        if wasPreview {
+            markdownMode = .editor
+            workspace.updateActiveContent(
+                updated,
+                selectedRange: NSRange(location: targetCursor, length: 0),
+                autoSave: preferences.enableAutoSave
+            )
+            scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updated, cursorOverride: targetCursor)
+        } else {
+            completionRequest = CompletionReplacementRequest(
+                token: EditorRequestTokenGenerator.next(),
+                range: fullRange,
+                replacement: updated,
+                cursorOffset: targetCursor
+            )
+        }
         findMatchRanges = []
         currentFindMatchIndex = 0
     }
@@ -3537,7 +3917,11 @@ public struct MainIDEWorkspaceView: View {
         guard !batch.isEmpty else { return }
         pendingSavedTabs.removeAll()
         for (url, content) in batch {
-            sshService.syncSavedLocalMirrorIfNeeded(localURL: url, content: content)
+            // Files inside workspace.rootURL already trigger SFTP mirror sync via workspace.onWorkspaceMutation.
+            // Only sync standalone SFTP cached mirrors opened outside workspace.rootURL here to prevent double uploads.
+            if workspace.relativePathIfInsideRoot(url) == nil {
+                sshService.syncSavedLocalMirrorIfNeeded(localURL: url, content: content)
+            }
             if let active = workspace.activeTab, active.fileURL.standardizedFileURL == url {
                 intelligence.scheduleAnalysis(
                     code: content,
@@ -3550,14 +3934,19 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         liveServer.notifyFileChanged()
-        Task { @MainActor () -> Void in
-            await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-        }
+        scheduleGitStatusRefresh(for: workspace.rootURL)
     }
 
     private func applyFormatOnSaveIfEnabled() {
-        guard preferences.formatOnSave, let active = workspace.activeTab, !active.isReadOnlyLargeFile else { return }
+        guard preferences.formatOnSave,
+              !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
         let tabID = active.id
+        let fileURL = active.fileURL
         let original = active.content
         let formatted = CodeFormatterService.formatOfflineSynchronously(
             original,
@@ -3566,44 +3955,63 @@ public struct MainIDEWorkspaceView: View {
         )
         if formatted != original {
             let docLen = (original as NSString).length
-            let nextToken = (completionRequest?.token ?? 0) + 1
-            completionRequest = CompletionReplacementRequest(
-                token: nextToken,
-                range: NSRange(location: 0, length: docLen),
-                replacement: formatted,
-                cursorOffset: min(active.selectedRangeLocation, (formatted as NSString).length)
-            )
-            workspace.updateActiveContent(formatted, autoSave: true)
+            let cursorTarget = min(active.selectedRangeLocation, (formatted as NSString).length)
+            if !(active.language == .markdown && markdownMode == .preview) {
+                completionRequest = CompletionReplacementRequest(
+                    token: EditorRequestTokenGenerator.next(),
+                    range: NSRange(location: 0, length: docLen),
+                    replacement: formatted,
+                    cursorOffset: cursorTarget
+                )
+            }
+            workspace.updateActiveContent(formatted, autoSave: false)
+            scheduleActiveTabMetricsUpdate(immediate: false, textOverride: formatted, cursorOverride: cursorTarget)
         }
-        if sshService.isConnected {
+        if sshService.isConnected && !isSensitiveFileURL(fileURL) {
             let lang = active.language
             let width = preferences.tabWidth
             let baselineText = formatted
+            let targetFilePath = fileURL.path
+            let expectedRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
             Task { @MainActor () -> Void in
                 let remoteFormatted = await CodeFormatterService.format(
                     baselineText,
                     language: lang,
                     tabWidth: width,
-                    sshService: sshService
+                    sshService: sshService,
+                    filePath: targetFilePath
                 )
-                guard let current = workspace.activeTab,
-                      current.id == tabID,
-                      current.content == baselineText,
+                guard !vaultService.isLocked,
+                      !workspace.isApplyingAgentCheckpoint,
+                      WorkspaceManager.canonicalPath(workspace.rootURL) == expectedRootCanon,
+                      let idx = workspace.openTabs.firstIndex(where: { $0.id == tabID }),
+                      !workspace.openTabs[idx].isReadOnlyLargeFile,
+                      !workspace.openTabs[idx].requiresDiskReview,
+                      workspace.openTabs[idx].content == baselineText,
                       remoteFormatted != baselineText else { return }
-                let docLen = (current.content as NSString).length
-                let nextToken = (completionRequest?.token ?? 0) + 1
-                completionRequest = CompletionReplacementRequest(
-                    token: nextToken,
-                    range: NSRange(location: 0, length: docLen),
-                    replacement: remoteFormatted,
-                    cursorOffset: min(current.selectedRangeLocation, (remoteFormatted as NSString).length)
-                )
-                workspace.updateActiveContent(remoteFormatted, autoSave: true)
+                let cursorTarget = min(workspace.openTabs[idx].selectedRangeLocation, (remoteFormatted as NSString).length)
+                if workspace.activeTabID == tabID && !(workspace.openTabs[idx].language == .markdown && markdownMode == .preview) {
+                    let docLen = (workspace.openTabs[idx].content as NSString).length
+                    completionRequest = CompletionReplacementRequest(
+                        token: EditorRequestTokenGenerator.next(),
+                        range: NSRange(location: 0, length: docLen),
+                        replacement: remoteFormatted,
+                        cursorOffset: cursorTarget
+                    )
+                }
+                workspace.openTabs[idx].content = remoteFormatted
+                workspace.openTabs[idx].selectedRangeLocation = cursorTarget
+                workspace.openTabs[idx].selectedRangeLength = 0
+                _ = workspace.saveTab(tabID)
+                if workspace.activeTabID == tabID {
+                    scheduleActiveTabMetricsUpdate(immediate: false, textOverride: remoteFormatted, cursorOverride: cursorTarget)
+                }
             }
         }
     }
 
     private func saveActiveTabWithCheckpoint() {
+        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
         flushPendingSaveSideEffects()
         applyFormatOnSaveIfEnabled()
         guard workspace.saveActiveTab() else { return }
@@ -3615,27 +4023,43 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func exportWorkspaceAsZipAndShare() {
+        guard !vaultService.isLocked, !isExportingWorkspaceZip, !workspace.isApplyingAgentCheckpoint else { return }
         flushPendingSaveSideEffects()
         guard workspace.saveAllTabs() else { return }
-        if let zipURL = timelineService.exportProjectZip(
-            workspaceRoot: workspace.rootURL,
-            preferredArchiveName: workspace.workspaceDisplayName
-        ) {
-            NativeDocumentPickerPresenter.shared.presentShareSheet(for: zipURL)
+        let root = workspace.rootURL
+        let displayName = workspace.workspaceDisplayName
+        isExportingWorkspaceZip = true
+        Task { @MainActor () -> Void in
+            defer { isExportingWorkspaceZip = false }
+            let zipURL = await timelineService.exportProjectZipAsync(
+                workspaceRoot: root,
+                preferredArchiveName: displayName
+            )
+            guard !vaultService.isLocked, workspace.rootURL == root else { return }
+            if let zipURL {
+                NativeDocumentPickerPresenter.shared.presentShareSheet(for: zipURL)
+            } else if !timelineService.archiveStatusMessage.isEmpty {
+                workspace.statusBannerMessage = timelineService.archiveStatusMessage
+            }
         }
     }
 
     private func presentWorkspaceDocumentPicker(_ mode: WorkspaceDocumentPickerMode, delay: TimeInterval = 0.08) {
         guard !vaultService.isLocked else { return }
         if mode == .folder {
-            showOpenFolderHubSheet = true
+            presentRootSheet(.openFolderHub)
             return
         }
         NativeDocumentPickerPresenter.shared.presentResourcePicker(
             mode: mode,
             initialDelay: delay
         ) { resources in
-            guard !vaultService.isLocked, !resources.isEmpty else { return }
+            guard !vaultService.isLocked, !resources.isEmpty else {
+                for r in resources where r.hasSecurityScope {
+                    r.url.stopAccessingSecurityScopedResource()
+                }
+                return
+            }
             switch mode {
             case .singleFile:
                 workspace.openExternalSingleFiles(from: resources)
@@ -3646,8 +4070,28 @@ public struct MainIDEWorkspaceView: View {
                 liveServer.updateRootDirectory(workspace.rootURL)
             case .zip:
                 let first = resources[0]
-                if workspace.importAndOpenZip(from: first.url, hasSecurityScope: first.hasSecurityScope) {
-                    liveServer.updateRootDirectory(workspace.rootURL)
+                guard !workspace.isApplyingAgentCheckpoint else {
+                    if first.hasSecurityScope { first.url.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                let zipURL = first.url
+                let scoped = first.hasSecurityScope
+                let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                Task { @MainActor () -> Void in
+                    defer {
+                        if scoped { zipURL.stopAccessingSecurityScopedResource() }
+                    }
+                    if let importedDir = await timelineService.importProjectZipAsync(from: zipURL, into: docsDir) {
+                        guard !vaultService.isLocked else { return }
+                        workspace.switchWorkspaceFolder(to: importedDir)
+                        liveServer.updateRootDirectory(workspace.rootURL)
+                        workspace.statusBannerMessage = preferences.tr(
+                            "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)",
+                            "Extracted & opened project: \(importedDir.lastPathComponent)"
+                        )
+                    } else if !timelineService.archiveStatusMessage.isEmpty {
+                        workspace.statusBannerMessage = timelineService.archiveStatusMessage
+                    }
                 }
             case .themeJSON, .folderFilesCopy:
                 break
@@ -3674,7 +4118,9 @@ public struct MainIDEWorkspaceView: View {
         let url = workspace.rootURL.appendingPathComponent(clean)
         let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         let targetCanon = WorkspaceManager.canonicalPath(url)
-        guard targetCanon.hasPrefix(rootCanon + "/") else { return nil }
+        guard targetCanon.hasPrefix(rootCanon + "/"),
+              !AgentContextSecretGuard.isSensitivePath(url.path),
+              !AgentContextSecretGuard.isSensitivePath(targetCanon) else { return nil }
         if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
             return tab.isReadOnlyLargeFile ? nil : tab.content
         }
@@ -3703,8 +4149,8 @@ public struct MainIDEWorkspaceView: View {
             let rootPath = WorkspaceManager.canonicalPath(generationRoot)
             let memoryCtx = projectAgent.memory.context(maxCharacters: 10_000)
             let isSafeToShare: Bool = {
-                guard let active, let relPath else { return false }
-                return !active.isReadOnlyLargeFile && !AgentContextSecretGuard.isSensitivePath(relPath)
+                guard let active else { return false }
+                return !active.isReadOnlyLargeFile && !isSensitiveFileURL(active.fileURL)
             }()
             let safeActiveContent: String? = isSafeToShare ? active?.content : nil
             let snippet: String? = isSafeToShare ? workspace.selectedSnippetInActiveTab() : nil
@@ -3716,7 +4162,7 @@ public struct MainIDEWorkspaceView: View {
                 await aiService.sendPrompt(
                     userPrompt: prompt,
                     workspaceTree: tree,
-                    activeFilePath: relPath,
+                    activeFilePath: isSafeToShare ? relPath : nil,
                     activeFileContent: safeActiveContent,
                     selectedSnippet: snippet,
                     lastConsoleOutput: consoleOut,
@@ -3749,7 +4195,8 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func fixDiagnosticWithAgent(_ diag: EditorDiagnostic) {
-        guard let active = workspace.activeTab else { return }
+        guard !vaultService.isLocked, let active = workspace.activeTab else { return }
+        guard !isSensitiveFileURL(active.fileURL) else { return }
         let relPath = workspace.relativePath(for: active.fileURL)
         let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa bằng <file_patch> hoặc <file_edit>."
         dispatchFixWithAIPrompt(prompt)
@@ -3757,19 +4204,32 @@ public struct MainIDEWorkspaceView: View {
 
     private func fixRawErrorWithAgent(_ rawError: String) {
         let active = workspace.activeTab
-        let relPath = active.map { workspace.relativePath(for: $0.fileURL) }
+        let relPath: String? = active.flatMap { tab in
+            isSensitiveFileURL(tab.fileURL) ? nil : workspace.relativePath(for: tab.fileURL)
+        }
         let targetNote = relPath.map { "File hiện tại: \($0)\n" } ?? ""
         let prompt = "/fix \(targetNote)Hãy phân tích lỗi bên dưới, tìm nguyên nhân gốc rễ và sửa hoàn chỉnh bằng <file_patch> hoặc <file_edit>:\n```\n\(rawError)\n```"
         dispatchFixWithAIPrompt(prompt)
     }
 
     private func runSelectionAIAction(slashCommand: String, instruction: String) {
-        guard !vaultService.isLocked else { return }
-        guard let active = workspace.activeTab else { return }
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
+        if isSensitiveFileURL(active.fileURL) {
+            workspace.statusBannerMessage = preferences.tr(
+                "Đã chặn gửi đoạn code từ tệp chứa bí mật (.env/key/cert) tới AI.",
+                "Blocked sending selection from a sensitive file (.env/key/cert) to AI."
+            )
+            return
+        }
         let relPath = workspace.relativePath(for: active.fileURL)
-        let isSafeToShare = !active.isReadOnlyLargeFile && !AgentContextSecretGuard.isSensitivePath(relPath)
-        let safeActiveContent: String? = isSafeToShare ? active.content : nil
-        let snippet: String? = isSafeToShare ? workspace.selectedSnippetInActiveTab() : nil
+        let safeActiveContent: String? = active.content
+        let snippet: String? = workspace.selectedSnippetInActiveTab()
+        let capturedRoot = workspace.rootURL
         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
             isFullScreenZenMode = false
             showRightAIPanel = true
@@ -3781,9 +4241,10 @@ public struct MainIDEWorkspaceView: View {
         }
         let diags = currentDiagnosticsSummary()
         let gitDiff = currentGitDiffSummary()
-        let rootPath = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let rootPath = WorkspaceManager.canonicalPath(capturedRoot)
         let memoryCtx = projectAgent.memory.context(maxCharacters: aiService.activeProfile?.format == .appleOnDevice ? 2000 : 10_000)
         Task {
+            guard !vaultService.isLocked, workspace.rootURL == capturedRoot else { return }
             await aiService.sendPrompt(
                 userPrompt: prompt,
                 workspaceTree: workspace.workspaceSummaryTree(),
@@ -3824,26 +4285,33 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func triggerSmartRun() {
-        guard !workspace.isApplyingAgentCheckpoint else { return }
+        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
         if runner.canStopExecution { runner.stopExecution(); return }
         guard !runner.isRunning else {
             bottomTab = .output
             withAnimation { showBottomPanel = true }
             return
         }
+        guard let initialActive = workspace.activeTab,
+              initialActive.id == workspace.activeTabID,
+              !initialActive.isReadOnlyLargeFile,
+              !initialActive.requiresDiskReview else { return }
         flushPendingSaveSideEffects()
         applyFormatOnSaveIfEnabled()
         guard workspace.saveActiveTab() else { return }
         flushPendingSaveSideEffects()
-        guard let active = workspace.activeTab else { return }
+        guard let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
 
         if isTheosBuildContext(activeTab: active) {
             if (theosService.buildMode == .directVPSTerminal || theosService.buildMode == .privateSSHVPS) && !sshService.isConnected {
-                showSSHQuickSheet = true
+                presentRootSheet(.sshQuick)
                 return
             }
             if theosService.buildMode == .communityServer && !theosService.hasAcceptedPrivacyConsent {
-                showTheosBuilderSheet = true
+                presentRootSheet(.theosBuilder)
                 return
             }
             let targetTheosRoot = theosService.resolveTheosProjectRoot(
@@ -3867,7 +4335,7 @@ public struct MainIDEWorkspaceView: View {
 
         if isXtoolBuildContext(activeTab: active) {
             if xtoolService.buildMode == .privateSSHVPS && !sshService.isConnected {
-                showXtoolBuilderSheet = true
+                presentRootSheet(.xtoolBuilder)
                 return
             }
             guard workspace.saveAllTabs() else { return }
@@ -3903,18 +4371,31 @@ public struct MainIDEWorkspaceView: View {
             withAnimation { showBottomPanel = true }
             guard workspace.saveAllTabs() else { return }
             let runRoot = workspace.rootURL
+            let runTabID = active.id
             let runEntry = workspace.relativePath(for: active.fileURL)
+            let runCode = active.content
+            let runLanguage = active.language
+            let runTitle = active.title
             Task { @MainActor () -> Void in
-                guard workspace.rootURL == runRoot else { return }
-                await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService,
+                guard !vaultService.isLocked,
+                      !workspace.isApplyingAgentCheckpoint,
+                      workspace.rootURL == runRoot,
+                      workspace.activeTabID == runTabID else { return }
+                await runner.runCode(code: runCode, language: runLanguage, fileName: runTitle, sshService: sshService,
                                      projectRoot: runRoot, entryPath: runEntry)
             }
         }
     }
 
     private func formatActiveFile() {
-        guard let active = workspace.activeTab else { return }
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
         let tabID = active.id
+        let filePath = active.fileURL.path
         let originalContent = active.content
         let lang = active.language
         let width = preferences.tabWidth
@@ -3923,20 +4404,36 @@ public struct MainIDEWorkspaceView: View {
                 originalContent,
                 language: lang,
                 tabWidth: width,
-                sshService: sshService
+                sshService: sshService,
+                filePath: filePath
             )
-            guard let current = workspace.activeTab,
+            guard !vaultService.isLocked,
+                  !workspace.isApplyingAgentCheckpoint,
+                  let current = workspace.activeTab,
                   current.id == tabID,
+                  !current.isReadOnlyLargeFile,
+                  !current.requiresDiskReview,
                   current.content == originalContent,
                   formatted != originalContent else { return }
             let docLen = (originalContent as NSString).length
-            let nextToken = (completionRequest?.token ?? 0) + 1
-            completionRequest = CompletionReplacementRequest(
-                token: nextToken,
-                range: NSRange(location: 0, length: docLen),
-                replacement: formatted,
-                cursorOffset: min(current.selectedRangeLocation, (formatted as NSString).length)
-            )
+            let targetCursor = min(current.selectedRangeLocation, (formatted as NSString).length)
+            let wasPreview = (current.language == .markdown && markdownMode == .preview)
+            if wasPreview {
+                markdownMode = .editor
+                workspace.updateActiveContent(
+                    formatted,
+                    selectedRange: NSRange(location: targetCursor, length: 0),
+                    autoSave: preferences.enableAutoSave
+                )
+                scheduleActiveTabMetricsUpdate(immediate: false, textOverride: formatted, cursorOverride: targetCursor)
+            } else {
+                completionRequest = CompletionReplacementRequest(
+                    token: EditorRequestTokenGenerator.next(),
+                    range: NSRange(location: 0, length: docLen),
+                    replacement: formatted,
+                    cursorOffset: targetCursor
+                )
+            }
             refreshIntelligenceForActiveTab()
         }
     }
@@ -3956,20 +4453,36 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func insertTextIntoActiveTab(_ snippet: String) {
-        guard let active = workspace.activeTab, !active.isReadOnlyLargeFile else { return }
-        if active.language == .markdown && markdownMode == .preview {
-            markdownMode = .editor
-        }
+        guard !vaultService.isLocked,
+              !workspace.isApplyingAgentCheckpoint,
+              let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
+              !active.isReadOnlyLargeFile,
+              !active.requiresDiskReview else { return }
         let ns = active.content as NSString
         let loc = min(max(0, active.selectedRangeLocation), ns.length)
         let len = min(max(0, active.selectedRangeLength), ns.length - loc)
-        let nextToken = (completionRequest?.token ?? 0) + 1
-        completionRequest = CompletionReplacementRequest(
-            token: nextToken,
-            range: NSRange(location: loc, length: len),
-            replacement: snippet,
-            cursorOffset: (snippet as NSString).length
-        )
+        let targetRange = NSRange(location: loc, length: len)
+        let snippetLen = (snippet as NSString).length
+        let wasPreview = (active.language == .markdown && markdownMode == .preview)
+        if wasPreview {
+            markdownMode = .editor
+            let updated = ns.replacingCharacters(in: targetRange, with: snippet)
+            let nextCursor = loc + snippetLen
+            workspace.updateActiveContent(
+                updated,
+                selectedRange: NSRange(location: nextCursor, length: 0),
+                autoSave: preferences.enableAutoSave
+            )
+            scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updated, cursorOverride: nextCursor)
+        } else {
+            completionRequest = CompletionReplacementRequest(
+                token: EditorRequestTokenGenerator.next(),
+                range: targetRange,
+                replacement: snippet,
+                cursorOffset: snippetLen
+            )
+        }
         refreshIntelligenceForActiveTab()
     }
 
@@ -4021,9 +4534,9 @@ public struct MainIDEWorkspaceView: View {
         }
 
         if let active = workspace.activeTab, active.id == tabID {
-            let relPath = workspace.relativePath(for: active.fileURL)
             guard !active.isReadOnlyLargeFile,
-                  !AgentContextSecretGuard.isSensitivePath(relPath),
+                  !active.requiresDiskReview,
+                  !isSensitiveFileURL(active.fileURL),
                   !AgentContextSecretGuard.isSensitivePath(fileName) else {
                 return
             }
@@ -4095,9 +4608,8 @@ public struct MainIDEWorkspaceView: View {
         let loc = min(max(0, active.selectedRangeLocation), ns.length)
         let len = min(max(0, active.selectedRangeLength), ns.length - loc)
         let insertionLength = (suggestion as NSString).length
-        let nextToken = (completionRequest?.token ?? 0) + 1
         completionRequest = CompletionReplacementRequest(
-            token: nextToken,
+            token: EditorRequestTokenGenerator.next(),
             range: NSRange(location: loc, length: len),
             replacement: suggestion,
             cursorOffset: insertionLength
@@ -4106,7 +4618,9 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func applyMergeConflictResolution(_ resolvedText: String, for tab: OpenTab) {
-        showMergeConflictSheet = false
+        if activeRootSheet == .mergeConflict {
+            activeRootSheet = nil
+        }
         guard !vaultService.isLocked,
               !tab.isReadOnlyLargeFile,
               !tab.requiresDiskReview,
@@ -4120,7 +4634,7 @@ public struct MainIDEWorkspaceView: View {
 
         if let rel = workspace.relativePathIfInsideRoot(targetURL),
            AgentFilePatchEngine.isSafeRelativePath(rel),
-           !AgentContextSecretGuard.isSensitivePath(rel),
+           !isSensitiveFileURL(targetURL),
            !hasSymlinkInRelativeChain(rel, under: workspace.rootURL),
            isRegularNonSymlinkFilePath(targetURL.path) {
             Task { @MainActor () -> Void in
@@ -4137,6 +4651,7 @@ public struct MainIDEWorkspaceView: View {
                         timelineService.recordSnapshot(for: targetURL, content: resolvedText, label: "3-Way Merge")
                         refreshIntelligenceForActiveTab()
                         scheduleStickyScopeUpdate(immediate: true)
+                        scheduleActiveTabMetricsUpdate(immediate: true)
                         return
                     } catch {
                         // Fall through to in-editor replacement if checkpoint preconditions changed
@@ -4154,10 +4669,11 @@ public struct MainIDEWorkspaceView: View {
         timelineService.recordSnapshot(for: targetURL, content: resolvedText, label: "3-Way Merge")
     }
 
-    private func askAIToResolveMergeConflict(fileName: String, block: GitMergeConflictBlock) {
+    private func askAIToResolveMergeConflict(fileName: String, fileURL: URL? = nil, block: GitMergeConflictBlock) {
         guard !AgentContextSecretGuard.isSensitivePath(fileName) else { return }
-        showMergeConflictSheet = false
-        activeV7StudioSheet = nil
+        if let fileURL, isSensitiveFileURL(fileURL) { return }
+        pendingRootSheet = nil
+        activeRootSheet = nil
         let baseSection: String
         if let baseContent = block.baseContent {
             baseSection = """
@@ -4193,7 +4709,7 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Chạy File hiện tại (Cmd+R)", "Run Active File (Cmd+R)"), "play.fill", { triggerSmartRun() }),
             (preferences.tr("Lưu File & Tạo Mốc Lịch Sử (Cmd+S)", "Save File & Record Snapshot (Cmd+S)"), "externaldrive.badge.checkmark", { saveActiveTabWithCheckpoint() }),
             (preferences.tr("Đi tới Symbol Outline trong File", "Go to Symbol Outline in File"), "list.bullet.indent", {
-                if workspace.activeTab != nil { showSymbolOutlineSheet = true }
+                if workspace.activeTab != nil { presentRootSheet(.symbolOutline) }
             }),
             (preferences.tr("Tìm kiếm & Thay thế trong File (Cmd+F)", "Find & Replace in File (Cmd+F)"), "magnifyingglass", { openInlineFindBar() }),
             (preferences.tr("Đi tới dòng (Go to Line) (Ctrl+G)", "Go to Line (Ctrl+G)"), "arrow.right.to.line", {
@@ -4211,44 +4727,37 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Đẩy dòng hiện tại lên trên (Alt+↑)", "Move Current Line Up (Alt+↑)"), "arrow.up.to.line", { triggerQuickAction(.moveLineUp) }),
             (preferences.tr("Đẩy dòng hiện tại xuống dưới (Alt+↓)", "Move Current Line Down (Alt+↓)"), "arrow.down.to.line", { triggerQuickAction(.moveLineDown) }),
             (preferences.tr("Mở Lịch sử Phiên bản File (Timeline)", "Open File Version Timeline (Restore Snapshot)"), "clock.arrow.circlepath", {
-                if workspace.activeTab != nil { showTimelineSheet = true }
+                if workspace.activeTab != nil { presentRootSheet(.timeline) }
             }),
             (preferences.tr("SnapCode: Xem trước & Chụp ảnh Code đẹp (PNG @3x)", "SnapCode: Preview & Export Code Screenshot (PNG @3x)"), "camera.viewfinder", {
-                if workspace.activeTab != nil { showCodeSnapSheet = true }
+                if workspace.activeTab != nil { presentRootSheet(.codeSnap) }
             }),
             (preferences.tr("Sửa nhanh AI tại chỗ (Cmd+K Inline Edit)", "Inline AI Edit (Cmd+K)"), "square.and.pencil", {
-                if workspace.activeTab != nil { showInlineAIEditSheet = true }
+                openInlineAIEditIfAllowed()
             }),
             (preferences.tr("iPhone Server Kiosk & Webhook Inspector (/__webhook/*)", "iPhone Server Kiosk & Webhook Inspector (/__webhook/*)"), "server.rack", {
-                showServerKioskSheet = true
+                presentRootSheet(.serverKiosk)
             }),
             (preferences.tr("AI Model Arena — So sánh 2 Model trực tiếp", "AI Model Arena — Side-by-Side Comparison"), "square.split.2x1", {
-                showAIArenaSheet = true
+                presentRootSheet(.aiArena)
             }),
             (preferences.tr("Skill Hub — Thư viện & .3012/skills/*.md", "Skill Hub — Curated & Workspace Skills"), "square.stack.3d.up", {
-                showSkillHubSheet = true
+                presentRootSheet(.skillHub)
             }),
             (preferences.tr("Giải quyết xung đột Git Merge (3-Way)", "Resolve Git Merge Conflicts (3-Way)"), "arrow.triangle.merge", {
                 if workspace.activeTab != nil {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-                        guard !vaultService.isLocked, workspace.activeTab != nil else { return }
-                        showMergeConflictSheet = true
-                    }
+                    presentRootSheet(.mergeConflict)
                 }
             }),
             (preferences.tr("GitHub Pull Requests & Issues (Review / Merge)", "GitHub Pull Requests & Issues (Review / Merge)"), "arrow.triangle.pull", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    githubSheetInitialTab = 4
-                    showGitHubSheet = true
-                }
+                presentRootSheet(.github(initialTab: 4))
             }),
             (preferences.tr("Chế độ Toàn Màn Hình (Full-Screen Zen)", "Toggle Full-Screen Zen Mode"), "arrow.up.left.and.arrow.down.right", {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isFullScreenZenMode.toggle()
                 }
             }),
-            (preferences.tr("Bật/tắt Chú thích dòng (Cmd+/)", "Toggle Line Comment (Cmd+/)"), "number", { toggleCommentToken += 1 }),
+            (preferences.tr("Bật/tắt Chú thích dòng (Cmd+/)", "Toggle Line Comment (Cmd+/)"), "number", { triggerToggleComment() }),
             (preferences.tr("Bật/tắt Gợi ý Code thông minh", "Toggle Live Code Autocomplete") + " (\(preferences.enableCodeCompletion ? "ON" : "OFF"))", "text.cursor", {
                 preferences.enableCodeCompletion.toggle()
             }),
@@ -4256,69 +4765,50 @@ public struct MainIDEWorkspaceView: View {
                 preferences.enableLiveDiagnostics.toggle()
             }),
             (preferences.tr("Mở Theme Studio (Tự chỉnh màu Code & App)", "Open Theme Studio (Customize Code & App Colors)"), "paintpalette", {
-                showThemeStudioDirect = true
+                presentRootSheet(.themeStudio)
             }),
             (preferences.tr("Chọn Ngôn ngữ Code (64 Ngôn ngữ / Auto)", "Select Code Language Mode (64 Languages / Auto-Detect)"), "chevron.left.forwardslash.chevron.right", {
-                if workspace.activeTab != nil { showLanguagePickerSheet = true }
+                if workspace.activeTab != nil { presentRootSheet(.languagePicker) }
             }),
             (preferences.tr("Format Document theo Ngôn ngữ (Cmd+Shift+F)", "Format Document by Language (Cmd+Shift+F)"), "text.alignleft", { formatActiveFile() }),
             (preferences.tr("Bật/tắt Tự động Format khi Lưu & Chạy", "Toggle Auto-Format on Save & Run") + " (\(preferences.formatOnSave ? "ON" : "OFF"))", "arrow.triangle.2.circlepath", {
                 preferences.formatOnSave.toggle()
             }),
             (preferences.tr("Xem Problems & Báo lỗi trực tiếp", "Show Problems & Inline Diagnostics"), "checklist", { checkSyntaxAndLSPDiagnostics() }),
-            (preferences.tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI / Live)", "Connections Hub (VPS / GitHub / PC Sync / AI / Live)"), "dot.radiowaves.left.and.right", { showConnectionsHubSheet = true }),
+            (preferences.tr("Trung tâm Kết nối (VPS / GitHub / PC Sync / AI / Live)", "Connections Hub (VPS / GitHub / PC Sync / AI / Live)"), "dot.radiowaves.left.and.right", { presentRootSheet(.connectionsHub) }),
             (preferences.tr("GitHub Actions & Releases (CI)", "GitHub Actions & Releases (CI)"), "gearshape.2", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    githubSheetInitialTab = 3
-                    showGitHubSheet = true
-                }
+                presentRootSheet(.github(initialTab: 3))
             }),
-            (preferences.tr("Chạy Bot Telegram & Tác vụ JS Cục bộ (Trên Máy)", "Local On-Device JS Jobs & Telegram Bot Runner"), "waveform.path.ecg", { showDaemonManagerSheet = true }),
-            (preferences.tr("Tạo & Build Theos Tweak / Mod Menu (.deb / .dylib)", "Build Theos Tweak / Mod Menu (.deb / .dylib)"), "hammer.fill", { showTheosBuilderSheet = true }),
-            (preferences.tr("xtool Studio — Build SwiftUI .ipa & Nhúng .dylib", "xtool Studio — Build SwiftUI .ipa & Inject .dylib"), "cube.transparent.fill", { showXtoolBuilderSheet = true }),
+            (preferences.tr("Chạy Bot Telegram & Tác vụ JS Cục bộ (Trên Máy)", "Local On-Device JS Jobs & Telegram Bot Runner"), "waveform.path.ecg", { presentRootSheet(.daemonManager) }),
+            (preferences.tr("Tạo & Build Theos Tweak / Mod Menu (.deb / .dylib)", "Build Theos Tweak / Mod Menu (.deb / .dylib)"), "hammer.fill", { presentRootSheet(.theosBuilder) }),
+            (preferences.tr("xtool Studio — Build SwiftUI .ipa & Nhúng .dylib", "xtool Studio — Build SwiftUI .ipa & Inject .dylib"), "cube.transparent.fill", { presentRootSheet(.xtoolBuilder) }),
             (preferences.tr("Mở File lẻ trên máy (File)... (Cmd+O)", "Open File on Device (File)... (Cmd+O)"), "arrow.up.doc", {
                 presentWorkspaceDocumentPicker(.singleFile, delay: 0.35)
             }),
             (preferences.tr("Mở Thư mục trên máy (Folder)...", "Open Folder on Device (Folder)..."), "folder.badge.plus", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    showOpenFolderHubSheet = true
-                }
+                presentRootSheet(.openFolderHub)
             }),
             (preferences.tr("Nhập & Tự giải nén File .zip...", "Import & Auto-Extract .zip Archive..."), "doc.zipper", {
                 presentWorkspaceDocumentPicker(.zip, delay: 0.35)
             }),
             (preferences.tr("Đồng bộ 2 chiều PC <-> Mobile (Wi-Fi / 4G)", "2-Way PC <-> Mobile Sync (Wi-Fi / 4G)"), "desktopcomputer", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    showPCSyncSheet = true
-                }
+                presentRootSheet(.pcSync)
             }),
             (preferences.tr("GitHub: Tài khoản, Clone Private Repo & Publish", "GitHub: Account, Clone Private Repo & Publish"), "arrow.triangle.branch", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
-                    showGitHubSheet = true
-                }
+                presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
             }),
             (preferences.tr("Chia sẻ Link Live Preview (:\(liveServer.port))", "Share Live Preview Link (:\(liveServer.port))"), "dot.radiowaves.left.and.right", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    if !liveServer.isRunning {
-                        liveServer.start(serving: workspace.rootURL, keepAliveInBackground: preferences.keepServerInBackground)
-                    } else if preferences.keepServerInBackground {
-                        liveServer.updateBackgroundKeepAlive(enabled: true)
-                    }
-                    liveServer.refreshLANAddress()
-                    showLiveShareSheet = true
+                guard !vaultService.isLocked else { return }
+                if !liveServer.isRunning {
+                    liveServer.start(serving: workspace.rootURL, keepAliveInBackground: preferences.keepServerInBackground)
+                } else if preferences.keepServerInBackground {
+                    liveServer.updateBackgroundKeepAlive(enabled: true)
                 }
+                liveServer.refreshLANAddress()
+                presentRootSheet(.liveShare)
             }),
             (preferences.tr("Bộ Công Cụ Dev (CP Judge / API / .env / Color)", "Developer Power Tools (CP Judge / API / .env / Color)"), "wrench.and.screwdriver.fill", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    guard !vaultService.isLocked else { return }
-                    showPowerToolsSheet = true
-                }
+                presentRootSheet(.powerTools)
             }),
             (preferences.tr("Xuất Dự án ra File .zip", "Export Project Workspace as .zip"), "square.and.arrow.up", { exportWorkspaceAsZipAndShare() }),
             (preferences.tr("Mở Live Server localhost:\(liveServer.port) trên Safari", "Open Live Server localhost:\(liveServer.port) in Safari"), "safari", {
@@ -4334,7 +4824,7 @@ public struct MainIDEWorkspaceView: View {
                 withAnimation { showBottomPanel.toggle() }
             }),
             (preferences.tr("Gắn Terminal Linux VPS & Mở Dự Án SSH (0 Upload)", "Attach Linux VPS Terminal & Mount SSH Project"), "server.rack", {
-                showSSHQuickSheet = true
+                presentRootSheet(.sshQuick)
             }),
             (preferences.tr("Mở khung AI Agent Chat (Cmd+I)", "Toggle AI Agent Chat (Cmd+I)"), "bubble.left.and.bubble.right", {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -4343,16 +4833,13 @@ public struct MainIDEWorkspaceView: View {
                 }
             }),
             (preferences.tr("Cấu hình tài khoản AI Local (OAuth / API Key / Workspace)", "Local AI Account Hub (OAuth / API Keys / Workspaces)"), "person.crop.circle.badge.checkmark", {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-                    guard !vaultService.isLocked else { return }
-                    showAIConfigSheet = true
-                }
+                presentRootSheet(.aiConfig)
             }),
             (preferences.tr("Ngôn ngữ Giao diện & Thông tin Tác giả (\(IDEAuthorInfo.telegramHandle))", "Interface Language & Author Info (\(IDEAuthorInfo.telegramHandle))"), "globe", {
-                showSettingsSheet = true
+                presentRootSheet(.settings)
             }),
             (preferences.tr("Mở Cài đặt, Theme & Font chữ", "Open Themes, Fonts & IDE Settings"), "slider.horizontal.3", {
-                showSettingsSheet = true
+                presentRootSheet(.settings)
             }),
             // MARK: Pro Studios
             (preferences.tr("AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Token/$", "AI Pro — Multi-Agent Swarm, Queue, BM25 Index & Usage"), "square.stack.3d.up", {
@@ -4568,14 +5055,16 @@ public struct MainIDEWorkspaceView: View {
                     safeJumpToLocation(relativePath: relPath, line: line)
                 },
                 onRunActiveFile: {
-                    activeV7StudioSheet = nil
+                    pendingRootSheet = nil
+                    activeRootSheet = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         guard !vaultService.isLocked else { return }
                         triggerSmartRun()
                     }
                 },
                 onOpenAIAssistant: {
-                    activeV7StudioSheet = nil
+                    pendingRootSheet = nil
+                    activeRootSheet = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         guard !vaultService.isLocked else { return }
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -4596,40 +5085,13 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func presentV7StudioFromPalette(_ route: V7StudioSheetRoute) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-            guard !vaultService.isLocked else { return }
-            activeV7StudioSheet = route
-        }
+        presentRootSheet(.v7Studio(route))
     }
 
     private func dismissAllPresentedSheetsForVaultLock() {
-        activeV7StudioSheet = nil
-        showSettingsSheet = false
-        showCommandPalette = false
-        showSymbolOutlineSheet = false
-        showLanguagePickerSheet = false
-        showTimelineSheet = false
-        showCodeSnapSheet = false
-        showInlineAIEditSheet = false
-        showServerKioskSheet = false
-        showAIArenaSheet = false
-        showSkillHubSheet = false
-        showThemeStudioDirect = false
-        showTheosBuilderSheet = false
-        showXtoolBuilderSheet = false
-        showSSHQuickSheet = false
-        showDaemonManagerSheet = false
-        showPCSyncSheet = false
-        showSyncReviewSheet = false
-        showFilesSyncSheet = false
-        showLiveShareSheet = false
-        showPowerToolsSheet = false
-        showOpenFolderHubSheet = false
-        showGitHubSheet = false
-        showConnectionsHubSheet = false
-        showProjectAgentToolsSheet = false
-        showAIConfigSheet = false
-        showMergeConflictSheet = false
+        pendingRootSheet = nil
+        activeRootSheet = nil
+        pendingSyncPairingProposal = nil
         isAIChatFullScreenOnPad = false
         dismissInlineGhostSuggestion()
         showQuickNewFileAlert = false
@@ -4666,7 +5128,7 @@ public struct MainIDEWorkspaceView: View {
         guard let active = workspace.activeTab,
               let rel = workspace.relativePathIfInsideRoot(active.fileURL),
               AgentFilePatchEngine.isSafeRelativePath(rel),
-              !AgentContextSecretGuard.isSensitivePath(rel),
+              !isSensitiveFileURL(active.fileURL),
               !hasSymlinkInRelativeChain(rel, under: workspace.rootURL),
               isRegularNonSymlinkFilePath(active.fileURL.path) else {
             return nil
@@ -4711,13 +5173,15 @@ public struct MainIDEWorkspaceView: View {
             return
         }
         let targetURL = rootURL.appendingPathComponent(cleanRel)
-        guard isRegularNonSymlinkFilePath(targetURL.path) else {
+        guard isRegularNonSymlinkFilePath(targetURL.path),
+              !AgentContextSecretGuard.isSensitivePath(targetURL.path) else {
             return
         }
         let rootCanon = WorkspaceManager.canonicalPath(rootURL)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
-        guard targetCanon.hasPrefix(rootPrefix) else {
+        guard targetCanon.hasPrefix(rootPrefix),
+              !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
             return
         }
         let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
@@ -4726,7 +5190,8 @@ public struct MainIDEWorkspaceView: View {
             return
         }
 
-        activeV7StudioSheet = nil
+        pendingRootSheet = nil
+        activeRootSheet = nil
         workspace.openFile(at: targetURL)
 
         guard let openedTab = workspace.activeTab,
@@ -4734,12 +5199,16 @@ public struct MainIDEWorkspaceView: View {
             return
         }
         let targetTabID = openedTab.id
-        let totalLines = max(1, openedTab.content.reduce(1) { $1 == "\n" ? $0 + 1 : $0 })
+        var totalLines = 1
+        for byte in openedTab.content.utf8 where byte == 0x0A {
+            totalLines += 1
+        }
         let clampedLine = min(totalLines, max(1, line))
         let offset = utf16Offset(forOneBasedLine: clampedLine, in: openedTab.content)
         let clampedOffset = max(0, min(offset, (openedTab.content as NSString).length))
         workspace.updateSelectionOnly(NSRange(location: clampedOffset, length: 0))
         scheduleStickyScopeUpdate(immediate: true)
+        scheduleActiveTabMetricsUpdate(immediate: true, textOverride: openedTab.content, cursorOverride: clampedOffset)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
             guard !vaultService.isLocked, workspace.activeTabID == targetTabID else { return }
@@ -4750,48 +5219,68 @@ public struct MainIDEWorkspaceView: View {
     private func applyExternalActiveTabContentReplacement(_ updated: String) {
         guard !vaultService.isLocked,
               let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
               !active.isReadOnlyLargeFile,
               !active.requiresDiskReview,
               !workspace.isApplyingAgentCheckpoint else { return }
-        if active.language == .markdown && markdownMode == .preview {
+        let wasPreview = (active.language == .markdown && markdownMode == .preview)
+        if wasPreview {
             markdownMode = .editor
         }
         let docLen = (active.content as NSString).length
         let newLen = (updated as NSString).length
         let clampedCursor = min(max(0, active.selectedRangeLocation), newLen)
-        let nextToken = (completionRequest?.token ?? 0) + 1
-        completionRequest = CompletionReplacementRequest(
-            token: nextToken,
-            range: NSRange(location: 0, length: docLen),
-            replacement: updated,
-            cursorOffset: clampedCursor
+        if !wasPreview {
+            completionRequest = CompletionReplacementRequest(
+                token: EditorRequestTokenGenerator.next(),
+                range: NSRange(location: 0, length: docLen),
+                replacement: updated,
+                cursorOffset: clampedCursor
+            )
+        }
+        workspace.updateActiveContent(
+            updated,
+            selectedRange: NSRange(location: clampedCursor, length: 0),
+            autoSave: preferences.enableAutoSave
         )
-        workspace.updateActiveContent(updated, autoSave: preferences.enableAutoSave)
         refreshIntelligenceForActiveTab()
         scheduleStickyScopeUpdate(immediate: false)
+        scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updated, cursorOverride: clampedCursor)
     }
 
     private func applyExternalActiveTabRangeReplacement(range: NSRange, replacement: String) {
         guard !vaultService.isLocked,
               let active = workspace.activeTab,
+              active.id == workspace.activeTabID,
               !active.isReadOnlyLargeFile,
               !active.requiresDiskReview,
               !workspace.isApplyingAgentCheckpoint else { return }
-        if active.language == .markdown && markdownMode == .preview {
-            markdownMode = .editor
-        }
-        let docLen = (active.content as NSString).length
+        let nsText = active.content as NSString
+        let docLen = nsText.length
         guard range.location >= 0,
               range.length >= 0,
               range.location <= docLen,
               range.length <= docLen - range.location else { return }
-        let nextToken = (completionRequest?.token ?? 0) + 1
-        completionRequest = CompletionReplacementRequest(
-            token: nextToken,
-            range: range,
-            replacement: replacement,
-            cursorOffset: (replacement as NSString).length
-        )
+        let replacementLen = (replacement as NSString).length
+        let wasPreview = (active.language == .markdown && markdownMode == .preview)
+        if wasPreview {
+            markdownMode = .editor
+            let updated = nsText.replacingCharacters(in: range, with: replacement)
+            let nextCursor = range.location + replacementLen
+            workspace.updateActiveContent(
+                updated,
+                selectedRange: NSRange(location: nextCursor, length: 0),
+                autoSave: preferences.enableAutoSave
+            )
+            scheduleActiveTabMetricsUpdate(immediate: false, textOverride: updated, cursorOverride: nextCursor)
+        } else {
+            completionRequest = CompletionReplacementRequest(
+                token: EditorRequestTokenGenerator.next(),
+                range: range,
+                replacement: replacement,
+                cursorOffset: replacementLen
+            )
+        }
         refreshIntelligenceForActiveTab()
         scheduleStickyScopeUpdate(immediate: false)
     }

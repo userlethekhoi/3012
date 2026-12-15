@@ -181,6 +181,14 @@ struct AIChatComposerView: View {
         !promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var remainingImageSlots: Int {
+        max(0, Self.maxPendingImages - (pendingImages.count + inFlightImageAttachments))
+    }
+
+    private var isAtImageCapacity: Bool {
+        pendingImages.count >= Self.maxPendingImages || remainingImageSlots == 0
+    }
+
     private var placeholderText: String {
         if isBusy {
             return isVietnamese ? "Gõ tiếp để xếp hàng đợi…" : "Type next message to queue…"
@@ -592,6 +600,27 @@ struct AIChatComposerView: View {
                     )
                     .padding(.top, 4)
                 }
+
+                if !pendingImages.isEmpty {
+                    Text("\(pendingImages.count)/\(Self.maxPendingImages)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(isAtImageCapacity ? theme.warning : theme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(
+                            isAtImageCapacity
+                                ? theme.warning.opacity(theme.isDark ? 0.16 : 0.11)
+                                : theme.elevatedChip
+                        )
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(
+                                isAtImageCapacity ? theme.warning.opacity(0.36) : theme.border,
+                                lineWidth: 0.5
+                            )
+                        )
+                        .padding(.top, 4)
+                }
             }
             .padding(.horizontal, 4)
         }
@@ -600,34 +629,90 @@ struct AIChatComposerView: View {
     // MARK: - Leading '+' Attachment & Context Menu (28x28pt)
 
     private var attachmentPlusMenu: some View {
-        Menu {
-            Section(isVietnamese ? "Hình ảnh & Giao diện" : "Images & Visuals") {
+        let imageSectionTitle: String = isAtImageCapacity
+            ? (isVietnamese
+                ? "Hình ảnh (Đã đạt tối đa \(Self.maxPendingImages)/\(Self.maxPendingImages))"
+                : "Images (Limit reached \(Self.maxPendingImages)/\(Self.maxPendingImages))")
+            : (!pendingImages.isEmpty
+                ? (isVietnamese
+                    ? "Hình ảnh (\(pendingImages.count)/\(Self.maxPendingImages))"
+                    : "Images (\(pendingImages.count)/\(Self.maxPendingImages))")
+                : (isVietnamese ? "Hình ảnh & Giao diện" : "Images & Visuals"))
+
+        return Menu {
+            Section(imageSectionTitle) {
                 Button {
                     dismissKeyboard()
-                    let remaining = max(1, Self.maxPendingImages - (pendingImages.count + inFlightImageAttachments))
+                    let remaining = remainingImageSlots
+                    guard pendingImages.count < Self.maxPendingImages, remaining > 0 else {
+                        attachmentNotice = isVietnamese
+                            ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
+                            : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                        return
+                    }
+                    let originSession = trackedSessionID ?? sessionID
+                    let originGeneration = sessionGeneration
                     NativeDocumentPickerPresenter.shared.presentPhotoLibraryPicker(maxCount: remaining) { images in
-                        for image in images {
+                        guard sessionGeneration == originGeneration,
+                              (trackedSessionID ?? sessionID) == originSession else {
+                            return
+                        }
+                        let available = max(0, Self.maxPendingImages - (pendingImages.count + inFlightImageAttachments))
+                        guard pendingImages.count < Self.maxPendingImages, available > 0 else {
+                            attachmentNotice = isVietnamese
+                                ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
+                                : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                            return
+                        }
+                        for image in images.prefix(available) {
                             attachUIImage(image)
+                        }
+                        if images.count > available {
+                            attachmentNotice = isVietnamese
+                                ? "Chỉ đính kèm thêm \(available) ảnh (tối đa \(Self.maxPendingImages) ảnh/tin nhắn)."
+                                : "Attached \(available) image(s) (maximum \(Self.maxPendingImages) per message)."
                         }
                     }
                 } label: {
-                    Label(isVietnamese ? "Thư viện ảnh" : "Photo Library", systemImage: "photo.on.rectangle")
+                    Label(
+                        isAtImageCapacity
+                            ? (isVietnamese
+                                ? "Thư viện ảnh (\(Self.maxPendingImages)/\(Self.maxPendingImages))"
+                                : "Photo Library (\(Self.maxPendingImages)/\(Self.maxPendingImages))")
+                            : (isVietnamese ? "Thư viện ảnh" : "Photo Library"),
+                        systemImage: "photo.on.rectangle"
+                    )
                 }
+                .disabled(isAtImageCapacity)
 
                 Button {
                     dismissKeyboard()
+                    guard !isAtImageCapacity else {
+                        attachmentNotice = isVietnamese
+                            ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
+                            : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                        return
+                    }
+                    let originSession = trackedSessionID ?? sessionID
+                    let originGeneration = sessionGeneration
                     NativeDocumentPickerPresenter.shared.presentCameraPicker { image in
+                        guard sessionGeneration == originGeneration,
+                              (trackedSessionID ?? sessionID) == originSession else {
+                            return
+                        }
                         attachUIImage(image)
                     }
                 } label: {
                     Label(isVietnamese ? "Chụp ảnh" : "Take Photo", systemImage: "camera")
                 }
+                .disabled(isAtImageCapacity)
 
                 Button {
                     pasteClipboardImage()
                 } label: {
                     Label(isVietnamese ? "Dán ảnh Clipboard" : "Paste Image from Clipboard", systemImage: "doc.on.clipboard")
                 }
+                .disabled(isAtImageCapacity)
 
                 if onCaptureLivePreview != nil {
                     Button {
@@ -639,6 +724,7 @@ struct AIChatComposerView: View {
                             systemImage: "macwindow"
                         )
                     }
+                    .disabled(isAtImageCapacity || isCapturingLivePreview)
                 }
             }
 
@@ -1201,9 +1287,16 @@ struct AIChatComposerView: View {
         dismissKeyboard()
         let trimmed = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if !pendingImages.isEmpty || inFlightImageAttachments > 0 {
+            attachmentNotice = isVietnamese
+                ? "Hàng đợi chỉ hỗ trợ văn bản — hãy gỡ ảnh đính kèm để xếp hàng đợi, hoặc chờ lượt hiện tại xong để gửi kèm ảnh."
+                : "Queued prompts are text-only — remove attached images to queue now, or wait for the current turn to finish to send with images."
+            return
+        }
         AgentBackgroundCoordinator.shared.triggerLightHaptic()
         let targetSession = trackedSessionID ?? sessionID
         promptInput = ""
+        attachmentNotice = nil
         if let targetSession {
             onSaveDraft(targetSession, "", pendingImages)
         }

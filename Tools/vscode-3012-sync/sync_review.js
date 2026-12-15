@@ -14,13 +14,21 @@ function syncHasDirtyDocuments(fs, path, documents, targets) {
 function makeSyncReview(fs, path, crypto, root, canWrite = () => true) {
   const base = fs.realpathSync(root);
   const basePrefix = base.endsWith(path.sep) ? base : base + path.sep;
+  const isWin = typeof process !== "undefined" && process.platform === "win32";
   const LIMIT = 8 * 1024 * 1024;
+  function isUnsafeSegment(x) {
+    if (!x || x === "." || x === ".." || x.includes(":")) return true;
+    const norm = x.toLowerCase().replace(/[. ]+$/, "");
+    return !norm || norm === ".git" || norm === ".3012" || norm === ".3012meta";
+  }
   function resolve(rel) {
     if (typeof rel !== "string" || !rel || rel.includes("\\") || rel.includes("\0") ||
-        rel.startsWith("/") || rel.split("/").some(x => !x || x === "." || x === ".." ||
-          [".git", ".3012", ".3012meta"].includes(x))) throw new Error("Unsafe sync path");
+        rel.startsWith("/") || rel.split("/").some(isUnsafeSegment)) throw new Error("Unsafe sync path");
     const target = path.resolve(base, rel);
-    if (!target.startsWith(basePrefix)) throw new Error("Outside workspace");
+    const inside = isWin
+      ? target.toLowerCase().startsWith(basePrefix.toLowerCase())
+      : target.startsWith(basePrefix);
+    if (!inside) throw new Error("Outside workspace");
     let current = base;
     for (const part of rel.split("/")) {
       current = path.join(current, part);

@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import ZIPFoundation
@@ -48,9 +49,17 @@ private enum ExtensionStoreNetworkError: LocalizedError, Sendable {
 }
 
 private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let stateLock = NSLock()
     private var _didBlockUnsafeRedirect = false
     private var _didConnectToNonPublicIP = false
+    private var _didFinishMetrics = false
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var hasSecurityViolation: Bool {
         stateLock.lock()
@@ -68,6 +77,71 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         stateLock.lock()
         _didConnectToNonPublicIP = true
         stateLock.unlock()
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return .alreadyFinished
+        }
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
+        stateLock.unlock()
+        return .installed
+    }
+
+    private func markMetricsFinished() {
+        stateLock.lock()
+        _didFinishMetrics = true
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func drainMetricsWaiters() {
+        stateLock.lock()
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters()
+        }
     }
 
     func urlSession(
@@ -103,6 +177,7 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
+        defer { markMetricsFinished() }
         for tx in metrics.transactionMetrics {
             if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
                 if !ExtensionStoreService.isPublicRemoteIPAddress(remoteIP) {
@@ -111,6 +186,18 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
                     return
                 }
             }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if error == nil {
+            markMetricsFinished()
+        } else {
+            drainMetricsWaiters()
         }
     }
 }
@@ -288,7 +375,9 @@ public final class ExtensionStoreService: ObservableObject {
             }
             data.append(byte)
         }
-        if delegate.hasSecurityViolation {
+        try Task.checkCancellation()
+        let metricsOK = await delegate.waitForMetricsIfNeeded()
+        if !metricsOK || delegate.hasSecurityViolation {
             throw ExtensionStoreNetworkError.unsafeRedirectOrRemoteIP
         }
         return (data, response as? HTTPURLResponse)
@@ -353,7 +442,14 @@ public final class ExtensionStoreService: ObservableObject {
             throw error
         }
 
-        if delegate.hasSecurityViolation {
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? fm.removeItem(at: tempFile)
+            throw error
+        }
+        let metricsOK = await delegate.waitForMetricsIfNeeded()
+        if !metricsOK || delegate.hasSecurityViolation {
             try? fm.removeItem(at: tempFile)
             throw ExtensionStoreNetworkError.unsafeRedirectOrRemoteIP
         }

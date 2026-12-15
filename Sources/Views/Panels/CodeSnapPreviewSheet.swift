@@ -642,7 +642,15 @@ private final class CenteredZoomScrollView: UIScrollView {
     }
 }
 
-private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
+private struct CodeSnapLayoutSignature: Equatable {
+    let excerptRevision: Int
+    let palette: CodeSnapRenderPalette
+    let config: CodeSnapConfig
+    let languageBadge: String
+}
+
+private struct ZoomableSnapStageView<Content: View, ContentKey: Equatable>: UIViewRepresentable {
+    let contentKey: ContentKey
     let contentSize: CGSize
     let fitTrigger: Int
     let zoomCommand: ZoomStageCommand?
@@ -651,6 +659,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
     let content: Content
 
     init(
+        contentKey: ContentKey,
         contentSize: CGSize,
         fitTrigger: Int,
         zoomCommand: ZoomStageCommand?,
@@ -658,6 +667,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         isAtFitScale: Binding<Bool>,
         @ViewBuilder content: () -> Content
     ) {
+        self.contentKey = contentKey
         self.contentSize = contentSize
         self.fitTrigger = fitTrigger
         self.zoomCommand = zoomCommand
@@ -700,6 +710,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         context.coordinator.scrollView = scrollView
         context.coordinator.contentContainerView = container
         context.coordinator.hostingController = host
+        context.coordinator.lastContentKey = contentKey
         context.coordinator.lastContentSize = safeContentSize(contentSize)
         context.coordinator.lastFitTrigger = fitTrigger
         context.coordinator.lastCommandToken = zoomCommand?.token ?? 0
@@ -708,6 +719,7 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
+        context.coordinator.doubleTapGesture = doubleTap
 
         let coordinator = context.coordinator
         scrollView.onBoundsSizeChanged = { [weak coordinator] newBoundsSize in
@@ -720,11 +732,17 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
     func updateUIView(_ scrollView: CenteredZoomScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        coordinator.hostingController?.rootView = AnyView(content.ignoresSafeArea())
 
+        let contentChanged = coordinator.lastContentKey != contentKey
         let targetSize = safeContentSize(contentSize)
         let sizeChanged = abs(targetSize.width - coordinator.lastContentSize.width) > 0.5
             || abs(targetSize.height - coordinator.lastContentSize.height) > 0.5
+
+        if contentChanged || sizeChanged {
+            coordinator.lastContentKey = contentKey
+            coordinator.hostingController?.rootView = AnyView(content.ignoresSafeArea())
+        }
+
         let fitRequested = fitTrigger != coordinator.lastFitTrigger
 
         if sizeChanged && !scrollView.isZooming {
@@ -741,6 +759,20 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ scrollView: CenteredZoomScrollView, coordinator: Coordinator) {
+        scrollView.delegate = nil
+        scrollView.onBoundsSizeChanged = nil
+        if let doubleTap = coordinator.doubleTapGesture {
+            scrollView.removeGestureRecognizer(doubleTap)
+        }
+        coordinator.doubleTapGesture = nil
+        coordinator.hostingController?.view.removeFromSuperview()
+        coordinator.hostingController = nil
+        coordinator.contentContainerView?.removeFromSuperview()
+        coordinator.contentContainerView = nil
+        coordinator.scrollView = nil
+    }
+
     private func safeContentSize(_ size: CGSize) -> CGSize {
         CGSize(width: max(1, size.width), height: max(1, size.height))
     }
@@ -750,7 +782,9 @@ private struct ZoomableSnapStageView<Content: View>: UIViewRepresentable {
         weak var scrollView: CenteredZoomScrollView?
         var contentContainerView: UIView?
         var hostingController: UIHostingController<AnyView>?
+        weak var doubleTapGesture: UITapGestureRecognizer?
 
+        var lastContentKey: ContentKey?
         var lastContentSize: CGSize = CGSize(width: 1, height: 1)
         var lastFitTrigger: Int = 0
         var lastCommandToken: Int = 0
@@ -982,6 +1016,10 @@ public struct CodeSnapPreviewSheet: View {
         fromSelection: false
     )
     @State private var cachedTokenizedLines: [[CodeSnapToken]] = [[]]
+    @State private var cachedTotalFileLines: Int
+    @State private var excerptRevision: Int = 0
+    @State private var layoutRevision: Int = 0
+    @State private var cachedLayout: CodeSnapResolvedLayout? = nil
     @State private var didInitialize: Bool = false
 
     // Interactive stage zoom / height / fullscreen state
@@ -1016,6 +1054,7 @@ public struct CodeSnapPreviewSheet: View {
         self.selectedRange = selectedRange
         self.language = language
         self.preferences = preferences
+        self._cachedTotalFileLines = State(initialValue: max(1, CodeSnapCore.allLines(of: fullCode).count))
     }
 
     private var hasSelection: Bool {
@@ -1023,7 +1062,7 @@ public struct CodeSnapPreviewSheet: View {
     }
 
     private var totalFileLines: Int {
-        max(1, CodeSnapCore.allLines(of: fullCode).count)
+        cachedTotalFileLines
     }
 
     private var cursorLineNumber: Int {
@@ -1061,6 +1100,33 @@ public struct CodeSnapPreviewSheet: View {
         let excerpt = computeCurrentExcerpt()
         cachedExcerpt = excerpt
         cachedTokenizedLines = CodeSnapCore.tokenize(excerpt.code, languageHint: language.rawValue)
+        excerptRevision &+= 1
+        refreshResolvedLayout()
+    }
+
+    private func currentLayoutSignature(for renderPalette: CodeSnapRenderPalette) -> CodeSnapLayoutSignature {
+        CodeSnapLayoutSignature(
+            excerptRevision: excerptRevision,
+            palette: renderPalette,
+            config: config,
+            languageBadge: language.shortBadgeName
+        )
+    }
+
+    private func resolveCurrentLayout(renderPalette: CodeSnapRenderPalette) -> CodeSnapResolvedLayout {
+        CodeSnapLayoutEngine.resolve(
+            excerpt: cachedExcerpt,
+            tokenizedLines: cachedTokenizedLines,
+            languageBadge: language.shortBadgeName,
+            palette: renderPalette,
+            config: config
+        )
+    }
+
+    private func refreshResolvedLayout() {
+        let renderPalette = CodeSnapRenderPalette(from: activeThemePalette)
+        cachedLayout = resolveCurrentLayout(renderPalette: renderPalette)
+        layoutRevision &+= 1
     }
 
     private func sendStageZoom(_ kind: ZoomStageCommandKind, fullscreen: Bool = false) {
@@ -1085,14 +1151,9 @@ public struct CodeSnapPreviewSheet: View {
     public var body: some View {
         let palette = activeThemePalette
         let renderPalette = CodeSnapRenderPalette(from: palette)
+        let layoutSignature = currentLayoutSignature(for: renderPalette)
         let excerpt = cachedExcerpt
-        let layout = CodeSnapLayoutEngine.resolve(
-            excerpt: excerpt,
-            tokenizedLines: cachedTokenizedLines,
-            languageBadge: language.shortBadgeName,
-            palette: renderPalette,
-            config: config
-        )
+        let layout = cachedLayout ?? resolveCurrentLayout(renderPalette: renderPalette)
         let stageContentSize = CGSize(
             width: CGFloat(layout.metrics.logicalCanvasWidth),
             height: CGFloat(layout.metrics.logicalCanvasHeight)
@@ -1113,6 +1174,7 @@ public struct CodeSnapPreviewSheet: View {
                         }
 
                         ZoomableSnapStageView(
+                            contentKey: layoutRevision,
                             contentSize: stageContentSize,
                             fitTrigger: fitTrigger,
                             zoomCommand: zoomCommand,
@@ -1712,8 +1774,16 @@ public struct CodeSnapPreviewSheet: View {
             .onChange(of: config.aspectRatio) { _ in
                 fitTrigger += 1
             }
+            .onChange(of: layoutSignature) { _ in
+                refreshResolvedLayout()
+            }
             .fullScreenCover(isPresented: $showFullscreenPreview) {
-                fullscreenPreviewModal(layout: layout, excerpt: excerpt, palette: palette)
+                fullscreenPreviewModal(
+                    layout: layout,
+                    contentRevision: layoutRevision,
+                    excerpt: excerpt,
+                    palette: palette
+                )
             }
         }
     }
@@ -1722,6 +1792,7 @@ public struct CodeSnapPreviewSheet: View {
     @ViewBuilder
     private func fullscreenPreviewModal(
         layout: CodeSnapResolvedLayout,
+        contentRevision: Int,
         excerpt: CodeSnapExcerpt,
         palette: IDEColorPalette
     ) -> some View {
@@ -1740,6 +1811,7 @@ public struct CodeSnapPreviewSheet: View {
             }
 
             ZoomableSnapStageView(
+                contentKey: contentRevision,
                 contentSize: stageContentSize,
                 fitTrigger: fullscreenFitTrigger,
                 zoomCommand: fullscreenZoomCommand,

@@ -55,6 +55,7 @@ public struct LeftExplorerDrawer: View {
     var onCloseDrawer: () -> Void
 
     @ObservedObject private var githubAuth = GitHubAccountService.shared
+    @ObservedObject private var vaultService = BiometricVaultService.shared
 
     @State private var activeActivity: SidebarActivityTab = .explorer
     @State private var showNewFileAlert: Bool = false
@@ -67,6 +68,7 @@ public struct LeftExplorerDrawer: View {
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
     @State private var exportedZipURL: URL? = nil
+    @State private var isExportingZip: Bool = false
 
     // Search & Replace UI state
     @State private var showSearchReplaceInput: Bool = false
@@ -80,6 +82,7 @@ public struct LeftExplorerDrawer: View {
     @State private var selectedGitPaths: Set<String> = []
     @State private var remoteBranches: [String] = []
     @State private var isLoadingBranches: Bool = false
+    @State private var isRunningGitAction: Bool = false
     @State private var showCreateBranchAlert: Bool = false
     @State private var newBranchNameInput: String = ""
 
@@ -93,6 +96,7 @@ public struct LeftExplorerDrawer: View {
     @State private var tunnelPortString: String = "3000"
     @FocusState private var isTunnelPortFocused: Bool
     @State private var isProvisioningVPS: Bool = false
+    @State private var isRunningSFTPAction: Bool = false
     @State private var provisionOutputText: String? = nil
     @State private var cachedSSHPublicKey: String = ""
 
@@ -161,15 +165,68 @@ public struct LeftExplorerDrawer: View {
                         liveServer.updateRootDirectory(workspace.rootURL)
                     }
                 case .zip:
-                    if let first = resources.first,
-                       workspace.importAndOpenZip(from: first.url, hasSecurityScope: first.hasSecurityScope) {
-                        liveServer.updateRootDirectory(workspace.rootURL)
+                    if let first = resources.first {
+                        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else {
+                            if first.hasSecurityScope {
+                                first.url.stopAccessingSecurityScopedResource()
+                            }
+                            return
+                        }
+                        let zipURL = first.url
+                        let scoped = first.hasSecurityScope
+                        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                        Task {
+                            defer {
+                                if scoped { zipURL.stopAccessingSecurityScopedResource() }
+                            }
+                            if let importedDir = await timelineService.importProjectZipAsync(from: zipURL, into: docsDir) {
+                                guard !vaultService.isLocked else { return }
+                                workspace.switchWorkspaceFolder(to: importedDir)
+                                liveServer.updateRootDirectory(workspace.rootURL)
+                                workspace.statusBannerMessage = preferences.tr(
+                                    "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)",
+                                    "Extracted & opened project: \(importedDir.lastPathComponent)"
+                                )
+                            } else if !timelineService.archiveStatusMessage.isEmpty {
+                                workspace.statusBannerMessage = timelineService.archiveStatusMessage
+                            }
+                        }
                     }
                 case .themeJSON:
                     break
                 }
             }
         )
+    }
+
+    private func extractZipAsync(at url: URL) {
+        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
+        let root = workspace.rootURL
+        Task {
+            if let extractedDir = await timelineService.extractZipInPlaceAsync(from: url) {
+                guard !vaultService.isLocked, workspace.rootURL == root else { return }
+                workspace.reloadTree()
+                let extractedPrefix = WorkspaceManager.canonicalPath(extractedDir) + "/"
+                let skippedBinaryExts: Set<String> = [
+                    "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib",
+                    "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "mp3", "mp4", "sqlite", "db"
+                ]
+                let flatInExtracted = workspace.flattenFiles(in: workspace.fileTree).filter { fileURL in
+                    WorkspaceManager.canonicalPath(fileURL).hasPrefix(extractedPrefix)
+                        && !skippedBinaryExts.contains(fileURL.pathExtension.lowercased())
+                }
+                if let firstFile = flatInExtracted.first {
+                    workspace.openFile(at: firstFile)
+                }
+                workspace.statusBannerMessage = preferences.tr(
+                    "Đã giải nén \(url.lastPathComponent) -> \(extractedDir.lastPathComponent)/",
+                    "Extracted \(url.lastPathComponent) -> \(extractedDir.lastPathComponent)/"
+                )
+                liveServer.notifyFileChanged()
+            } else if !timelineService.archiveStatusMessage.isEmpty {
+                workspace.statusBannerMessage = timelineService.archiveStatusMessage
+            }
+        }
     }
 
     private func triggerOpenSingleFile() {
@@ -256,10 +313,13 @@ public struct LeftExplorerDrawer: View {
                     Button {
                         activeActivity = tab
                         if tab == .git {
+                            guard !vaultService.isLocked, !isRunningGitAction else { return }
+                            let root = workspace.rootURL
                             Task {
-                                await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                                await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
+                                guard workspace.rootURL == root else { return }
                                 if !sshService.isConnected && !gitService.remoteOriginURL.isEmpty {
-                                    await gitService.refreshRemoteDivergence(workspaceRoot: workspace.rootURL)
+                                    await gitService.refreshRemoteDivergence(workspaceRoot: root)
                                 }
                             }
                         } else if tab == .extensions && extStore.searchResults.isEmpty {
@@ -365,10 +425,37 @@ public struct LeftExplorerDrawer: View {
                         }
                         starterTemplatesSubmenu()
                         Button {
-                            exportedZipURL = timelineService.exportProjectZip(workspaceRoot: workspace.rootURL)
+                            guard !vaultService.isLocked, !isExportingZip, !workspace.isApplyingAgentCheckpoint else { return }
+                            guard workspace.saveAllTabs() else { return }
+                            let root = workspace.rootURL
+                            let displayName = workspace.workspaceDisplayName
+                            isExportingZip = true
+                            Task {
+                                defer { isExportingZip = false }
+                                let zipURL = await timelineService.exportProjectZipAsync(
+                                    workspaceRoot: root,
+                                    preferredArchiveName: displayName
+                                )
+                                guard !vaultService.isLocked, workspace.rootURL == root else { return }
+                                exportedZipURL = zipURL
+                                if let zipURL {
+                                    workspace.statusBannerMessage = preferences.tr(
+                                        "Đã đóng gói \(zipURL.lastPathComponent) — bấm Chia sẻ bên dưới.",
+                                        "Exported \(zipURL.lastPathComponent) — tap Share below."
+                                    )
+                                } else if !timelineService.archiveStatusMessage.isEmpty {
+                                    workspace.statusBannerMessage = timelineService.archiveStatusMessage
+                                }
+                            }
                         } label: {
-                            Label(preferences.tr("Đóng gói Dự án ra .zip", "Export Project as .zip"), systemImage: "doc.zipper")
+                            Label(
+                                isExportingZip
+                                    ? preferences.tr("Đang nén .zip...", "Exporting .zip...")
+                                    : preferences.tr("Đóng gói Dự án ra .zip", "Export Project as .zip"),
+                                systemImage: "doc.zipper"
+                            )
                         }
+                        .disabled(vaultService.isLocked || isExportingZip)
                         Divider()
                         Button {
                             onOpenTheosBuilder()
@@ -485,8 +572,12 @@ public struct LeftExplorerDrawer: View {
         ) {
             let name = remoteNewName
             remoteNewName = ""
+            guard !vaultService.isLocked, sshService.isConnected, !isRunningSFTPAction else { return }
+            isRunningSFTPAction = true
             Task {
+                defer { isRunningSFTPAction = false }
                 if let localMirror = await sshService.createRemoteFile(named: name) {
+                    guard !vaultService.isLocked else { return }
                     workspace.openFile(at: localMirror)
                     onCloseDrawer()
                 }
@@ -502,7 +593,12 @@ public struct LeftExplorerDrawer: View {
         ) {
             let name = remoteNewName
             remoteNewName = ""
-            Task { await sshService.createRemoteFolder(named: name) }
+            guard !vaultService.isLocked, sshService.isConnected, !isRunningSFTPAction else { return }
+            isRunningSFTPAction = true
+            Task {
+                defer { isRunningSFTPAction = false }
+                await sshService.createRemoteFolder(named: name)
+            }
         }
         .compatibleTextInputAlert(
             preferences.tr("Tạo Project Mới", "New Project Workspace"),
@@ -526,8 +622,12 @@ public struct LeftExplorerDrawer: View {
         ) {
             let branch = newBranchNameInput
             newBranchNameInput = ""
+            guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
+            let root = workspace.rootURL
+            isRunningGitAction = true
             Task {
-                _ = await gitService.createAndCheckoutBranch(name: branch, workspaceRoot: workspace.rootURL)
+                defer { isRunningGitAction = false }
+                _ = await gitService.createAndCheckoutBranch(name: branch, workspaceRoot: root)
             }
         }
         .sheet(isPresented: $showAddVPSSheet) {
@@ -539,23 +639,34 @@ public struct LeftExplorerDrawer: View {
                 }
         }
         .onChange(of: sshService.activeTunnels) { tunnels in
-            if tunnels.isEmpty {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
-            } else if preferences.keepServerInBackground {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
-            }
+            let enable = sshService.isConnected
+                && !BiometricVaultService.shared.isLocked
+                && preferences.keepServerInBackground
+                && !tunnels.isEmpty
+            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(enable)
         }
         .onChange(of: sshService.isConnected) { connected in
-            if !connected {
+            if !connected || BiometricVaultService.shared.isLocked {
                 AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
             }
         }
         .onChange(of: preferences.keepServerInBackground) { keepAlive in
-            if !keepAlive {
+            let enable = keepAlive
+                && sshService.isConnected
+                && !BiometricVaultService.shared.isLocked
+                && !sshService.activeTunnels.isEmpty
+            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(enable)
+        }
+        .onChange(of: vaultService.isLocked) { locked in
+            if locked {
                 AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
-            } else if sshService.isConnected && !sshService.activeTunnels.isEmpty {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+                showAddVPSSheet = false
             }
+        }
+        .onChange(of: workspace.rootURL) { _ in
+            selectedGitPaths.removeAll()
+            selectedGitDiffText = nil
+            exportedZipURL = nil
         }
     }
 
@@ -818,14 +929,14 @@ public struct LeftExplorerDrawer: View {
                             palette: palette,
                             onSelectFile: { url in
                                 if url.pathExtension.lowercased() == "zip" {
-                                    workspace.extractZipAtURL(url)
+                                    extractZipAsync(at: url)
                                 } else {
                                     workspace.openFile(at: url)
                                     onCloseDrawer()
                                 }
                             },
                             onExtractZip: { url in
-                                workspace.extractZipAtURL(url)
+                                extractZipAsync(at: url)
                             },
                             onNewFileInDir: { dir in
                                 targetParentDir = dir
@@ -1103,20 +1214,24 @@ public struct LeftExplorerDrawer: View {
                                 Divider()
                             }
                             Button {
+                                guard !vaultService.isLocked, !isLoadingBranches, !isRunningGitAction else { return }
                                 isLoadingBranches = true
                                 Task {
+                                    defer { isLoadingBranches = false }
                                     remoteBranches = await gitService.fetchRemoteBranches()
-                                    isLoadingBranches = false
                                 }
                             } label: {
                                 Label(preferences.tr("Tải danh sách Branch từ GitHub", "Fetch Branches from GitHub"), systemImage: "arrow.clockwise")
                             }
+                            .disabled(vaultService.isLocked || isLoadingBranches || isRunningGitAction)
                             Button {
+                                guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
                                 newBranchNameInput = ""
                                 showCreateBranchAlert = true
                             } label: {
                                 Label(preferences.tr("Tạo Branch mới...", "Create New Branch..."), systemImage: "plus.circle")
                             }
+                            .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
                         } label: {
                             HStack(spacing: 4) {
                                 Label("Branch: \(gitService.currentBranch)", systemImage: "arrow.triangle.branch")
@@ -1150,17 +1265,23 @@ public struct LeftExplorerDrawer: View {
                         }
 
                         Button {
+                            guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
+                            let root = workspace.rootURL
+                            isRunningGitAction = true
                             Task {
-                                await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                                defer { isRunningGitAction = false }
+                                await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
+                                guard workspace.rootURL == root else { return }
                                 let validPaths = Set(gitService.changedFiles.map(\.relativePath))
                                 selectedGitPaths = selectedGitPaths.intersection(validPaths)
-                                if sshService.remoteDirectoryBound(to: workspace.rootURL) == nil && !gitService.remoteOriginURL.isEmpty {
-                                    await gitService.refreshRemoteDivergence(workspaceRoot: workspace.rootURL)
+                                if sshService.remoteDirectoryBound(to: root) == nil && !gitService.remoteOriginURL.isEmpty {
+                                    await gitService.refreshRemoteDivergence(workspaceRoot: root)
                                 }
                             }
                         } label: {
                             Image(systemName: "arrow.clockwise").font(.system(size: 11))
                         }
+                        .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
                     }
 
                     if !gitService.remoteOriginURL.isEmpty {
@@ -1178,20 +1299,27 @@ public struct LeftExplorerDrawer: View {
                         .foregroundColor(Color(hex: palette.foreground))
                         .cornerRadius(6)
 
+                    let isGitActionLocked = vaultService.isLocked || isRunningGitAction || gitService.isBusy
+
                     HStack(spacing: 5) {
                         Button {
+                            guard !isGitActionLocked else { return }
                             StudioKeyboardDismiss.dismiss()
                             guard workspace.saveAllTabs() else { return }
+                            let root = workspace.rootURL
                             let msg = commitMessageInput
-                            commitMessageInput = ""
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
+                            isRunningGitAction = true
                             Task {
-                                await gitService.commitAll(
+                                defer { isRunningGitAction = false }
+                                let ok = await gitService.commitAll(
                                     message: msg,
-                                    workspaceRoot: workspace.rootURL,
+                                    workspaceRoot: root,
                                     sshService: sshService,
                                     selectedPaths: staged.isEmpty ? nil : staged
                                 )
+                                guard ok, workspace.rootURL == root else { return }
+                                commitMessageInput = ""
                                 selectedGitPaths.removeAll()
                                 workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                             }
@@ -1211,21 +1339,26 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
-                        .disabled(gitService.isBusy)
-                        .opacity(gitService.isBusy ? 0.55 : 1.0)
+                        .disabled(isGitActionLocked)
+                        .opacity(isGitActionLocked ? 0.55 : 1.0)
 
                         Button {
+                            guard !isGitActionLocked else { return }
+                            let root = workspace.rootURL
+                            isRunningGitAction = true
                             Task {
-                                if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
+                                defer { isRunningGitAction = false }
+                                if let boundRemote = sshService.remoteDirectoryBound(to: root) {
+                                    guard sshService.isConnected, !BiometricVaultService.shared.isLocked else { return }
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["pull", "--rebase"],
                                         in: boundRemote,
                                         githubToken: githubAuth.activeToken
                                     )
+                                    guard workspace.rootURL == root else { return }
                                     gitService.statusBanner = res.output
-                                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                                    await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 } else {
-                                    let root = workspace.rootURL
                                     let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
                                     if ok && workspace.rootURL == root {
                                         workspace.reloadTree()
@@ -1244,34 +1377,44 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
-                        .disabled(gitService.isBusy)
-                        .opacity(gitService.isBusy ? 0.55 : 1.0)
+                        .disabled(isGitActionLocked)
+                        .opacity(isGitActionLocked ? 0.55 : 1.0)
 
                         Button {
+                            guard !isGitActionLocked else { return }
                             StudioKeyboardDismiss.dismiss()
+                            let root = workspace.rootURL
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
-                            if let boundRemote = sshService.remoteDirectoryBound(to: workspace.rootURL) {
-                                guard workspace.saveAllTabs() else { return }
+                            if let boundRemote = sshService.remoteDirectoryBound(to: root) {
+                                guard sshService.isConnected, workspace.saveAllTabs() else { return }
+                                isRunningGitAction = true
                                 Task {
-                                    let escapedDir = boundRemote.replacingOccurrences(of: "'", with: "'\"'\"'")
+                                    defer { isRunningGitAction = false }
                                     let trimmedMsg = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if !trimmedMsg.isEmpty {
-                                        let escapedMsg = trimmedMsg.replacingOccurrences(of: "'", with: "'\"'\"'")
-                                        let addCmd = staged.isEmpty
-                                            ? "git add -A"
-                                            : "git add -- " + staged.sorted().map { SSHWorkspaceService.shellQuote($0) }.joined(separator: " ")
-                                        _ = await sshService.executeCommandOnVPS("cd '\(escapedDir)' && \(addCmd) && (git commit -m '\(escapedMsg)' || true) 2>&1")
+                                        let committed = await gitService.commitAll(
+                                            message: trimmedMsg,
+                                            workspaceRoot: root,
+                                            sshService: sshService,
+                                            selectedPaths: staged.isEmpty ? nil : staged
+                                        )
+                                        guard committed, workspace.rootURL == root else { return }
                                         commitMessageInput = ""
                                         selectedGitPaths.removeAll()
+                                        workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                     }
+                                    guard sshService.isConnected,
+                                          !BiometricVaultService.shared.isLocked,
+                                          workspace.rootURL == root else { return }
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["push"],
                                         in: boundRemote,
                                         githubToken: githubAuth.activeToken
                                     )
+                                    guard workspace.rootURL == root else { return }
                                     gitService.statusBanner = res.output
-                                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                                    await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 }
                             } else {
                                 if gitService.resolvedGitHubToken.isEmpty {
@@ -1291,15 +1434,16 @@ public struct LeftExplorerDrawer: View {
                                     return
                                 }
                                 guard workspace.saveAllTabs() else { return }
+                                isRunningGitAction = true
                                 Task {
-                                    let ok = await gitService.pushToGitHubREST(workspaceRoot: workspace.rootURL, commitMessage: msg)
-                                    if ok {
-                                        if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                            commitMessageInput = ""
-                                        }
-                                        selectedGitPaths.removeAll()
-                                        workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
+                                    defer { isRunningGitAction = false }
+                                    let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg)
+                                    guard ok, workspace.rootURL == root else { return }
+                                    if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        commitMessageInput = ""
                                     }
+                                    selectedGitPaths.removeAll()
+                                    workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                 }
                             }
                         } label: {
@@ -1312,15 +1456,18 @@ public struct LeftExplorerDrawer: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
-                        .disabled(gitService.isBusy)
-                        .opacity(gitService.isBusy ? 0.55 : 1.0)
+                        .disabled(isGitActionLocked)
+                        .opacity(isGitActionLocked ? 0.55 : 1.0)
                     }
 
                     if gitService.lastPushRejectedNonFastForward && sshService.remoteDirectoryBound(to: workspace.rootURL) == nil {
                         HStack(spacing: 6) {
                             Button {
+                                guard !isGitActionLocked else { return }
+                                let root = workspace.rootURL
+                                isRunningGitAction = true
                                 Task {
-                                    let root = workspace.rootURL
+                                    defer { isRunningGitAction = false }
                                     let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
                                     if ok && workspace.rootURL == root {
                                         workspace.reloadTree()
@@ -1338,18 +1485,22 @@ public struct LeftExplorerDrawer: View {
                                     .cornerRadius(5)
                             }
                             .buttonStyle(.plain)
-                            .disabled(gitService.isBusy)
-                            .opacity(gitService.isBusy ? 0.55 : 1.0)
+                            .disabled(isGitActionLocked)
+                            .opacity(isGitActionLocked ? 0.55 : 1.0)
 
                             Button {
+                                guard !isGitActionLocked else { return }
+                                let root = workspace.rootURL
                                 let msg = commitMessageInput
                                 guard workspace.saveAllTabs() else { return }
+                                isRunningGitAction = true
                                 Task {
-                                    let ok = await gitService.pushToGitHubREST(workspaceRoot: workspace.rootURL, commitMessage: msg, force: true)
-                                    if ok {
-                                        commitMessageInput = ""
-                                        workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
-                                    }
+                                    defer { isRunningGitAction = false }
+                                    let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg, force: true)
+                                    guard ok, workspace.rootURL == root else { return }
+                                    commitMessageInput = ""
+                                    selectedGitPaths.removeAll()
+                                    workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                 }
                             } label: {
                                 Label("Force Push", systemImage: "exclamationmark.triangle.fill")
@@ -1361,8 +1512,8 @@ public struct LeftExplorerDrawer: View {
                                     .cornerRadius(5)
                             }
                             .buttonStyle(.plain)
-                            .disabled(gitService.isBusy)
-                            .opacity(gitService.isBusy ? 0.55 : 1.0)
+                            .disabled(isGitActionLocked)
+                            .opacity(isGitActionLocked ? 0.55 : 1.0)
                         }
                     }
                 }
@@ -1449,13 +1600,18 @@ public struct LeftExplorerDrawer: View {
                         }
 
                         Button {
+                            guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
+                            let root = workspace.rootURL
+                            isRunningGitAction = true
                             Task {
+                                defer { isRunningGitAction = false }
                                 if item.diffKind == .deleted {
-                                    workspace.restoreDeletedFile(at: workspace.rootURL.appendingPathComponent(item.relativePath))
-                                    await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
+                                    workspace.restoreDeletedFile(at: root.appendingPathComponent(item.relativePath))
+                                    await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 } else {
-                                    await gitService.discardChanges(for: item.relativePath, workspaceRoot: workspace.rootURL)
-                                    let targetURL = workspace.rootURL.appendingPathComponent(item.relativePath)
+                                    await gitService.discardChanges(for: item.relativePath, workspaceRoot: root)
+                                    guard workspace.rootURL == root else { return }
+                                    let targetURL = root.appendingPathComponent(item.relativePath)
                                     workspace.reloadTabFromDisk(at: targetURL)
                                     if !FileManager.default.fileExists(atPath: targetURL.path) {
                                         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
@@ -1475,7 +1631,7 @@ public struct LeftExplorerDrawer: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(statusColor)
                         }
-                        .disabled(gitService.isBusy)
+                        .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
                     }
                     .padding(.vertical, 3)
                 }
@@ -1525,17 +1681,21 @@ public struct LeftExplorerDrawer: View {
                         .cornerRadius(6)
 
                     Button {
+                        guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
                         let repoStr = cloneRepoInput
+                        isRunningGitAction = true
                         Task {
+                            defer { isRunningGitAction = false }
                             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                             if let clonedURL = await gitService.cloneGitHubRepository(repoInput: repoStr, into: docs) {
+                                guard !vaultService.isLocked else { return }
                                 workspace.switchWorkspaceFolder(to: clonedURL)
                                 liveServer.updateRootDirectory(clonedURL)
                                 cloneRepoInput = ""
                             }
                         }
                     } label: {
-                        Label(gitService.isBusy ? "Đang tải..." : "Clone & Mở Project", systemImage: "icloud.and.arrow.down")
+                        Label((isRunningGitAction || gitService.isBusy) ? "Đang tải..." : "Clone & Mở Project", systemImage: "icloud.and.arrow.down")
                             .font(.system(size: 11, weight: .bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
@@ -1544,7 +1704,7 @@ public struct LeftExplorerDrawer: View {
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
-                    .disabled(gitService.isBusy || cloneRepoInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy || cloneRepoInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             .padding(10)
@@ -1572,6 +1732,7 @@ public struct LeftExplorerDrawer: View {
                         .foregroundColor(Color(hex: palette.gutterForeground))
                     Spacer()
                     Button {
+                        guard !vaultService.isLocked else { return }
                         draftVPS = VPSHostProfile()
                         draftVPSPassword = ""
                         showAddVPSSheet = true
@@ -1580,6 +1741,7 @@ public struct LeftExplorerDrawer: View {
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(Color(hex: palette.accent))
                     }
+                    .disabled(vaultService.isLocked)
                 }
 
                 ForEach(sshService.savedProfiles) { prof in
@@ -1596,6 +1758,7 @@ public struct LeftExplorerDrawer: View {
                         Spacer()
                         if active {
                             Button("Ngắt") {
+                                guard !vaultService.isLocked, !sshService.isConnecting else { return }
                                 Task {
                                     await sshService.disconnect()
                                     AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
@@ -1603,8 +1766,10 @@ public struct LeftExplorerDrawer: View {
                             }
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundColor(.red)
+                            .disabled(vaultService.isLocked || sshService.isConnecting)
                         } else {
                             Button("Kết nối") {
+                                guard !vaultService.isLocked, !sshService.isConnecting else { return }
                                 Task { await sshService.connect(to: prof) }
                             }
                             .font(.system(size: 10.5, weight: .bold))
@@ -1613,6 +1778,7 @@ public struct LeftExplorerDrawer: View {
                             .background(Color(hex: palette.accent))
                             .foregroundColor(.white)
                             .cornerRadius(5)
+                            .disabled(vaultService.isLocked || sshService.isConnecting)
                         }
                     }
                     .padding(7)
@@ -1620,6 +1786,7 @@ public struct LeftExplorerDrawer: View {
                     .cornerRadius(7)
                     .contextMenu {
                         Button(role: .destructive) {
+                            guard !vaultService.isLocked else { return }
                             sshService.deleteProfile(prof)
                         } label: {
                             Label("Xóa VPS này", systemImage: "trash")
@@ -1630,17 +1797,20 @@ public struct LeftExplorerDrawer: View {
                 if sshService.isConnected {
                     Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
+                    let isProvisionBusy = isProvisioningVPS || sshService.isInstallingCompiler
                     // 1-Click Auto Provision Toolchain on VPS
                     Button {
+                        guard !vaultService.isLocked, sshService.isConnected, !isProvisionBusy else { return }
                         isProvisioningVPS = true
                         Task {
+                            defer { isProvisioningVPS = false }
                             let res = await sshService.provisionVPSToolchain()
+                            guard !vaultService.isLocked else { return }
                             provisionOutputText = res
-                            isProvisioningVPS = false
                         }
                     } label: {
                         Label(
-                            isProvisioningVPS ? "Đang cài g++/python3/node trên VPS..." : "1-Click Cài C++/Python/Node cho VPS",
+                            isProvisionBusy ? "Đang cài g++/python3/node trên VPS..." : "1-Click Cài C++/Python/Node cho VPS",
                             systemImage: "wrench.and.screwdriver"
                         )
                         .font(.system(size: 10.5, weight: .bold))
@@ -1650,7 +1820,8 @@ public struct LeftExplorerDrawer: View {
                         .foregroundColor(.black)
                         .cornerRadius(6)
                     }
-                    .disabled(isProvisioningVPS)
+                    .disabled(vaultService.isLocked || !sshService.isConnected || isProvisionBusy)
+                    .opacity((vaultService.isLocked || !sshService.isConnected || isProvisionBusy) ? 0.55 : 1.0)
 
                     if let prov = provisionOutputText {
                         Text(prov)
@@ -1660,13 +1831,21 @@ public struct LeftExplorerDrawer: View {
                     }
 
                     // SSH Port Forwarding (VPS -> iPhone localhost -> Safari!)
+                    let trimmedTunnelPort = tunnelPortString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let validatedTunnelPort: UInt16? = {
+                        guard let parsed = Int(trimmedTunnelPort), parsed >= 1024, parsed <= 65535 else {
+                            return nil
+                        }
+                        return UInt16(parsed)
+                    }()
+
                     VStack(alignment: .leading, spacing: 5) {
                         Text("SSH PORT FORWARDING (XEM WEB VPS TRÊN SAFARI)")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundColor(Color(hex: palette.gutterForeground))
 
                         HStack(spacing: 6) {
-                            TextField("Cổng (vd: 3000)", text: $tunnelPortString)
+                            TextField("Cổng (1024-65535)", text: $tunnelPortString)
                                 .keyboardType(.numberPad)
                                 .focused($isTunnelPortFocused)
                                 .font(.system(size: 12, design: .monospaced))
@@ -1680,8 +1859,14 @@ public struct LeftExplorerDrawer: View {
                                 )
 
                             Button("Forward") {
-                                if let p = UInt16(tunnelPortString) {
+                                guard !vaultService.isLocked, sshService.isConnected else { return }
+                                if let p = validatedTunnelPort {
                                     sshService.startLocalPortForward(localPort: p, remotePort: p)
+                                } else {
+                                    sshService.statusMessage = preferences.tr(
+                                        "Cổng cục bộ phải từ 1024 đến 65535.",
+                                        "Local port must be between 1024 and 65535."
+                                    )
                                 }
                             }
                             .font(.system(size: 11, weight: .bold))
@@ -1690,6 +1875,14 @@ public struct LeftExplorerDrawer: View {
                             .background(Color.cyan.opacity(0.85))
                             .foregroundColor(.black)
                             .cornerRadius(6)
+                            .disabled(vaultService.isLocked || !sshService.isConnected || validatedTunnelPort == nil)
+                            .opacity((vaultService.isLocked || !sshService.isConnected || validatedTunnelPort == nil) ? 0.55 : 1.0)
+                        }
+
+                        if !trimmedTunnelPort.isEmpty && validatedTunnelPort == nil {
+                            Text(preferences.tr("Cổng cục bộ hợp lệ: 1024 – 65535", "Valid local port: 1024 – 65535"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(.orange)
                         }
 
                         ForEach(sshService.activeTunnels) { t in
@@ -1699,6 +1892,7 @@ public struct LeftExplorerDrawer: View {
                                     .foregroundColor(palette.isDark ? .cyan : .blue)
                                 Spacer()
                                 Button("Safari") {
+                                    guard sshService.isConnected, !BiometricVaultService.shared.isLocked else { return }
                                     if preferences.keepServerInBackground {
                                         AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
                                     }
@@ -1708,15 +1902,18 @@ public struct LeftExplorerDrawer: View {
                                 }
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.green)
+                                .disabled(!sshService.isConnected || vaultService.isLocked)
 
                                 Button {
+                                    guard !vaultService.isLocked else { return }
                                     sshService.stopLocalPortForward(localPort: t.localPort)
-                                    if sshService.activeTunnels.isEmpty {
+                                    if sshService.activeTunnels.isEmpty || !sshService.isConnected {
                                         AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
                                     }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundColor(.red)
                                 }
+                                .disabled(vaultService.isLocked)
                             }
                         }
                     }
@@ -1724,11 +1921,13 @@ public struct LeftExplorerDrawer: View {
                     Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
                     IDEActionButton(prominence: .secondary, tint: .green, compact: true) {
+                        guard !vaultService.isLocked, sshService.isConnected, !sshService.isMountingRemoteProject else { return }
                         Task {
                             if await sshService.mountRemoteProjectDirectory(
                                 remotePath: sshService.currentRemoteDirectory,
                                 into: workspace
                             ) != nil {
+                                guard !vaultService.isLocked else { return }
                                 onCloseDrawer()
                             }
                         }
@@ -1738,46 +1937,70 @@ public struct LeftExplorerDrawer: View {
                              ? preferences.tr("Đang gắn dự án từ VPS...", "Mounting VPS project...")
                              : preferences.tr("Mở Thư Mục VPS Này Làm Dự Án (0 Upload)", "Open This VPS Folder as Project (0 Upload)"))
                     }
-                    .disabled(sshService.isMountingRemoteProject)
+                    .disabled(vaultService.isLocked || !sshService.isConnected || sshService.isMountingRemoteProject)
 
                     // Live SFTP File Browser
+                    let isSFTPDisabled = vaultService.isLocked || !sshService.isConnected || isRunningSFTPAction
                     HStack {
                         Button {
-                            Task { await sshService.navigateUpRemoteDirectory() }
+                            guard !isSFTPDisabled else { return }
+                            isRunningSFTPAction = true
+                            Task {
+                                defer { isRunningSFTPAction = false }
+                                await sshService.navigateUpRemoteDirectory()
+                            }
                         } label: {
                             Image(systemName: "arrow.up.doc").font(.system(size: 12)).foregroundColor(Color(hex: palette.accent))
                         }
+                        .disabled(isSFTPDisabled)
                         Text(sshService.currentRemoteDirectory)
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundColor(Color(hex: palette.foreground))
                             .lineLimit(1)
                         Spacer()
                         Button {
+                            guard !isSFTPDisabled else { return }
                             remoteNewName = ""
                             showNewRemoteFileAlert = true
                         } label: {
                             Image(systemName: "doc.badge.plus").font(.system(size: 12)).foregroundColor(Color(hex: palette.foreground))
                         }
+                        .disabled(isSFTPDisabled)
                         Button {
+                            guard !isSFTPDisabled else { return }
                             remoteNewName = ""
                             showNewRemoteFolderAlert = true
                         } label: {
                             Image(systemName: "folder.badge.plus").font(.system(size: 12)).foregroundColor(Color(hex: palette.foreground))
                         }
+                        .disabled(isSFTPDisabled)
                         Button {
-                            Task { await sshService.refreshRemoteDirectory() }
+                            guard !isSFTPDisabled else { return }
+                            isRunningSFTPAction = true
+                            Task {
+                                defer { isRunningSFTPAction = false }
+                                await sshService.refreshRemoteDirectory()
+                            }
                         } label: {
                             Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundColor(Color(hex: palette.gutterForeground))
                         }
+                        .disabled(isSFTPDisabled)
                     }
 
                     ForEach(sshService.remoteEntries) { entry in
                         Button {
+                            guard !isSFTPDisabled else { return }
+                            isRunningSFTPAction = true
                             if entry.isDirectory {
-                                Task { await sshService.refreshRemoteDirectory(at: entry.fullPath) }
+                                Task {
+                                    defer { isRunningSFTPAction = false }
+                                    await sshService.refreshRemoteDirectory(at: entry.fullPath)
+                                }
                             } else {
                                 Task {
+                                    defer { isRunningSFTPAction = false }
                                     if let localMirror = await sshService.downloadRemoteFileToLocalCache(remotePath: entry.fullPath) {
+                                        guard !vaultService.isLocked else { return }
                                         workspace.openFile(at: localMirror)
                                         onCloseDrawer()
                                     }
@@ -1801,9 +2024,15 @@ public struct LeftExplorerDrawer: View {
                             }
                             .padding(.vertical, 4)
                         }
+                        .disabled(isSFTPDisabled)
                         .contextMenu {
                             Button(role: .destructive) {
-                                Task { await sshService.deleteRemoteItem(entry) }
+                                guard !vaultService.isLocked, sshService.isConnected, !isRunningSFTPAction else { return }
+                                isRunningSFTPAction = true
+                                Task {
+                                    defer { isRunningSFTPAction = false }
+                                    await sshService.deleteRemoteItem(entry)
+                                }
                             } label: {
                                 Label("Xóa trên VPS", systemImage: "trash")
                             }
@@ -1999,12 +2228,14 @@ public struct LeftExplorerDrawer: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu & Kết nối") {
+                        guard !vaultService.isLocked, !sshService.isConnecting else { return }
                         let saved = draftVPS
                         let pwd = draftVPSPassword
                         sshService.saveOrUpdateProfile(saved, password: pwd)
                         showAddVPSSheet = false
                         Task { await sshService.connect(to: saved, passwordOverride: pwd.isEmpty ? nil : pwd) }
                     }
+                    .disabled(vaultService.isLocked || sshService.isConnecting)
                 }
             }
         }

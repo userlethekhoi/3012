@@ -34,8 +34,20 @@ function coreCases() {
   assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "updated");
   const backups = fs.readdirSync(path.join(folder, ".3012", "sync-backups"));
   assert(backups.some(id => fs.readFileSync(path.join(folder, ".3012", "sync-backups", id, "0"), "utf8") === "changed"));
-  for (const invalid of ["../outside", "/absolute", "a/../b", ".git/config", ".3012/token", "a\\b"]) {
-    assert.throws(() => review.read([invalid]));
+  for (const invalid of [
+    "../outside",
+    "/absolute",
+    "a/../b",
+    ".git/config",
+    ".GIT/config",
+    ".Git/hooks/pre-commit",
+    ".git./config",
+    ".3012/token",
+    ".3012./x",
+    ".3012meta /y",
+    "a\\b"
+  ]) {
+    assert.throws(() => review.read([invalid]), `Expected sync_review to reject ${invalid}`);
   }
   fs.writeFileSync(path.join(other, "secret"), "outside");
   fs.symlinkSync(other, path.join(folder, "escape"), "dir");
@@ -156,6 +168,23 @@ async function companionCases(script) {
     expected: { "main.py": current.entries[0].revision } }));
   assert.equal((await wait("review_result", "apply-ok")).success, true);
   assert.equal(fs.readFileSync(path.join(folder, "main.py"), "utf8"), "new from mobile");
+  for (const [idx, blockedPath] of [".GIT/config", ".Git/hooks/pre-commit", ".git./config", ".3012./x", ".3012meta /y"].entries()) {
+    const readId = `blocked-read-${idx}`;
+    socket.write(frame({ type: "review_read", peerID, id: readId, paths: [blockedPath] }));
+    const readRes = await wait("review_state", readId);
+    assert.equal(readRes.success, false, `Expected companion review_read to reject ${blockedPath}`);
+    const applyId = `blocked-apply-${idx}`;
+    socket.write(frame({
+      type: "review_apply",
+      peerID,
+      id: applyId,
+      root: current.root,
+      change: { kind: "upsert", path: blockedPath, content: "blocked" },
+      expected: { [blockedPath]: "none" }
+    }));
+    const applyRes = await wait("review_result", applyId);
+    assert.equal(applyRes.success, false, `Expected companion review_apply to reject ${blockedPath}`);
+  }
 }
 (async () => {
   try {
