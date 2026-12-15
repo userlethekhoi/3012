@@ -36,16 +36,158 @@ private enum PowerToolsHTTPClientError: LocalizedError {
     }
 }
 
+private enum PowerToolsNetworkSecurity {
+    private static let safeCrossOriginHeaders: Set<String> = [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "pragma",
+        "user-agent"
+    ]
+
+    static func isSafeCrossOriginHeaderName(_ name: String) -> Bool {
+        safeCrossOriginHeaders.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func isPublicHost(_ rawHost: String) -> Bool {
+        var clean = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+        if clean.contains(":") {
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+        }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+    }
+
+    static func isPublicHostURL(_ url: URL) -> Bool {
+        guard let host = url.host, !host.isEmpty else { return false }
+        return isPublicHost(host)
+    }
+
+    static func isPublicIPAddress(_ rawIP: String) -> Bool {
+        var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        if let pctIdx = clean.firstIndex(of: "%") {
+            clean = String(clean[..<pctIdx])
+        }
+        guard !clean.isEmpty else { return false }
+        if clean.contains(":") {
+            var v6 = in6_addr()
+            guard Darwin.inet_pton(AF_INET6, clean, &v6) == 1 else { return false }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+        }
+        var v4 = in_addr()
+        guard Darwin.inet_pton(AF_INET, clean, &v4) == 1 else { return false }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+    }
+
+    static func resolveAndValidatePublicHost(_ host: String, port: Int? = nil) -> Bool {
+        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") {
+            cleanHost = String(cleanHost.dropFirst().dropLast())
+        }
+        guard !cleanHost.isEmpty, isPublicHost(cleanHost) else { return false }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+
+        let servicePort = String(port ?? 443)
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(cleanHost, servicePort, &hints, &resultPtr)
+        guard status == 0, let first = resultPtr else { return false }
+        defer { Darwin.freeaddrinfo(first) }
+
+        var resolvedCount = 0
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let current = cursor {
+            cursor = current.pointee.ai_next
+            guard let sa = current.pointee.ai_addr else { return false }
+            if current.pointee.ai_family == AF_INET,
+               Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                var sin = sockaddr_in()
+                Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                var addr = sin.sin_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard isPublicIPAddress(ip) else { return false }
+                resolvedCount += 1
+            } else if current.pointee.ai_family == AF_INET6,
+                      Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                var sin6 = sockaddr_in6()
+                Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                var addr = sin6.sin6_addr
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard Darwin.inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                    return false
+                }
+                let ip = String(cString: buffer)
+                guard isPublicIPAddress(ip) else { return false }
+                resolvedCount += 1
+            } else {
+                return false
+            }
+        }
+        return resolvedCount > 0
+    }
+
+    static func stripSensitiveHeaders(from request: inout URLRequest, extraHeaderNames: Set<String>) {
+        var sensitiveLower: Set<String> = [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key"
+        ]
+        for name in extraHeaderNames {
+            let lowered = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !lowered.isEmpty {
+                sensitiveLower.insert(lowered)
+            }
+        }
+        if let headers = request.allHTTPHeaderFields {
+            for key in headers.keys where sensitiveLower.contains(key.lowercased()) {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+        request.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+        request.setValue(nil, forHTTPHeaderField: "Cookie")
+        request.setValue(nil, forHTTPHeaderField: "X-API-Key")
+        for name in extraHeaderNames {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                request.setValue(nil, forHTTPHeaderField: trimmed)
+            }
+        }
+    }
+}
+
 private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let initialScheme: String
     private let initialHost: String
     private let initialPort: Int
+    private let initialWasPublic: Bool
+    private let secretHeaderNames: Set<String>
 
-    init(initialURL: URL) {
+    init(initialURL: URL, secretHeaderNames: Set<String> = []) {
         let scheme = initialURL.scheme?.lowercased() ?? ""
         self.initialScheme = scheme
         self.initialHost = initialURL.host?.lowercased() ?? ""
         self.initialPort = initialURL.port ?? (scheme == "https" ? 443 : 80)
+        self.initialWasPublic = PowerToolsNetworkSecurity.isPublicHostURL(initialURL)
+        self.secretHeaderNames = secretHeaderNames
         super.init()
     }
 
@@ -66,17 +208,33 @@ private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDele
         }
         let nextPort = nextURL.port ?? (nextScheme == "https" ? 443 : 80)
         let prevScheme = response.url?.scheme?.lowercased() ?? initialScheme
-        let isDowngrade = (prevScheme == "https" && nextScheme == "http")
+        let prevHost = response.url?.host?.lowercased() ?? initialHost
+        let prevPort = response.url?.port ?? (prevScheme == "https" ? 443 : 80)
+
+        // Block HTTPS -> HTTP downgrade
+        if (initialScheme == "https" || prevScheme == "https") && nextScheme != "https" {
+            completionHandler(nil)
+            return
+        }
+
+        // If the initial target was a public host, block redirects into loopback/link-local/metadata/RFC1918/ULA
+        if initialWasPublic {
+            guard PowerToolsNetworkSecurity.resolveAndValidatePublicHost(nextHost, port: nextPort) else {
+                completionHandler(nil)
+                return
+            }
+        }
+
         let isCrossOrigin = (nextScheme != initialScheme)
             || (nextHost != initialHost)
             || (nextPort != initialPort)
+            || (nextScheme != prevScheme)
+            || (nextHost != prevHost)
+            || (nextPort != prevPort)
 
         var sanitized = request
-        if isCrossOrigin || isDowngrade {
-            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
-            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+        if isCrossOrigin {
+            PowerToolsNetworkSecurity.stripSensitiveHeaders(from: &sanitized, extraHeaderNames: secretHeaderNames)
         }
         completionHandler(sanitized)
     }
@@ -88,10 +246,17 @@ private enum PowerToolsBoundedHTTPClient {
 
     static func perform(
         _ request: URLRequest,
+        secretHeaderNames: Set<String> = [],
         maxBytes: Int = PowerToolsBoundedHTTPClient.maxResponseBytes
     ) async throws -> (statusCode: Int, data: Data) {
         guard let initialURL = request.url else {
             throw PowerToolsHTTPClientError.invalidURL
+        }
+        var effectiveSecretHeaders = secretHeaderNames
+        if let headers = request.allHTTPHeaderFields {
+            for key in headers.keys where !PowerToolsNetworkSecurity.isSafeCrossOriginHeaderName(key) {
+                effectiveSecretHeaders.insert(key)
+            }
         }
         let config = URLSessionConfiguration.ephemeral
         let reqTimeout = request.timeoutInterval > 0 ? request.timeoutInterval : 20
@@ -103,7 +268,10 @@ private enum PowerToolsBoundedHTTPClient {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let delegate = PowerToolsHTTPRedirectDelegate(initialURL: initialURL)
+        let delegate = PowerToolsHTTPRedirectDelegate(
+            initialURL: initialURL,
+            secretHeaderNames: effectiveSecretHeaders
+        )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         var completedNormally = false
         defer {
@@ -1625,10 +1793,18 @@ public struct DeveloperPowerToolsSheet: View {
         allMissing.append(contentsOf: urlInterp.missingKeys)
 
         var resolvedHeaders: [HTTPHeaderPair] = []
+        var secretHeaderNames: Set<String> = []
         for header in req.headers {
+            let hadSecretCount = resolvedSecretValues.count
             let valInterp = HTTPCollectionCore.interpolate(header.value, fileVariables: document.variables, secretResolver: trackingSecretResolver)
             allMissing.append(contentsOf: valInterp.missingKeys)
             resolvedHeaders.append(HTTPHeaderPair(key: header.key, value: valInterp.resolved))
+            let hasExplicitSecret = !HTTPCollectionCore.referencedSecretKeys(in: header.value).isEmpty
+                || resolvedSecretValues.count > hadSecretCount
+                || resolvedSecretValues.contains(where: { !$0.isEmpty && valInterp.resolved.contains($0) })
+            if hasExplicitSecret || !PowerToolsNetworkSecurity.isSafeCrossOriginHeaderName(header.key) {
+                secretHeaderNames.insert(header.key)
+            }
         }
 
         let bodyInterp = HTTPCollectionCore.interpolate(req.body, fileVariables: document.variables, secretResolver: trackingSecretResolver)
@@ -1686,7 +1862,8 @@ public struct DeveloperPowerToolsSheet: View {
                 rawURL: cleanURL,
                 displayURL: safeRedactedURL.isEmpty ? req.rawURL : safeRedactedURL,
                 headers: resolvedHeaders,
-                secretValues: resolvedSecretValues
+                secretValues: resolvedSecretValues,
+                secretHeaderNames: secretHeaderNames
             )
             return
         }
@@ -1748,11 +1925,17 @@ public struct DeveloperPowerToolsSheet: View {
         }
 
         do {
-            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(urlReq)
+            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(
+                urlReq,
+                secretHeaderNames: secretHeaderNames
+            )
             guard !Task.isCancelled, collectionRequestRunID == runID else { return }
             collectionResponseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
             collectionResponseStatus = "HTTP \(status)"
-            collectionResponseBody = PowerToolsBoundedHTTPClient.formatResponseBodyPreview(from: data)
+            collectionResponseBody = scrubCollectionSecrets(
+                PowerToolsBoundedHTTPClient.formatResponseBodyPreview(from: data),
+                secretValues: resolvedSecretValues
+            )
         } catch {
             guard !Task.isCancelled, collectionRequestRunID == runID else { return }
             collectionResponseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
@@ -1974,15 +2157,22 @@ public struct DeveloperPowerToolsSheet: View {
         var req = URLRequest(url: url)
         req.httpMethod = httpMethod
         req.timeoutInterval = 20
+        var userSecretHeaderNames: Set<String> = []
         for header in parsedHeaders() {
             req.setValue(header.value, forHTTPHeaderField: header.key)
+            if !PowerToolsNetworkSecurity.isSafeCrossOriginHeaderName(header.key) {
+                userSecretHeaderNames.insert(header.key)
+            }
         }
         if methodAllowsBody && !requestBodyText.isEmpty {
             req.httpBody = Data(requestBodyText.utf8)
         }
 
         do {
-            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(req)
+            let (status, data) = try await PowerToolsBoundedHTTPClient.perform(
+                req,
+                secretHeaderNames: userSecretHeaderNames
+            )
             guard !Task.isCancelled, httpRequestRunID == runID else { return }
             responseLatencyMs = Int(Date().timeIntervalSince(start) * 1000)
             responseStatusBadge = "HTTP \(status)"
@@ -2330,11 +2520,12 @@ public struct DeveloperPowerToolsSheet: View {
     private func formatEnvLine(key: String, value: String) -> String {
         let k = sanitizeEnvField(key).trimmingCharacters(in: .whitespacesAndNewlines)
         let v = sanitizeEnvField(value)
-        let hasEdgeWhitespace = (v.first?.isWhitespace == true) || (v.last?.isWhitespace == true)
         let needsQuotes = v.contains("\"")
+            || v.contains("'")
             || v.contains("\\")
             || v.contains("#")
-            || hasEdgeWhitespace
+            || v.contains("$")
+            || v.contains(where: { $0.isWhitespace })
         if needsQuotes {
             let escaped = v
                 .replacingOccurrences(of: "\\", with: "\\\\")
@@ -2477,9 +2668,13 @@ public struct DeveloperPowerToolsSheet: View {
             gf = comps[1]
             bf = comps[2]
         }
-        let r = max(0, min(255, Int(round(rf * 255))))
-        let g = max(0, min(255, Int(round(gf * 255))))
-        let b = max(0, min(255, Int(round(bf * 255))))
+        let clampByte: (CGFloat) -> Int = { c in
+            guard c.isFinite else { return 0 }
+            return Int(round(min(max(c, 0), 1) * 255))
+        }
+        let r = clampByte(rf)
+        let g = clampByte(gf)
+        let b = clampByte(bf)
         let hexStr = String(format: "#%02X%02X%02X", r, g, b)
         let rgbStr = "rgb(\(r), \(g), \(b))"
         let swiftUIStr = String(format: "Color(red: %.2f, green: %.2f, blue: %.2f)", Double(r) / 255.0, Double(g) / 255.0, Double(b) / 255.0)
@@ -2772,17 +2967,31 @@ private struct WebSocketLogEntry: Identifiable {
 
 private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let generation: UInt64
+    private let initialScheme: String
+    private let initialHost: String
+    private let initialPort: Int
+    private let initialWasPublic: Bool
+    private let secretHeaderNames: Set<String>
     private let onOpen: @Sendable (UInt64, String?) -> Void
     private let onClose: @Sendable (UInt64, Int, Data?) -> Void
     private let onComplete: @Sendable (UInt64, String?) -> Void
 
     init(
         generation: UInt64,
+        initialURL: URL,
+        secretHeaderNames: Set<String> = [],
         onOpen: @escaping @Sendable (UInt64, String?) -> Void,
         onClose: @escaping @Sendable (UInt64, Int, Data?) -> Void,
         onComplete: @escaping @Sendable (UInt64, String?) -> Void
     ) {
         self.generation = generation
+        let scheme = initialURL.scheme?.lowercased() ?? ""
+        let secure = (scheme == "wss" || scheme == "https")
+        self.initialScheme = scheme
+        self.initialHost = initialURL.host?.lowercased() ?? ""
+        self.initialPort = initialURL.port ?? (secure ? 443 : 80)
+        self.initialWasPublic = PowerToolsNetworkSecurity.isPublicHostURL(initialURL)
+        self.secretHeaderNames = secretHeaderNames
         self.onOpen = onOpen
         self.onClose = onClose
         self.onComplete = onComplete
@@ -2829,20 +3038,39 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
             completionHandler(nil)
             return
         }
-        let origURL = task.originalRequest?.url
-        let origScheme = origURL?.scheme?.lowercased() ?? ""
-        let origHost = origURL?.host?.lowercased() ?? ""
-        let origSecure = (origScheme == "wss" || origScheme == "https")
+        let initialSecure = (initialScheme == "wss" || initialScheme == "https")
+        let prevScheme = response.url?.scheme?.lowercased() ?? initialScheme
+        let prevSecure = (prevScheme == "wss" || prevScheme == "https")
         let nextSecure = (nextScheme == "wss" || nextScheme == "https")
-        let origPort = origURL?.port ?? (origSecure ? 443 : 80)
+
+        // Block wss/https -> ws/http downgrade
+        if (initialSecure || prevSecure) && !nextSecure {
+            completionHandler(nil)
+            return
+        }
+
+        let prevHost = response.url?.host?.lowercased() ?? initialHost
+        let prevPort = response.url?.port ?? (prevSecure ? 443 : 80)
         let nextPort = nextURL.port ?? (nextSecure ? 443 : 80)
 
+        // If the initial target was a public host, block redirects into loopback/link-local/metadata/RFC1918/ULA
+        if initialWasPublic {
+            guard PowerToolsNetworkSecurity.resolveAndValidatePublicHost(nextHost, port: nextPort) else {
+                completionHandler(nil)
+                return
+            }
+        }
+
+        let isCrossOrigin = (nextHost != initialHost)
+            || (nextPort != initialPort)
+            || (nextSecure != initialSecure)
+            || (nextHost != prevHost)
+            || (nextPort != prevPort)
+            || (nextSecure != prevSecure)
+
         var sanitized = request
-        if origHost != nextHost || origPort != nextPort || (origSecure && !nextSecure) {
-            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
-            sanitized.setValue(nil, forHTTPHeaderField: "X-API-Key")
+        if isCrossOrigin {
+            PowerToolsNetworkSecurity.stripSensitiveHeaders(from: &sanitized, extraHeaderNames: secretHeaderNames)
         }
         completionHandler(sanitized)
     }
@@ -2934,7 +3162,8 @@ private final class LiveWebSocketTesterController: ObservableObject {
         rawURL: String,
         displayURL: String? = nil,
         headers: [HTTPHeaderPair] = [],
-        secretValues: [String] = []
+        secretValues: [String] = [],
+        secretHeaderNames: Set<String> = []
     ) {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
@@ -2950,12 +3179,23 @@ private final class LiveWebSocketTesterController: ObservableObject {
         disconnect(silent: true)
         connectionGeneration &+= 1
         let gen = connectionGeneration
-        activeSecretValues = secretValues
+        var dedupSecrets: [String] = []
+        for secret in secretValues where !secret.isEmpty {
+            if !dedupSecrets.contains(secret) {
+                dedupSecrets.append(secret)
+            }
+        }
+        activeSecretValues = dedupSecrets
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
+        var effectiveSecretHeaders = secretHeaderNames
         for pair in headers {
             request.setValue(pair.value, forHTTPHeaderField: pair.key)
+            if !PowerToolsNetworkSecurity.isSafeCrossOriginHeaderName(pair.key)
+                || dedupSecrets.contains(where: { pair.value.contains($0) }) {
+                effectiveSecretHeaders.insert(pair.key)
+            }
         }
 
         let config = URLSessionConfiguration.ephemeral
@@ -2968,6 +3208,8 @@ private final class LiveWebSocketTesterController: ObservableObject {
 
         let delegate = PowerToolsWebSocketDelegate(
             generation: gen,
+            initialURL: url,
+            secretHeaderNames: effectiveSecretHeaders,
             onOpen: { [weak self] openGen, negotiatedProtocol in
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionGeneration == openGen else { return }
@@ -3033,11 +3275,13 @@ private final class LiveWebSocketTesterController: ObservableObject {
                     }
                     switch message {
                     case .string(let text):
-                        let bounded = PowerToolsBoundedHTTPClient.truncateUTF8Preview(text)
+                        let bounded = self.scrub(PowerToolsBoundedHTTPClient.truncateUTF8Preview(text))
                         self.appendEntry(direction: .incoming, payload: bounded)
                     case .data(let data):
-                        let preview = PowerToolsBoundedHTTPClient.truncateUTF8Preview(
-                            String(data: data, encoding: .utf8) ?? "<Binary \(data.count) bytes>"
+                        let preview = self.scrub(
+                            PowerToolsBoundedHTTPClient.truncateUTF8Preview(
+                                String(data: data, encoding: .utf8) ?? "<Binary \(data.count) bytes>"
+                            )
                         )
                         self.appendEntry(direction: .incoming, payload: preview)
                     @unknown default:
@@ -3061,6 +3305,11 @@ private final class LiveWebSocketTesterController: ObservableObject {
 
     func send(text: String, displayText: String? = nil, secretValues: [String] = []) async {
         guard let wsTask = activeTask, isConnected else { return }
+        for secret in secretValues where !secret.isEmpty {
+            if !activeSecretValues.contains(secret) {
+                activeSecretValues.append(secret)
+            }
+        }
         let safeDisplay = scrub(displayText ?? text, extraSecrets: secretValues)
         appendEntry(direction: .outgoing, payload: safeDisplay)
         do {

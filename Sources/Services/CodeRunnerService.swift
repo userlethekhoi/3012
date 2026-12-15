@@ -233,11 +233,7 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        if error == nil {
-            markMetricsFinished()
-        } else {
-            drainMetricsWaiters()
-        }
+        drainMetricsWaiters()
     }
 }
 
@@ -524,12 +520,20 @@ public final class CodeRunnerService: ObservableObject {
             && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0x02 && bytes[15] == 0x54 {
             return true
         }
-        // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d
+        // IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d, and NAT64 64:ff9b::/96
         let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
         let isV4Compat = bytes[0..<12].allSatisfy({ $0 == 0 })
-        if isV4Mapped || isV4Compat {
+        let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
+            && bytes[4..<12].allSatisfy({ $0 == 0 })
+        if isV4Mapped || isV4Compat || isNAT64 {
             let a = bytes[12]
             let b = bytes[13]
+            if a == 0 || (a == 169 && b == 254) { return true }
+        }
+        // 6to4 2002::/16 (embedded IPv4 in bytes 2...5)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            let a = bytes[2]
+            let b = bytes[3]
             if a == 0 || (a == 169 && b == 254) { return true }
         }
         return false

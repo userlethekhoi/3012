@@ -134,7 +134,7 @@ public enum KeychainVault {
         }
     }
 
-    private static func loadDataUnlocked(forKey key: String) -> Data? {
+    private static func loadDataWithStatusUnlocked(forKey key: String) -> (Data?, OSStatus) {
         let fallbackURL = fallbackFileURL(forKey: key)
         let legacyURL = legacyFallbackFileURL(forKey: key)
         let baseDeleteQuery: [String: Any] = [
@@ -147,22 +147,26 @@ public enum KeychainVault {
         // Give fallback authority over any stale Keychain item so transient Keychain failures
         // never shadow a newer write.
         if FileManager.default.fileExists(atPath: fallbackURL.path) {
-            guard let raw = try? Data(contentsOf: fallbackURL),
-                  let decoded = decodeFallbackPayload(raw) else {
-                return nil
+            guard let raw = try? Data(contentsOf: fallbackURL) else {
+                return (nil, errSecInteractionNotAllowed)
+            }
+            guard let decoded = decodeFallbackPayload(raw) else {
+                return (nil, errSecDecode)
             }
             SecItemDelete(baseDeleteQuery as CFDictionary)
-            return decoded
+            return (decoded, errSecSuccess)
         }
 
         if let legacyURL, legacyURL != fallbackURL,
            FileManager.default.fileExists(atPath: legacyURL.path) {
-            guard let raw = try? Data(contentsOf: legacyURL),
-                  let decoded = decodeFallbackPayload(raw) else {
-                return nil
+            guard let raw = try? Data(contentsOf: legacyURL) else {
+                return (nil, errSecInteractionNotAllowed)
+            }
+            guard let decoded = decodeFallbackPayload(raw) else {
+                return (nil, errSecDecode)
             }
             SecItemDelete(baseDeleteQuery as CFDictionary)
-            return decoded
+            return (decoded, errSecSuccess)
         }
 
         let query: [String: Any] = [
@@ -175,9 +179,13 @@ public enum KeychainVault {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecSuccess, let data = result as? Data {
-            return data
+            return (data, errSecSuccess)
         }
-        return nil
+        return (nil, status)
+    }
+
+    private static func loadDataUnlocked(forKey key: String) -> Data? {
+        loadDataWithStatusUnlocked(forKey: key).0
     }
 
     private static func deleteUnlocked(forKey key: String) {
@@ -222,21 +230,42 @@ public enum KeychainVault {
     }
 
     // MARK: - Ed25519 SSH Key Pair Generation & Storage
+    public enum KeychainVaultError: LocalizedError {
+        case keychainUnavailable(OSStatus)
+
+        public var errorDescription: String? {
+            switch self {
+            case .keychainUnavailable(let status):
+                return "Keychain unavailable (OSStatus \(status)); existing SSH key was preserved."
+            }
+        }
+    }
+
     public struct GeneratedSSHKeyPair {
         public let publicKeyAuthorizedLine: String
         public let privateKeyOpenSSHPEM: String
         public let rawPrivateKey: Data
     }
 
-    public static func generateOrLoadDeviceEd25519Key(keyID: String = "default-ed25519", regenerate: Bool = false) -> GeneratedSSHKeyPair {
+    public static func loadOrGenerateDeviceEd25519Key(
+        keyID: String = "default-ed25519",
+        regenerate: Bool = false
+    ) throws -> GeneratedSSHKeyPair {
         let storageKey = "ssh.ed25519.\(keyID)"
-        let privateKey: Curve25519.Signing.PrivateKey = {
+        let privateKey: Curve25519.Signing.PrivateKey = try {
             lock.lock()
             defer { lock.unlock() }
-            if !regenerate,
-               let existingRaw = loadDataUnlocked(forKey: storageKey),
-               let restored = try? Curve25519.Signing.PrivateKey(rawRepresentation: existingRaw) {
-                return restored
+            if !regenerate {
+                let (existingRaw, status) = loadDataWithStatusUnlocked(forKey: storageKey)
+                if status == errSecSuccess {
+                    if let existingRaw, existingRaw.count == 32,
+                       let restored = try? Curve25519.Signing.PrivateKey(rawRepresentation: existingRaw) {
+                        return restored
+                    }
+                } else if status != errSecItemNotFound {
+                    // Transient Keychain error (e.g. errSecInteractionNotAllowed): never overwrite existing SSH key.
+                    throw KeychainVaultError.keychainUnavailable(status)
+                }
             }
             let fresh = Curve25519.Signing.PrivateKey()
             saveDataUnlocked(fresh.rawRepresentation, forKey: storageKey)
@@ -249,6 +278,18 @@ public enum KeychainVault {
             publicKeyAuthorizedLine: pubLine,
             privateKeyOpenSSHPEM: privPEM,
             rawPrivateKey: privateKey.rawRepresentation
+        )
+    }
+
+    public static func generateOrLoadDeviceEd25519Key(keyID: String = "default-ed25519", regenerate: Bool = false) -> GeneratedSSHKeyPair {
+        if let keyPair = try? loadOrGenerateDeviceEd25519Key(keyID: keyID, regenerate: regenerate) {
+            return keyPair
+        }
+        // Keychain temporarily inaccessible: return an empty sentinel without overwriting stored key.
+        return GeneratedSSHKeyPair(
+            publicKeyAuthorizedLine: "",
+            privateKeyOpenSSHPEM: "",
+            rawPrivateKey: Data()
         )
     }
 

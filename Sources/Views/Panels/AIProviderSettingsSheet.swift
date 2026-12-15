@@ -22,12 +22,16 @@ private enum SettingsModal: Identifiable {
     case quotaUsage
     case googleGeminiAuth
     case anthropicAuth
+    case addMCPServer
+    case editMCPServer(MCPServerConfig)
 
     var id: String {
         switch self {
         case .quotaUsage: return "quota_usage"
         case .googleGeminiAuth: return "google_gemini_auth"
         case .anthropicAuth: return "anthropic_auth"
+        case .addMCPServer: return "add_mcp_server"
+        case .editMCPServer(let config): return "edit_mcp_server_\(config.id.uuidString)"
         }
     }
 }
@@ -294,7 +298,14 @@ public struct AIProviderSettingsSheet: View {
                     Text("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.")
                 }
 
-                MCPServersSettingsSection()
+                MCPServersSettingsSection(
+                    onRequestAddServer: {
+                        activeModal = .addMCPServer
+                    },
+                    onRequestEditServer: { server in
+                        activeModal = .editMCPServer(server)
+                    }
+                )
 
                 Section {
                     DisclosureGroup(
@@ -354,6 +365,10 @@ public struct AIProviderSettingsSheet: View {
                     GoogleGeminiLocalAuthSheet(localAuth: aiService.localAuth)
                 case .anthropicAuth:
                     AnthropicLocalAuthSheet(localAuth: aiService.localAuth)
+                case .addMCPServer:
+                    AddEditMCPServerSheet(existingServer: nil)
+                case .editMCPServer(let config):
+                    AddEditMCPServerSheet(existingServer: config)
                 }
             }
             .alert(
@@ -993,6 +1008,7 @@ struct AIProviderProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draftProfile: AIProviderProfile? = nil
     @State private var apiKeyInput: String = ""
+    @State private var loadedAPIKeySnapshot: String = ""
     @State private var hasLoadedKey: Bool = false
     @State private var keySaveTask: Task<Void, Never>? = nil
     @State private var keySaveGeneration: UInt64 = 0
@@ -1076,7 +1092,9 @@ struct AIProviderProfileEditor: View {
                 draftProfile = profile
                 // Load ONLY this profile's dedicated Keychain entry (never copy/pin GitHubAccountService live token!).
                 hasLoadedKey = false
-                apiKeyInput = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+                let loadedKey = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+                loadedAPIKeySnapshot = loadedKey
+                apiKeyInput = loadedKey
                 hasLoadedKey = true
             }
         }
@@ -1085,6 +1103,12 @@ struct AIProviderProfileEditor: View {
         }
         .onChange(of: apiKeyInput) { newValue in
             guard hasLoadedKey else { return }
+            if newValue == loadedAPIKeySnapshot {
+                keySaveGeneration &+= 1
+                keySaveTask?.cancel()
+                keySaveTask = nil
+                return
+            }
             scheduleKeySave(newValue)
         }
         .onChange(of: aiService.profile(id: profileID)?.lastModelRefresh) { _ in
@@ -1200,6 +1224,7 @@ struct AIProviderProfileEditor: View {
             do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
             guard !Task.isCancelled, self.keySaveGeneration == generation else { return }
             aiService.setAPIKey(value, for: profileID)
+            self.loadedAPIKeySnapshot = value
             if self.keySaveGeneration == generation {
                 self.keySaveTask = nil
             }
@@ -1234,8 +1259,9 @@ struct AIProviderProfileEditor: View {
             keySaveGeneration &+= 1
             keySaveTask?.cancel()
             keySaveTask = nil
-            if hasLoadedKey {
+            if hasLoadedKey && apiKeyInput != loadedAPIKeySnapshot {
                 aiService.setAPIKey(apiKeyInput, for: profileID)
+                loadedAPIKeySnapshot = apiKeyInput
             }
         }
         if profileSaveTask != nil {

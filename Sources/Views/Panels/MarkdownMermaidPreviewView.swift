@@ -11,6 +11,74 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     private static let maxInlinedLocalImages = 12
     private static let maxInlinedImageBytes = 4 * 1024 * 1024
 
+    private struct InlinedImageCacheKey: Hashable, Sendable {
+        let canonicalPath: String
+        let mtime: TimeInterval
+        let size: UInt64
+    }
+
+    private final class InlinedImageDataURICache: @unchecked Sendable {
+        static let shared = InlinedImageDataURICache()
+
+        private struct Entry {
+            let dataURI: String
+            let byteCost: Int
+        }
+
+        private let maxEntries = 24
+        private let maxTotalBytes = 16 * 1024 * 1024
+        private let lock = NSLock()
+        private var entries: [InlinedImageCacheKey: Entry] = [:]
+        private var order: [InlinedImageCacheKey] = []
+        private var totalBytes: Int = 0
+
+        func value(for key: InlinedImageCacheKey) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return entry.dataURI
+        }
+
+        func insert(_ dataURI: String, for key: InlinedImageCacheKey) {
+            let cost = dataURI.utf8.count
+            guard cost <= maxTotalBytes else { return }
+            lock.lock()
+            defer { lock.unlock() }
+
+            if let existing = entries.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - existing.byteCost)
+                if let idx = order.firstIndex(of: key) {
+                    order.remove(at: idx)
+                }
+            }
+
+            let staleKeys = order.filter { $0.canonicalPath == key.canonicalPath }
+            for stale in staleKeys {
+                if let removed = entries.removeValue(forKey: stale) {
+                    totalBytes = max(0, totalBytes - removed.byteCost)
+                }
+                if let idx = order.firstIndex(of: stale) {
+                    order.remove(at: idx)
+                }
+            }
+
+            while !order.isEmpty && (entries.count >= maxEntries || totalBytes + cost > maxTotalBytes) {
+                let oldest = order.removeFirst()
+                if let removed = entries.removeValue(forKey: oldest) {
+                    totalBytes = max(0, totalBytes - removed.byteCost)
+                }
+            }
+
+            entries[key] = Entry(dataURI: dataURI, byteCost: cost)
+            order.append(key)
+            totalBytes += cost
+        }
+    }
+
     public init(markdown: String, palette: IDEColorPalette, baseDirectoryURL: URL? = nil) {
         self.markdown = markdown
         self.palette = palette
@@ -36,7 +104,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
-        context.coordinator.isExpectingInitialLoad = true
+        context.coordinator.pendingInitialLoads += 1
         webView.loadHTMLString(built.html, baseURL: nil)
         return webView
     }
@@ -55,21 +123,21 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
-        context.coordinator.isExpectingInitialLoad = true
+        context.coordinator.pendingInitialLoads += 1
         webView.loadHTMLString(built.html, baseURL: nil)
     }
 
     public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
-        coordinator.isExpectingInitialLoad = false
+        coordinator.pendingInitialLoads = 0
     }
 
     public final class Coordinator: NSObject, WKNavigationDelegate {
         var lastMarkdown: String? = nil
         var lastPaletteID: String? = nil
         var lastBaseURL: URL? = nil
-        var isExpectingInitialLoad: Bool = false
+        var pendingInitialLoads: Int = 0
         var allowsJavaScriptForCurrentDocument: Bool = false
 
         public func webView(
@@ -81,11 +149,11 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             preferences.allowsContentJavaScript = allowsJavaScriptForCurrentDocument
 
             if navigationAction.navigationType == .other,
-               (navigationAction.targetFrame?.isMainFrame ?? true),
-               isExpectingInitialLoad {
+               navigationAction.targetFrame?.isMainFrame == true,
+               pendingInitialLoads > 0 {
                 let urlString = navigationAction.request.url?.absoluteString
                 if urlString == nil || urlString == "about:blank" {
-                    isExpectingInitialLoad = false
+                    pendingInitialLoads = max(0, pendingInitialLoads - 1)
                     decisionHandler(.allow, preferences)
                     return
                 }
@@ -359,6 +427,19 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             return nil
         }
 
+        let mtime = TimeInterval(st.st_mtimespec.tv_sec)
+            + (TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+        let fileSize = UInt64(st.st_size)
+        let cacheKey = InlinedImageCacheKey(
+            canonicalPath: targetCanon,
+            mtime: mtime,
+            size: fileSize
+        )
+        if let cached = InlinedImageDataURICache.shared.value(for: cacheKey) {
+            inlinedImageCount += 1
+            return cached
+        }
+
         guard let handle = try? FileHandle(forReadingFrom: candidate) else {
             return nil
         }
@@ -369,8 +450,12 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             return nil
         }
 
+        let dataURI = "data:\(mimeType);base64,\(data.base64EncodedString())"
+        if UInt64(data.count) == fileSize {
+            InlinedImageDataURICache.shared.insert(dataURI, for: cacheKey)
+        }
         inlinedImageCount += 1
-        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+        return dataURI
     }
 
     private static func sanitizeMarkdownURL(

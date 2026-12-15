@@ -9,7 +9,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { spawn } = require("child_process");
-const { makeSyncReview, syncHasDirtyDocuments } = require("./sync_review");
+const { makeSyncReview, syncHasDirtyDocuments, normalizeFsPath } = require("./sync_review");
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SECRET_STORAGE_KEY = "3012sync.permanentKey";
@@ -146,7 +146,7 @@ function encodeWsFrame(opcode, payloadBuf, masked) {
   return Buffer.concat([header, mask, body]);
 }
 
-function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
+function attachWsDecoder(socket, onMessage, onClose, isClient = false, requireMasked = false) {
   let buf = Buffer.alloc(0);
   let collecting = false;
   let frags = [];
@@ -173,6 +173,12 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
       const fin = (b1 & 0x80) !== 0;
       const opcode = b1 & 0x0f;
       const masked = (b2 & 0x80) !== 0;
+      if (requireMasked && !masked) {
+        try { socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xea]), isClient)); } catch {}
+        try { socket.destroy(); } catch {}
+        fireClose();
+        return;
+      }
       let payloadLen = b2 & 0x7f;
       let offset = 2;
       if (payloadLen === 126) {
@@ -439,10 +445,12 @@ class SyncController {
       return;
     }
 
+    const normAbs = normalizeFsPath(abs, path);
     const openDoc = vscode.workspace.textDocuments.find((d) => {
-      if (d.uri.fsPath === abs) return true;
+      if (!d.uri?.fsPath) return false;
+      if (normalizeFsPath(d.uri.fsPath, path) === normAbs) return true;
       try {
-        return fs.realpathSync(d.uri.fsPath) === abs;
+        return normalizeFsPath(fs.realpathSync(d.uri.fsPath), path) === normAbs;
       } catch {
         return false;
       }
@@ -774,6 +782,11 @@ class SyncController {
             rejectAndClose("Qua nhieu lan thu sai, vui long doi");
             return;
           }
+          if (!msg || typeof msg !== "object") {
+            this.recordLanAuthFailure(remoteIp);
+            rejectAndClose("Sai Khoa Dong Bo");
+            return;
+          }
           const matchedPerm = constantTimeTokenMatch(msg.token, this.permanentKey);
           const matchedPin = Boolean(this.quickPin) && constantTimeTokenMatch(msg.token, this.quickPin);
           const usedQuickPin = !matchedPerm && matchedPin;
@@ -796,7 +809,7 @@ class SyncController {
         clearAuthTimer();
         this.lanClients.delete(client);
         this.updateStatusBar();
-      }, false);
+      }, false, true);
     });
 
     let retriedEphemeral = false;
@@ -944,6 +957,7 @@ class SyncController {
           } catch {
             return;
           }
+          if (!env || typeof env !== "object") return;
           if (env.type === "relay_packet" && typeof env.p === "string") {
             let msg = null;
             try {
@@ -951,7 +965,7 @@ class SyncController {
             } catch {
               return;
             }
-            if (!msg) return;
+            if (!msg || typeof msg !== "object") return;
             await this.handleProtocolMessage(msg, worker.sendApp, null, isPinRoom);
             if (msg.type === "hello") {
               worker.peerOnline = true;
@@ -1045,6 +1059,10 @@ class SyncController {
         const oldTimer = this.changeTimers.get(rel);
         if (oldTimer) clearTimeout(oldTimer);
         const text = ev.document.getText();
+        if (Buffer.byteLength(text, "utf8") > 512 * 1024) {
+          this.changeTimers.delete(rel);
+          return;
+        }
         const t = setTimeout(() => {
           this.changeTimers.delete(rel);
           if (!this.isSuppressed(rel)) {
@@ -1060,7 +1078,9 @@ class SyncController {
         const oldTimer = this.changeTimers.get(rel);
         if (oldTimer) clearTimeout(oldTimer);
         this.changeTimers.delete(rel);
-        this.broadcast({ type: "upsert", path: rel, content: doc.getText() });
+        const text = doc.getText();
+        if (Buffer.byteLength(text, "utf8") > 512 * 1024) return;
+        this.broadcast({ type: "upsert", path: rel, content: text });
       })
     );
 

@@ -431,9 +431,8 @@ public enum OnDeviceAgentPolicyEvaluator {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains(" "),
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r"),
-              !trimmed.contains("\t") else {
+              !trimmed.contains("\\"),
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
             return false
         }
         guard let components = URLComponents(string: trimmed),
@@ -464,8 +463,12 @@ public enum OnDeviceAgentPolicyEvaluator {
             "ip6-localhost",
             "ip6-loopback",
             "metadata",
+            "metadata.goog",
             "metadata.google.internal",
-            "instance-data"
+            "instance-data",
+            "kubernetes",
+            "kubernetes.default",
+            "kubernetes.default.svc"
         ]
         if blockedExactHosts.contains(host) {
             return false
@@ -477,7 +480,10 @@ public enum OnDeviceAgentPolicyEvaluator {
             ".localdomain",
             ".home.arpa",
             ".lan",
-            ".intranet"
+            ".intranet",
+            ".kubernetes",
+            ".corp",
+            ".localnet"
         ]
         if blockedSuffixes.contains(where: { host.hasSuffix($0) }) {
             return false
@@ -498,9 +504,9 @@ public enum OnDeviceAgentPolicyEvaluator {
             return !isPrivateOrReservedIPv4(octets)
         }
 
-        // Public DNS hostname must contain at least one dot and valid labels
+        // Public DNS hostname must contain at least one dot, valid labels, and an alphabetic TLD
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.count >= 2 else { return false }
+        guard labels.count >= 2, let tld = labels.last else { return false }
         for label in labels {
             guard !label.isEmpty, label.count <= 63 else { return false }
             if label.hasPrefix("-") || label.hasSuffix("-") { return false }
@@ -510,6 +516,9 @@ public enum OnDeviceAgentPolicyEvaluator {
                     || scalar == "-"
                 if !ok { return false }
             }
+        }
+        guard tld.unicodeScalars.contains(where: { $0.value >= 97 && $0.value <= 122 }) else {
+            return false
         }
         return true
     }

@@ -17,7 +17,6 @@ public struct SettingsAndThemesSheet: View {
     @State private var copiedTelegram: Bool = false
     @State private var copiedWatchdogReport: Bool = false
     @State private var themeImportMessage: String? = nil
-    @State private var pendingDismissAction: (() -> Void)? = nil
 
     public init(
         preferences: EditorPreferences,
@@ -43,7 +42,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.8.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.9.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -215,6 +214,7 @@ public struct SettingsAndThemesSheet: View {
                     )
 
                     Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
                         UIApplication.shared.open(IDEAuthorInfo.telegramURL)
                     } label: {
                         Label(
@@ -245,6 +245,7 @@ public struct SettingsAndThemesSheet: View {
                     }
 
                     Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
                         UIApplication.shared.open(IDEAuthorInfo.githubRepoURL)
                     } label: {
                         Label(
@@ -526,8 +527,7 @@ public struct SettingsAndThemesSheet: View {
                     )
 
                     Button {
-                        pendingDismissAction = onOpenDaemonManager
-                        dismiss()
+                        onOpenDaemonManager()
                     } label: {
                         HStack {
                             Label(
@@ -616,13 +616,6 @@ public struct SettingsAndThemesSheet: View {
             }
             .sheet(isPresented: $showThemeStudio) {
                 ThemeStudioEditorSheet(preferences: preferences)
-            }
-            .onDisappear {
-                guard let action = pendingDismissAction else { return }
-                pendingDismissAction = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    action()
-                }
             }
         }
     }

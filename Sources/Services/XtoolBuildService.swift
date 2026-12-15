@@ -238,7 +238,7 @@ public final class XtoolBuildService: ObservableObject {
         }
         let pkgSwift = rootURL.appendingPathComponent("Package.swift")
         if fm.fileExists(atPath: pkgSwift.path),
-           let pkgText = try? String(contentsOf: pkgSwift, encoding: .utf8) {
+           let pkgText = Self.readBoundedRegularUTF8String(at: pkgSwift, maxBytes: 4 * 1024 * 1024) {
             if pkgText.contains(".iOS(") || pkgText.contains("SwiftUI") || pkgText.contains("UIKit") {
                 return true
             }
@@ -259,7 +259,7 @@ public final class XtoolBuildService: ObservableObject {
             hasPackageSwift: fm.fileExists(atPath: packageURL.path)
         )
 
-        if let ymlText = try? String(contentsOf: xtoolURL, encoding: .utf8) {
+        if let ymlText = Self.readBoundedRegularUTF8String(at: xtoolURL, maxBytes: 4 * 1024 * 1024) {
             let lines = ymlText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
             var inExtensions = false
             var extCount = 0
@@ -288,7 +288,7 @@ public final class XtoolBuildService: ObservableObject {
         }
 
         if summary.productName.isEmpty,
-           let pkgText = try? String(contentsOf: packageURL, encoding: .utf8) {
+           let pkgText = Self.readBoundedRegularUTF8String(at: packageURL, maxBytes: 4 * 1024 * 1024) {
             let libraries = Self.extractSwiftPackageLibraryNames(from: pkgText)
             if let first = libraries.first {
                 summary.productName = first
@@ -656,6 +656,10 @@ public final class XtoolBuildService: ObservableObject {
         for entry in files {
             let dest = root.appendingPathComponent(entry.relPath)
             try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard Self.isSafeNonSymlinkWriteTarget(dest) else {
+                buildStatusText = "Từ chối ghi đè symlink không hợp lệ: \(entry.relPath)"
+                continue
+            }
             do {
                 try entry.content.write(to: dest, atomically: true, encoding: .utf8)
                 syncOpenTab(in: workspace, fileURL: dest, content: entry.content)
@@ -686,7 +690,7 @@ public final class XtoolBuildService: ObservableObject {
         let xtoolURL = rootURL.appendingPathComponent("xtool.yml")
 
         guard fm.fileExists(atPath: packageURL.path),
-              let pkgContent = try? String(contentsOf: packageURL, encoding: .utf8) else {
+              let pkgContent = Self.readBoundedRegularUTF8String(at: packageURL, maxBytes: 4 * 1024 * 1024) else {
             return isEnglish
                 ? "Package.swift not found in project root."
                 : "Chưa tìm thấy Package.swift ở thư mục gốc."
@@ -714,6 +718,11 @@ public final class XtoolBuildService: ObservableObject {
                 }
             }
             let generatedText = generatedLines.joined(separator: "\n") + "\n"
+            guard Self.isSafeNonSymlinkWriteTarget(xtoolURL) else {
+                return isEnglish
+                    ? "Refused to write xtool.yml because target is a symlink or non-regular file."
+                    : "Từ chối ghi xtool.yml vì đích là symlink hoặc không phải tệp thường."
+            }
             do {
                 try generatedText.write(to: xtoolURL, atomically: true, encoding: .utf8)
                 syncOpenTab(in: workspace, fileURL: xtoolURL, content: generatedText)
@@ -732,7 +741,7 @@ public final class XtoolBuildService: ObservableObject {
             }
         }
 
-        guard let rawYAML = try? String(contentsOf: xtoolURL, encoding: .utf8) else {
+        guard let rawYAML = Self.readBoundedRegularUTF8String(at: xtoolURL, maxBytes: 4 * 1024 * 1024) else {
             return isEnglish ? "Failed to read xtool.yml." : "Không đọc được xtool.yml."
         }
 
@@ -768,6 +777,11 @@ public final class XtoolBuildService: ObservableObject {
         if !hasProduct { lines.append("product: \(primaryProduct)") }
 
         let updatedYAML = lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
+        guard Self.isSafeNonSymlinkWriteTarget(xtoolURL) else {
+            return isEnglish
+                ? "Refused to update xtool.yml because target is a symlink or non-regular file."
+                : "Từ chối cập nhật xtool.yml vì đích là symlink hoặc không phải tệp thường."
+        }
         do {
             try updatedYAML.write(to: xtoolURL, atomically: true, encoding: .utf8)
             syncOpenTab(in: workspace, fileURL: xtoolURL, content: updatedYAML)
@@ -962,7 +976,9 @@ public final class XtoolBuildService: ObservableObject {
         let product = summary.productName.isEmpty ? workspaceRoot.lastPathComponent : summary.productName
         let workflowPath = workspaceRoot.appendingPathComponent(".github/workflows/build-xtool-ipa.yml")
         try? fm.createDirectory(at: workflowPath.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? Self.githubWorkflowTemplate(productName: product).write(to: workflowPath, atomically: true, encoding: .utf8)
+        if Self.isSafeNonSymlinkWriteTarget(workflowPath) {
+            try? Self.githubWorkflowTemplate(productName: product).write(to: workflowPath, atomically: true, encoding: .utf8)
+        }
 
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanXtoolZipData(workspaceRoot: workspaceRoot)
@@ -979,6 +995,11 @@ public final class XtoolBuildService: ObservableObject {
         try? fm.createDirectory(at: packagesDir, withIntermediateDirectories: true)
         let archiveName = "\(workspaceRoot.lastPathComponent)-xtool.zip"
         let outURL = packagesDir.appendingPathComponent(archiveName)
+        guard Self.isSafeNonSymlinkWriteTarget(outURL) else {
+            appendLog("[3012 xtool] Từ chối ghi .zip vì đích là symlink không hợp lệ.\n", runner: runner)
+            buildStatusText = "Lỗi ghi file"
+            return
+        }
         do {
             try zipData.write(to: outURL, options: .atomic)
             appendLog("[3012 xtool] Đã tạo .github/workflows/build-xtool-ipa.yml và đóng gói tại packages/\(archiveName).\n", runner: runner)
@@ -1078,7 +1099,7 @@ public final class XtoolBuildService: ObservableObject {
         guard !isSymbolicLinkViaLstat(plistURL),
               isContained(url: plistURL, inside: canonWorkRoot),
               isContained(url: plistURL, inside: canonBundle),
-              let plistData = try? Data(contentsOf: plistURL),
+              let plistData = readBoundedRegularFileData(at: plistURL, maxBytes: 4 * 1024 * 1024),
               var plistDict = try PropertyListSerialization.propertyList(from: plistData, options: .mutableContainersAndLeaves, format: nil) as? [String: Any],
               let execName = plistDict["CFBundleExecutable"] as? String,
               !execName.isEmpty,
@@ -1097,7 +1118,7 @@ public final class XtoolBuildService: ObservableObject {
             throw XtoolInjectionError.executableMissing("Thiếu file thực thi chính '\(execName)' trong .app.")
         }
 
-        if let dylibBytes = try? Data(contentsOf: dylibURL),
+        if let dylibBytes = readBoundedRegularFileData(at: dylibURL, maxBytes: 64 * 1024 * 1024),
            dylibBytes.range(of: Data("CydiaSubstrate".utf8)) != nil
            || dylibBytes.range(of: Data("libsubstrate".utf8)) != nil {
             onProgress("• Lưu ý Non-JB: \(dylibURL.lastPathComponent) tham chiếu CydiaSubstrate/libsubstrate — hãy nhúng kèm libsubstrate/ElleKit hoặc dùng dylib thuần UIKit.")
@@ -1117,6 +1138,9 @@ public final class XtoolBuildService: ObservableObject {
             plistModified = true
         }
         if plistModified {
+            guard isSafeNonSymlinkWriteTarget(plistURL) else {
+                throw XtoolInjectionError.invalidIPA("Info.plist đích là symlink hoặc không phải tệp thường.")
+            }
             let encodedPlist = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .binary, options: 0)
             try encodedPlist.write(to: plistURL, options: .atomic)
             onProgress("• Đã cập nhật Info.plist (BundleID / DisplayName)")
@@ -1157,10 +1181,13 @@ public final class XtoolBuildService: ObservableObject {
         onProgress("• Đã sao chép \(dylibFileName) vào Frameworks/")
 
         // Patch 64-bit Mach-O executable with LC_LOAD_DYLIB
-        var binaryData = try Data(contentsOf: executableURL)
+        var binaryData = try readBoundedRegularFileDataThrowing(at: executableURL, maxBytes: 128 * 1024 * 1024)
         let patchStatus = try patchMachOLoadDylib(data: &binaryData, dylibInstallPath: loadCommandPath)
         switch patchStatus {
         case .inserted(let sliceCount, let path):
+            guard isSafeNonSymlinkWriteTarget(executableURL) else {
+                throw XtoolInjectionError.invalidMachO("File thực thi đích là symlink hoặc không phải tệp thường.")
+            }
             try binaryData.write(to: executableURL, options: .atomic)
             onProgress("• Đã chèn LC_LOAD_DYLIB (\(sliceCount) slice) -> \(path)")
         case .alreadyPresent(let path):
@@ -1233,21 +1260,38 @@ public final class XtoolBuildService: ObservableObject {
         let magicBE = readUInt32BE(data, at: 0)
         if magicBE == 0xcafebabe { // FAT_MAGIC (Big-Endian header; 0xbebafeca when read LE)
             let archCount = Int(readUInt32BE(data, at: 4))
-            guard archCount > 0 && archCount <= 16, data.count >= 8 + archCount * 20 else {
+            let fatHeaderEnd = 8 + archCount * 20
+            guard archCount > 0 && archCount <= 16, data.count >= fatHeaderEnd else {
                 throw XtoolInjectionError.invalidMachO("Header Fat Binary không hợp lệ.")
             }
-            var patchedSlices = 0
-            var alreadyHad = false
+            var slices: [(offset: Int, end: Int)] = []
+            slices.reserveCapacity(archCount)
             for idx in 0..<archCount {
                 let archBase = 8 + idx * 20
                 let sliceOffset = Int(readUInt32BE(data, at: archBase + 8))
                 let sliceSize = Int(readUInt32BE(data, at: archBase + 12))
-                guard sliceOffset >= 0, sliceSize >= 32, sliceOffset <= data.count, sliceSize <= data.count - sliceOffset else { continue }
-                if readUInt32LE(data, at: sliceOffset) == 0xfeedfacf {
+                guard sliceOffset >= fatHeaderEnd,
+                      sliceSize >= 32,
+                      sliceOffset <= data.count,
+                      sliceSize <= data.count - sliceOffset else {
+                    throw XtoolInjectionError.invalidMachO("Slice Fat Binary có offset/kích thước không hợp lệ hoặc chồng lên fat header.")
+                }
+                slices.append((offset: sliceOffset, end: sliceOffset + sliceSize))
+            }
+            let sortedSlices = slices.sorted { $0.offset < $1.offset }
+            for idx in 1..<sortedSlices.count {
+                guard sortedSlices[idx].offset >= sortedSlices[idx - 1].end else {
+                    throw XtoolInjectionError.invalidMachO("Các slice trong Fat Binary bị chồng lấp nhau.")
+                }
+            }
+            var patchedSlices = 0
+            var alreadyHad = false
+            for slice in slices {
+                if readUInt32LE(data, at: slice.offset) == 0xfeedfacf {
                     let inserted = try patchSingleSlice64(
                         data: &data,
-                        sliceOffset: sliceOffset,
-                        sliceLimit: sliceOffset + sliceSize,
+                        sliceOffset: slice.offset,
+                        sliceLimit: slice.end,
                         dylibInstallPath: dylibInstallPath
                     )
                     if inserted {
@@ -1285,6 +1329,7 @@ public final class XtoolBuildService: ObservableObject {
         let commandsStart = sliceOffset + headerSize
         guard ncmds >= 0,
               sizeofcmds >= 0,
+              sizeofcmds % 8 == 0,
               sizeofcmds <= sliceLimit - commandsStart,
               ncmds <= sizeofcmds / 8,
               ncmds < Int(UInt32.max) else {
@@ -1296,10 +1341,14 @@ public final class XtoolBuildService: ObservableObject {
         var cursor = commandsStart
         var minSectionOffset = sliceLimit - sliceOffset
         for _ in 0..<ncmds {
-            guard cursor + 8 <= commandsEnd else { break }
+            guard cursor + 8 <= commandsEnd else {
+                throw XtoolInjectionError.invalidMachO("Bảng Load Commands Mach-O bị cắt cụt.")
+            }
             let cmd = readUInt32LE(data, at: cursor)
             let cmdSize = Int(readUInt32LE(data, at: cursor + 4))
-            guard cmdSize >= 8 && cursor + cmdSize <= commandsEnd else { break }
+            guard cmdSize >= 8 && cursor + cmdSize <= commandsEnd else {
+                throw XtoolInjectionError.invalidMachO("Kích thước Load Command Mach-O không hợp lệ (\(cmdSize)).")
+            }
 
             // LC_ENCRYPTION_INFO (0x21) | LC_ENCRYPTION_INFO_64 (0x2c): reject FairPlay-encrypted binaries
             if (cmd == 0x00000021 || cmd == 0x0000002c), cmdSize >= 20 {
@@ -1423,6 +1472,47 @@ public final class XtoolBuildService: ObservableObject {
         return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
     }
 
+    private nonisolated static func readBoundedRegularFileData(at url: URL, maxBytes: Int) -> Data? {
+        try? readBoundedRegularFileDataThrowing(at: url, maxBytes: maxBytes)
+    }
+
+    private nonisolated static func readBoundedRegularFileDataThrowing(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw XtoolInjectionError.invalidIPA("Không thể mở tệp thường an toàn: \(url.lastPathComponent)")
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            throw XtoolInjectionError.invalidIPA("Từ chối đọc tệp không phải tệp thường: \(url.lastPathComponent)")
+        }
+        guard st.st_size <= Int64(maxBytes) else {
+            throw XtoolInjectionError.invalidIPA("Tệp vượt quá giới hạn kích thước (\(maxBytes / (1024 * 1024)) MiB): \(url.lastPathComponent)")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes else {
+            throw XtoolInjectionError.invalidIPA("Tệp vượt quá giới hạn kích thước (\(maxBytes / (1024 * 1024)) MiB): \(url.lastPathComponent)")
+        }
+        return data
+    }
+
+    private nonisolated static func readBoundedRegularUTF8String(at url: URL, maxBytes: Int = 4 * 1024 * 1024) -> String? {
+        guard let data = readBoundedRegularFileData(at: url, maxBytes: maxBytes) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private nonisolated static func isSafeNonSymlinkWriteTarget(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+        }
+        return errno == ENOENT
+    }
+
     private nonisolated static func isContained(url: URL, inside canonicalRoot: String) -> Bool {
         let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
         let canon = WorkspaceManager.canonicalPath(url)
@@ -1482,6 +1572,8 @@ public final class XtoolBuildService: ObservableObject {
 
     nonisolated private static func createCleanXtoolZipData(workspaceRoot: URL) -> Data? {
         let fm = FileManager.default
+        let maxTotalZipBytes: Int64 = 128 * 1024 * 1024
+        var stagedBytes: Int64 = 0
         let stageID = UUID().uuidString
         let stageParent = fm.temporaryDirectory.appendingPathComponent("3012_xstage_\(stageID)", isDirectory: true)
         let projectStage = stageParent.appendingPathComponent(workspaceRoot.lastPathComponent, isDirectory: true)
@@ -1530,6 +1622,16 @@ public final class XtoolBuildService: ObservableObject {
                     if isDir {
                         try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
                     } else {
+                        var itemStat = Darwin.stat()
+                        guard Darwin.lstat(url.path, &itemStat) == 0,
+                              (UInt32(itemStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                              itemStat.st_size >= 0 else {
+                            continue
+                        }
+                        guard itemStat.st_size <= maxTotalZipBytes - stagedBytes else {
+                            return nil
+                        }
+                        stagedBytes += itemStat.st_size
                         try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try fm.copyItem(at: url, to: targetURL)
                     }
@@ -1537,7 +1639,7 @@ public final class XtoolBuildService: ObservableObject {
             }
 
             try fm.zipItem(at: projectStage, to: destZip, shouldKeepParent: true)
-            return try Data(contentsOf: destZip)
+            return readBoundedRegularFileData(at: destZip, maxBytes: Int(maxTotalZipBytes))
         } catch {
             return nil
         }
@@ -1611,6 +1713,7 @@ public final class XtoolBuildService: ObservableObject {
         \t\t<key>NSExtensionPointIdentifier</key>
         \t\t<string>com.apple.widgetkit-extension</string>
         \t</dict>
+        </dict>
         </plist>
         """
     }

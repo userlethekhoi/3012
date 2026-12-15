@@ -1299,7 +1299,8 @@ struct AIChatMessageRow: View {
                                 icon: "xmark",
                                 tone: .destructive,
                                 theme: theme,
-                                height: 26
+                                height: 26,
+                                isDisabled: isApplyingEdits
                             ) {
                                 onRejectAllEdits()
                             }

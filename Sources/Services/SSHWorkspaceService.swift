@@ -469,7 +469,7 @@ public final class SSHWorkspaceService: ObservableObject {
                 let pwd = passwordOverride ?? KeychainVault.loadString(forKey: profile.keychainPasswordKey) ?? ""
                 authMethod = .passwordBased(username: profile.username, password: pwd)
             case .generatedEd25519:
-                let keyPair = KeychainVault.generateOrLoadDeviceEd25519Key()
+                let keyPair = try KeychainVault.loadOrGenerateDeviceEd25519Key()
                 let privKey = try Curve25519.Signing.PrivateKey(rawRepresentation: keyPair.rawPrivateKey)
                 authMethod = .ed25519(username: profile.username, privateKey: privKey)
             }
@@ -611,8 +611,8 @@ public final class SSHWorkspaceService: ObservableObject {
                 data.append(contentsOf: chunk.readableBytesView)
                 offset += UInt64(count)
             }
-        } catch let status as SFTPMessage.Status where status.errorCode == .eof {
-            // Normal EOF
+        } catch SFTPError.errorStatus(let status) where status.errorCode.rawValue == 1 {
+            // Normal EOF (SSH_FX_EOF = 1)
         }
         return data
     }
@@ -1239,7 +1239,7 @@ public final class SSHWorkspaceService: ObservableObject {
         } else {
             bodyCommand = command
         }
-        let marker = "__3012_EXIT:"
+        let marker = "__3012_EXIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: "")):"
         let wrapped = "(\n\(bodyCommand)\n); printf '\\n\(marker)%d__' $?"
         let clampedSeconds = max(1, Int(ceil(timeoutSeconds)))
         do {
@@ -1252,12 +1252,12 @@ public final class SSHWorkspaceService: ObservableObject {
             )
             let raw = String(buffer: buffer)
             guard let markerRange = raw.range(of: marker, options: .backwards) else {
-                return (raw, 0)
+                return (raw, -1)
             }
             let body = String(raw[..<markerRange.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
             let afterMarker = raw[markerRange.upperBound...]
             let codeStr = afterMarker.prefix { $0.isNumber || $0 == "-" }
-            let exitCode = Int(codeStr) ?? 0
+            let exitCode = Int(codeStr) ?? -1
             return (body, exitCode)
         } catch let failed as SSHClient.CommandFailed {
             return ("[Process exited with code \(failed.exitCode)]", Int(failed.exitCode))
@@ -1277,7 +1277,7 @@ public final class SSHWorkspaceService: ObservableObject {
         guard let client = sshClient else {
             return "Chưa kết nối SSH tới VPS."
         }
-        let marker = "__3012_EXIT:"
+        let marker = "__3012_EXIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: "")):"
         let wrapped = "(\n\(command)\n); printf '\\n\(marker)%d__' $?"
         do {
             let buffer = try await executeSSHExecWithTimeout(
@@ -1293,7 +1293,7 @@ public final class SSHWorkspaceService: ObservableObject {
             let body = String(raw[..<markerRange.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
             let afterMarker = raw[markerRange.upperBound...]
             let codeStr = afterMarker.prefix { $0.isNumber || $0 == "-" }
-            let exitCode = Int(codeStr) ?? 0
+            let exitCode = Int(codeStr) ?? -1
             if exitCode == 0 {
                 return body
             }
@@ -1384,7 +1384,7 @@ public final class SSHWorkspaceService: ObservableObject {
         }
 
         let script = "cd \(dirEsc) && GIT_TERMINAL_PROMPT=0 git \(argsJoined)"
-        let marker = "__3012_EXIT:"
+        let marker = "__3012_EXIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: "")):"
         let wrapped = "(\n\(script)\n); printf '\\n\(marker)%d__' $?"
         do {
             let buffer = try await executeSSHExecWithTimeout(
@@ -1395,12 +1395,12 @@ public final class SSHWorkspaceService: ObservableObject {
             )
             let raw = String(buffer: buffer)
             guard let markerRange = raw.range(of: marker, options: .backwards) else {
-                return (0, raw)
+                return (-1, raw)
             }
             let body = String(raw[..<markerRange.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
             let afterMarker = raw[markerRange.upperBound...]
             let codeStr = afterMarker.prefix { $0.isNumber || $0 == "-" }
-            let exitCode = Int(codeStr) ?? 0
+            let exitCode = Int(codeStr) ?? -1
             return (exitCode, body)
         } catch let failed as SSHClient.CommandFailed {
             return (Int(failed.exitCode), "[Process exited with code \(failed.exitCode)]")
@@ -1576,10 +1576,12 @@ public final class SSHWorkspaceService: ObservableObject {
             }
         } catch {
             let cancelled = Task.isCancelled
+            let cleanupRemote = remote
+            let wasLaunched = launched
             // Unstructured cleanup is intentionally not cancelled with the caller's task.
             let acknowledged = await Task { @MainActor () -> Bool in
-                guard let remote, self.connectionEpoch == epoch else { return false }
-                if launched {
+                guard let remote = cleanupRemote, self.connectionEpoch == epoch else { return false }
+                if wasLaunched {
                     let until = Date().addingTimeInterval(8)
                     repeat {
                         guard self.connectionEpoch == epoch else { return false }
@@ -1735,11 +1737,11 @@ public final class SSHWorkspaceService: ObservableObject {
                         writeCont.finish()
                         writerTask.cancel()
                     }
-                    await MainActor.run {
+                    let isActivePTY = await MainActor.run { () -> Bool in
                         guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else {
                             writeCont.finish()
                             writerTask.cancel()
-                            return
+                            return false
                         }
                         self.ptyStdinWriter = outbound
                         self.ptyWriteContinuation = writeCont
@@ -1750,7 +1752,9 @@ public final class SSHWorkspaceService: ObservableObject {
                         for cmd in queued {
                             self.sendPTYCommand(cmd)
                         }
+                        return true
                     }
+                    guard isActivePTY else { return }
                     for try await chunk in inbound {
                         switch chunk {
                         case .stdout(let buf), .stderr(let buf):

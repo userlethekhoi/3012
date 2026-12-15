@@ -83,6 +83,86 @@ enum ProjectAgentFailure: LocalizedError {
 
 /// Shared by checkpoint and test staging code. Resolves symlinks before checking containment.
 enum ProjectFileAccess {
+    private static let protectedSegments: Set<String> = [
+        ".git", ".git-credentials", ".3012meta", ".3012", ".3012vault",
+        ".3012baseline.json", ".3012deleted.json"
+    ]
+    private static let safeEnvSuffixes: Set<String> = [
+        ".env.example", ".env.sample", ".env.template", ".env.dist"
+    ]
+    private static let exactSensitiveNames: Set<String> = [
+        ".env", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml",
+        ".npmrc", ".pypirc", ".netrc", "service-account.json", "serviceaccount.json",
+        "google-services.json", "googleservice-info.plist", "auth.json", ".htpasswd"
+    ]
+    private static let sensitiveExtensions: Set<String> = [
+        "pem", "key", "p12", "pfx", "p8", "jks", "keystore",
+        "mobileprovision", "provisionprofile", "kdbx", "ovpn"
+    ]
+    private static let sensitiveKeyPrefixes: [String] = [
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"
+    ]
+
+    static func normalizedSegment(_ raw: Substring) -> String {
+        var clean = raw.lowercased()
+        while clean.hasSuffix(".") || clean.hasSuffix(" ") {
+            clean.removeLast()
+        }
+        return clean
+    }
+
+    static func hasProtectedSegment(_ rawPath: String) -> Bool {
+        let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+        for part in normalized.split(separator: "/", omittingEmptySubsequences: true) {
+            if protectedSegments.contains(normalizedSegment(part)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isSensitivePath(_ rawPath: String) -> Bool {
+        let normalized = rawPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !normalized.isEmpty else { return false }
+
+        let components = normalized
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { normalizedSegment($0) }
+        guard let fileName = components.last, !fileName.isEmpty else { return false }
+
+        if components.contains(where: { protectedSegments.contains($0) }) {
+            return true
+        }
+        if safeEnvSuffixes.contains(fileName) {
+            return false
+        }
+        if components.contains(".ssh") || components.contains(".aws") {
+            return !fileName.hasSuffix(".pub")
+        }
+        if exactSensitiveNames.contains(fileName) {
+            return true
+        }
+        if fileName.hasPrefix(".env.") {
+            return true
+        }
+        if !fileName.hasSuffix(".pub") {
+            for prefix in sensitiveKeyPrefixes {
+                if fileName == prefix || fileName.hasPrefix(prefix + ".") {
+                    return true
+                }
+            }
+        }
+        if let dotIdx = fileName.lastIndex(of: ".") {
+            let ext = String(fileName[fileName.index(after: dotIdx)...])
+            if sensitiveExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+
     static func target(_ path: String, root: URL) throws -> URL {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0"),
@@ -191,6 +271,10 @@ actor ProjectAgentRepository {
         guard Set(changes.map(\.path)).count == changes.count else { throw ProjectAgentFailure.invalidPath("Duplicate file") }
         var bytes = 0
         for change in changes {
+            guard !ProjectFileAccess.isSensitivePath(change.path),
+                  !ProjectFileAccess.hasProtectedSegment(change.path) else {
+                throw ProjectAgentFailure.invalidPath(change.path)
+            }
             guard (change.before?.utf8.count ?? 0) <= 2 * 1024 * 1024,
                   (change.after?.utf8.count ?? 0) <= 2 * 1024 * 1024 else { throw ProjectAgentFailure.limit("2 MiB per checkpoint text file") }
             bytes += (change.before?.utf8.count ?? 0) + (change.after?.utf8.count ?? 0)
@@ -203,6 +287,12 @@ actor ProjectAgentRepository {
     }
 
     func apply(changes: [ProjectFileChange], label: String, messageID: UUID?, editIDs: [UUID]) throws -> ProjectCheckpoint {
+        for change in changes {
+            guard !ProjectFileAccess.isSensitivePath(change.path),
+                  !ProjectFileAccess.hasProtectedSegment(change.path) else {
+                throw ProjectAgentFailure.invalidPath(change.path)
+            }
+        }
         if try checkpoints().contains(where: { $0.state == .prepared || $0.state == .recoveryRequired }) {
             throw ProjectAgentFailure.recovery("Restore the unfinished checkpoint before applying more edits")
         }
@@ -355,7 +445,8 @@ enum AgentTestProposal {
 }
 
 enum AgentTestSnapshot {
-    static let excluded: Set<String> = [".git", ".theos", ".build", ".swiftpm", "node_modules", "DerivedData", "__pycache__", ".venv", "venv", "packages", ".3012meta", ".env", ".ssh", ".aws", ".npmrc", ".pypirc", ".netrc"]
+    static let excluded: Set<String> = [".git", ".theos", ".build", ".swiftpm", "node_modules", "DerivedData", "__pycache__", ".venv", "venv", "packages", ".3012meta", ".3012", ".3012vault", ".env", ".ssh", ".aws", ".npmrc", ".pypirc", ".netrc"]
+    private static let excludedLowercased: Set<String> = Set(excluded.map { $0.lowercased() })
 
     static func create(root: URL, destination: URL) throws -> [String] {
         let fm = FileManager.default
@@ -369,9 +460,15 @@ enum AgentTestSnapshot {
         let prefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : (resolvedRoot.path + "/")
         for case let url as URL in enumerator {
             let name = url.lastPathComponent
+            let lowerName = name.lowercased()
+            let normalizedName = ProjectFileAccess.normalizedSegment(name[...])
             let attributes = try fm.attributesOfItem(atPath: url.path)
             let type = attributes[.type] as? FileAttributeType
-            if excluded.contains(name) || name.hasPrefix(".env.") || name.hasPrefix(".3012-agent-") {
+            if excludedLowercased.contains(lowerName)
+                || excludedLowercased.contains(normalizedName)
+                || lowerName.hasPrefix(".env.")
+                || lowerName.hasPrefix(".3012")
+                || ProjectFileAccess.isSensitivePath(name) {
                 if type == .typeDirectory { enumerator.skipDescendants() }
                 continue
             }
@@ -389,6 +486,7 @@ enum AgentTestSnapshot {
             let resolvedURLPath = url.resolvingSymlinksInPath().standardizedFileURL.path
             guard resolvedURLPath.hasPrefix(prefix) else { throw ProjectAgentFailure.invalidPath(name) }
             let path = String(resolvedURLPath.dropFirst(prefix.count))
+            if ProjectFileAccess.isSensitivePath(path) { continue }
             _ = try ProjectFileAccess.target(path, root: resolvedRoot)
             let target = try ProjectFileAccess.target(path, root: destination)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)

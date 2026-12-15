@@ -12,6 +12,9 @@ on:
       - '.github/workflows/build-server.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   integration:
     name: Docker image + API end-to-end build (Ubuntu x86_64)

@@ -101,7 +101,7 @@ enum RunnerResponse {
         #if canImport(CoreFoundation)
         if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
         #else
-        if type(of: raw as Any) == Bool.self { return nil }
+        if raw is Bool { return nil }
         #endif
         if let number = raw as? Int { return number }
         if let text = raw as? String { return Int(text) }

@@ -110,6 +110,7 @@ public struct FileTimelineSheet: View {
     public var onRestoreContent: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var vault = BiometricVaultService.shared
 
     public init(
         fileURL: URL,
@@ -138,11 +139,13 @@ public struct FileTimelineSheet: View {
                         .foregroundColor(.secondary)
                     Spacer()
                     Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
                         timelineService.recordSnapshot(for: fileURL, content: currentContent, label: "Manual Checkpoint")
                     } label: {
                         Label("Tạo mốc ngay", systemImage: "plus.circle.fill")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
+                    .disabled(vault.isLocked)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -188,6 +191,7 @@ public struct FileTimelineSheet: View {
                             HStack {
                                 Spacer()
                                 IDEPillButton(prominence: .prominent, tint: .blue) {
+                                    guard !BiometricVaultService.shared.isLocked else { return }
                                     onRestoreContent(snap.content)
                                     dismiss()
                                 } label: {
@@ -197,6 +201,7 @@ public struct FileTimelineSheet: View {
                                     }
                                     .font(.system(size: 12, weight: .semibold))
                                 }
+                                .disabled(vault.isLocked)
                             }
                         }
                         .padding(.vertical, 4)

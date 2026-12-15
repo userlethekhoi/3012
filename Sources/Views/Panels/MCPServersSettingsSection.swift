@@ -1,34 +1,28 @@
 import Foundation
 import SwiftUI
 
-private enum MCPServerSheetMode: Identifiable {
-    case add
-    case edit(MCPServerConfig)
-
-    var id: String {
-        switch self {
-        case .add:
-            return "add-mcp-server"
-        case .edit(let config):
-            return "edit-\(config.id.uuidString)"
-        }
-    }
-}
-
 /// Embedded `List`/`Form` section for managing remote HTTPS MCP (Model Context Protocol) servers.
 public struct MCPServersSettingsSection: View {
     @ObservedObject private var mcpService = MCPClientService.shared
-    @State private var activeSheet: MCPServerSheetMode? = nil
     @State private var refreshingServerIDs: Set<UUID> = []
 
-    public init() {}
+    public let onRequestAddServer: () -> Void
+    public let onRequestEditServer: (MCPServerConfig) -> Void
+
+    public init(
+        onRequestAddServer: @escaping () -> Void = {},
+        onRequestEditServer: @escaping (MCPServerConfig) -> Void = { _ in }
+    ) {
+        self.onRequestAddServer = onRequestAddServer
+        self.onRequestEditServer = onRequestEditServer
+    }
 
     public var body: some View {
         Section {
             // Top Action Row (+ Add & Refresh All)
             HStack(spacing: 8) {
                 IDEPillButton(prominence: .prominent, tint: .accentColor) {
-                    activeSheet = .add
+                    onRequestAddServer()
                 } label: {
                     Image(systemName: "plus")
                     Text(L10n.tr("Thêm", "Add"))
@@ -86,14 +80,6 @@ public struct MCPServersSettingsSection: View {
                     "Public HTTPS endpoints only (localhost/private IPs blocked by SSRF Guard). Auth tokens are stored encrypted in iOS Keychain; non-read-only tools require approval."
                 )
             )
-        }
-        .sheet(item: $activeSheet) { mode in
-            switch mode {
-            case .add:
-                AddEditMCPServerSheet(existingServer: nil)
-            case .edit(let config):
-                AddEditMCPServerSheet(existingServer: config)
-            }
         }
     }
 
@@ -189,7 +175,7 @@ public struct MCPServersSettingsSection: View {
                 .disabled(isServerBusy)
 
                 Button {
-                    activeSheet = .edit(server)
+                    onRequestEditServer(server)
                 } label: {
                     Image(systemName: "pencil")
                         .font(.system(size: 13.5, weight: .semibold))

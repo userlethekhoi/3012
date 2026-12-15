@@ -111,12 +111,7 @@ public struct OpenFolderHubSheet: View {
                     Section {
                         Button {
                             guard !BiometricVaultService.shared.isLocked else { return }
-                            let openRepos = onOpenGitHubRepos
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                guard !BiometricVaultService.shared.isLocked else { return }
-                                openRepos?()
-                            }
+                            onOpenGitHubRepos?()
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "arrow.triangle.branch")

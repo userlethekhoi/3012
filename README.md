@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.8.0-2563eb?style=flat-square" alt="Version v9.8.0" />
+    <img src="https://img.shields.io/badge/Version-v9.9.0-2563eb?style=flat-square" alt="Version v9.9.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.8.0** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.9.0** (Build `51`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.8.0 — Pass 3 Deep Security, Isolation, Runtime & UI Hardening
+### Điểm mới nổi bật trên v9.9.0 (Build 51) — Pass 4 Deep Security & Stability Hardening
+- **Gia cố E2EE PC Sync Relay & Companion (`sync.mjs` / `sync_review.js` / VS Code Extension):** Bổ sung chuẩn hóa đường dẫn không phân biệt chữ hoa trên Windows (`normalizeFsPath`) cho cổng kiểm tra buffer chưa lưu (`syncHasDirtyDocuments`), siết giới hạn khung WebSocket, khóa chống dò mã PIN theo IP và bảo vệ đồng bộ nguyên tử hai chiều không cho phép ghi qua symlink hoặc phân đoạn nhạy cảm (`.git`, `.3012`, `.3012meta`, `.3012vault`).
+- **Privacy Blur Window Shield phủ trên mọi Modal & Sandbox `LiveServerWebView`:** Nâng lớp phủ **Privacy Blur** lên cấp cửa sổ `UIWindow` phủ kín cả sheet/modal khi chuyển ứng dụng; cách ly chặt hơn khung **Live Server Preview** (`LiveServerWebView`) và bảo vệ **khóa riêng Ed25519** trong **iOS Keychain**.
+- **Ổn định Trình soạn thảo, Điều phối Sheet & Âm thanh nền:** Đồng bộ chính xác trạng thái văn bản/con trỏ trên `RunestoneEditorView` và sửa lỗi chuyển tiếp `ActiveRootSheet`; tối ưu an toàn định tuyến âm thanh giữa `VoiceDictationService` và `AudioKeepAliveCoordinator` khi thu âm giọng nói song song chạy ngầm.
+- **Giới hạn `SQLiteRunnerCore` 1 MiB, Gia cố Mach-O, `install.sh` & Core Guards:** Áp đặt ngưỡng `SQLITE_LIMIT_LENGTH = 1 MiB` tránh tràn RAM khi truy vấn `zeroblob`, định dạng an toàn `SQLITE_BLOB` (`<BLOB nB>`) và `formatTable`, chặn tràn số nguyên/trôi mốc trên `FreeLLMDirectoryCore`, `AgentToolkitV3Core`, `AIQuotaAndUsageCore`, `DevOpsAndNetCore` (`VPSSSLCertStatus`), tăng cường kiểm tra header **Mach-O** và gia cố kịch bản triển khai `BuildServer/install.sh`.
+
+### Điểm nổi bật từ v9.8.0 — Pass 3 Deep Security, Isolation, Runtime & UI Hardening
 - **Cách ly AI, Chống SSRF & Đồng bộ an toàn:** Rà soát và trung lập hóa cấu hình cổng AI mặc định (`Custom AI Gateway`), bảo vệ nghiêm ngặt đường dẫn `.git`/`.3012`/`.3012meta` không phân biệt chữ hoa/dấu chấm/khoảng trắng trên cả `sync_review.js` và `sync.mjs`, kiểm duyệt host `github.com`/`www.github.com` chống giả mạo và xác thực chặt scheme `http`/`https` trước khi mở `SFSafariViewController`.
 - **Gia cố ZIP, Mach-O, Markdown XSS & Bí mật qua `stdin`:** Truyền mật khẩu Multi-DB qua `stdin` (`IFS= read -r _3012_DB_PWD`) thay vì nhúng lên dòng lệnh SSH, gia cố kiểm tra cấu trúc ZIP/Mach-O và chống XSS khi hiển thị Markdown, đồng thời bổ sung giới hạn kích thước 5 MB + tự dọn tệp tạm Inbox cho trình nhập Theme `.json` và `.ipa`/`.dylib`.
 - **Hoàn thiện Core Logic (`WebhookInspector`, `DAP`, `Vim`, `SkillHub`, `PairRoom`):** Chặn tràn số nguyên `Content-Length` và chuẩn hóa phương thức HTTP lạ, so sánh token hằng thời gian an toàn độ dài, mở rộng kiểm tra ngoặc cân bằng có giới hạn độ sâu cho điều kiện breakpoint DAP, bảo toàn kết thúc dòng `CRLF` khi di chuyển Vim và giữ nguyên nội dung Skill khi `---` không đóng.

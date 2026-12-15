@@ -12,28 +12,32 @@ public enum CodeFormatterService {
         sshService: SSHWorkspaceService?,
         filePath: String? = nil
     ) async -> String {
-        let isSensitiveFile: Bool
-        if let filePath, !filePath.isEmpty {
-            let fileURL = URL(fileURLWithPath: filePath)
-            let canon = WorkspaceManager.canonicalPath(fileURL)
-            isSensitiveFile = AgentContextSecretGuard.isSensitivePath(filePath)
-                || AgentContextSecretGuard.isSensitivePath(canon)
-        } else {
-            isSensitiveFile = false
-        }
-        let hasSensitiveContent = AIWebSearchCore.containsSecretLikeToken(code)
-            || !PreCommitSecretScanner.scanFile(
-                relativePath: filePath ?? "buffer.\(language.defaultExtension)",
-                content: code,
-                maxFindings: 1
-            ).isEmpty
-        if !isSensitiveFile,
-           !hasSensitiveContent,
-           let ssh = sshService, ssh.isConnected,
-           let remoteCmd = vpsFormatterCommand(for: language, code: code),
-           let res = await ssh.executeCommandStdoutOnZeroExit(remoteCmd),
-           !res.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return res
+        let maxRemoteFormatUTF8Bytes = 90_000
+        if code.utf8.count <= maxRemoteFormatUTF8Bytes,
+           let ssh = sshService, ssh.isConnected {
+            let isSensitiveFile: Bool
+            if let filePath, !filePath.isEmpty {
+                let fileURL = URL(fileURLWithPath: filePath)
+                let canon = WorkspaceManager.canonicalPath(fileURL)
+                isSensitiveFile = AgentContextSecretGuard.isSensitivePath(filePath)
+                    || AgentContextSecretGuard.isSensitivePath(canon)
+            } else {
+                isSensitiveFile = false
+            }
+            if !isSensitiveFile {
+                let hasSensitiveContent = AIWebSearchCore.containsSecretLikeToken(code)
+                    || !PreCommitSecretScanner.scanFile(
+                        relativePath: filePath ?? "buffer.\(language.defaultExtension)",
+                        content: code,
+                        maxFindings: 1
+                    ).isEmpty
+                if !hasSensitiveContent,
+                   let remoteCmd = vpsFormatterCommand(for: language, code: code),
+                   let res = await ssh.executeCommandStdoutOnZeroExit(remoteCmd),
+                   !res.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return res
+                }
+            }
         }
         return formatOfflineSynchronously(code, language: language, tabWidth: tabWidth)
     }
@@ -1171,6 +1175,7 @@ public enum CodeFormatterService {
 
     // MARK: - Remote VPS Industry Formatter Command Router
     private static func vpsFormatterCommand(for language: CodeLanguage, code: String) -> String? {
+        guard code.utf8.count <= 90_000 else { return nil }
         let b64 = Data(code.utf8).base64EncodedString()
         switch language {
         case .c, .cpp, .objectiveC, .csharp, .java, .protobuf, .solidity:

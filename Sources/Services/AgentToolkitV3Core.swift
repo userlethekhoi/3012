@@ -1503,23 +1503,36 @@ public enum AgentToolkitV3Core {
 
         for (index, hunk) in hunks.enumerated() {
             let hunkNumber = index + 1
+            guard (0...1_000_000).contains(hunk.oldStart),
+                  (0...1_000_000).contains(hunk.newStart) else {
+                failedCount += 1
+                errors.append("Hunk #\(hunkNumber) (\(hunk.header)) line number is out of safe bounds.")
+                continue
+            }
 
             if hunk.expectedOldLines.isEmpty {
                 // Pure insertion hunk (e.g. @@ -0,0 +1,3 @@ or @@ -5,0 +6,2 @@)
-                let insertAt = hunk.oldStart + lineOffset
-                if insertAt >= 0 && insertAt <= workingLines.count {
+                let (insertAt, insertOverflow) = hunk.oldStart.addingReportingOverflow(lineOffset)
+                if !insertOverflow && insertAt >= 0 && insertAt <= workingLines.count {
                     workingLines.insert(contentsOf: hunk.replacementNewLines, at: insertAt)
-                    lineOffset += hunk.replacementNewLines.count
+                    let (nextOffset, offsetOverflow) = lineOffset.addingReportingOverflow(hunk.replacementNewLines.count)
+                    lineOffset = offsetOverflow ? 1_000_000 : max(-1_000_000, min(1_000_000, nextOffset))
                     matchedCount += 1
                 } else {
                     failedCount += 1
-                    errors.append("Hunk #\(hunkNumber) (\(hunk.header)) insertion line \(insertAt + 1) is out of range.")
+                    errors.append("Hunk #\(hunkNumber) (\(hunk.header)) insertion line is out of range.")
                 }
                 continue
             }
 
-            let expectedBase = max(0, hunk.oldStart - 1)
-            let expectedIndex = max(0, expectedBase + lineOffset)
+            let expectedBase = max(0, min(1_000_000, hunk.oldStart - 1))
+            let (rawExpectedIndex, expectedOverflow) = expectedBase.addingReportingOverflow(lineOffset)
+            guard !expectedOverflow else {
+                failedCount += 1
+                errors.append("Hunk #\(hunkNumber) (\(hunk.header)) expected line is out of range.")
+                continue
+            }
+            let expectedIndex = max(0, min(1_000_000, rawExpectedIndex))
             let oldLen = hunk.expectedOldLines.count
 
             guard oldLen <= workingLines.count else {
@@ -1601,7 +1614,8 @@ public enum AgentToolkitV3Core {
             }
 
             workingLines.replaceSubrange(start..<(start + oldLen), with: hunk.replacementNewLines)
-            lineOffset = (start - expectedBase) + (hunk.replacementNewLines.count - oldLen)
+            let rawNewOffset = (start - expectedBase) + (hunk.replacementNewLines.count - oldLen)
+            lineOffset = max(-1_000_000, min(1_000_000, rawNewOffset))
             matchedCount += 1
         }
 
@@ -1646,13 +1660,22 @@ public enum AgentToolkitV3Core {
             let line = lines[idx]
             guard let groups = firstRegexMatchGroups(hunkHeaderRegex, in: line), groups.count >= 5,
                   let oldStart = Int(groups[1]),
-                  let newStart = Int(groups[3]) else {
+                  let newStart = Int(groups[3]),
+                  (0...1_000_000).contains(oldStart),
+                  (0...1_000_000).contains(newStart) else {
                 idx += 1
                 continue
             }
 
-            let oldCount = groups[2].isEmpty ? 1 : (Int(groups[2]) ?? 1)
-            let newCount = groups[4].isEmpty ? 1 : (Int(groups[4]) ?? 1)
+            let rawOldCount = groups[2].isEmpty ? 1 : (Int(groups[2]) ?? -1)
+            let rawNewCount = groups[4].isEmpty ? 1 : (Int(groups[4]) ?? -1)
+            guard (0...1_000_000).contains(rawOldCount),
+                  (0...1_000_000).contains(rawNewCount) else {
+                idx += 1
+                continue
+            }
+            let oldCount = rawOldCount
+            let newCount = rawNewCount
             let header = groups[0]
 
             var expectedOld: [String] = []

@@ -118,6 +118,186 @@ private enum ActiveRootSheet: Identifiable, Equatable {
     }
 }
 
+@MainActor
+private final class PrivacyBlurShieldViewController: UIViewController {
+    private let subtitleLabel = UILabel()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(blurView)
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: view.topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            blurView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+
+        let iconConfig = UIImage.SymbolConfiguration(pointSize: 40, weight: .semibold)
+        let iconView = UIImageView(image: UIImage(systemName: "lock.shield.fill", withConfiguration: iconConfig))
+        iconView.tintColor = .tintColor
+        iconView.contentMode = .scaleAspectFit
+
+        let titleLabel = UILabel()
+        titleLabel.text = "3012 IDE"
+        titleLabel.font = .monospacedSystemFont(ofSize: 16, weight: .bold)
+        titleLabel.textColor = .label
+        titleLabel.textAlignment = .center
+
+        subtitleLabel.font = .systemFont(ofSize: 12)
+        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.textAlignment = .center
+        subtitleLabel.numberOfLines = 0
+        refreshLocalizedText()
+
+        let stack = UIStackView(arrangedSubviews: [iconView, titleLabel, subtitleLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 12
+        blurView.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: blurView.contentView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: blurView.contentView.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: blurView.contentView.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: blurView.contentView.trailingAnchor, constant: -24)
+        ])
+    }
+
+    func refreshLocalizedText() {
+        subtitleLabel.text = L10n.tr("Chế độ bảo vệ riêng tư đang bật", "Privacy Shield Active")
+    }
+}
+
+@MainActor
+private final class PrivacyBlurWindowCoordinator: NSObject {
+    static let shared = PrivacyBlurWindowCoordinator()
+
+    private var shieldWindows: [ObjectIdentifier: UIWindow] = [:]
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSceneDidDisconnect),
+            name: UIScene.didDisconnectNotification,
+            object: nil
+        )
+    }
+
+    nonisolated @objc private func handleWillResignActive() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                let vault = BiometricVaultService.shared
+                if !vault.isLocked && (vault.isPrivacyBlurEnabled || vault.isPrivacyBlurActive) {
+                    self.setVisible(true)
+                }
+            }
+        } else {
+            Task { @MainActor in
+                let vault = BiometricVaultService.shared
+                if !vault.isLocked && (vault.isPrivacyBlurEnabled || vault.isPrivacyBlurActive) {
+                    self.setVisible(true)
+                }
+            }
+        }
+    }
+
+    nonisolated @objc private func handleDidBecomeActive() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.setVisible(false)
+            }
+        } else {
+            Task { @MainActor in
+                self.setVisible(false)
+            }
+        }
+    }
+
+    nonisolated @objc private func handleSceneDidDisconnect() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.pruneDisconnectedScenes()
+            }
+        } else {
+            Task { @MainActor in
+                self.pruneDisconnectedScenes()
+            }
+        }
+    }
+
+    func setVisible(_ visible: Bool) {
+        pruneDisconnectedScenes()
+        guard visible else {
+            for window in shieldWindows.values {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            shieldWindows.removeAll()
+            return
+        }
+
+        for case let windowScene as UIWindowScene in UIApplication.shared.connectedScenes {
+            guard windowScene.activationState != .unattached else { continue }
+            let sceneID = ObjectIdentifier(windowScene)
+            let preferredStyle = windowScene.windows
+                .first(where: { $0 !== shieldWindows[sceneID] })?
+                .overrideUserInterfaceStyle ?? .unspecified
+
+            if let existing = shieldWindows[sceneID] {
+                existing.frame = windowScene.coordinateSpace.bounds
+                existing.windowLevel = UIWindow.Level.alert + 1
+                existing.overrideUserInterfaceStyle = preferredStyle
+                (existing.rootViewController as? PrivacyBlurShieldViewController)?.refreshLocalizedText()
+                existing.isHidden = false
+            } else {
+                let window = UIWindow(windowScene: windowScene)
+                window.frame = windowScene.coordinateSpace.bounds
+                window.windowLevel = UIWindow.Level.alert + 1
+                window.backgroundColor = .clear
+                window.overrideUserInterfaceStyle = preferredStyle
+                window.isUserInteractionEnabled = false
+                window.isAccessibilityElement = false
+                window.accessibilityElementsHidden = true
+                window.rootViewController = PrivacyBlurShieldViewController()
+                window.isHidden = false
+                shieldWindows[sceneID] = window
+            }
+        }
+    }
+
+    private func pruneDisconnectedScenes() {
+        let activeSceneIDs = Set(
+            UIApplication.shared.connectedScenes.compactMap { scene -> ObjectIdentifier? in
+                guard let windowScene = scene as? UIWindowScene,
+                      windowScene.activationState != .unattached else { return nil }
+                return ObjectIdentifier(windowScene)
+            }
+        )
+        for (id, window) in shieldWindows where !activeSceneIDs.contains(id) {
+            window.isHidden = true
+            window.rootViewController = nil
+            shieldWindows.removeValue(forKey: id)
+        }
+    }
+}
+
 private struct App3012RootVaultContainer<Content: View>: View {
     @ObservedObject private var vaultService = BiometricVaultService.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -127,11 +307,13 @@ private struct App3012RootVaultContainer<Content: View>: View {
         self.content = content()
     }
 
-    var body: some View {
-        let showLocalPrivacyBlur = !vaultService.isLocked && (
+    private var showLocalPrivacyBlur: Bool {
+        !vaultService.isLocked && (
             vaultService.isPrivacyBlurActive || (vaultService.isPrivacyBlurEnabled && scenePhase != .active)
         )
+    }
 
+    var body: some View {
         ZStack {
             content
                 .disabled(vaultService.isLocked)
@@ -150,8 +332,22 @@ private struct App3012RootVaultContainer<Content: View>: View {
                     .transition(.opacity)
             }
         }
+        .onAppear {
+            PrivacyBlurWindowCoordinator.shared.setVisible(showLocalPrivacyBlur)
+        }
+        .onChange(of: showLocalPrivacyBlur) { shouldShow in
+            PrivacyBlurWindowCoordinator.shared.setVisible(shouldShow)
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active && !showLocalPrivacyBlur {
+                PrivacyBlurWindowCoordinator.shared.setVisible(false)
+            } else {
+                PrivacyBlurWindowCoordinator.shared.setVisible(showLocalPrivacyBlur)
+            }
+        }
         .onChange(of: vaultService.isLocked) { locked in
             if locked {
+                PrivacyBlurWindowCoordinator.shared.setVisible(false)
                 UIApplication.shared.sendAction(
                     #selector(UIResponder.resignFirstResponder),
                     to: nil,
@@ -246,11 +442,21 @@ struct App3012Main: App {
                 MainActor.assumeIsolated {
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
                     PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
+                    let vault = BiometricVaultService.shared
+                    let showBlur = !vault.isLocked && (
+                        vault.isPrivacyBlurActive || (vault.isPrivacyBlurEnabled && newPhase != .active)
+                    )
+                    PrivacyBlurWindowCoordinator.shared.setVisible(showBlur)
                 }
             } else {
                 Task { @MainActor in
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
                     PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
+                    let vault = BiometricVaultService.shared
+                    let showBlur = !vault.isLocked && (
+                        vault.isPrivacyBlurActive || (vault.isPrivacyBlurEnabled && newPhase != .active)
+                    )
+                    PrivacyBlurWindowCoordinator.shared.setVisible(showBlur)
                 }
             }
         }
@@ -290,6 +496,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var bottomDetent: BottomPanelDetent = .half
     @State private var activeRootSheet: ActiveRootSheet? = nil
     @State private var pendingRootSheet: ActiveRootSheet? = nil
+    @State private var isRootSheetDismissing: Bool = false
     @State private var pendingSyncPairingProposal: PendingSyncPairingProposal? = nil
 
     @State private var cachedActiveLineCount: Int = 1
@@ -1000,27 +1207,35 @@ public struct MainIDEWorkspaceView: View {
 
     private func presentRootSheet(_ target: ActiveRootSheet) {
         guard !vaultService.isLocked else { return }
-        if activeRootSheet == target {
+        if activeRootSheet == target && !isRootSheetDismissing {
             return
         }
         if activeRootSheet != nil {
             pendingRootSheet = target
+            isRootSheetDismissing = true
             activeRootSheet = nil
+        } else if isRootSheetDismissing || pendingRootSheet != nil {
+            pendingRootSheet = target
         } else {
-            pendingRootSheet = nil
             activeRootSheet = target
         }
     }
 
     private func presentQueuedRootSheetIfAny() {
+        isRootSheetDismissing = false
         guard !vaultService.isLocked, activeRootSheet == nil, let next = pendingRootSheet else {
             pendingRootSheet = nil
             return
         }
         pendingRootSheet = nil
-        DispatchQueue.main.async {
-            guard !vaultService.isLocked, activeRootSheet == nil else { return }
-            activeRootSheet = next
+        activeRootSheet = next
+    }
+
+    private func dismissRootSheetProgrammatically() {
+        pendingRootSheet = nil
+        if activeRootSheet != nil {
+            isRootSheetDismissing = true
+            activeRootSheet = nil
         }
     }
 
@@ -1163,7 +1378,7 @@ public struct MainIDEWorkspaceView: View {
             )
         default:
             missingActiveFileSheetFallback(palette: palette) {
-                activeRootSheet = nil
+                dismissRootSheetProgrammatically()
             }
         }
     }
@@ -1183,7 +1398,7 @@ public struct MainIDEWorkspaceView: View {
                 )
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .languagePicker:
@@ -1204,7 +1419,7 @@ public struct MainIDEWorkspaceView: View {
                 )
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .timeline:
@@ -1245,7 +1460,7 @@ public struct MainIDEWorkspaceView: View {
                 )
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .codeSnap:
@@ -1259,7 +1474,7 @@ public struct MainIDEWorkspaceView: View {
                 )
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .inlineAIEdit:
@@ -1314,7 +1529,7 @@ public struct MainIDEWorkspaceView: View {
                 }
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .mergeConflict:
@@ -1333,7 +1548,7 @@ public struct MainIDEWorkspaceView: View {
                 )
             } else {
                 missingActiveFileSheetFallback(palette: palette) {
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                 }
             }
         case .theosBuilder:
@@ -1363,7 +1578,7 @@ public struct MainIDEWorkspaceView: View {
             )
         default:
             missingActiveFileSheetFallback(palette: palette) {
-                activeRootSheet = nil
+                dismissRootSheetProgrammatically()
             }
         }
     }
@@ -1870,6 +2085,25 @@ public struct MainIDEWorkspaceView: View {
             }
         )
         editor.completionGhostSuggestion = preferences.enableCodeCompletion ? intelligence.completions.first : nil
+        editor.onFlushPendingEditForFile = { pendingURL, updatedCode, range in
+            guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
+            let targetStd = pendingURL.standardizedFileURL
+            if workspace.activeTabID == targetStd {
+                workspace.updateActiveContent(updatedCode, selectedRange: range, autoSave: preferences.enableAutoSave)
+            } else if let idx = workspace.openTabs.firstIndex(where: { $0.id == targetStd || $0.fileURL.standardizedFileURL == targetStd }),
+                      !workspace.openTabs[idx].isReadOnlyLargeFile {
+                let changed = workspace.openTabs[idx].content != updatedCode
+                    || workspace.openTabs[idx].selectedRangeLocation != range.location
+                    || workspace.openTabs[idx].selectedRangeLength != range.length
+                guard changed else { return }
+                workspace.openTabs[idx].content = updatedCode
+                workspace.openTabs[idx].selectedRangeLocation = range.location
+                workspace.openTabs[idx].selectedRangeLength = range.length
+                if preferences.enableAutoSave {
+                    _ = workspace.saveTab(workspace.openTabs[idx].id)
+                }
+            }
+        }
         return editor
     }
 
@@ -4619,7 +4853,7 @@ public struct MainIDEWorkspaceView: View {
 
     private func applyMergeConflictResolution(_ resolvedText: String, for tab: OpenTab) {
         if activeRootSheet == .mergeConflict {
-            activeRootSheet = nil
+            dismissRootSheetProgrammatically()
         }
         guard !vaultService.isLocked,
               !tab.isReadOnlyLargeFile,
@@ -4672,8 +4906,7 @@ public struct MainIDEWorkspaceView: View {
     private func askAIToResolveMergeConflict(fileName: String, fileURL: URL? = nil, block: GitMergeConflictBlock) {
         guard !AgentContextSecretGuard.isSensitivePath(fileName) else { return }
         if let fileURL, isSensitiveFileURL(fileURL) { return }
-        pendingRootSheet = nil
-        activeRootSheet = nil
+        dismissRootSheetProgrammatically()
         let baseSection: String
         if let baseContent = block.baseContent {
             baseSection = """
@@ -5055,16 +5288,14 @@ public struct MainIDEWorkspaceView: View {
                     safeJumpToLocation(relativePath: relPath, line: line)
                 },
                 onRunActiveFile: {
-                    pendingRootSheet = nil
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         guard !vaultService.isLocked else { return }
                         triggerSmartRun()
                     }
                 },
                 onOpenAIAssistant: {
-                    pendingRootSheet = nil
-                    activeRootSheet = nil
+                    dismissRootSheetProgrammatically()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         guard !vaultService.isLocked else { return }
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -5090,6 +5321,7 @@ public struct MainIDEWorkspaceView: View {
 
     private func dismissAllPresentedSheetsForVaultLock() {
         pendingRootSheet = nil
+        isRootSheetDismissing = false
         activeRootSheet = nil
         pendingSyncPairingProposal = nil
         isAIChatFullScreenOnPad = false
@@ -5190,8 +5422,7 @@ public struct MainIDEWorkspaceView: View {
             return
         }
 
-        pendingRootSheet = nil
-        activeRootSheet = nil
+        dismissRootSheetProgrammatically()
         workspace.openFile(at: targetURL)
 
         guard let openedTab = workspace.activeTab,

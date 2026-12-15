@@ -50,13 +50,31 @@ enum PCSyncCompanionScript {
         const ROOT = path.resolve(getArg("dir", process.cwd()));
         const syncReview = makeSyncReview(fs, path, crypto, ROOT);
         const PORT = Number(getArg("port", "\(port)"));
+        const LAN_ONLY = args.includes("--lan-only");
         const RELAY_BASE = getArg("relay", \(relayJS)).replace(/\\/+$/, "");
         const PERMANENT_KEY = getArg("key", getArg("token", \(keyJS))).trim();
-        const QUICK_PIN = getArg("pin", "").trim();
+        let QUICK_PIN = getArg("pin", "").trim();
         const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        const IGNORED = new Set([".git", "node_modules", ".next", "dist", "build", ".DS_Store", ".3012"]);
+        const MAX_WS_MESSAGE = 16 * 1024 * 1024;
+        const MAX_WS_HEADER_BYTES = 16384;
+        const MAX_LAN_CLIENTS = 8;
+        const MAX_PIN_FAILURES = 5;
+        const IP_AUTH_WINDOW_MS = 60000;
+        const IP_AUTH_MAX_FAILS = 5;
+        const IP_AUTH_BLOCK_MS = 60000;
+        const IGNORED = new Set([".git", "node_modules", ".next", "dist", "build", ".ds_store", ".3012", ".3012meta", "__pycache__", ".venv", ".build"]);
         const CLIENT_ID = "pc-" + crypto.randomBytes(6).toString("hex");
 
+        function constantTimeTokenMatch(a, b) {
+          if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+          const ha = crypto.createHash("sha256").update(a, "utf8").digest();
+          const hb = crypto.createHash("sha256").update(b, "utf8").digest();
+          return crypto.timingSafeEqual(ha, hb);
+        }
+        function isIgnoredSegment(name) {
+          const norm = String(name || "").toLowerCase().replace(/[. ]+$/, "");
+          return !norm || IGNORED.has(norm) || norm.startsWith(".3012");
+        }
         function deriveRoom(secret) {
           return crypto.createHash("sha256").update("3012-room-v1:" + String(secret || "").trim(), "utf8").digest("hex");
         }
@@ -79,17 +97,29 @@ enum PCSyncCompanionScript {
         }
         const BLOCKED_SEGMENTS = new Set([".git", ".3012", ".3012meta"]);
         function safeResolve(rel) {
-          const raw = String(rel || "");
-          if (!raw || raw.includes("\\0")) return null;
-          const clean = raw.replace(/\\\\/g, "/").replace(/^\\/+/, "");
+          if (typeof rel !== "string" || !rel || rel.includes("\\0")) return null;
+          const clean = rel.replace(/\\\\/g, "/").replace(/^\\/+/, "");
           if (!clean) return null;
           const segments = clean.split("/");
-          if (segments.some((s) => !s || s === "." || s === ".." || BLOCKED_SEGMENTS.has(s))) return null;
-          const resolved = path.resolve(ROOT, ...segments);
-          if (resolved === ROOT || !resolved.startsWith(ROOT + path.sep)) return null;
+          if (segments.some((s) => {
+            if (!s || s === "." || s === ".." || s.includes(":")) return true;
+            const norm = s.toLowerCase().replace(/[. ]+$/, "");
+            return !norm || BLOCKED_SEGMENTS.has(norm);
+          })) return null;
+          let realRoot;
           try {
-            const realRoot = fs.realpathSync(ROOT);
-            let cursor = ROOT;
+            realRoot = fs.realpathSync(ROOT);
+          } catch {
+            return null;
+          }
+          const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+          const resolved = path.resolve(realRoot, ...segments);
+          const inside = process.platform === "win32"
+            ? resolved.toLowerCase().startsWith(rootPrefix.toLowerCase())
+            : resolved.startsWith(rootPrefix);
+          if (!inside) return null;
+          try {
+            let cursor = realRoot;
             for (const seg of segments) {
               cursor = path.join(cursor, seg);
               let st;
@@ -101,7 +131,10 @@ enum PCSyncCompanionScript {
               }
               if (st.isSymbolicLink()) return null;
               const realCursor = fs.realpathSync(cursor);
-              if (realCursor !== realRoot && !realCursor.startsWith(realRoot + path.sep)) return null;
+              const cursorInside = process.platform === "win32"
+                ? (realCursor.toLowerCase() === realRoot.toLowerCase() || realCursor.toLowerCase().startsWith(rootPrefix.toLowerCase()))
+                : (realCursor === realRoot || realCursor.startsWith(rootPrefix));
+              if (!cursorInside) return null;
             }
           } catch {
             return null;
@@ -119,13 +152,13 @@ enum PCSyncCompanionScript {
             let entries;
             try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
             for (const entry of entries) {
-              if (IGNORED.has(entry.name) || entry.name.startsWith(".3012") || entry.isSymbolicLink()) continue;
+              if (isIgnoredSegment(entry.name) || entry.isSymbolicLink()) continue;
               const full = path.join(dir, entry.name);
               if (entry.isDirectory()) walk(full);
               else if (entry.isFile()) {
                 try {
-                  const st = fs.statSync(full);
-                  if (st.size <= 512 * 1024) {
+                  const st = fs.lstatSync(full);
+                  if (!st.isSymbolicLink() && st.isFile() && st.size <= 512 * 1024) {
                     const buf = fs.readFileSync(full);
                     if (isTextBuffer(buf)) files[path.relative(ROOT, full).split(path.sep).join("/")] = buf.toString("utf8");
                   }
@@ -165,38 +198,115 @@ enum PCSyncCompanionScript {
           for (let i = 0; i < len; i++) out[i] = payloadBuf[i] ^ m[i % 4];
           return Buffer.concat([hdr, m, out]);
         }
-        function attachWsDecoder(sock, onMsg, onClose) {
+        function attachWsDecoder(sock, onMsg, onClose, requireMasked = false) {
           let buf = Buffer.alloc(0);
+          let collecting = false;
           let fragChunks = [];
+          let fragLen = 0;
           let closed = false;
           const finish = () => { if (!closed) { closed = true; onClose && onClose(); } };
+          const dispatch = (data) => {
+            try {
+              Promise.resolve(onMsg(data)).catch(() => {});
+            } catch {}
+          };
           sock.on("data", (chunk) => {
             buf = Buffer.concat([buf, chunk]);
             while (buf.length >= 2) {
               const fin = (buf[0] & 0x80) !== 0;
               const opcode = buf[0] & 0x0f;
               const masked = (buf[1] & 0x80) !== 0;
+              if (requireMasked && !masked) {
+                try { sock.destroy(); } catch {}
+                finish();
+                return;
+              }
               let payloadLen = buf[1] & 0x7f;
               let off = 2;
               if (payloadLen === 126) { if (buf.length < 4) break; payloadLen = buf.readUInt16BE(2); off = 4; }
               else if (payloadLen === 127) { if (buf.length < 10) break; payloadLen = Number(buf.readBigUInt64BE(2)); off = 10; }
+              if (!Number.isSafeInteger(payloadLen) || payloadLen < 0 || payloadLen > MAX_WS_MESSAGE) {
+                try { sock.destroy(); } catch {}
+                finish();
+                return;
+              }
               const maskLen = masked ? 4 : 0;
               if (buf.length < off + maskLen + payloadLen) break;
               let payload = Buffer.from(buf.subarray(off + maskLen, off + maskLen + payloadLen));
               if (masked) { const mk = buf.subarray(off, off + 4); for (let i = 0; i < payload.length; i++) payload[i] ^= mk[i % 4]; }
               buf = buf.subarray(off + maskLen + payloadLen);
-              if (opcode === 0x8) { finish(); sock.end(); return; }
-              if (opcode === 0x9) { try { sock.write(encodeWsFrame(0xA, payload, !masked)); } catch {} continue; }
+              if (opcode === 0x8) { try { sock.destroy(); } catch {} finish(); return; }
+              if (opcode === 0x9) { try { sock.write(encodeWsFrame(0xA, payload.subarray(0, 125), !requireMasked)); } catch {} continue; }
               if (opcode === 0xA) continue;
-              fragChunks.push(payload);
-              if (fin) { const full = Buffer.concat(fragChunks); fragChunks = []; onMsg(full); }
+              if (opcode === 0x1 || opcode === 0x2) {
+                fragChunks = [payload];
+                fragLen = payload.length;
+                collecting = !fin;
+                if (fin) { const full = Buffer.concat(fragChunks); fragChunks = []; fragLen = 0; dispatch(full); }
+              } else if (opcode === 0x0 && collecting) {
+                fragLen += payload.length;
+                if (fragLen > MAX_WS_MESSAGE) {
+                  try { sock.destroy(); } catch {}
+                  finish();
+                  return;
+                }
+                fragChunks.push(payload);
+                if (fin) { collecting = false; const full = Buffer.concat(fragChunks); fragChunks = []; fragLen = 0; dispatch(full); }
+              }
             }
           });
+          sock.on("end", () => { try { sock.destroy(); } catch {} });
           sock.on("close", finish);
           sock.on("error", finish);
         }
         const clients = new Set();
         const relayWorkers = [];
+        let pinFailedAttempts = 0;
+        let pinExpiryTimer = null;
+        const lanAuthFailures = new Map();
+        function invalidateQuickPin(reason = "") {
+          QUICK_PIN = "";
+          pinFailedAttempts = 0;
+          if (pinExpiryTimer) {
+            clearTimeout(pinExpiryTimer);
+            pinExpiryTimer = null;
+          }
+          for (const rw of relayWorkers) {
+            if (rw.isPinRoom) rw.close();
+          }
+          if (reason) console.warn(reason);
+        }
+        function isIpAuthThrottled(ip) {
+          const now = Date.now();
+          const rec = lanAuthFailures.get(ip);
+          if (!rec) return false;
+          if (rec.blockedUntil > now) return true;
+          if (now - rec.firstAt > IP_AUTH_WINDOW_MS) lanAuthFailures.delete(ip);
+          return false;
+        }
+        function recordLanAuthFailure(ip) {
+          const now = Date.now();
+          let rec = lanAuthFailures.get(ip);
+          if (!rec || now - rec.firstAt > IP_AUTH_WINDOW_MS) {
+            rec = { count: 0, firstAt: now, blockedUntil: 0 };
+          }
+          rec.count += 1;
+          if (rec.count >= IP_AUTH_MAX_FAILS) {
+            rec.blockedUntil = now + IP_AUTH_BLOCK_MS;
+          }
+          lanAuthFailures.set(ip, rec);
+          if (lanAuthFailures.size > 256) {
+            for (const [k, v] of lanAuthFailures) {
+              if (v.blockedUntil <= now && now - v.firstAt > IP_AUTH_WINDOW_MS) lanAuthFailures.delete(k);
+            }
+          }
+          if (QUICK_PIN) {
+            pinFailedAttempts += 1;
+            if (pinFailedAttempts >= MAX_PIN_FAILURES) {
+              invalidateQuickPin("[3012] Da vo hieu hoa ma PIN 6 so sau 5 lan xac thuc that bai.");
+            }
+          }
+        }
         function broadcastAll(obj, exceptSock = null) {
           for (const c of clients) {
             if (c.authed && c.sock !== exceptSock && !c.sock.destroyed) {
@@ -303,65 +413,144 @@ enum PCSyncCompanionScript {
         }
         const server = http.createServer((_, res) => { res.writeHead(200); res.end("3012 PC Sync Ready\\n"); });
         server.on("upgrade", (req, sock) => {
+          const remoteIp = String(sock.remoteAddress || "unknown");
+          if (clients.size >= MAX_LAN_CLIENTS) {
+            try { sock.write("HTTP/1.1 503 Service Unavailable\\r\\nConnection: close\\r\\n\\r\\n"); } catch {}
+            sock.destroy();
+            return;
+          }
+          if (isIpAuthThrottled(remoteIp)) {
+            try { sock.write("HTTP/1.1 429 Too Many Requests\\r\\nConnection: close\\r\\n\\r\\n"); } catch {}
+            sock.destroy();
+            return;
+          }
           const k = req.headers["sec-websocket-key"];
           if (!k) return sock.destroy();
           const accept = crypto.createHash("sha1").update(k + WS_GUID).digest("base64");
           sock.write(["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Accept: ${accept}`, "\\r\\n"].join("\\r\\n"));
-          const c = { sock, authed: false };
+          const c = { sock, authed: false, authTimer: null };
           clients.add(c);
-          const reply = (o) => !sock.destroyed && sock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false));
+          const clearAuthTimer = () => {
+            if (c.authTimer) {
+              clearTimeout(c.authTimer);
+              c.authTimer = null;
+            }
+          };
+          c.authTimer = setTimeout(() => {
+            c.authTimer = null;
+            if (!c.authed) {
+              try { sock.destroy(); } catch {}
+            }
+          }, 10000);
+          const reply = (o, cb) => {
+            if (!sock.destroyed) sock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), false), cb);
+            else if (cb) cb();
+          };
+          const rejectAndClose = (message) => {
+            clearAuthTimer();
+            const killTimer = setTimeout(() => { try { sock.destroy(); } catch {} }, 250);
+            reply({ type: "error", message }, () => {
+              clearTimeout(killTimer);
+              try { sock.destroy(); } catch {}
+            });
+          };
           attachWsDecoder(sock, (buf) => {
             let msg; try { msg = JSON.parse(buf.toString("utf8")); } catch { return; }
+            if (!msg || typeof msg !== "object") {
+              if (!c.authed) {
+                recordLanAuthFailure(remoteIp);
+                rejectAndClose("Unauthorized");
+              }
+              return;
+            }
             if (!c.authed) {
-              if (msg.type === "hello" && (msg.token === PERMANENT_KEY || (QUICK_PIN && msg.token === QUICK_PIN))) { c.authed = true; handleMsg(msg, reply, sock, QUICK_PIN && msg.token === QUICK_PIN); }
-              else { reply({ type: "error", message: "Unauthorized" }); sock.end(); }
+              if (isIpAuthThrottled(remoteIp)) {
+                rejectAndClose("Too many failed attempts");
+                return;
+              }
+              const matchedPerm = Boolean(PERMANENT_KEY) && constantTimeTokenMatch(msg.token, PERMANENT_KEY);
+              const matchedPinRaw = Boolean(QUICK_PIN) && constantTimeTokenMatch(msg.token, QUICK_PIN);
+              const usedQuickPin = !matchedPerm && matchedPinRaw;
+              if (msg.type === "hello" && (matchedPerm || usedQuickPin)) {
+                c.authed = true;
+                clearAuthTimer();
+                lanAuthFailures.delete(remoteIp);
+                handleMsg(msg, reply, sock, usedQuickPin);
+                if (usedQuickPin) invalidateQuickPin();
+              } else {
+                recordLanAuthFailure(remoteIp);
+                rejectAndClose("Unauthorized");
+              }
               return;
             }
             handleMsg(msg, reply, sock, false);
-          }, () => clients.delete(c));
+          }, () => { clearAuthTimer(); clients.delete(c); }, true);
         });
         function startRelay(secret, isPin) {
-          if (!secret) return null;
+          if (LAN_ONLY || !secret || !RELAY_BASE) return null;
           const wsRaw = RELAY_BASE.replace(/^http/i, "ws");
-          const u = new URL(wsRaw);
+          let u;
+          try { u = new URL(wsRaw); } catch { return null; }
           if (!u.pathname || u.pathname === "/") u.pathname = "/v1/sync";
           const pathWithQuery = u.pathname + (u.search || "");
           const isTLS = u.protocol === "wss:", p = Number(u.port || (isTLS ? 443 : 80));
           const room = deriveRoom(secret), aesKey = deriveAESKey(secret);
-          const rw = { ready: false, closed: false, sock: null, sendApp: () => {}, close: () => {} };
+          const rw = { ready: false, closed: false, isPinRoom: Boolean(isPin), sock: null, sendApp: () => {}, close: () => {} };
           relayWorkers.push(rw);
           const connectOnce = () => {
             if (rw.closed) return;
             const s = isTLS ? tls.connect({ host: u.hostname, port: p, servername: u.hostname }) : net.connect({ host: u.hostname, port: p });
             rw.sock = s;
+            const wsKey = crypto.randomBytes(16).toString("base64");
+            const expectedAccept = crypto.createHash("sha1").update(wsKey + WS_GUID).digest("base64");
             let hdrDone = false, hBuf = Buffer.alloc(0);
             const rawSend = (o) => !s.destroyed && s.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), "utf8"), true));
             rw.sendApp = (o) => rw.ready && rawSend({ type: "relay_packet", p: encryptE2EE(o, aesKey) });
             const pt = setInterval(() => rw.ready && rawSend({ type: "relay_ping", ts: Date.now() }), 20000);
             rw.close = () => { rw.closed = true; rw.ready = false; clearInterval(pt); try { s.destroy(); } catch {} };
-            s.on("connect", () => s.write([`GET ${pathWithQuery} HTTP/1.1`, `Host: ${u.host}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "\\r\\n"].join("\\r\\n")));
+            s.on("connect", () => s.write([`GET ${pathWithQuery} HTTP/1.1`, `Host: ${u.host}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${wsKey}`, "Sec-WebSocket-Version: 13", "\\r\\n"].join("\\r\\n")));
             const onD = (chunk) => {
               if (hdrDone) return;
               hBuf = Buffer.concat([hBuf, chunk]);
               const i = hBuf.indexOf("\\r\\n\\r\\n");
-              if (i < 0) return;
+              if (i < 0) {
+                if (hBuf.length > MAX_WS_HEADER_BYTES) {
+                  s.removeListener("data", onD);
+                  s.destroy();
+                }
+                return;
+              }
+              if (i > MAX_WS_HEADER_BYTES) {
+                s.removeListener("data", onD);
+                s.destroy();
+                return;
+              }
               const head = hBuf.subarray(0, i).toString("latin1");
               const left = hBuf.subarray(i + 4);
               s.removeListener("data", onD);
               if (!/^HTTP\\/1\\.[01]\\s+101\\b/i.test(head)) { s.destroy(); return; }
+              const acceptLines = head.split("\\r\\n").slice(1).filter((l) => /^sec-websocket-accept\\s*:/i.test(l));
+              const receivedAccept = acceptLines.length === 1 ? acceptLines[0].slice(acceptLines[0].indexOf(":") + 1).trim() : "";
+              if (receivedAccept !== expectedAccept) { s.destroy(); return; }
               hdrDone = true;
               rw.ready = true;
               rawSend({ type: "relay_join", room, role: "pc", clientId: CLIENT_ID });
               attachWsDecoder(s, (b) => {
                 let env; try { env = JSON.parse(b.toString("utf8")); } catch { return; }
+                if (!env || typeof env !== "object") return;
                 if (env.type === "relay_packet" && typeof env.p === "string") {
                   let msg; try { msg = decryptE2EE(env.p, aesKey); } catch { return; }
-                  if (msg) {
+                  if (msg && typeof msg === "object") {
                     handleMsg(msg, rw.sendApp, null, isPin);
-                    if (isPin && msg.type === "hello") setTimeout(() => rw.close(), 1500);
+                    if (isPin && msg.type === "hello") {
+                      QUICK_PIN = "";
+                      pinFailedAttempts = 0;
+                      if (pinExpiryTimer) { clearTimeout(pinExpiryTimer); pinExpiryTimer = null; }
+                      setTimeout(() => rw.close(), 1500);
+                    }
                   }
                 }
-              }, () => { clearInterval(pt); rw.ready = false; });
+              }, () => { clearInterval(pt); rw.ready = false; }, false);
               if (left.length) s.emit("data", left);
             };
             s.on("data", onD);
@@ -374,7 +563,7 @@ enum PCSyncCompanionScript {
         fs.watch(ROOT, { recursive: true }, (_, filename) => {
           if (!filename) return;
           const rel = String(filename).split(path.sep).join("/");
-          if (rel.split("/").some((p) => IGNORED.has(p) || p.startsWith(".3012")) || isSuppressed(rel)) return;
+          if (rel.split("/").some((p) => isIgnoredSegment(p)) || isSuppressed(rel)) return;
           const abs = safeResolve(rel);
           if (!abs) return;
           setTimeout(() => {
@@ -394,10 +583,14 @@ enum PCSyncCompanionScript {
           console.log("\\n[3012 PC SYNC E2EE READY] ->", RELAY_BASE);
           console.log("Key :", PERMANENT_KEY);
           if (QUICK_PIN) console.log("PIN :", QUICK_PIN);
-          startRelay(PERMANENT_KEY, false);
+          if (PERMANENT_KEY) startRelay(PERMANENT_KEY, false);
           if (QUICK_PIN) {
             const pinWorker = startRelay(QUICK_PIN, true);
-            if (pinWorker) setTimeout(() => pinWorker.close(), 180000);
+            pinExpiryTimer = setTimeout(() => {
+              pinExpiryTimer = null;
+              QUICK_PIN = "";
+              if (pinWorker) pinWorker.close();
+            }, 180000);
           }
         });
         """

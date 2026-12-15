@@ -150,27 +150,34 @@ public struct LeftExplorerDrawer: View {
     }
 
     private func presentLocalPicker(_ mode: WorkspaceDocumentPickerMode) {
+        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
         onCloseDrawer()
         NativeDocumentPickerPresenter.shared.presentResourcePicker(
             mode: mode,
             initialDelay: 0.28,
             onPickResources: { resources in
+                guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else {
+                    for resource in resources where resource.hasSecurityScope {
+                        resource.url.stopAccessingSecurityScopedResource()
+                    }
+                    return
+                }
                 switch mode {
                 case .singleFile, .folderFilesCopy:
                     workspace.openExternalSingleFiles(from: resources)
                     liveServer.updateRootDirectory(workspace.rootURL)
                 case .folder:
                     if let first = resources.first {
+                        for extra in resources.dropFirst() where extra.hasSecurityScope {
+                            extra.url.stopAccessingSecurityScopedResource()
+                        }
                         workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope)
                         liveServer.updateRootDirectory(workspace.rootURL)
                     }
                 case .zip:
                     if let first = resources.first {
-                        guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else {
-                            if first.hasSecurityScope {
-                                first.url.stopAccessingSecurityScopedResource()
-                            }
-                            return
+                        for extra in resources.dropFirst() where extra.hasSecurityScope {
+                            extra.url.stopAccessingSecurityScopedResource()
                         }
                         let zipURL = first.url
                         let scoped = first.hasSecurityScope
@@ -193,7 +200,9 @@ public struct LeftExplorerDrawer: View {
                         }
                     }
                 case .themeJSON:
-                    break
+                    for resource in resources where resource.hasSecurityScope {
+                        resource.url.stopAccessingSecurityScopedResource()
+                    }
                 }
             }
         )
@@ -323,6 +332,7 @@ public struct LeftExplorerDrawer: View {
                                 }
                             }
                         } else if tab == .extensions && extStore.searchResults.isEmpty {
+                            guard !vaultService.isLocked else { return }
                             Task { await extStore.searchOpenVSX(query: openVSXQuery) }
                         }
                     } label: {
@@ -2056,9 +2066,11 @@ public struct LeftExplorerDrawer: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .onSubmit {
+                        guard !vaultService.isLocked else { return }
                         Task { await extStore.searchOpenVSX(query: openVSXQuery) }
                     }
                 Button {
+                    guard !vaultService.isLocked else { return }
                     Task { await extStore.searchOpenVSX(query: openVSXQuery) }
                 } label: {
                     Image(systemName: "magnifyingglass")
@@ -2131,6 +2143,7 @@ public struct LeftExplorerDrawer: View {
                                 }
                                 Spacer()
                                 Button {
+                                    guard !vaultService.isLocked else { return }
                                     Task { await extStore.installVSIXExtension(ext, into: preferences) }
                                 } label: {
                                     if extStore.installingID == ext.id {
@@ -2145,7 +2158,7 @@ public struct LeftExplorerDrawer: View {
                                             .cornerRadius(5)
                                     }
                                 }
-                                .disabled(extStore.installingID != nil)
+                                .disabled(vaultService.isLocked || extStore.installingID != nil)
                             }
                             if !ext.description.isEmpty {
                                 Text(ext.description)

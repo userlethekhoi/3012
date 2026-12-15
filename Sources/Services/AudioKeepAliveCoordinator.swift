@@ -1,6 +1,38 @@
 import AVFoundation
 import Foundation
 
+private final class AudioKeepAliveObserverBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    var isEmpty: Bool {
+        lock.lock()
+        let empty = tokens.isEmpty
+        lock.unlock()
+        return empty
+    }
+
+    func replace(with newTokens: [NSObjectProtocol]) {
+        lock.lock()
+        let previous = tokens
+        tokens = newTokens
+        lock.unlock()
+        for token in previous {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func removeAll() {
+        lock.lock()
+        let current = tokens
+        tokens = []
+        lock.unlock()
+        for token in current {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 /// Single shared coordinator for optional silent audio background keep-alive across
 /// `LiveServerService`, `LocalDaemonService`, `AgentBackgroundCoordinator`, and SSH port forwarding.
 /// Prevents overlapping `AVAudioPlayer` instances and cleanly deactivates `AVAudioSession`
@@ -15,8 +47,9 @@ public final class AudioKeepAliveCoordinator {
     private var sshTunnelRequested: Bool = false
     private var pausedForMicrophone = false
     private var speechPlaybackActive = false
+    private var isAudioInterrupted = false
     private var silentAudioPlayer: AVAudioPlayer?
-    private var interruptionObserver: NSObjectProtocol?
+    private let observerBox = AudioKeepAliveObserverBox()
 
     public private(set) var isActive: Bool = false
 
@@ -29,6 +62,10 @@ public final class AudioKeepAliveCoordinator {
     }
 
     private init() {}
+
+    deinit {
+        observerBox.removeAll()
+    }
 
     @discardableResult
     public func setLiveServerKeepAlive(_ enabled: Bool) -> Bool {
@@ -60,14 +97,17 @@ public final class AudioKeepAliveCoordinator {
 
     /// Re-assert playback after returning from an OS interruption or entering background.
     public func ensurePlayingIfRequested() {
+        isAudioInterrupted = false
         syncAudioState()
     }
 
     /// Tracks active TTS playback so silent keep-alive teardown never deactivates the shared audio session mid-utterance.
-    public func setSpeechPlaybackActive(_ active: Bool) {
+    public func setSpeechPlaybackActive(_ active: Bool, deferSessionSync: Bool = false) {
         guard speechPlaybackActive != active else { return }
         speechPlaybackActive = active
-        syncAudioState()
+        if !deferSessionSync && !isAudioInterrupted {
+            syncAudioState()
+        }
     }
 
     /// Temporarily yields `AVAudioSession` so speech recognition / microphone recording can use `.record`.
@@ -79,9 +119,12 @@ public final class AudioKeepAliveCoordinator {
     }
 
     /// Restores keep-alive playback after microphone capture finishes.
-    public func resumeAfterMicrophoneCapture() {
+    public func resumeAfterMicrophoneCapture(deferSessionSync: Bool = false) {
         pausedForMicrophone = false
-        syncAudioState()
+        if !deferSessionSync {
+            isAudioInterrupted = false
+            syncAudioState()
+        }
     }
 
     private var shouldBeActive: Bool {
@@ -90,7 +133,11 @@ public final class AudioKeepAliveCoordinator {
 
     private func syncAudioState() {
         if shouldBeActive {
-            registerInterruptionObserverIfNeeded()
+            registerObserversIfNeeded()
+            if isAudioInterrupted {
+                isActive = false
+                return
+            }
             if let existing = silentAudioPlayer {
                 if !existing.isPlaying {
                     let session = AVAudioSession.sharedInstance()
@@ -145,9 +192,10 @@ public final class AudioKeepAliveCoordinator {
                 isActive = false
             }
         } else {
+            isAudioInterrupted = false
             silentAudioPlayer?.stop()
             silentAudioPlayer = nil
-            removeInterruptionObserver()
+            removeObservers()
             let wasActive = isActive
             isActive = false
             if wasActive && !speechPlaybackActive && !pausedForMicrophone {
@@ -156,11 +204,14 @@ public final class AudioKeepAliveCoordinator {
         }
     }
 
-    private func registerInterruptionObserverIfNeeded() {
-        guard interruptionObserver == nil else { return }
-        interruptionObserver = NotificationCenter.default.addObserver(
+    private func registerObserversIfNeeded() {
+        guard observerBox.isEmpty else { return }
+        let center = NotificationCenter.default
+        let audioSession = AVAudioSession.sharedInstance()
+
+        let interruptionObs = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: audioSession,
             queue: .main
         ) { [weak self] notification in
             let typeVal = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
@@ -169,21 +220,58 @@ public final class AudioKeepAliveCoordinator {
                 guard let self,
                       let raw = typeVal,
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-                if type == .ended {
+                switch type {
+                case .began:
+                    self.isAudioInterrupted = true
+                    self.isActive = false
+                case .ended:
+                    self.isAudioInterrupted = false
                     let opts = AVAudioSession.InterruptionOptions(rawValue: optVal ?? 0)
                     if opts.contains(.shouldResume) || self.shouldBeActive {
                         self.syncAudioState()
                     }
+                @unknown default:
+                    break
                 }
             }
         }
+
+        let routeChangeObs = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: audioSession,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.shouldBeActive, !self.isAudioInterrupted else { return }
+                let isActuallyPlaying = self.silentAudioPlayer?.isPlaying ?? false
+                if !isActuallyPlaying {
+                    self.syncAudioState()
+                }
+            }
+        }
+
+        let mediaResetObs = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAudioInterrupted = false
+                self.silentAudioPlayer?.stop()
+                self.silentAudioPlayer = nil
+                self.isActive = false
+                if self.shouldBeActive {
+                    self.syncAudioState()
+                }
+            }
+        }
+
+        observerBox.replace(with: [interruptionObs, routeChangeObs, mediaResetObs])
     }
 
-    private func removeInterruptionObserver() {
-        if let token = interruptionObserver {
-            NotificationCenter.default.removeObserver(token)
-            interruptionObserver = nil
-        }
+    private func removeObservers() {
+        observerBox.removeAll()
     }
 
     private static func makeSilentWAVData() -> Data {

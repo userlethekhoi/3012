@@ -237,6 +237,7 @@ public struct AIQuotaLedgerPayload: Codable, Equatable, Sendable {
 public enum AIQuotaAndUsageCore {
     public static let maxRetainedEvents = 1_200
     public static let maxRetentionSeconds: TimeInterval = 7 * 86_400 + 3_600
+    public static let maxResetDeltaSeconds: TimeInterval = 366 * 86_400
 
     /// Stable isolation key separating each provider profile AND ChatGPT Personal vs Business workspace.
     public static func accountKey(
@@ -421,6 +422,7 @@ public enum AIQuotaAndUsageCore {
         accountKey: String,
         now: TimeInterval
     ) -> AIRateLimitHeaderSnapshot? {
+        guard now.isFinite else { return nil }
         var lower: [String: String] = [:]
         lower.reserveCapacity(headers.count)
         for (k, v) in headers {
@@ -474,8 +476,8 @@ public enum AIQuotaAndUsageCore {
             "anthropic-ratelimit-input-tokens-remaining"
         ])
 
-        let retryAfter = firstDouble(["retry-after"])
-        var primaryResetAt: TimeInterval? = codexPrimaryResetSec.map { now + max(0, $0) }
+        let retryAfter = firstDouble(["retry-after"]).map { min(max(0, $0), maxResetDeltaSeconds) }
+        var primaryResetAt: TimeInterval? = codexPrimaryResetSec.map { now + min(max(0, $0), maxResetDeltaSeconds) }
         if primaryResetAt == nil {
             let resetRaw = lower["x-ratelimit-reset-requests"]
                 ?? lower["anthropic-ratelimit-requests-reset"]
@@ -484,10 +486,10 @@ public enum AIQuotaAndUsageCore {
             if let resetRaw {
                 primaryResetAt = parseResetTimestamp(resetRaw, now: now)
             } else if let retryAfter {
-                primaryResetAt = now + max(0, retryAfter)
+                primaryResetAt = now + retryAfter
             }
         }
-        let weeklyResetAt: TimeInterval? = codexSecondaryResetSec.map { now + max(0, $0) }
+        let weeklyResetAt: TimeInterval? = codexSecondaryResetSec.map { now + min(max(0, $0), maxResetDeltaSeconds) }
 
         var primaryWindow: AIQuotaWindowKind? = nil
         if let mins = codexPrimaryWindowMin {
@@ -623,18 +625,28 @@ public enum AIQuotaAndUsageCore {
         if payload.events.count > maxRetainedEvents {
             payload.events.removeFirst(payload.events.count - maxRetainedEvents)
         }
-        // Retain live snapshots within 24h OR while primary/weekly live windows remain active.
+        // Retain live snapshots within 24h OR while primary/weekly live windows remain active (bounded by maxResetDeltaSeconds).
         let snapCutoff = now - 86_400
         payload.liveSnapshots = payload.liveSnapshots.filter { _, snap in
+            guard snap.capturedAt.isFinite else { return false }
             if snap.capturedAt >= snapCutoff {
                 return true
             }
-            if snap.primaryResetAt.map({ $0 >= now }) == true {
+            let maxAllowedReset = snap.capturedAt + maxResetDeltaSeconds
+            if let primaryResetAt = snap.primaryResetAt,
+               primaryResetAt.isFinite,
+               primaryResetAt <= maxAllowedReset,
+               primaryResetAt >= now {
                 return true
             }
-            if snap.weeklyUsedPercent != nil,
-               (snap.weeklyResetAt.map({ $0 >= now }) ?? (now - snap.capturedAt <= AIQuotaWindowKind.sevenDays.durationSeconds)) {
-                return true
+            if snap.weeklyUsedPercent != nil {
+                if let weeklyResetAt = snap.weeklyResetAt {
+                    if weeklyResetAt.isFinite && weeklyResetAt <= maxAllowedReset && weeklyResetAt >= now {
+                        return true
+                    }
+                } else if now - snap.capturedAt <= AIQuotaWindowKind.sevenDays.durationSeconds {
+                    return true
+                }
             }
             return false
         }
@@ -652,16 +664,16 @@ public enum AIQuotaAndUsageCore {
         let live = payload.liveSnapshots[accountKey]
         let candidatePrimaryWindow = live?.primaryWindow ?? policy.primaryWindow
         let isPrimaryLiveFresh: Bool = {
-            guard let live else { return false }
+            guard let live, live.capturedAt.isFinite else { return false }
             if let reset = live.primaryResetAt {
-                return reset >= now
+                return reset.isFinite && reset <= live.capturedAt + maxResetDeltaSeconds && reset >= now
             }
             return (now - live.capturedAt) <= candidatePrimaryWindow.durationSeconds
         }()
         let isWeeklyLiveFresh: Bool = {
-            guard let live, live.weeklyUsedPercent != nil else { return false }
+            guard let live, live.capturedAt.isFinite, live.weeklyUsedPercent != nil else { return false }
             if let reset = live.weeklyResetAt {
-                return reset >= now
+                return reset.isFinite && reset <= live.capturedAt + maxResetDeltaSeconds && reset >= now
             }
             return (now - live.capturedAt) <= AIQuotaWindowKind.sevenDays.durationSeconds
         }()

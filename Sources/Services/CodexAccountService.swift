@@ -15,6 +15,7 @@ final class CodexAccountService: ObservableObject {
     private var observedHost: String?
     private var observedHostLabel: String = ""
     private var inFlightRefreshTask: Task<Void, Never>?
+    private var inFlightHostKey: String?
     private let clientID: String
 
     init() {
@@ -154,17 +155,25 @@ final class CodexAccountService: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
     func refresh() async {
-        if let existing = inFlightRefreshTask {
+        while let existing = inFlightRefreshTask {
+            let requestedHost = currentHostKey
+            let sameHost = (inFlightHostKey == requestedHost)
             await existing.value
-            return
+            if Task.isCancelled { return }
+            if sameHost && currentHostKey == requestedHost {
+                return
+            }
         }
         guard !busy else { return }
         busy = true
+        let activeHost = currentHostKey
+        inFlightHostKey = activeHost
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.busy = false
                 self.inFlightRefreshTask = nil
+                self.inFlightHostKey = nil
             }
             await self.performRefresh()
         }

@@ -580,21 +580,61 @@ public final class LocalDaemonService: ObservableObject {
         let root = workspace.rootURL
 
         let envURL = root.appendingPathComponent(".env")
-        var envText = (try? String(contentsOf: envURL, encoding: .utf8)) ?? ""
-        if !cleanToken.isEmpty {
-            if envText.contains("TELEGRAM_BOT_TOKEN=") {
-                let lines = envText.components(separatedBy: .newlines).map { line -> String in
-                    line.hasPrefix("TELEGRAM_BOT_TOKEN=") ? "TELEGRAM_BOT_TOKEN=\(cleanToken)" : line
+        let maxDotEnvBytes = 512 * 1024
+        var envStat = Darwin.stat()
+        let envExists = Darwin.lstat(envURL.path, &envStat) == 0
+        let envLstatErr = envExists ? 0 : errno
+        let envIsRegular = envExists && (UInt32(envStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+        let envCanWrite = !envExists ? (envLstatErr == ENOENT) : envIsRegular
+
+        if envCanWrite {
+            var envText = ""
+            var envReadSafe = !envExists
+            if envIsRegular && envStat.st_size >= 0 && envStat.st_size <= Int64(maxDotEnvBytes) {
+                let fd = Darwin.open(envURL.path, O_RDONLY | O_NOFOLLOW)
+                if fd >= 0 {
+                    defer { _ = Darwin.close(fd) }
+                    var fSt = Darwin.stat()
+                    if Darwin.fstat(fd, &fSt) == 0,
+                       (UInt32(fSt.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                       fSt.st_size >= 0,
+                       fSt.st_size <= Int64(maxDotEnvBytes) {
+                        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                        if let raw = try? (fh.read(upToCount: maxDotEnvBytes + 1) ?? Data()),
+                           raw.count <= maxDotEnvBytes,
+                           let decoded = String(data: raw, encoding: .utf8) {
+                            envText = decoded
+                            envReadSafe = true
+                        }
+                    }
                 }
-                envText = lines.joined(separator: "\n")
-            } else {
-                if !envText.isEmpty && !envText.hasSuffix("\n") { envText += "\n" }
-                envText += "TELEGRAM_BOT_TOKEN=\(cleanToken)\n"
             }
-            try? envText.write(to: envURL, atomically: true, encoding: .utf8)
-        } else if !FileManager.default.fileExists(atPath: envURL.path) {
-            let placeholder = "# Paste your token from @BotFather below:\nTELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN_HERE\n"
-            try? placeholder.write(to: envURL, atomically: true, encoding: .utf8)
+            if !cleanToken.isEmpty {
+                if envReadSafe {
+                    if envText.contains("TELEGRAM_BOT_TOKEN=") {
+                        let lines = envText.components(separatedBy: .newlines).map { line -> String in
+                            line.hasPrefix("TELEGRAM_BOT_TOKEN=") ? "TELEGRAM_BOT_TOKEN=\(cleanToken)" : line
+                        }
+                        envText = lines.joined(separator: "\n")
+                    } else {
+                        if !envText.isEmpty && !envText.hasSuffix("\n") { envText += "\n" }
+                        envText += "TELEGRAM_BOT_TOKEN=\(cleanToken)\n"
+                    }
+                    var writeStat = Darwin.stat()
+                    let targetSafe = Darwin.lstat(envURL.path, &writeStat) == 0
+                        ? ((UInt32(writeStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG))
+                        : (errno == ENOENT)
+                    if targetSafe {
+                        try? envText.write(to: envURL, atomically: true, encoding: .utf8)
+                    }
+                }
+            } else if !envExists {
+                let placeholder = "# Paste your token from @BotFather below:\nTELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN_HERE\n"
+                var writeStat = Darwin.stat()
+                if Darwin.lstat(envURL.path, &writeStat) != 0 && errno == ENOENT {
+                    try? placeholder.write(to: envURL, atomically: true, encoding: .utf8)
+                }
+            }
         }
 
         var botURL = root.appendingPathComponent("telegram_bot.js")
@@ -667,6 +707,12 @@ public final class LocalDaemonService: ObservableObject {
         return botURL
     }
 
+    private enum RuntimeBridgeCommand: Sendable {
+        case timer(id: Int, delay: Double, repeats: Bool)
+        case cancel(id: Int)
+        case fetch(id: Int, rawURL: String?, method: String?, headersJSON: String?, body: String?)
+    }
+
     // MARK: - Interruptible Persistent Runtime (all JS executes on its VM queue)
     private func launchJSRuntime(handle: JobRuntimeHandle, source: String) {
         let pid = handle.pid
@@ -678,9 +724,27 @@ public final class LocalDaemonService: ObservableObject {
             if ["read", "write", "append", "exists"].contains(operation) {
                 return JavaScriptFileBridge.call(operation, arguments: args, root: root)
             }
+            let command: RuntimeBridgeCommand?
+            if operation == "timer", args.count == 3, let id = args[0] as? Int, let delay = args[1] as? Double, let repeats = args[2] as? Bool {
+                command = .timer(id: id, delay: delay, repeats: repeats)
+            } else if operation == "cancel", let id = args.first as? Int {
+                command = .cancel(id: id)
+            } else if operation == "fetch", args.count == 5, let id = args[0] as? Int {
+                command = .fetch(
+                    id: id,
+                    rawURL: args[1] as? String,
+                    method: args[2] as? String,
+                    headersJSON: args[3] as? String,
+                    body: args[4] as? String
+                )
+            } else {
+                command = nil
+            }
+            guard let command else { return "null" }
             Task { @MainActor [weak self, weak handle] in
                 guard let self, let handle, !handle.cancelled, self.runtimes[pid] === handle else { return }
-                if operation == "timer", args.count == 3, let id = args[0] as? Int, let delay = args[1] as? Double, let repeats = args[2] as? Bool {
+                switch command {
+                case .timer(let id, let delay, let repeats):
                     if handle.cancelledTimerIDs.remove(id) != nil { return }
                     guard handle.timerTasks.count < 256 else { self.stopJob(pid: pid); return }
                     let safe = delay.isFinite ? min(max(delay, 1), 86_400_000) : 1000
@@ -692,11 +756,18 @@ public final class LocalDaemonService: ObservableObject {
                             if !repeats { handle.timerTasks.removeValue(forKey: id); break }
                         }
                     }
-                } else if operation == "cancel", let id = args.first as? Int {
+                case .cancel(let id):
                     if let timer = handle.timerTasks.removeValue(forKey: id) { timer.cancel() }
                     else if handle.cancelledTimerIDs.count < 256 { handle.cancelledTimerIDs.insert(id) }
-                } else if operation == "fetch", args.count == 5 {
-                    self.fetchForRuntime(handle: handle, args: args)
+                case .fetch(let id, let rawURL, let method, let headersJSON, let body):
+                    self.fetchForRuntime(
+                        handle: handle,
+                        id: id,
+                        rawURL: rawURL,
+                        method: method,
+                        headersJSON: headersJSON,
+                        body: body
+                    )
                 }
             }
             return "null"
@@ -1011,11 +1082,7 @@ public final class LocalDaemonService: ObservableObject {
             task: URLSessionTask,
             didCompleteWithError error: Error?
         ) {
-            if error == nil {
-                markMetricsFinished()
-            } else {
-                drainMetricsWaiters()
-            }
+            drainMetricsWaiters()
         }
     }
 
@@ -1171,9 +1238,15 @@ public final class LocalDaemonService: ObservableObject {
         return (data, response)
     }
 
-    private func fetchForRuntime(handle: JobRuntimeHandle, args: [Any]) {
-        guard let id = args[0] as? Int else { return }
-        guard let rawURL = args[1] as? String,
+    private func fetchForRuntime(
+        handle: JobRuntimeHandle,
+        id: Int,
+        rawURL: String?,
+        method: String?,
+        headersJSON: String?,
+        body: String?
+    ) {
+        guard let rawURL,
               let url = URL(string: rawURL),
               Self.isAllowedDaemonHTTPURL(rawURL, allowedLiveServerPort: nil),
               let initialHost = url.host?.lowercased(),
@@ -1185,7 +1258,7 @@ public final class LocalDaemonService: ObservableObject {
             handle.context?.evaluate("__rejectFetch(\(id), 'Too many fetch requests (16)');")
             return
         }
-        let rawMethod = (args[2] as? String ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let rawMethod = (method ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
         guard allowedMethods.contains(rawMethod) else {
             handle.context?.evaluate("__rejectFetch(\(id), 'Unsupported HTTP method');")
@@ -1201,7 +1274,7 @@ public final class LocalDaemonService: ObservableObject {
             "connection",
             "proxy-authorization"
         ]
-        if let raw = args[3] as? String, let headers = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
+        if let raw = headersJSON, let headers = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
             for (key, value) in headers where !(value is NSNull) {
                 let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
                 let valueStr = "\(value)"
@@ -1219,7 +1292,7 @@ public final class LocalDaemonService: ObservableObject {
                 request.setValue(valueStr, forHTTPHeaderField: cleanKey)
             }
         }
-        if let body = args[4] as? String, !["GET", "HEAD"].contains(rawMethod) {
+        if let body, !["GET", "HEAD"].contains(rawMethod) {
             let bodyData = Data(body.utf8)
             guard bodyData.count <= 1_048_576 else {
                 handle.context?.evaluate("__rejectFetch(\(id), 'Request body exceeds 1 MiB limit');")

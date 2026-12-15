@@ -2546,9 +2546,13 @@ public struct GitProStudioSheet: View {
 
                             if let url = URL(string: created.htmlURL),
                                url.scheme?.lowercased() == "https",
+                               url.user == nil,
+                               url.password == nil,
+                               (url.port == nil || url.port == 443),
                                let host = url.host?.lowercased(),
                                host == "gist.github.com" || host == "github.com" {
                                 Button {
+                                    guard !BiometricVaultService.shared.isLocked else { return }
                                     UIApplication.shared.open(url)
                                 } label: {
                                     Image(systemName: "safari")

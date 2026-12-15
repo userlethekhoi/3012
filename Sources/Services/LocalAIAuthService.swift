@@ -501,7 +501,7 @@ private final class LoopbackOAuthServer: @unchecked Sendable {
         contentType: String,
         body: String,
         on connection: NWConnection,
-        completion: (() -> Void)? = nil
+        completion: (@Sendable () -> Void)? = nil
     ) {
         let bodyData = Data(body.utf8)
         let headers = [

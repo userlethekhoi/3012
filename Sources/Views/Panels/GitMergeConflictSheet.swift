@@ -32,16 +32,20 @@ public struct GitMergeConflictSheet: View {
         document.conflicts.count
     }
 
-    private var resolvedCount: Int {
-        totalCount - document.unresolvedCount
-    }
-
     private var effectiveResolvedCount: Int {
         document.conflicts.reduce(0) { acc, block in
             let hasChoice = block.choice != nil
             let hasDirtyDraft = dirtyCustomDraftIDs.contains(block.id) && customDrafts[block.id] != nil
             return acc + ((hasChoice || hasDirtyDraft) ? 1 : 0)
         }
+    }
+
+    private var effectiveUnresolvedCount: Int {
+        max(0, document.conflicts.count - effectiveResolvedCount)
+    }
+
+    private var isEffectivelyFullyResolved: Bool {
+        totalCount > 0 && effectiveResolvedCount == totalCount
     }
 
     public var body: some View {
@@ -101,8 +105,8 @@ public struct GitMergeConflictSheet: View {
                         .truncationMode(.middle)
                     Text(
                         L10n.tr(
-                            "\(totalCount) xung đột • \(document.unresolvedCount) chưa xử lý",
-                            "\(totalCount) conflicts • \(document.unresolvedCount) remaining"
+                            "\(totalCount) xung đột • \(effectiveUnresolvedCount) chưa xử lý",
+                            "\(totalCount) conflicts • \(effectiveUnresolvedCount) remaining"
                         )
                     )
                     .font(.caption2)
@@ -114,18 +118,18 @@ public struct GitMergeConflictSheet: View {
             Spacer(minLength: 6)
 
             HStack(spacing: 5) {
-                Image(systemName: document.isFullyResolved && totalCount > 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                Image(systemName: isEffectivelyFullyResolved ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 11, weight: .semibold))
-                Text("\(resolvedCount)/\(totalCount)")
+                Text("\(effectiveResolvedCount)/\(totalCount)")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
                 Capsule(style: .continuous)
-                    .fill((document.isFullyResolved && totalCount > 0 ? Color.green : Color.orange).opacity(0.16))
+                    .fill((isEffectivelyFullyResolved ? Color.green : Color.orange).opacity(0.16))
             )
-            .foregroundColor(document.isFullyResolved && totalCount > 0 ? .green : .orange)
+            .foregroundColor(isEffectivelyFullyResolved ? .green : .orange)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

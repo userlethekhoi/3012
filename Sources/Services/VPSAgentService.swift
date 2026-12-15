@@ -42,12 +42,45 @@ final class VPSAgentService: ObservableObject {
     @Published private(set) var busy = false
     @Published var errorMessage: String?
     private var root: URL?
+    private var pendingActivationRoot: URL?
+
+    private static let blockedProtectedSegments: Set<String> = [".git", ".3012meta", ".3012", ".3012vault"]
+
+    private static func isBlockedVPSChangePath(_ path: String) -> Bool {
+        if AgentContextSecretGuard.isSensitivePath(path) || AgentContextSecretGuard.hasProtectedSegment(path) {
+            return true
+        }
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        for segment in normalized.split(separator: "/", omittingEmptySubsequences: true) {
+            var clean = segment.lowercased()
+            while clean.hasSuffix(".") || clean.hasSuffix(" ") {
+                clean.removeLast()
+            }
+            if blockedProtectedSegments.contains(clean) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func finishBusyOperation() {
+        busy = false
+        if let pending = pendingActivationRoot {
+            pendingActivationRoot = nil
+            activate(pending)
+        }
+    }
 
     private func journal(_ root: URL) -> URL {
         WorkspaceManager.metaDirectory(for: root).appendingPathComponent("vps-agent-job.json")
     }
     func activate(_ project: URL) {
-        guard !busy, root != project else { return }
+        if busy {
+            pendingActivationRoot = project
+            return
+        }
+        pendingActivationRoot = nil
+        guard root != project else { return }
         root = project
         status = nil; result = nil; errorMessage = nil
         job = nil
@@ -96,7 +129,7 @@ final class VPSAgentService: ObservableObject {
         let project = workspace.rootURL
         let epoch = ssh.connectionEpoch
         busy = true; errorMessage = nil
-        defer { busy = false }
+        defer { finishBusyOperation() }
         let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("vps-agent-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: snapshot) }
         var directory: String?
@@ -175,7 +208,7 @@ final class VPSAgentService: ObservableObject {
 
     func retrySubmission(ssh: SSHWorkspaceService) async {
         guard !busy, let job, matches(job, ssh) else { return }
-        busy = true; defer { busy = false }
+        busy = true; defer { finishBusyOperation() }
         do {
             _ = try await checked("nohup python3 " + AgentTestScript.quote(job.directory + "/agent_worker.py") + " " + AgentTestScript.quote(job.directory) + " </dev/null >/dev/null 2>&1 &", ssh: ssh, epoch: ssh.connectionEpoch)
             errorMessage = "Submission retried under a per-job lock. Refresh for actual state. Finished tasks are never restarted."
@@ -184,7 +217,7 @@ final class VPSAgentService: ObservableObject {
 
     func refresh(ssh: SSHWorkspaceService) async {
         guard !busy, let job, matches(job, ssh) else { errorMessage = "Connect to the same SSH host/profile to resume this task."; return }
-        busy = true; defer { busy = false }
+        busy = true; defer { finishBusyOperation() }
         let epoch = ssh.connectionEpoch
         do {
             // This command only inspects lifecycle under the worker's lock; it never restarts a task.
@@ -203,7 +236,7 @@ final class VPSAgentService: ObservableObject {
 
     func cancel(ssh: SSHWorkspaceService) async {
         guard !busy, let job, matches(job, ssh) else { return }
-        busy = true; defer { busy = false }
+        busy = true; defer { finishBusyOperation() }
         do {
             _ = try await checked("umask 077; touch -- " + AgentTestScript.quote(job.directory + "/cancel"), ssh: ssh, epoch: ssh.connectionEpoch)
             errorMessage = "Cancellation requested. Refresh to confirm the worker stopped (an API request may take up to 60 seconds)."
@@ -213,8 +246,13 @@ final class VPSAgentService: ObservableObject {
     func apply(workspace: WorkspaceManager, projectAgent: ProjectAgentService) async {
         guard !busy, let job, !job.applied, let result, let project = root,
               workspace.rootURL == project, job.projectPath == WorkspaceManager.canonicalPath(project) else { return }
-        busy = true; defer { busy = false }
+        busy = true; defer { finishBusyOperation() }
         do {
+            for change in result.changes {
+                guard !Self.isBlockedVPSChangePath(change.path) else {
+                    throw ProjectAgentFailure.invalidPath(change.path)
+                }
+            }
             try await projectAgent.applyVPSChanges(result.changes, label: "VPS Agent • \(job.id.uuidString.prefix(8))", workspace: workspace)
             var updated = job; updated.applied = true
             try persist(updated, project: project)
@@ -227,7 +265,7 @@ final class VPSAgentService: ObservableObject {
     func remove(ssh: SSHWorkspaceService) async {
         guard !busy, let job, let root, matches(job, ssh), let state = status?.state,
               ["completed", "needsReview", "cancelled", "failed", "interrupted"].contains(state) else { return }
-        busy = true; defer { busy = false }
+        busy = true; defer { finishBusyOperation() }
         do {
             _ = try await checked("python3 " + AgentTestScript.quote(job.directory + "/agent_worker.py") + " " + AgentTestScript.quote(job.directory) + " --can-remove && rm -rf -- " + AgentTestScript.quote(job.directory), ssh: ssh, epoch: ssh.connectionEpoch)
             try FileManager.default.removeItem(at: journal(root))

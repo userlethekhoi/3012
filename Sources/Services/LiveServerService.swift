@@ -109,7 +109,9 @@ public final class LiveServerService: ObservableObject {
         private var _enabled: Bool = false
         private var _pinCode: String = ""
         private var _sessionToken: String = LockedShareBox.makeSessionToken()
-        private var _failedAttempts: [String: (count: Int, blockedUntil: Date?)] = [:]
+        private static let maxTrackedFailedHosts: Int = 512
+        private static let failedAttemptTTL: TimeInterval = 300
+        private var _failedAttempts: [String: (count: Int, blockedUntil: Date?, updatedAt: Date)] = [:]
         private var _nonLoopbackConns: [ObjectIdentifier: NWConnection] = [:]
         private var _activeConns: [ObjectIdentifier: NWConnection] = [:]
 
@@ -141,18 +143,69 @@ public final class LiveServerService: ObservableObject {
             _failedAttempts.removeAll()
             lock.unlock()
         }
+        private func pruneFailedAttemptsLocked(now: Date) {
+            _failedAttempts = _failedAttempts.filter { _, entry in
+                if let until = entry.blockedUntil {
+                    return now < until
+                }
+                return now.timeIntervalSince(entry.updatedAt) < Self.failedAttemptTTL
+            }
+            if _failedAttempts.count > Self.maxTrackedFailedHosts {
+                let overflow = _failedAttempts.count - Self.maxTrackedFailedHosts
+                let victims = _failedAttempts
+                    .sorted { lhs, rhs in
+                        let lBlocked = lhs.value.blockedUntil != nil
+                        let rBlocked = rhs.value.blockedUntil != nil
+                        if lBlocked != rBlocked { return !lBlocked }
+                        return lhs.value.updatedAt < rhs.value.updatedAt
+                    }
+                    .prefix(overflow)
+                for (key, _) in victims {
+                    _failedAttempts.removeValue(forKey: key)
+                }
+            }
+        }
         func isRateLimited(host: String) -> Bool {
             lock.lock(); defer { lock.unlock() }
-            guard let entry = _failedAttempts[host], let until = entry.blockedUntil else { return false }
-            if Date() < until { return true }
-            _failedAttempts[host] = (count: 0, blockedUntil: nil)
+            let now = Date()
+            guard let entry = _failedAttempts[host] else { return false }
+            if let until = entry.blockedUntil {
+                if now < until { return true }
+                _failedAttempts.removeValue(forKey: host)
+                return false
+            }
+            if now.timeIntervalSince(entry.updatedAt) >= Self.failedAttemptTTL {
+                _failedAttempts.removeValue(forKey: host)
+            }
             return false
         }
         func recordFailedPin(host: String) {
             lock.lock(); defer { lock.unlock() }
-            let current = (_failedAttempts[host]?.count ?? 0) + 1
-            let until: Date? = current >= 5 ? Date().addingTimeInterval(60) : nil
-            _failedAttempts[host] = (count: current, blockedUntil: until)
+            let now = Date()
+            pruneFailedAttemptsLocked(now: now)
+            let priorCount: Int
+            if let existing = _failedAttempts[host] {
+                if let until = existing.blockedUntil, now >= until {
+                    priorCount = 0
+                } else {
+                    priorCount = existing.count
+                }
+            } else {
+                priorCount = 0
+                if _failedAttempts.count >= Self.maxTrackedFailedHosts {
+                    if let oldestKey = _failedAttempts.min(by: { lhs, rhs in
+                        let lBlocked = lhs.value.blockedUntil != nil
+                        let rBlocked = rhs.value.blockedUntil != nil
+                        if lBlocked != rBlocked { return !lBlocked }
+                        return lhs.value.updatedAt < rhs.value.updatedAt
+                    })?.key {
+                        _failedAttempts.removeValue(forKey: oldestKey)
+                    }
+                }
+            }
+            let current = priorCount + 1
+            let until: Date? = current >= 5 ? now.addingTimeInterval(60) : nil
+            _failedAttempts[host] = (count: current, blockedUntil: until, updatedAt: now)
         }
         func clearFailedPin(host: String) {
             lock.lock(); defer { lock.unlock() }
@@ -432,6 +485,7 @@ public final class LiveServerService: ObservableObject {
     }
 
     public func openInSafari(relativePath: String = "index.html") {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let encoded = Self.encodeRelativePath(relativePath)
         let urlString = encoded.isEmpty ? serverBaseURLString : "http://localhost:\(port)/\(encoded)"
         if let url = URL(string: urlString) {
@@ -581,16 +635,16 @@ public final class LiveServerService: ObservableObject {
             return
         }
 
-        let timeoutWorkItem = DispatchWorkItem { [weak self, weak connection] () -> Void in
+        let timeoutBox = SendableWorkItemBox(DispatchWorkItem { [weak self, weak connection] () -> Void in
             guard let connection else { return }
             self?.shareBox.unregister(connection)
             connection.cancel()
-        }
-        serverQueue.asyncAfter(deadline: .now() + 10, execute: timeoutWorkItem)
+        })
+        serverQueue.asyncAfter(deadline: .now() + 10, execute: timeoutBox.item)
 
         connection.start(queue: serverQueue)
         receiveHTTPRequest(on: connection, accumulated: Data()) { [weak self] data in
-            timeoutWorkItem.cancel()
+            timeoutBox.cancel()
             guard let self else {
                 connection.cancel()
                 return
@@ -705,28 +759,36 @@ public final class LiveServerService: ObservableObject {
                     self.sendAndClose(resp, on: connection)
                     return
                 }
-                if let captured = WebhookInspectorParser.parse(rawData: data, remoteHost: viewerHostKey) {
-                    let updated = self.webhookStore.append(captured)
-                    Task { @MainActor [weak self] in
-                        self?.capturedWebhooks = updated
-                    }
-                    let replyPayload: [String: Any] = [
-                        "ok": true,
-                        "captured": true,
-                        "id": captured.id,
-                        "method": captured.method
-                    ]
-                    let replyBody = (try? JSONSerialization.data(withJSONObject: replyPayload))
-                        ?? Data(#"{"ok":true,"captured":true}"#.utf8)
+                guard let captured = WebhookInspectorParser.parse(rawData: data, remoteHost: viewerHostKey) else {
                     let resp = Self.buildHTTPResponse(
-                        status: "200 OK",
+                        status: "400 Bad Request",
                         contentType: "application/json; charset=utf-8",
-                        body: replyBody,
+                        body: Data(#"{"ok":false,"error":"Malformed webhook request"}"#.utf8),
                         allowCORS: true
                     )
                     self.sendAndClose(resp, on: connection)
                     return
                 }
+                let updated = self.webhookStore.append(captured)
+                Task { @MainActor [weak self] in
+                    self?.capturedWebhooks = updated
+                }
+                let replyPayload: [String: Any] = [
+                    "ok": true,
+                    "captured": true,
+                    "id": captured.id,
+                    "method": captured.method
+                ]
+                let replyBody = (try? JSONSerialization.data(withJSONObject: replyPayload))
+                    ?? Data(#"{"ok":true,"captured":true}"#.utf8)
+                let resp = Self.buildHTTPResponse(
+                    status: "200 OK",
+                    contentType: "application/json; charset=utf-8",
+                    body: replyBody,
+                    allowCORS: true
+                )
+                self.sendAndClose(resp, on: connection)
+                return
             }
 
             if isPairRoute {
@@ -1028,7 +1090,8 @@ public final class LiveServerService: ObservableObject {
 
             if fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), isDir.boolValue {
                 let indexURL = resolvedURL.appendingPathComponent("index.html")
-                if fm.fileExists(atPath: indexURL.path) {
+                var isIndexDir: ObjCBool = false
+                if fm.fileExists(atPath: indexURL.path, isDirectory: &isIndexDir), !isIndexDir.boolValue {
                     resolvedURL = indexURL
                 } else if let fallbackHTML = Self.firstHTMLFile(in: resolvedURL) {
                     resolvedURL = fallbackHTML
@@ -1327,6 +1390,8 @@ public final class LiveServerService: ObservableObject {
         return entries
             .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
             .first { url in
+                guard !isSymlinkPath(url.path) else { return false }
+                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
                 let ext = url.pathExtension.lowercased()
                 return ext == "html" || ext == "htm"
             }

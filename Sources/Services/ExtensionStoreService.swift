@@ -194,11 +194,7 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        if error == nil {
-            markMetricsFinished()
-        } else {
-            drainMetricsWaiters()
-        }
+        drainMetricsWaiters()
     }
 }
 
@@ -654,6 +650,13 @@ public final class ExtensionStoreService: ObservableObject {
     }
 
     public func installVSIXExtension(_ item: OpenVSXExtensionItem, into preferences: EditorPreferences) async {
+        guard !BiometricVaultService.shared.isLocked else {
+            storeMessage = L10n.tr(
+                "Đã hủy cài đặt vì ứng dụng đang bị khóa.",
+                "Installation cancelled because the app is locked."
+            )
+            return
+        }
         guard let dlString = item.downloadVSIXURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               let dlURL = URL(string: dlString),
               OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(dlURL.absoluteString) else {
@@ -668,6 +671,14 @@ public final class ExtensionStoreService: ObservableObject {
             let tempFile = try await Self.downloadVSIXToTempFile(from: dlURL, maxBytes: Self.maxVSIXDownloadBytes)
             defer { try? FileManager.default.removeItem(at: tempFile) }
 
+            guard !BiometricVaultService.shared.isLocked else {
+                storeMessage = L10n.tr(
+                    "Đã hủy cài đặt vì ứng dụng đang bị khóa.",
+                    "Installation cancelled because the app is locked."
+                )
+                return
+            }
+
             let fallbackName = item.displayName
             let payload = try await Task.detached(priority: .userInitiated) {
                 try ExtensionStoreService.extractAndParseVSIX(
@@ -675,6 +686,14 @@ public final class ExtensionStoreService: ObservableObject {
                     fallbackDisplayName: fallbackName
                 )
             }.value
+
+            guard !BiometricVaultService.shared.isLocked else {
+                storeMessage = L10n.tr(
+                    "Đã hủy cài đặt vì ứng dụng đang bị khóa.",
+                    "Installation cancelled because the app is locked."
+                )
+                return
+            }
 
             guard !payload.missingPackageJSON else {
                 storeMessage = "Không tìm thấy extension/package.json trong gói .vsix."

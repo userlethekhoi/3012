@@ -297,8 +297,13 @@ public final class FileTimelineAndArchiveService: ObservableObject {
 
     // MARK: - Local File Version Timeline
     public func loadSnapshots(for fileURL: URL) {
-        let canonical = canonicalPath(for: fileURL)
+        let canonical = WorkspaceManager.canonicalPath(fileURL)
         currentlyLoadedFileCanonicalPath = canonical
+        guard !AgentContextSecretGuard.isSensitivePath(fileURL.path),
+              !AgentContextSecretGuard.isSensitivePath(canonical) else {
+            activeFileSnapshots = []
+            return
+        }
         let storeURL = timelineJSONURL(for: fileURL)
         if let data = try? Data(contentsOf: storeURL),
            let decoded = try? JSONDecoder().decode([FileTimelineSnapshot].self, from: data) {

@@ -1025,8 +1025,7 @@ public final class ProCodingAccessoryBar: UIInputView {
             return true
         }
 
-        let effectiveSel = trimTrailingLineBreakFromSelection(safeSel, in: ns)
-        let lineRange = ns.lineRange(for: effectiveSel)
+        let lineRange = ns.lineRange(for: safeSel)
         var lineEntries: [(body: String, lineBreak: String)] = []
         var cursor = lineRange.location
         let rangeEnd = lineRange.location + lineRange.length
@@ -1083,8 +1082,7 @@ public final class ProCodingAccessoryBar: UIInputView {
         guard ns.length > 0 else { return false }
         let safeSel = clampRange(tv.selectedRange, maxLength: ns.length)
 
-        let effectiveSel = trimTrailingLineBreakFromSelection(safeSel, in: ns)
-        let blockRange = ns.lineRange(for: effectiveSel)
+        let blockRange = ns.lineRange(for: safeSel)
         let cursorOffsetInBlock = safeSel.location - blockRange.location
 
         if !down {
@@ -1143,20 +1141,6 @@ public final class ProCodingAccessoryBar: UIInputView {
             tv.scrollRangeToVisible(tv.selectedRange)
             return true
         }
-    }
-
-    private static func trimTrailingLineBreakFromSelection(_ range: NSRange, in nsText: NSString) -> NSRange {
-        var adjusted = range
-        if adjusted.length >= 2,
-           nsText.substring(with: NSRange(location: adjusted.location + adjusted.length - 2, length: 2)) == "\r\n" {
-            adjusted.length -= 2
-        } else if adjusted.length >= 1 {
-            let lastUnit = nsText.substring(with: NSRange(location: adjusted.location + adjusted.length - 1, length: 1))
-            if lastUnit == "\n" || lastUnit == "\r" {
-                adjusted.length -= 1
-            }
-        }
-        return adjusted
     }
 
     private static func trailingLineBreak(in nsText: NSString, range: NSRange) -> String {

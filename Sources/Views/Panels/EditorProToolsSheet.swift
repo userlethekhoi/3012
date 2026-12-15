@@ -1618,6 +1618,7 @@ public struct EditorProToolsSheet: View {
 
     @MainActor
     private func applySelectedReplacementsWithCheckpoint() async {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !isApplyingReplace else { return }
         let currentRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         guard !capturedWorkspaceRoot.isEmpty, currentRootCanon == capturedWorkspaceRoot else {

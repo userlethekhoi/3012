@@ -3,6 +3,81 @@ import Foundation
 import Combine
 import Speech
 
+private final class VoiceDictationCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var audioEngine: AVAudioEngine?
+    private var hasInstalledTap: Bool = false
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var observers: [NSObjectProtocol] = []
+    private var didPauseKeepAlive: Bool = false
+
+    func setDidPauseKeepAlive(_ value: Bool) {
+        lock.lock()
+        didPauseKeepAlive = value
+        lock.unlock()
+    }
+
+    func setAudioEngine(_ engine: AVAudioEngine?, hasInstalledTap: Bool) {
+        lock.lock()
+        audioEngine = engine
+        self.hasInstalledTap = hasInstalledTap
+        lock.unlock()
+    }
+
+    func setRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        recognitionRequest = request
+        lock.unlock()
+    }
+
+    func setRecognitionTask(_ task: SFSpeechRecognitionTask?) {
+        lock.lock()
+        recognitionTask = task
+        lock.unlock()
+    }
+
+    func replaceObservers(_ newObservers: [NSObjectProtocol]) {
+        lock.lock()
+        let previous = observers
+        observers = newObservers
+        lock.unlock()
+        for obs in previous {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func teardown() -> Bool {
+        lock.lock()
+        let engine = audioEngine
+        let installedTap = hasInstalledTap
+        let request = recognitionRequest
+        let task = recognitionTask
+        let currentObservers = observers
+        let wasPaused = didPauseKeepAlive
+        audioEngine = nil
+        hasInstalledTap = false
+        recognitionRequest = nil
+        recognitionTask = nil
+        observers = []
+        didPauseKeepAlive = false
+        lock.unlock()
+
+        for obs in currentObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let engine {
+            engine.stop()
+            if installedTap {
+                engine.inputNode.removeTap(onBus: 0)
+            }
+        }
+        request?.endAudio()
+        task?.cancel()
+        return wasPaused
+    }
+}
+
 /// On-device / Apple Speech voice dictation controller for the AI Agent composer.
 /// Yields `AudioKeepAliveCoordinator` cleanly while recording and restores it on stop.
 @MainActor
@@ -10,15 +85,22 @@ public final class VoiceDictationService: ObservableObject {
     @Published public private(set) var isRecording: Bool = false
     @Published public private(set) var errorMessage: String? = nil
 
-    private var audioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
+    private let cleanupBox = VoiceDictationCleanupBox()
     private var recognizer: SFSpeechRecognizer?
-    private var didPauseKeepAlive: Bool = false
     private var isStarting: Bool = false
     private var activeSessionID: UUID? = nil
 
     public init() {}
+
+    deinit {
+        let shouldResumeKeepAlive = cleanupBox.teardown()
+        if shouldResumeKeepAlive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            Task { @MainActor in
+                AudioKeepAliveCoordinator.shared.resumeAfterMicrophoneCapture()
+            }
+        }
+    }
 
     public func toggle(localeIdentifier: String, onTranscript: @escaping @MainActor (String) -> Void) {
         if isRecording || isStarting {
@@ -80,7 +162,7 @@ public final class VoiceDictationService: ObservableObject {
 
         AISpeechService.shared.stop()
         AudioKeepAliveCoordinator.shared.pauseForMicrophoneCapture()
-        didPauseKeepAlive = true
+        cleanupBox.setDidPauseKeepAlive(true)
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -88,18 +170,29 @@ public final class VoiceDictationService: ObservableObject {
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let engine = AVAudioEngine()
-            self.audioEngine = engine
+            cleanupBox.setAudioEngine(engine, hasInstalledTap: false)
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.taskHint = .dictation
-            self.recognitionRequest = request
+            cleanupBox.setRecognitionRequest(request)
 
             let inputNode = engine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
+            guard format.sampleRate > 0 && format.channelCount > 0 else {
+                stop()
+                errorMessage = L10n.tr(
+                    "Không phát hiện định dạng âm thanh đầu vào hợp lệ từ Micro. Hãy thử lại.",
+                    "Microphone input audio format is unavailable. Please try again."
+                )
+                return
+            }
             inputNode.removeTap(onBus: 0)
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
                 request.append(buffer)
             }
+            cleanupBox.setAudioEngine(engine, hasInstalledTap: true)
+
+            registerRecordingObservers(for: engine, sessionID: sessionID)
 
             engine.prepare()
             try engine.start()
@@ -107,7 +200,7 @@ public final class VoiceDictationService: ObservableObject {
             self.recognizer = rec
             self.isRecording = true
 
-            self.recognitionTask = rec.recognitionTask(with: request) { [weak self] result, error in
+            let task = rec.recognitionTask(with: request) { [weak self] result, error in
                 let transcript = result?.bestTranscription.formattedString
                 let isFinal = result?.isFinal ?? false
                 let errDesc = error?.localizedDescription
@@ -124,6 +217,7 @@ public final class VoiceDictationService: ObservableObject {
                     }
                 }
             }
+            cleanupBox.setRecognitionTask(task)
         } catch {
             stop()
             errorMessage = L10n.tr("Không thể bật Micro: ", "Could not start microphone: ") + error.localizedDescription
@@ -131,25 +225,54 @@ public final class VoiceDictationService: ObservableObject {
     }
 
     public func stop() {
+        stop(fromInterruption: false)
+    }
+
+    private func stop(fromInterruption: Bool) {
         activeSessionID = nil
         isStarting = false
-        audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine = nil
-
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        let wasPausedKeepAlive = cleanupBox.teardown()
         recognizer = nil
 
-        if isRecording || didPauseKeepAlive {
+        if isRecording || wasPausedKeepAlive {
             isRecording = false
-            didPauseKeepAlive = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            AudioKeepAliveCoordinator.shared.resumeAfterMicrophoneCapture()
+            if fromInterruption {
+                AudioKeepAliveCoordinator.shared.resumeAfterMicrophoneCapture(deferSessionSync: true)
+            } else {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                AudioKeepAliveCoordinator.shared.resumeAfterMicrophoneCapture()
+            }
         }
+    }
+
+    private func registerRecordingObservers(for engine: AVAudioEngine, sessionID: UUID) {
+        let center = NotificationCenter.default
+        let interruptionObs = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let typeVal = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard let typeVal,
+                  AVAudioSession.InterruptionType(rawValue: typeVal) == .began else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSessionID == sessionID else { return }
+                self.stop(fromInterruption: true)
+            }
+        }
+        let configChangeObs = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSessionID == sessionID else { return }
+                self.stop()
+            }
+        }
+        cleanupBox.replaceObservers([interruptionObs, configChangeObs])
     }
 
     private func requestSpeechAuthorization() async -> Bool {

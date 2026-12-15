@@ -1355,24 +1355,28 @@ public final class CodeIntelligenceService: ObservableObject {
 
             guard let self, !Task.isCancelled, self.analysisGeneration == gen else { return }
 
-            let isSensitiveRemoteTarget = AgentContextSecretGuard.isSensitivePath(fileName)
-                || AIWebSearchCore.containsSecretLikeToken(code)
-                || !PreCommitSecretScanner.scanFile(
-                    relativePath: fileName.isEmpty ? "buffer.\(language.defaultExtension)" : fileName,
-                    content: code,
-                    maxFindings: 1
-                ).isEmpty
-
-            if !isSensitiveRemoteTarget,
-               let ssh = sshService, ssh.isConnected,
+            if let ssh = sshService, ssh.isConnected,
+               code.utf8.count <= 90_000,
                [.c, .cpp, .python, .rust, .php, .ruby, .shell].contains(language) {
-                let remoteDiags = await Self.runRemoteCompilerDiagnostics(
-                    code: code,
-                    language: language,
-                    sshService: ssh
-                )
-                if !Task.isCancelled, self.analysisGeneration == gen, !remoteDiags.isEmpty {
-                    found = remoteDiags
+                let isSensitiveRemoteTarget = await Task.detached(priority: .utility) { () -> Bool in
+                    AgentContextSecretGuard.isSensitivePath(fileName)
+                        || AIWebSearchCore.containsSecretLikeToken(code)
+                        || !PreCommitSecretScanner.scanFile(
+                            relativePath: fileName.isEmpty ? "buffer.\(language.defaultExtension)" : fileName,
+                            content: code,
+                            maxFindings: 1
+                        ).isEmpty
+                }.value
+                guard !Task.isCancelled, self.analysisGeneration == gen else { return }
+                if !isSensitiveRemoteTarget {
+                    let remoteDiags = await Self.runRemoteCompilerDiagnostics(
+                        code: code,
+                        language: language,
+                        sshService: ssh
+                    )
+                    if !Task.isCancelled, self.analysisGeneration == gen, !remoteDiags.isEmpty {
+                        found = remoteDiags
+                    }
                 }
             }
 
@@ -1709,6 +1713,7 @@ public final class CodeIntelligenceService: ObservableObject {
         language: CodeLanguage,
         sshService: SSHWorkspaceService
     ) async -> [EditorDiagnostic] {
+        guard code.utf8.count <= 90_000 else { return [] }
         let b64 = Data(code.utf8).base64EncodedString()
         let tmpDir = "/tmp/3012_diag_\(UUID().uuidString.prefix(8))"
         let cmd: String

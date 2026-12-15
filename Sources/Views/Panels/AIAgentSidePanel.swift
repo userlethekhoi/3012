@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -920,6 +921,8 @@ public struct AIAgentSidePanel: View {
     @State private var suppressNextQueueDrain: Bool = false
     @State private var wasBusyForAutoSpeak: Bool = false
     @State private var lastAutoSpokenMessageID: UUID? = nil
+    @State private var observedCheckpointRoot: String = ""
+    @State private var observedCheckpointStates: [UUID: ProjectCheckpoint.State] = [:]
 
     public init(
         aiService: AIAgentService,
@@ -1138,6 +1141,11 @@ public struct AIAgentSidePanel: View {
         .onAppear {
             isAgentRunning = onDeviceAgent.isRunning
             wasBusyForAutoSpeak = isBusy
+            observedCheckpointRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+            observedCheckpointStates = Dictionary(
+                projectAgent.checkpoints.map { ($0.id, $0.state) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             refreshWorkspaceCache()
             refreshContextBudget()
             let activeRoot = workspace.rootURL
@@ -1178,12 +1186,41 @@ public struct AIAgentSidePanel: View {
             onDeviceAgent.stop()
             onDeviceAgent.clearLiveTodoItems()
             statusNotice = nil
+            observedCheckpointRoot = WorkspaceManager.canonicalPath(newRoot)
+            observedCheckpointStates = [:]
             refreshWorkspaceCache()
             refreshContextBudget()
             Task { @MainActor in
                 await projectAgent.activate(newRoot)
             }
             onDeviceAgent.prewarmSemanticIndex(workspace: workspace)
+        }
+        .onChange(of: projectAgent.checkpoints) { newCheckpoints in
+            let currentRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+            let newStateMap = Dictionary(
+                newCheckpoints.map { ($0.id, $0.state) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            if observedCheckpointRoot != currentRootCanon {
+                observedCheckpointRoot = currentRootCanon
+                observedCheckpointStates = newStateMap
+                return
+            }
+            let newlyRestoredIDs = newCheckpoints.compactMap { item -> UUID? in
+                guard item.state == .restored,
+                      let priorState = observedCheckpointStates[item.id],
+                      priorState != .restored else {
+                    return nil
+                }
+                return item.id
+            }
+            observedCheckpointStates = newStateMap
+            if !newlyRestoredIDs.isEmpty {
+                reconcilePendingEditsAfterCheckpointRestore(
+                    restoredCheckpointIDs: newlyRestoredIDs,
+                    root: workspace.rootURL
+                )
+            }
         }
         .onChange(of: aiService.messages.count) { _ in
             refreshContextBudget()
@@ -1249,6 +1286,7 @@ public struct AIAgentSidePanel: View {
                         applyPartialHunkEdits(selections, messageID: messageID)
                     },
                     onRejectAll: {
+                        guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                         let liveEdits = aiService.messages.first(where: { $0.id == messageID })?.proposedEdits
                         for edit in edits where edit.state == .pending {
                             if let live = liveEdits?.first(where: { $0.id == edit.id }), live.state != .pending {
@@ -2499,9 +2537,11 @@ public struct AIAgentSidePanel: View {
                                             applyEditsSafely(edits, messageID: msg.id)
                                         },
                                         onRejectAllEdits: {
+                                            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                             aiService.rejectAllEdits(in: msg.id)
                                         },
                                         onRejectSingleEdit: { editID in
+                                            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                             aiService.markEditState(messageID: msg.id, editID: editID, newState: .rejected)
                                         },
                                         onUndoEdit: { edit in
@@ -3310,12 +3350,17 @@ public struct AIAgentSidePanel: View {
         }
 
         isRollingBackLastRun = true
+        let originRoot = workspace.rootURL
         Task {
             defer { isRollingBackLastRun = false }
+            var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
                 if let err = projectAgent.errorMessage, !err.isEmpty {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
                     statusNotice = preferences.tr(
                         "Không thể hoàn tác hoàn toàn: \(err)",
                         "Rollback stopped due to error: \(err)"
@@ -3323,12 +3368,19 @@ public struct AIAgentSidePanel: View {
                     return
                 }
                 if projectAgent.checkpoints.first(where: { $0.id == cpID })?.state == .applied {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
                     statusNotice = preferences.tr(
                         "Không thể hoàn tác một checkpoint (chưa lưu được tab hoặc dự án đang bận).",
                         "Could not roll back a checkpoint (unsaved tab or project busy)."
                     )
                     return
                 }
+                restoredIDs.append(cpID)
+            }
+            if !restoredIDs.isEmpty {
+                reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
             }
             onDeviceAgent.clearLastRunSummary()
             statusNotice = preferences.tr(
@@ -4036,6 +4088,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private func presentMarkdownShareSheet(fileURL: URL, attempt: Int = 0) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         guard let rootVC = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
@@ -4049,10 +4102,12 @@ public struct AIAgentSidePanel: View {
         if topVC.presentedViewController != nil || topVC.isBeingDismissed || topVC.isBeingPresented {
             guard attempt < 3 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard !BiometricVaultService.shared.isLocked else { return }
                 presentMarkdownShareSheet(fileURL: fileURL, attempt: attempt + 1)
             }
             return
         }
+        guard !BiometricVaultService.shared.isLocked else { return }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activityVC.popoverPresentationController {
             popover.sourceView = topVC.view
@@ -4067,9 +4122,195 @@ public struct AIAgentSidePanel: View {
         topVC.present(activityVC, animated: true)
     }
 
+    private enum LiveFileSnapshotState {
+        case content(String)
+        case missing
+        case unreadableOrUnsafe
+    }
+
+    private func safeLiveFileSnapshot(for relPath: String, expectedRoot: URL) -> LiveFileSnapshotState {
+        guard workspace.rootURL == expectedRoot else { return .unreadableOrUnsafe }
+        let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !clean.isEmpty,
+              WorkspaceManager.isSafeRelativeSyncPath(relPath),
+              WorkspaceManager.isSafeRelativeSyncPath(clean),
+              !WorkspaceManager.hasSymlinkInRelativeChain(clean, under: workspace.rootURL),
+              !AgentContextSecretGuard.isSensitivePath(relPath),
+              !AgentContextSecretGuard.isSensitivePath(clean) else {
+            return .unreadableOrUnsafe
+        }
+        let url = workspace.rootURL.appendingPathComponent(clean)
+        let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+        let canonTarget = WorkspaceManager.canonicalPath(url)
+        let rootPrefix = canonRoot.hasSuffix("/") ? canonRoot : (canonRoot + "/")
+        guard canonTarget.hasPrefix(rootPrefix) else { return .unreadableOrUnsafe }
+        let canonicalRel = String(canonTarget.dropFirst(rootPrefix.count))
+        guard !canonicalRel.isEmpty,
+              !AgentContextSecretGuard.isSensitivePath(canonicalRel),
+              !AgentContextSecretGuard.isSensitivePath(canonTarget) else {
+            return .unreadableOrUnsafe
+        }
+        if let tab = workspace.openTabs.first(where: {
+            $0.fileURL.standardizedFileURL == url.standardizedFileURL
+                || WorkspaceManager.canonicalPath($0.fileURL) == canonTarget
+        }) {
+            return tab.isReadOnlyLargeFile ? .unreadableOrUnsafe : .content(tab.content)
+        }
+        var st = Darwin.stat()
+        if Darwin.lstat(url.path, &st) != 0 {
+            return errno == ENOENT ? .missing : .unreadableOrUnsafe
+        }
+        guard (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
+            return .unreadableOrUnsafe
+        }
+        guard let diskText = TextFileTransaction.readSnapshot(at: url, maxBytes: 2 * 1024 * 1024) else {
+            return .unreadableOrUnsafe
+        }
+        return .content(diskText)
+    }
+
+    private func checkpointAffectedPaths(for checkpointIDs: [UUID], root: URL) -> Set<String> {
+        let checkpointsDir = WorkspaceManager.metaDirectory(for: root)
+            .appendingPathComponent("agent", isDirectory: true)
+            .appendingPathComponent("checkpoints", isDirectory: true)
+        let decoder = JSONDecoder()
+        var paths = Set<String>()
+        for cpID in checkpointIDs {
+            let fileURL = checkpointsDir.appendingPathComponent(cpID.uuidString + ".json")
+            guard let data = try? Data(contentsOf: fileURL),
+                  let cp = try? decoder.decode(ProjectCheckpoint.self, from: data) else {
+                continue
+            }
+            for change in cp.changes {
+                let normalized = change.path
+                    .replacingOccurrences(of: "\\", with: "/")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                if !normalized.isEmpty {
+                    paths.insert(normalized)
+                }
+            }
+        }
+        return paths
+    }
+
+    private func reconcilePendingEditsAfterCheckpointRestore(
+        restoredCheckpointIDs: [UUID],
+        root: URL
+    ) {
+        guard !restoredCheckpointIDs.isEmpty, workspace.rootURL == root else { return }
+        let restoredIDSet = Set(restoredCheckpointIDs)
+        let canonicalRoot = WorkspaceManager.canonicalPath(root)
+        let restoredPaths = checkpointAffectedPaths(for: restoredCheckpointIDs, root: root)
+
+        let candidateMessageIDs = aiService.messages.compactMap { msg -> UUID? in
+            let referencesRestoredCP =
+                (msg.messageCheckpointID.map { restoredIDSet.contains($0) } ?? false)
+                || msg.messageCheckpointIDs.contains(where: { restoredIDSet.contains($0) })
+                || msg.proposedEdits.contains(where: { edit in
+                    edit.checkpointID.map { restoredIDSet.contains($0) } ?? false
+                })
+            let hasMatchingPending = msg.proposedEdits.contains { edit in
+                guard edit.state == .pending,
+                      (edit.workspacePath == nil || edit.workspacePath == canonicalRoot) else {
+                    return false
+                }
+                if restoredPaths.isEmpty {
+                    return referencesRestoredCP
+                }
+                let normalized = edit.relativePath
+                    .replacingOccurrences(of: "\\", with: "/")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                return restoredPaths.contains(normalized)
+            }
+            return (referencesRestoredCP || hasMatchingPending) ? msg.id : nil
+        }
+
+        var snapshotCache: [String: LiveFileSnapshotState] = [:]
+        for targetMsgID in candidateMessageIDs {
+            aiService.mutateMessage(targetMsgID) { msg in
+                let messageReferencedRestoredCP =
+                    (msg.messageCheckpointID.map { restoredIDSet.contains($0) } ?? false)
+                    || msg.messageCheckpointIDs.contains(where: { restoredIDSet.contains($0) })
+                    || msg.proposedEdits.contains(where: { edit in
+                        edit.checkpointID.map { restoredIDSet.contains($0) } ?? false
+                    })
+
+                msg.messageCheckpointIDs.removeAll { restoredIDSet.contains($0) }
+                if let singleCP = msg.messageCheckpointID, restoredIDSet.contains(singleCP) {
+                    msg.messageCheckpointID = msg.messageCheckpointIDs.last
+                }
+
+                for idx in msg.proposedEdits.indices {
+                    if let cpID = msg.proposedEdits[idx].checkpointID, restoredIDSet.contains(cpID) {
+                        msg.proposedEdits[idx].checkpointID = nil
+                        if msg.proposedEdits[idx].state == .applied {
+                            msg.proposedEdits[idx].state = .pending
+                        }
+                    }
+
+                    let edit = msg.proposedEdits[idx]
+                    guard edit.state == .pending,
+                          (edit.workspacePath == nil || edit.workspacePath == canonicalRoot) else {
+                        continue
+                    }
+
+                    let normalizedPath = edit.relativePath
+                        .replacingOccurrences(of: "\\", with: "/")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    let targetsRestoredFile = restoredPaths.contains(normalizedPath)
+                        || (restoredPaths.isEmpty && messageReferencedRestoredCP)
+                    guard targetsRestoredFile else { continue }
+
+                    let snapshot: LiveFileSnapshotState
+                    if let cached = snapshotCache[normalizedPath] {
+                        snapshot = cached
+                    } else {
+                        let live = safeLiveFileSnapshot(for: edit.relativePath, expectedRoot: root)
+                        snapshotCache[normalizedPath] = live
+                        snapshot = live
+                    }
+
+                    switch snapshot {
+                    case .unreadableOrUnsafe:
+                        msg.proposedEdits[idx].state = .rejected
+                        msg.proposedEdits[idx].checkpointID = nil
+                    case .missing:
+                        if edit.previousContent != nil {
+                            var refreshed = AgentProposedEdit(
+                                relativePath: edit.relativePath,
+                                oldContent: nil,
+                                newContent: edit.newContent,
+                                checkpointID: nil
+                            )
+                            refreshed.workspacePath = edit.workspacePath ?? canonicalRoot
+                            msg.proposedEdits[idx] = refreshed
+                        }
+                    case .content(let liveContent):
+                        if edit.previousContent == liveContent {
+                            continue
+                        } else if liveContent == edit.newContent {
+                            msg.proposedEdits[idx].state = .rejected
+                            msg.proposedEdits[idx].checkpointID = nil
+                        } else {
+                            var refreshed = AgentProposedEdit(
+                                relativePath: edit.relativePath,
+                                oldContent: liveContent,
+                                newContent: edit.newContent,
+                                checkpointID: nil
+                            )
+                            refreshed.workspacePath = edit.workspacePath ?? canonicalRoot
+                            msg.proposedEdits[idx] = refreshed
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func undoAppliedEdit(messageID: UUID, edit: AgentProposedEdit) {
         guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
         if let cpID = edit.checkpointID {
+            let originRoot = workspace.rootURL
             Task {
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
@@ -4098,6 +4339,7 @@ public struct AIAgentSidePanel: View {
                             }
                         }
                     }
+                    reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: [cpID], root: originRoot)
                 } else if let err = projectAgent.errorMessage, !err.isEmpty {
                     statusNotice = err
                 }
@@ -4160,11 +4402,16 @@ public struct AIAgentSidePanel: View {
         }
         stopActiveGeneration()
         onDeviceAgent.activePlan = nil
+        let originRoot = workspace.rootURL
         Task {
+            var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
                 if let err = projectAgent.errorMessage, !err.isEmpty {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
                     queueOrPresentNoticeAlert(
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: preferences.tr(
@@ -4176,6 +4423,9 @@ public struct AIAgentSidePanel: View {
                     return
                 }
                 if projectAgent.checkpoints.first(where: { $0.id == cpID })?.state == .applied {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
                     let msg = preferences.tr(
                         "Không thể khôi phục một checkpoint (chưa lưu được tab hoặc dự án đang bận). Đã hủy Time-Travel để giữ nguyên lịch sử.",
                         "Could not restore a checkpoint (unsaved tab or project busy). Time-Travel aborted to preserve chat history."
@@ -4187,8 +4437,12 @@ public struct AIAgentSidePanel: View {
                     statusNotice = msg
                     return
                 }
+                restoredIDs.append(cpID)
             }
             aiService.truncateMessages(toIncluding: messageID)
+            if !restoredIDs.isEmpty {
+                reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+            }
             refreshContextBudget()
             statusNotice = preferences.tr(
                 "Đã quay lại mốc hội thoại đã chọn.",

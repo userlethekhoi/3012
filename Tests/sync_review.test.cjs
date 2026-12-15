@@ -5,7 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const net = require("node:net");
 const { spawn } = require("node:child_process");
-const { makeSyncReview, syncHasDirtyDocuments } = require("../Tools/vscode-3012-sync/sync_review");
+const { makeSyncReview, syncHasDirtyDocuments, normalizeFsPath } = require("../Tools/vscode-3012-sync/sync_review");
 
 const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-review-")));
 const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "3012-sync-outside-")));
@@ -26,6 +26,55 @@ function coreCases() {
   assert(syncHasDirtyDocuments(fs, path, [{ isDirty: true, uri: { fsPath: path.join(alias, "main.py") } }], [path.join(folder, "main.py")]));
   assert(!syncHasDirtyDocuments(fs, path, [{ isDirty: false, uri: { fsPath: path.join(alias, "main.py") } }], [path.join(folder, "main.py")]));
   fs.unlinkSync(alias);
+  const expectedNorm = process.platform === "win32"
+    ? path.resolve(folder, "main.py").toLowerCase()
+    : path.resolve(folder, "main.py");
+  assert.equal(normalizeFsPath(path.join(folder, "sub", "..", "main.py"), path), expectedNorm);
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, "platform");
+  if (origPlatformDesc && origPlatformDesc.configurable) {
+    const mockFs = { realpathSync: p => p };
+    try {
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      assert.equal(
+        normalizeFsPath("C:\\Users\\Dev\\Proj\\Sub\\..\\Main.PY", path.win32),
+        "c:\\users\\dev\\proj\\main.py"
+      );
+      assert(syncHasDirtyDocuments(
+        mockFs,
+        path.win32,
+        [{ isDirty: true, uri: { fsPath: "C:\\Users\\Dev\\Proj\\SRC\\App.swift" } }],
+        ["c:\\users\\dev\\proj\\src\\app.swift"]
+      ));
+      assert(syncHasDirtyDocuments(
+        mockFs,
+        path.win32,
+        [{ isDirty: true, uri: { fsPath: "D:\\Work\\Repo\\Sub\\Index.JS" } }],
+        ["d:\\work\\repo"]
+      ));
+      assert(!syncHasDirtyDocuments(
+        mockFs,
+        path.win32,
+        [{ isDirty: true, uri: { fsPath: "D:\\Work\\Repo2\\Index.JS" } }],
+        ["d:\\work\\repo"]
+      ));
+      assert(!syncHasDirtyDocuments(
+        mockFs,
+        path.win32,
+        [{ isDirty: false, uri: { fsPath: "C:\\Users\\Dev\\Proj\\SRC\\App.swift" } }],
+        ["c:\\users\\dev\\proj\\src\\app.swift"]
+      ));
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      assert.equal(normalizeFsPath("/Tmp/CaseTest/Main.PY", path.posix), "/Tmp/CaseTest/Main.PY");
+      assert(!syncHasDirtyDocuments(
+        mockFs,
+        path.posix,
+        [{ isDirty: true, uri: { fsPath: "/Tmp/CaseTest/Main.PY" } }],
+        ["/tmp/casetest/main.py"]
+      ));
+    } finally {
+      Object.defineProperty(process, "platform", origPlatformDesc);
+    }
+  }
   const fresh = request(review, first.change);
   assert.throws(() => review.apply({ ...fresh, root: other }), /workspace changed/);
   const dirty = makeSyncReview(fs, path, crypto, folder, () => false);

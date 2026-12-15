@@ -65,6 +65,7 @@ public struct InlineAIEditSheet: View {
 
     @State private var instruction: String = ""
     @State private var generatedCode: String = ""
+    @State private var hasGeneratedResult: Bool = false
     @State private var isGenerating: Bool = false
     @State private var statusMessage: String? = nil
     @State private var errorMessage: String? = nil
@@ -399,6 +400,7 @@ public struct InlineAIEditSheet: View {
                                     streamTask?.cancel()
                                     streamTask = nil
                                     isGenerating = false
+                                    hasGeneratedResult = false
                                     statusMessage = nil
                                 } label: {
                                     Image(systemName: "stop.circle.fill")
@@ -437,7 +439,7 @@ public struct InlineAIEditSheet: View {
                         }
 
                         // Diff Preview or Original Snippet
-                        if !generatedCode.isEmpty {
+                        if hasGeneratedResult {
                             let (diffLines, added, removed) = BoundedLineDiff.preview(oldText: originalSnippet, newText: generatedCode)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
@@ -482,7 +484,7 @@ public struct InlineAIEditSheet: View {
                 }
 
                 // Bottom Accept / Reject Action Bar
-                if !generatedCode.isEmpty && !isGenerating {
+                if hasGeneratedResult && !isGenerating {
                     Divider()
                     let discardTitle = preferences.tr("Bỏ qua", "Discard")
                     let acceptTitle = preferences.tr("Áp dụng vào Editor", "Accept Edit")
@@ -494,6 +496,7 @@ public struct InlineAIEditSheet: View {
                             acceptTitle: acceptTitle,
                             onDiscard: {
                                 generatedCode = ""
+                                hasGeneratedResult = false
                                 statusMessage = nil
                                 errorMessage = nil
                             },
@@ -506,6 +509,7 @@ public struct InlineAIEditSheet: View {
                         HStack(spacing: 10) {
                             Button {
                                 generatedCode = ""
+                                hasGeneratedResult = false
                                 statusMessage = nil
                                 errorMessage = nil
                             } label: {
@@ -574,6 +578,7 @@ public struct InlineAIEditSheet: View {
 
         errorMessage = nil
         generatedCode = ""
+        hasGeneratedResult = false
         isGenerating = true
         statusMessage = preferences.tr("Đang sinh bản sửa code...", "Generating inline edit...")
 
@@ -610,10 +615,12 @@ public struct InlineAIEditSheet: View {
             guard !Task.isCancelled, activeGenerationID == generationID else { return }
             switch result {
             case .failure(let err):
+                hasGeneratedResult = false
                 errorMessage = err.localizedDescription
                 statusMessage = nil
             case .success(let res):
                 generatedCode = Self.normalizeReplacement(res.text, matching: originalSnippet)
+                hasGeneratedResult = true
                 let fallbackNote = res.switchedFrom.map { " (Fallback from \($0))" } ?? ""
                 statusMessage = preferences.tr("Hoàn tất • ", "Ready • ") + res.modelLabel + fallbackNote
             }

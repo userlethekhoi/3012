@@ -1188,6 +1188,7 @@ public struct SecurityVaultSyncSheet: View {
                let safeURL = URL(string: rawURL),
                safeURL.scheme?.lowercased() == "https" {
                 Button {
+                    guard !vaultService.isLocked else { return }
                     UIApplication.shared.open(safeURL)
                 } label: {
                     HStack(spacing: 4) {
@@ -1199,6 +1200,7 @@ public struct SecurityVaultSyncSheet: View {
                     .foregroundColor(.accentColor)
                 }
                 .buttonStyle(.plain)
+                .disabled(vaultService.isLocked)
             }
         }
         .padding(10)
@@ -1645,7 +1647,7 @@ public struct SecurityVaultSyncSheet: View {
 
     private func generateSyncBundleExport() {
         let rawMap = readCandidateDefaultsMapForExport()
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.8.0"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.9.0"
         let (bundle, scrubbedCount) = CrossDeviceSyncCore.exportBundle(
             from: rawMap,
             appVersion: appVersion

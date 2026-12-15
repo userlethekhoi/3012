@@ -95,7 +95,18 @@ public final class AIQuotaTrackerService: ObservableObject {
     // MARK: - Queries
 
     public func accountKey(for profile: AIProviderProfile) -> String {
-        AIQuotaAndUsageCore.accountKey(
+        if profile.format == .codexAccount {
+            let host = (profile.codexHostKey ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let ws = (profile.codexWorkspaceID ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let hostPart = host.isEmpty ? profile.id.uuidString.lowercased() : host
+            let wsPart = ws.isEmpty ? "default" : ws
+            return "codex:\(hostPart):\(wsPart)"
+        }
+        return AIQuotaAndUsageCore.accountKey(
             profileID: profile.id,
             presetID: profile.presetID,
             localAccountID: profile.localAccountID,

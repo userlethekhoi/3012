@@ -40,6 +40,7 @@ RUN useradd --uid 1000 --create-home --shell /bin/bash builder \
 COPY entrypoint.sh /usr/local/bin/3012-build
 RUN chmod 755 /usr/local/bin/3012-build
 
+RUN mkdir -p /work && chown 1000:1000 /work
 USER 1000:1000
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/3012-build"]

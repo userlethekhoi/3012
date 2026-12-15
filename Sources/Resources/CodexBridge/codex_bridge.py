@@ -159,24 +159,29 @@ class CodexRPC:
             args += ['--disable', feature]
         self.process = subprocess.Popen(args + ['app-server'], cwd=root / 'room', env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.lock, self.write_lock = threading.RLock(), threading.Lock()
-        self.sequence, self.waiters, self.jobs = 0, {}, {}
-        self.challenge, self.login_error = None, None
-        self.last_activity = time.monotonic()
-        self.reader = threading.Thread(target=self.read_loop, daemon=True)
-        self.reader.start()
-        self.request('initialize', dict(clientInfo=dict(name='app3012', title='3012 Mobile IDE', version='5.8.0'),
-                                       capabilities=dict(experimentalApi=True)))
-        self.send(dict(method='initialized', params={}))
-        for path in (root / 'jobs').glob('*.json'):
-            try:
-                job = json.loads(path.read_text())
-                if job.get('state') in ('queued', 'running'):
-                    job.update(state='interrupted', detail='Codex bridge restarted. Send a new message using the native chat history.')
-                    atomic(path, job)
-            except (ValueError, OSError):
-                pass
-        prune_stale_requests(root)
+        self.reader = None
+        try:
+            self.lock, self.write_lock = threading.RLock(), threading.Lock()
+            self.sequence, self.waiters, self.jobs = 0, {}, {}
+            self.challenge, self.login_error = None, None
+            self.last_activity = time.monotonic()
+            self.reader = threading.Thread(target=self.read_loop, daemon=True)
+            self.reader.start()
+            self.request('initialize', dict(clientInfo=dict(name='app3012', title='3012 Mobile IDE', version='5.8.0'),
+                                           capabilities=dict(experimentalApi=True)))
+            self.send(dict(method='initialized', params={}))
+            for path in (root / 'jobs').glob('*.json'):
+                try:
+                    job = json.loads(path.read_text())
+                    if job.get('state') in ('queued', 'running'):
+                        job.update(state='interrupted', detail='Codex bridge restarted. Send a new message using the native chat history.')
+                        atomic(path, job)
+                except (ValueError, OSError):
+                    pass
+            prune_stale_requests(root)
+        except BaseException:
+            self.close()
+            raise
 
     def send(self, value):
         with self.write_lock:
@@ -520,15 +525,26 @@ class CodexRPC:
             self.request('turn/interrupt', dict(threadId=thread_id, turnId=turn_id))
 
     def close(self):
-        self.process.terminate()
+        try:
+            self.process.terminate()
+        except OSError:
+            pass
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            try:
+                self.process.kill()
+            except OSError:
+                pass
             self.process.wait()
-        self.reader.join(timeout=3)
-        self.process.stdin.close()
-        self.process.stdout.close()
+        if self.reader is not None and self.reader.ident is not None:
+            self.reader.join(timeout=3)
+        for pipe in (self.process.stdin, self.process.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 class Handler(socketserver.StreamRequestHandler):

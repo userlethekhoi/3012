@@ -272,6 +272,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable, Sendable {
 }
 
 public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
+    public static let legacyBusinessBoundaryID = "__legacy_business_isolated__"
+
     public var workspacePath: String? = nil
     public let id: UUID
     public var title: String
@@ -281,6 +283,7 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
     public var isPinned: Bool
     public var isolationBoundaryID: String? = nil
     public var isBusinessIsolated: Bool = false
+    public var hasExplicitIsolation: Bool = true
 
     public init(
         id: UUID = UUID(),
@@ -288,21 +291,25 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
         messages: [AIChatMessage],
         isPinned: Bool = false,
         isolationBoundaryID: String? = nil,
-        isBusinessIsolated: Bool = false
+        isBusinessIsolated: Bool = false,
+        hasExplicitIsolation: Bool = true
     ) {
+        let trimmedBoundary = isolationBoundaryID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBoundary = (trimmedBoundary?.isEmpty == false) ? trimmedBoundary : nil
         self.id = id
         self.title = title
         self.createdAt = Date()
         self.updatedAt = Date()
         self.messages = messages
         self.isPinned = isPinned
-        self.isolationBoundaryID = isolationBoundaryID
-        self.isBusinessIsolated = isBusinessIsolated
+        self.isolationBoundaryID = normalizedBoundary
+        self.isBusinessIsolated = isBusinessIsolated || (normalizedBoundary != nil)
+        self.hasExplicitIsolation = hasExplicitIsolation
     }
 
     private enum CodingKeys: String, CodingKey {
         case workspacePath, id, title, createdAt, updatedAt, messages, isPinned
-        case isolationBoundaryID, isBusinessIsolated
+        case isolationBoundaryID, isBusinessIsolated, hasExplicitIsolation
     }
 
     public init(from decoder: Decoder) throws {
@@ -314,8 +321,47 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         self.messages = try c.decodeIfPresent([AIChatMessage].self, forKey: .messages) ?? []
         self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
-        self.isolationBoundaryID = try c.decodeIfPresent(String.self, forKey: .isolationBoundaryID)
-        self.isBusinessIsolated = try c.decodeIfPresent(Bool.self, forKey: .isBusinessIsolated) ?? false
+        let rawBoundary = try c.decodeIfPresent(String.self, forKey: .isolationBoundaryID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBoundary = (rawBoundary?.isEmpty == false) ? rawBoundary : nil
+        let decodedBusinessFlag = try c.decodeIfPresent(Bool.self, forKey: .isBusinessIsolated)
+        let decodedExplicitFlag = try c.decodeIfPresent(Bool.self, forKey: .hasExplicitIsolation)
+
+        if let normalizedBoundary {
+            self.isolationBoundaryID = normalizedBoundary
+            self.isBusinessIsolated = true
+            self.hasExplicitIsolation = decodedExplicitFlag ?? true
+        } else if let decodedBusinessFlag {
+            self.isolationBoundaryID = nil
+            self.isBusinessIsolated = decodedBusinessFlag
+            self.hasExplicitIsolation = decodedExplicitFlag ?? true
+        } else {
+            let indicatesBusiness = self.messages.contains { Self.messageIndicatesBusinessWorkspace($0) }
+            self.isBusinessIsolated = indicatesBusiness
+            self.isolationBoundaryID = indicatesBusiness ? Self.legacyBusinessBoundaryID : nil
+            self.hasExplicitIsolation = false
+        }
+    }
+
+    public static func messageIndicatesBusinessWorkspace(_ message: AIChatMessage) -> Bool {
+        let fields = [message.providerLabel, message.modelLabel]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        for field in fields {
+            if field.contains("business")
+                || field.contains("enterprise")
+                || field.contains("chatgpt team")
+                || field.contains("codex team")
+                || field.contains("• team")
+                || field.contains("(team)")
+                || field.contains("chatgpt edu")
+                || field.contains("codex edu")
+                || field.contains("• edu")
+                || field.contains("(edu)") {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -652,19 +698,64 @@ public final class AIAgentService: ObservableObject {
         return (isBiz, isolationBoundaryID(for: profile, isBusiness: isBiz))
     }
 
+    private func matchingBusinessProfile(
+        for session: AIChatSession,
+        in businessProfiles: [AIProviderProfile]
+    ) -> AIProviderProfile? {
+        guard !businessProfiles.isEmpty else { return nil }
+        for msg in session.messages {
+            if let codexID = msg.pendingCodexProfileID,
+               let matched = businessProfiles.first(where: { $0.id == codexID }) {
+                return matched
+            }
+            guard let label = msg.providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !label.isEmpty else {
+                continue
+            }
+            for profile in businessProfiles {
+                let wsName = profile.localWorkspaceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if wsName.count >= 3 && wsName != "personal" && (label == wsName || label.contains(wsName)) {
+                    return profile
+                }
+                let profName = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if profName.count >= 4
+                    && profName != "chatgpt"
+                    && profName != "codex"
+                    && profName != "openai"
+                    && (label == profName || label.contains(profName)) {
+                    return profile
+                }
+            }
+        }
+        return nil
+    }
+
     private func isSessionCompatibleWithActiveBoundary(_ session: AIChatSession) -> Bool {
         let current = activeIsolationState
         if current.isBusiness {
-            guard session.isBusinessIsolated else { return false }
+            guard session.hasExplicitIsolation, session.isBusinessIsolated else { return false }
             return session.isolationBoundaryID == current.boundaryID
         }
-        return !session.isBusinessIsolated && session.isolationBoundaryID == nil
+        if session.isBusinessIsolated || session.isolationBoundaryID != nil {
+            return false
+        }
+        if !session.hasExplicitIsolation {
+            if session.messages.contains(where: { AIChatSession.messageIndicatesBusinessWorkspace($0) }) {
+                return false
+            }
+            let businessProfiles = profiles.filter { isProfileBusinessIsolated($0) }
+            if matchingBusinessProfile(for: session, in: businessProfiles) != nil {
+                return false
+            }
+        }
+        return true
     }
 
     private func stampActiveIsolation(onto session: inout AIChatSession) {
         let current = activeIsolationState
         session.isBusinessIsolated = current.isBusiness
         session.isolationBoundaryID = current.boundaryID
+        session.hasExplicitIsolation = true
     }
 
     private func ensureActiveSessionMatchesBoundary(for profile: AIProviderProfile? = nil) {
@@ -674,13 +765,16 @@ public final class AIAgentService: ObservableObject {
         if let activeID = activeSessionID,
            let idx = sessions.firstIndex(where: { $0.id == activeID }) {
             let session = sessions[idx]
-            let matches = (session.isBusinessIsolated == isBiz) && (session.isolationBoundaryID == boundaryID)
+            let matches = (session.isBusinessIsolated == isBiz)
+                && (session.isolationBoundaryID == boundaryID)
+                && (!isBiz || session.hasExplicitIsolation)
             if matches {
                 return
             }
             if messages.isEmpty && session.messages.isEmpty {
                 sessions[idx].isBusinessIsolated = isBiz
                 sessions[idx].isolationBoundaryID = boundaryID
+                sessions[idx].hasExplicitIsolation = true
                 persistSessions()
                 return
             }
@@ -716,8 +810,22 @@ public final class AIAgentService: ObservableObject {
            let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
            !decoded.isEmpty {
             var remainingAttachmentBudget = Self.maxDecodedAttachmentBytesTotal
+            let businessProfiles = profiles.filter { isProfileBusinessIsolated($0) }
             sessions = decoded.map { session in
                 var restored = session
+                if restored.isolationBoundaryID != nil {
+                    restored.isBusinessIsolated = true
+                } else if !restored.hasExplicitIsolation && !restored.isBusinessIsolated {
+                    if let matchedBiz = matchingBusinessProfile(for: restored, in: businessProfiles) {
+                        restored.isBusinessIsolated = true
+                        restored.isolationBoundaryID = isolationBoundaryID(for: matchedBiz, isBusiness: true)
+                            ?? AIChatSession.legacyBusinessBoundaryID
+                        restored.hasExplicitIsolation = true
+                    } else if restored.messages.contains(where: { AIChatSession.messageIndicatesBusinessWorkspace($0) }) {
+                        restored.isBusinessIsolated = true
+                        restored.isolationBoundaryID = AIChatSession.legacyBusinessBoundaryID
+                    }
+                }
                 let keepAttachmentsFromIndex = max(0, restored.messages.count - 4)
                 for index in restored.messages.indices {
                     if restored.messages[index].isStreaming {
@@ -1207,12 +1315,19 @@ public final class AIAgentService: ObservableObject {
         let sourceSession = sessions.first(where: { $0.id == activeSessionID })
         let baseTitle = sourceSession?.title ?? "Phiên mới"
         let forkTitle = baseTitle.hasPrefix("Branch:") ? baseTitle : "Branch: \(String(baseTitle.prefix(26)))"
-        let fallbackIsolation = activeIsolationState
+        let inheritedIsolation: (isBusiness: Bool, boundaryID: String?) = {
+            if let sourceSession {
+                let isBiz = sourceSession.isBusinessIsolated || sourceSession.isolationBoundaryID != nil
+                return (isBiz, isBiz ? sourceSession.isolationBoundaryID : nil)
+            }
+            return activeIsolationState
+        }()
         var forked = AIChatSession(
             title: forkTitle,
             messages: branchedMessages,
-            isolationBoundaryID: sourceSession?.isolationBoundaryID ?? fallbackIsolation.boundaryID,
-            isBusinessIsolated: sourceSession?.isBusinessIsolated ?? fallbackIsolation.isBusiness
+            isolationBoundaryID: inheritedIsolation.boundaryID,
+            isBusinessIsolated: inheritedIsolation.isBusiness,
+            hasExplicitIsolation: sourceSession?.hasExplicitIsolation ?? true
         )
         forked.workspacePath = currentProjectPath
         sessions.insert(forked, at: 0)
@@ -1866,6 +1981,7 @@ public final class AIAgentService: ObservableObject {
             candidateIDs.append(contentsOf: backups.prefix(2))
         }
 
+        var primaryError: Error? = nil
         var lastError: Error = AIProviderError.emptyResponse
         for (idx, candidateID) in candidateIDs.enumerated() {
             if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
@@ -1881,12 +1997,13 @@ public final class AIAgentService: ObservableObject {
             let prepared = await streamDirectTurn(profileID: candidateID, systemPrompt: systemPrompt, history: history)
             switch prepared {
             case .failure(let err):
+                if idx == 0 { primaryError = err }
                 lastError = err
                 if idx == 0 && (!enableAutoFallback || expectedBusinessIsolated) { return .failure(err) }
                 continue
             case .success(let req):
+                var acc = ""
                 do {
-                    var acc = ""
                     for try await chunk in req.stream {
                         if Task.isCancelled { return .failure(.unavailable("Cancelled")) }
                         acc += chunk
@@ -1909,24 +2026,32 @@ public final class AIAgentService: ObservableObject {
                     let switched = idx > 0 ? primary.name : nil
                     return .success((acc, "\(req.profileName) • \(req.modelLabel)", switched))
                 } catch {
+                    if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        return .failure(.unavailable("Cancelled"))
+                    }
+                    if idx == 0 { primaryError = error }
                     lastError = error
                     let code = (error as? AIProviderError)?.statusCode
+                    let canContinue = (idx > 0 && acc.isEmpty)
+                        || AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription)
                     if enableAutoFallback && !expectedBusinessIsolated
-                        && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription)
+                        && canContinue
                         && idx + 1 < candidateIDs.count {
                         continue
                     }
-                    if let aiErr = error as? AIProviderError {
+                    let reported = primaryError ?? error
+                    if let aiErr = reported as? AIProviderError {
                         return .failure(aiErr)
                     }
-                    return .failure(.unavailable(error.localizedDescription))
+                    return .failure(.unavailable(reported.localizedDescription))
                 }
             }
         }
-        if let aiErr = lastError as? AIProviderError {
+        let reported = primaryError ?? lastError
+        if let aiErr = reported as? AIProviderError {
             return .failure(aiErr)
         }
-        return .failure(.unavailable(lastError.localizedDescription))
+        return .failure(.unavailable(reported.localizedDescription))
     }
 
     public func setAPIKey(_ key: String, for profileID: UUID) {
@@ -2223,9 +2348,11 @@ public final class AIAgentService: ObservableObject {
             if previousWorkspaceID != workspaceID {
                 clearPromptQueue()
                 flushHistoryToDisk()
-                createNewSession()
             }
             setActiveProfile(value.id)
+            if previousWorkspaceID != workspaceID && !messages.isEmpty {
+                createNewSession()
+            }
             ensureActiveSessionMatchesBoundary(for: value)
             codexAccount.errorMessage = nil
         } catch { codexAccount.errorMessage = error.localizedDescription }
@@ -2237,7 +2364,6 @@ public final class AIAgentService: ObservableObject {
         do {
             try await codexAccount.switchWorkspace(to: id)
             flushHistoryToDisk()
-            createNewSession()
             let host = codexAccount.currentHostKey
             for index in profiles.indices where profiles[index].format == .codexAccount && profiles[index].codexHostKey == host {
                 profiles[index].cachedModels = []
@@ -2527,6 +2653,9 @@ public final class AIAgentService: ObservableObject {
         guard profiles[idx] != updated else { return }
         profiles[idx] = updated
         persistProfiles()
+        if updated.id == activeProfileID {
+            ensureActiveSessionMatchesBoundary(for: updated)
+        }
     }
 
     public func deleteProfile(id: UUID) {
@@ -3805,6 +3934,8 @@ public final class AIAgentService: ObservableObject {
                             statusCode: (error as? AIProviderError)?.statusCode,
                             errorMessage: error.localizedDescription
                         ) {
+                let primaryError = error
+                let primaryErrorText = friendlyErrorText(primaryError, profile: profile, model: model)
                 let backups = AIFallbackPolicy.fallbackCandidates(
                     excluding: profile.id,
                     available: profiles.map { (id: $0.id, isEligible: isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)) }
@@ -3966,15 +4097,13 @@ public final class AIAgentService: ObservableObject {
                             return
                         }
                         failedFallbackIDs.insert(backupID)
+                        let nothingEmitted = fallbackAccumulated.isEmpty && fallbackThinking.isEmpty
                         let hasMoreBackups = (backupIdx + 1) < fallbackCandidates.count
-                        let canTryNext = fallbackAccumulated.isEmpty
-                            && hasMoreBackups
-                            && AIFallbackPolicy.shouldFallback(
-                                statusCode: (fbError as? AIProviderError)?.statusCode,
-                                errorMessage: fbError.localizedDescription
-                            )
-                        if canTryNext {
+                        if nothingEmitted && hasMoreBackups {
                             continue
+                        }
+                        if nothingEmitted {
+                            break
                         }
                         let errorText = friendlyErrorText(fbError, profile: backupProfile, model: backupModel)
                         let finalThinking = fallbackThinking.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3989,7 +4118,7 @@ public final class AIAgentService: ObservableObject {
                             $0.isStreaming = false
                         }
                         evaluateQuotaFallback(
-                            errorText: quotaErrorContext(for: fbError, fallbackText: errorText),
+                            errorText: quotaErrorContext(for: primaryError, fallbackText: primaryErrorText),
                             for: profile,
                             excluding: failedFallbackIDs
                         )
@@ -4001,17 +4130,16 @@ public final class AIAgentService: ObservableObject {
 
                 if !fallbackSucceeded && !handledTerminalFallbackFailure {
                     guard self.activeGenerationID == generationID else { return }
-                    let errorText = friendlyErrorText(error, profile: profile, model: model)
                     updateMessage(messageID) {
                         $0.modelLabel = displayModel
                         $0.providerLabel = profile.name
                         $0.providerBrandID = profile.chatBrand?.rawValue
-                        $0.text = errorText
+                        $0.text = primaryErrorText
                         $0.isErrorReply = true
                         $0.isStreaming = false
                     }
                     evaluateQuotaFallback(
-                        errorText: quotaErrorContext(for: error, fallbackText: errorText),
+                        errorText: quotaErrorContext(for: primaryError, fallbackText: primaryErrorText),
                         for: profile,
                         excluding: failedFallbackIDs
                     )

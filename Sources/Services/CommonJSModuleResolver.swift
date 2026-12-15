@@ -76,10 +76,16 @@ final class CommonJSModuleResolver {
 
         let components = normalized
             .split(separator: "/", omittingEmptySubsequences: true)
-            .map { $0.lowercased() }
-        guard let fileName = components.last else { return false }
+            .map { part -> String in
+                var clean = part.lowercased()
+                while clean.hasSuffix(".") || clean.hasSuffix(" ") {
+                    clean.removeLast()
+                }
+                return clean
+            }
+        guard let fileName = components.last, !fileName.isEmpty else { return false }
 
-        let blockedDirs: Set<String> = [".ssh", ".aws", ".git", ".3012vault"]
+        let blockedDirs: Set<String> = [".ssh", ".aws", ".git", ".3012vault", ".3012meta", ".3012"]
         if components.contains(where: { blockedDirs.contains($0) }) {
             return true
         }

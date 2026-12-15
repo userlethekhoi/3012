@@ -77,17 +77,37 @@ resolve_local_build_source() {
 
 copy_local_build_source() {
     python3 - "$1" "$2" <<'PY'
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 source = Path(sys.argv[1]).resolve()
 destination = Path(sys.argv[2]).resolve()
 if source == destination:
     sys.exit(0)
-if source in destination.parents:
+if source in destination.parents or destination in source.parents:
     sys.exit("[3012] Không thể chép source vào thư mục con của chính source.")
-shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=True)
+destination.parent.mkdir(parents=True, exist_ok=True)
+stage = Path(tempfile.mkdtemp(prefix=".buildserver-stage-", dir=str(destination.parent)))
+backup = None
+try:
+    staged_copy = stage / "copy"
+    shutil.copytree(source, staged_copy, symlinks=True)
+    if destination.exists() or destination.is_symlink():
+        backup = stage / "old"
+        os.replace(destination, backup)
+    os.replace(staged_copy, destination)
+except BaseException:
+    if backup is not None and (backup.exists() or backup.is_symlink()) and not (destination.exists() or destination.is_symlink()):
+        try:
+            os.replace(backup, destination)
+        except OSError:
+            pass
+    raise
+finally:
+    shutil.rmtree(stage, ignore_errors=True)
 PY
 }
 
@@ -173,7 +193,7 @@ while [ "$#" -gt 0 ]; do
             LOCAL_SOURCE_INPUT="$2"
             shift 2
             ;;
-        *) shift ;;
+        *) die "Tham số không hợp lệ: $1 (hỗ trợ: --rebuild-image, --small-vps, --source-dir <dir>)" ;;
     esac
 done
 
@@ -259,13 +279,18 @@ else
     if ! docker image inspect "${IMAGE}-base" >/dev/null 2>&1; then
         docker tag "$IMAGE" "${IMAGE}-base"
     fi
-    docker build -q -t "$IMAGE" -f - "$INSTALL_DIR/src/BuildServer/image" <<EOF >/dev/null
+    (
+        TMP_DF=$(mktemp)
+        trap 'rm -f "$TMP_DF"' EXIT
+        cat > "$TMP_DF" <<EOF
 FROM ${IMAGE}-base
 USER root
 COPY entrypoint.sh /usr/local/bin/3012-build
 RUN chmod 755 /usr/local/bin/3012-build
 USER 1000:1000
 EOF
+        docker build -q -t "$IMAGE" -f "$TMP_DF" "$INSTALL_DIR/src/BuildServer/image" >/dev/null
+    )
     docker image prune -f >/dev/null 2>&1 || true
 fi
 
@@ -280,6 +305,9 @@ else
     while IFS='=' read -r k v || [ -n "$k" ]; do
         [[ "$k" =~ ^[A-Z0-9_]+$ ]] || continue
         if ! grep -qE "^${k}=" "$ENV_FILE" 2>/dev/null; then
+            if [ -s "$ENV_FILE" ] && [ "$(tail -c 1 "$ENV_FILE" | wc -l)" -eq 0 ]; then
+                printf '\n' >> "$ENV_FILE"
+            fi
             printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
         fi
     done < "$INSTALL_DIR/src/BuildServer/config/3012-build.env.example"
@@ -306,12 +334,14 @@ say "Build & Sync Relay Server đang chạy tại 127.0.0.1:${BUILD_PORT} (chỉ
 
 say "6/6 Cloudflare Tunnel..."
 if ! command -v cloudflared >/dev/null 2>&1; then
-    TMP_DEB_DIR="$(mktemp -d)"
-    chmod 700 "$TMP_DEB_DIR"
-    curl -fsSL -o "$TMP_DEB_DIR/cloudflared.deb" \
-        https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-    dpkg -i "$TMP_DEB_DIR/cloudflared.deb" >/dev/null
-    rm -rf "$TMP_DEB_DIR"
+    (
+        TMP_DEB_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DEB_DIR"' EXIT
+        chmod 700 "$TMP_DEB_DIR"
+        curl -fsSL -o "$TMP_DEB_DIR/cloudflared.deb" \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+        dpkg -i "$TMP_DEB_DIR/cloudflared.deb" >/dev/null
+    )
 fi
 
 if systemctl is-active --quiet cloudflared 2>/dev/null; then

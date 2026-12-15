@@ -22,6 +22,33 @@ public enum AgentContextSecretGuard {
         "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"
     ]
 
+    private static let protectedSegments: Set<String> = [
+        ".git", ".git-credentials", ".3012meta", ".3012", ".3012vault",
+        ".3012baseline.json", ".3012deleted.json"
+    ]
+
+    public static func normalizedSegment(_ raw: Substring) -> String {
+        var clean = raw.lowercased()
+        while clean.hasSuffix(".") || clean.hasSuffix(" ") {
+            clean.removeLast()
+        }
+        return clean
+    }
+
+    public static func isProtectedSegment(_ normalizedSegment: String) -> Bool {
+        protectedSegments.contains(normalizedSegment)
+    }
+
+    public static func hasProtectedSegment(_ rawPath: String) -> Bool {
+        let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+        for part in normalized.split(separator: "/", omittingEmptySubsequences: true) {
+            if protectedSegments.contains(normalizedSegment(part)) {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func isSensitivePath(_ rawPath: String) -> Bool {
         let normalized = rawPath
             .replacingOccurrences(of: "\\", with: "/")
@@ -30,9 +57,12 @@ public enum AgentContextSecretGuard {
 
         let components = normalized
             .split(separator: "/", omittingEmptySubsequences: true)
-            .map { $0.lowercased() }
-        guard let fileName = components.last else { return false }
+            .map { normalizedSegment($0) }
+        guard let fileName = components.last, !fileName.isEmpty else { return false }
 
+        if components.contains(where: { protectedSegments.contains($0) }) {
+            return true
+        }
         if safeEnvSuffixes.contains(fileName) {
             return false
         }
@@ -115,6 +145,10 @@ public enum AgentFilePatchEngine {
         guard !parts.isEmpty else { return false }
         for part in parts {
             if part.isEmpty || part == "." || part == ".." {
+                return false
+            }
+            let norm = AgentContextSecretGuard.normalizedSegment(part)
+            if norm.isEmpty || AgentContextSecretGuard.isProtectedSegment(norm) {
                 return false
             }
         }
@@ -301,6 +335,11 @@ public enum AgentFilePatchEngine {
             guard isSafeRelativePath(normalizedPath) else {
                 failures.append(PatchFailure(path: rawPath, reason: "Unsafe relative path rejected."))
                 replacementNotes.append((match.range, "\n*Bỏ qua patch không hợp lệ cho `\(rawPath)`*\n"))
+                continue
+            }
+            guard !AgentContextSecretGuard.isSensitivePath(normalizedPath) else {
+                failures.append(PatchFailure(path: rawPath, reason: "Sensitive or protected path rejected."))
+                replacementNotes.append((match.range, "\n*Bỏ qua patch file nhạy cảm `\(rawPath)`*\n"))
                 continue
             }
             let body = nsText.substring(with: match.range(at: 2))

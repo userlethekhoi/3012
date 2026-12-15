@@ -439,7 +439,8 @@ public extension UIColor {
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 1
-        if getRed(&r, green: &g, blue: &b, alpha: &a) {
+        if getRed(&r, green: &g, blue: &b, alpha: &a),
+           r.isFinite, g.isFinite, b.isFinite {
             let ri = Int(round(min(max(r, 0), 1) * 255))
             let gi = Int(round(min(max(g, 0), 1) * 255))
             let bi = Int(round(min(max(b, 0), 1) * 255))

@@ -9,6 +9,7 @@ public enum MCPServiceError: LocalizedError, Sendable {
     case serverDisabled(String)
     case invalidToolName(String)
     case invalidRequestPayload
+    case responseTooLarge(Int)
     case httpError(Int, String)
 
     public var errorDescription: String? {
@@ -42,6 +43,11 @@ public enum MCPServiceError: LocalizedError, Sendable {
             return L10n.tr(
                 "Không thể đóng gói yêu cầu JSON-RPC cho công cụ MCP.",
                 "Could not encode JSON-RPC payload for MCP request."
+            )
+        case .responseTooLarge(let maxBytes):
+            return L10n.tr(
+                "Phản hồi từ máy chủ MCP vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB.",
+                "MCP server response exceeded the \(maxBytes / (1024 * 1024)) MiB limit."
             )
         case .httpError(let status, let detail):
             return detail.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(detail)"
@@ -538,7 +544,7 @@ public final class MCPClientService: ObservableObject {
                 response.data,
                 contentType: response.contentType
             )
-        } catch MCPServiceError.httpError(let code, let detail) where (code == 404 || code == 400) && sessionIDsByServer[server.id] != nil {
+        } catch MCPServiceError.httpError(let code, let detail) where sessionIDsByServer[server.id] != nil && (code == 404 || (code == 400 && Self.isSessionErrorDetail(detail))) {
             guard isCurrentServer(server) else {
                 throw MCPServiceError.httpError(code, detail)
             }
@@ -596,6 +602,11 @@ public final class MCPClientService: ObservableObject {
         let id = nextRequestID
         nextRequestID = (nextRequestID >= Int.max - 1) ? 1 : (nextRequestID + 1)
         return id
+    }
+
+    private static func isSessionErrorDetail(_ detail: String) -> Bool {
+        let lower = detail.lowercased()
+        return lower.contains("session") || lower.contains("mcp-session-id")
     }
 
     private func loadAuthToken(for server: MCPServerConfig) -> String? {
@@ -711,18 +722,23 @@ public final class MCPClientService: ObservableObject {
         let (bytes, response) = try await session.bytes(for: req)
         if let finalURL = response.url?.absoluteString,
            !MCPClientCore.isSafePublicHTTPSURL(finalURL) {
+            bytes.task.cancel()
             throw MCPServiceError.unsafeURL(finalURL)
+        }
+        if response.expectedContentLength > Int64(Self.maxResponseBytes) {
+            bytes.task.cancel()
+            throw MCPServiceError.responseTooLarge(Self.maxResponseBytes)
         }
 
         var data = Data()
         data.reserveCapacity(16 * 1024)
         for try await byte in bytes {
             try Task.checkCancellation()
-            data.append(byte)
             if data.count >= Self.maxResponseBytes {
                 bytes.task.cancel()
-                break
+                throw MCPServiceError.responseTooLarge(Self.maxResponseBytes)
             }
+            data.append(byte)
         }
         try Task.checkCancellation()
         let metricsFinished = await delegate.waitForMetricsIfNeeded()

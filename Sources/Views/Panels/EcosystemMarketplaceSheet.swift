@@ -1472,6 +1472,7 @@ public struct EcosystemMarketplaceSheet: View {
                    ecosystemIsSafePublicHTTPSURL(previewStr),
                    let previewURL = URL(string: previewStr) {
                     Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
                         UIApplication.shared.open(previewURL, options: [:], completionHandler: nil)
                     } label: {
                         HStack(spacing: 4) {
@@ -1828,6 +1829,7 @@ public struct EcosystemMarketplaceSheet: View {
                    ecosystemIsSafePublicHTTPSURL(urlStr),
                    let url = URL(string: urlStr) {
                     Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
                         UIApplication.shared.open(url, options: [:], completionHandler: nil)
                     } label: {
                         HStack(spacing: 3) {

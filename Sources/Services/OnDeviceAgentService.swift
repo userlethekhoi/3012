@@ -1098,9 +1098,21 @@ public final class OnDeviceAgentService: ObservableObject {
             }
 
             switch streamOutcome {
-            case .failure(let err):
-                let errText = err.localizedDescription
-                let statusHint = (err.statusCode == 429) ? " (HTTP 429 rate limit)" : ""
+            case .failure(let failure):
+                if failure.isCancelled {
+                    commitStoppedMessage(
+                        assistantMessageID: assistantMessageID,
+                        in: aiService,
+                        visibleNarrative: fullVisibleNarrative,
+                        thinkingNarrative: fullThinkingNarrative,
+                        thinkingDurationSec: totalThinkingSec,
+                        resolvedMetadata: lastResolvedTurnMetadata
+                    )
+                    return
+                }
+                let errText = failure.displayError.localizedDescription
+                let primaryErrText = failure.primaryError.localizedDescription
+                let statusHint = (failure.primaryError.statusCode == 429) ? " (HTTP 429 rate limit)" : ""
                 statusBanner = errText
                 if fullVisibleNarrative.isEmpty {
                     fullVisibleNarrative = errText
@@ -1117,7 +1129,11 @@ public final class OnDeviceAgentService: ObservableObject {
                     $0.isErrorReply = true
                     $0.isStreaming = false
                 }
-                aiService.evaluateQuotaFallback(errorText: errText + statusHint)
+                aiService.evaluateQuotaFallback(
+                    errorText: primaryErrText + statusHint,
+                    for: initialProfile,
+                    excluding: failure.failedBackupIDs
+                )
                 aiService.streamState.finish()
                 aiService.bumpStreamRevision()
                 return
@@ -1821,6 +1837,13 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    private struct StreamTurnFailure: Error {
+        let displayError: AIProviderError
+        let primaryError: AIProviderError
+        let failedBackupIDs: Set<UUID>
+        let isCancelled: Bool
+    }
+
     private func streamSingleTurnWithFallback(
         runID: UUID,
         primaryProfileID: UUID,
@@ -1833,7 +1856,7 @@ public final class OnDeviceAgentService: ObservableObject {
         assistantMessageID: UUID,
         priorNarrative: String,
         priorThinking: String
-    ) async -> Result<StreamTurnOutput, AIProviderError> {
+    ) async -> Result<StreamTurnOutput, StreamTurnFailure> {
         let primaryProfile = aiService.profile(id: primaryProfileID)
         let isPrimaryBusiness = primaryProfile.map { aiService.isProfileBusinessIsolated($0) } ?? false
 
@@ -1848,23 +1871,56 @@ public final class OnDeviceAgentService: ObservableObject {
             candidateIDs.append(contentsOf: backups.prefix(2))
         }
 
+        var primaryError: Error? = nil
         var lastError: Error = AIProviderError.emptyResponse
+        var failedBackupIDs: Set<UUID> = []
+
+        func makeAIError(_ err: Error) -> AIProviderError {
+            (err as? AIProviderError) ?? .unavailable(err.localizedDescription)
+        }
+
         for (idx, candidateID) in candidateIDs.enumerated() {
             if Task.isCancelled || self.activeRunID != runID {
-                return .failure(.unavailable("Cancelled"))
+                return .failure(StreamTurnFailure(
+                    displayError: .unavailable("Cancelled"),
+                    primaryError: .unavailable("Cancelled"),
+                    failedBackupIDs: failedBackupIDs,
+                    isCancelled: true
+                ))
             }
             let credsRes = await aiService.resolveOutboundCredentials(for: candidateID)
-            guard self.activeRunID == runID else { return .failure(.unavailable("Cancelled")) }
+            guard self.activeRunID == runID else {
+                return .failure(StreamTurnFailure(
+                    displayError: .unavailable("Cancelled"),
+                    primaryError: .unavailable("Cancelled"),
+                    failedBackupIDs: failedBackupIDs,
+                    isCancelled: true
+                ))
+            }
 
             switch credsRes {
             case .failure(let err):
+                if idx == 0 {
+                    primaryError = err
+                } else {
+                    failedBackupIDs.insert(candidateID)
+                }
                 lastError = err
                 if idx == 0 && (!aiService.enableAutoFallback || isPrimaryBusiness) {
-                    return .failure(err)
+                    return .failure(StreamTurnFailure(
+                        displayError: err,
+                        primaryError: err,
+                        failedBackupIDs: failedBackupIDs,
+                        isCancelled: false
+                    ))
                 }
                 continue
 
             case .success(let creds):
+                if idx > 0 && aiService.isProfileBusinessIsolated(creds.profile) {
+                    failedBackupIDs.insert(candidateID)
+                    continue
+                }
                 if aiService.streamState.activeMessageID != assistantMessageID {
                     aiService.streamState.begin(messageID: assistantMessageID)
                 }
@@ -1896,7 +1952,12 @@ public final class OnDeviceAgentService: ObservableObject {
                 do {
                     for try await chunk in stream {
                         if Task.isCancelled || self.activeRunID != runID {
-                            return .failure(.unavailable("Cancelled"))
+                            return .failure(StreamTurnFailure(
+                                displayError: .unavailable("Cancelled"),
+                                primaryError: .unavailable("Cancelled"),
+                                failedBackupIDs: failedBackupIDs,
+                                isCancelled: true
+                            ))
                         }
                         var streamChanged = false
                         switch chunk {
@@ -1972,28 +2033,52 @@ public final class OnDeviceAgentService: ObservableObject {
                         usedFallback: idx > 0
                     ))
                 } catch {
+                    if Task.isCancelled || self.activeRunID != runID || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        return .failure(StreamTurnFailure(
+                            displayError: .unavailable("Cancelled"),
+                            primaryError: .unavailable("Cancelled"),
+                            failedBackupIDs: failedBackupIDs,
+                            isCancelled: true
+                        ))
+                    }
+                    if idx == 0 {
+                        primaryError = error
+                    } else {
+                        failedBackupIDs.insert(candidateID)
+                    }
                     lastError = error
                     let nothingEmitted = turnText.isEmpty && turnThinking.isEmpty && nativeCalls.isEmpty
                     let code = (error as? AIProviderError)?.statusCode
+                    let canContinue = (idx > 0) || AIFallbackPolicy.shouldFallback(
+                        statusCode: code,
+                        errorMessage: error.localizedDescription
+                    )
                     if nothingEmitted
                         && aiService.enableAutoFallback
                         && !isPrimaryBusiness
-                        && AIFallbackPolicy.shouldFallback(statusCode: code, errorMessage: error.localizedDescription)
+                        && canContinue
                         && idx + 1 < candidateIDs.count {
                         continue
                     }
-                    if let aiErr = error as? AIProviderError {
-                        return .failure(aiErr)
-                    }
-                    return .failure(.unavailable(error.localizedDescription))
+                    let primaryAI = makeAIError(primaryError ?? error)
+                    let displayAI = nothingEmitted ? primaryAI : makeAIError(error)
+                    return .failure(StreamTurnFailure(
+                        displayError: displayAI,
+                        primaryError: primaryAI,
+                        failedBackupIDs: failedBackupIDs,
+                        isCancelled: false
+                    ))
                 }
             }
         }
 
-        if let aiErr = lastError as? AIProviderError {
-            return .failure(aiErr)
-        }
-        return .failure(.unavailable(lastError.localizedDescription))
+        let finalPrimary = makeAIError(primaryError ?? lastError)
+        return .failure(StreamTurnFailure(
+            displayError: finalPrimary,
+            primaryError: finalPrimary,
+            failedBackupIDs: failedBackupIDs,
+            isCancelled: false
+        ))
     }
 
     private func stripIncompleteAgentToolForDisplay(_ raw: String) -> String {

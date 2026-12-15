@@ -402,10 +402,21 @@ private final class WatchdogDiskStore: @unchecked Sendable {
     }
 
     private func loadFromDisk() -> PersistedWatchdogState? {
+        let maxBytes = 256 * 1024
         guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL),
-              !data.isEmpty,
-              data.count <= 256 * 1024 else {
+              let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        var data = Data()
+        while data.count <= maxBytes {
+            let remaining = (maxBytes + 1) - data.count
+            guard let chunk = try? handle.read(upToCount: remaining), !chunk.isEmpty else {
+                break
+            }
+            data.append(chunk)
+        }
+        guard !data.isEmpty, data.count <= maxBytes else {
             return nil
         }
         let decoder = JSONDecoder()
@@ -757,7 +768,7 @@ public final class PerformanceWatchdogService: ObservableObject {
     }
 
     nonisolated private static func resolveAppVersion() -> String {
-        let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "8.0.0"
+        let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.9.0"
         let buildNumber = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "0"
         return "\(shortVersion) (\(buildNumber))"
     }

@@ -234,6 +234,252 @@ public struct AICustomPostInspectionResult: Identifiable, Sendable {
 // MARK: - Hardened Redirect Guard Delegate
 
 private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct TaskKey: Hashable, Sendable {
+        let objectID: ObjectIdentifier
+        let taskIdentifier: Int
+
+        init(_ task: URLSessionTask) {
+            self.objectID = ObjectIdentifier(task)
+            self.taskIdentifier = task.taskIdentifier
+        }
+    }
+
+    private struct TaskPeerState {
+        var didFinishMetrics: Bool = false
+        var didComplete: Bool = false
+        var isTrackedByCaller: Bool = false
+        var removeOnComplete: Bool = false
+        var blockedPeerIP: String? = nil
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var completedAt: CFAbsoluteTime? = nil
+    }
+
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished(Bool)
+        case cancelled
+    }
+
+    private let stateLock = NSLock()
+    private var taskStates: [TaskKey: TaskPeerState] = [:]
+
+    func registerTask(_ task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        state.isTrackedByCaller = true
+        state.removeOnComplete = false
+        taskStates[key] = state
+        stateLock.unlock()
+    }
+
+    func clearTaskState(for task: URLSessionTask) {
+        let key = TaskKey(task)
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.didComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.isTrackedByCaller = false
+                state.removeOnComplete = true
+                taskStates[key] = state
+            }
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    func didConnectToBlockedPeerIP(for task: URLSessionTask) -> Bool {
+        let key = TaskKey(task)
+        stateLock.lock()
+        let blocked = taskStates[key]?.blockedPeerIP != nil
+        stateLock.unlock()
+        return blocked
+    }
+
+    private func hasFinishedMetrics(for key: TaskKey) -> Bool {
+        stateLock.lock()
+        let finished = taskStates[key]?.didFinishMetrics ?? false
+        stateLock.unlock()
+        return finished
+    }
+
+    private func installMetricsWaiter(
+        _ continuation: CheckedContinuation<Bool, Never>,
+        for key: TaskKey
+    ) -> WaiterInstallResult {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        var state = taskStates[key] ?? TaskPeerState()
+        if state.didFinishMetrics {
+            return .alreadyFinished(true)
+        }
+        if state.didComplete {
+            return .alreadyFinished(false)
+        }
+        if Task.isCancelled {
+            return .cancelled
+        }
+        state.waiters.append(continuation)
+        taskStates[key] = state
+        return .installed
+    }
+
+    private func drainMetricsWaiters(for key: TaskKey) {
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finished = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finished = state.didFinishMetrics
+            taskStates[key] = state
+        }
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    private func recordMetricsPeerIPCheck(for key: TaskKey, blockedIP: String?) {
+        stateLock.lock()
+        var state = taskStates[key] ?? TaskPeerState()
+        if let blockedIP, state.blockedPeerIP == nil {
+            state.blockedPeerIP = blockedIP
+        }
+        state.didFinishMetrics = true
+        let waiters = state.waiters
+        state.waiters.removeAll()
+        taskStates[key] = state
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func markTaskCompleted(for key: TaskKey) {
+        let now = CFAbsoluteTimeGetCurrent()
+        stateLock.lock()
+        var waiters: [CheckedContinuation<Bool, Never>] = []
+        var finishedMetrics = false
+        if var state = taskStates[key] {
+            waiters = state.waiters
+            state.waiters.removeAll()
+            finishedMetrics = state.didFinishMetrics
+            if state.removeOnComplete {
+                taskStates.removeValue(forKey: key)
+            } else {
+                state.didComplete = true
+                state.completedAt = now
+                taskStates[key] = state
+            }
+        } else {
+            var state = TaskPeerState()
+            state.didComplete = true
+            state.completedAt = now
+            taskStates[key] = state
+        }
+        pruneCompletedStatesLocked(now: now)
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finishedMetrics)
+        }
+    }
+
+    private func pruneCompletedStatesLocked(now: CFAbsoluteTime) {
+        let ttl: CFAbsoluteTime = 15.0
+        if taskStates.count > 16 {
+            taskStates = taskStates.filter { _, state in
+                if state.isTrackedByCaller || !state.didComplete {
+                    return true
+                }
+                if let completedAt = state.completedAt {
+                    return (now - completedAt) < ttl
+                }
+                return false
+            }
+        }
+        if taskStates.count > 128 {
+            let staleKeys = taskStates
+                .filter { !$0.value.isTrackedByCaller && $0.value.didComplete }
+                .sorted { ($0.value.completedAt ?? 0) < ($1.value.completedAt ?? 0) }
+                .prefix(taskStates.count - 64)
+                .map(\.key)
+            for staleKey in staleKeys {
+                taskStates.removeValue(forKey: staleKey)
+            }
+        }
+    }
+
+    func waitForMetricsIfNeeded(
+        for task: URLSessionTask,
+        timeoutNanoseconds: UInt64 = 500_000_000
+    ) async -> Bool {
+        let key = TaskKey(task)
+        if hasFinishedMetrics(for: key) { return true }
+        if Task.isCancelled { return hasFinishedMetrics(for: key) }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation, for: key) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters(for: key)
+                    }
+                case .alreadyFinished(let finished):
+                    continuation.resume(returning: finished)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters(for: key)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let origHost = task.originalRequest?.url?.host ?? ""
+        let originalWasPublic = !origHost.isEmpty && !Self.isNonPublicOrLocalHostLiteral(origHost)
+        var blockedIP: String? = nil
+        for tx in metrics.transactionMetrics {
+            guard let rawAddress = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if Self.isCloudMetadataOrLinkLocalIPString(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+            if originalWasPublic && !Self.isPublicIPAddressString(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+        }
+        if blockedIP != nil {
+            task.cancel()
+        }
+        recordMetricsPeerIPCheck(for: TaskKey(task), blockedIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        markTaskCompleted(for: TaskKey(task))
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -354,8 +600,9 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
         return host
     }
 
-    private static func isCloudMetadataHost(_ rawHost: String) -> Bool {
+    static func isCloudMetadataHost(_ rawHost: String) -> Bool {
         let host = cleanHostLiteral(rawHost)
+        guard !host.isEmpty else { return false }
         if host == "169.254.169.254"
             || host == "169.254.170.2"
             || host == "100.100.100.200"
@@ -363,13 +610,54 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
             || host == "metadata"
             || host == "metadata.google.internal"
             || host == "metadata.goog"
-            || host == "instance-data" {
+            || host == "instance-data"
+            || host.hasSuffix(".metadata.google.internal")
+            || host.hasSuffix(".metadata.goog") {
             return true
         }
+        #if canImport(Darwin)
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isCloudMetadataOrLinkLocalIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isCloudMetadataOrLinkLocalIPv6(v6)
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var resultPtr: UnsafeMutablePointer<addrinfo>? = nil
+        let status = Darwin.getaddrinfo(host, nil, &hints, &resultPtr)
+        if status == 0, let first = resultPtr {
+            defer { Darwin.freeaddrinfo(first) }
+            var cursor: UnsafeMutablePointer<addrinfo>? = first
+            while let current = cursor {
+                cursor = current.pointee.ai_next
+                guard let sa = current.pointee.ai_addr else { continue }
+                if current.pointee.ai_family == AF_INET,
+                   Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in>.size {
+                    var sin = sockaddr_in()
+                    Darwin.memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                    if isCloudMetadataOrLinkLocalIPv4(sin.sin_addr) {
+                        return true
+                    }
+                } else if current.pointee.ai_family == AF_INET6,
+                          Int(current.pointee.ai_addrlen) >= MemoryLayout<sockaddr_in6>.size {
+                    var sin6 = sockaddr_in6()
+                    Darwin.memcpy(&sin6, sa, MemoryLayout<sockaddr_in6>.size)
+                    if isCloudMetadataOrLinkLocalIPv6(sin6.sin6_addr) {
+                        return true
+                    }
+                }
+            }
+        }
+        #endif
         return false
     }
 
-    private static func isNonPublicOrLocalHostLiteral(_ rawHost: String) -> Bool {
+    static func isNonPublicOrLocalHostLiteral(_ rawHost: String) -> Bool {
         let host = cleanHostLiteral(rawHost)
         guard !host.isEmpty else { return true }
         let blockedExact: Set<String> = [
@@ -397,7 +685,97 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
         return false
     }
 
+    private static func isCloudMetadataOrLinkLocalIPString(_ rawAddress: String) -> Bool {
+        let host = cleanHostLiteral(rawAddress)
+        guard !host.isEmpty else { return false }
+        #if canImport(Darwin)
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isCloudMetadataOrLinkLocalIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isCloudMetadataOrLinkLocalIPv6(v6)
+        }
+        #endif
+        return false
+    }
+
+    private static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+        let host = cleanHostLiteral(rawAddress)
+        guard !host.isEmpty else { return false }
+        #if canImport(Darwin)
+        var v4 = in_addr()
+        if Darwin.inet_pton(AF_INET, host, &v4) == 1 {
+            return isPublicIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, host, &v6) == 1 {
+            return isPublicIPv6(v6)
+        }
+        return false
+        #else
+        return AgentToolkitV3Core.isAllowedAgentHTTPURL("https://\(host)", allowedLiveServerPort: nil)
+        #endif
+    }
+
     #if canImport(Darwin)
+    private static func isCloudMetadataOrLinkLocalIPv4(_ addr: in_addr) -> Bool {
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        let b2 = (ip >> 8) & 0xFF
+        let b3 = ip & 0xFF
+        if b0 == 169 && b1 == 254 { return true }
+        if b0 == 100 && b1 == 100 && b2 == 100 && b3 == 200 { return true }
+        return false
+    }
+
+    private static func isCloudMetadataOrLinkLocalIPv6(_ addr: in6_addr) -> Bool {
+        var copy = addr
+        let bytes: [UInt8] = withUnsafeBytes(of: &copy) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        // Link-local fe80::/10
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
+        // AWS IMDSv2 IPv6 fd00:ec2::254
+        if bytes[0] == 0xFD && bytes[1] == 0x00 && bytes[2] == 0x0E && bytes[3] == 0xC2
+            && bytes[4..<14].allSatisfy({ $0 == 0 })
+            && bytes[14] == 0x02 && bytes[15] == 0x54 {
+            return true
+        }
+        // IPv4-mapped ::ffff:0:0/96
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        // IPv4-translated ::ffff:0:0:0/96 (SIIT)
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0 {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        // IPv4-compatible ::/96 (excluding :: and ::1)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            if v4 > 1 {
+                return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+            }
+        }
+        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4] == 0x00 && (bytes[5] == 0x00 || bytes[5] == 0x01)
+            && bytes[6..<12].allSatisfy({ $0 == 0 }) {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        // 6to4 2002::/16 (embedded IPv4 in bytes 2..5)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
+            return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        return false
+    }
+
     private static func isPublicIPv4(_ addr: in_addr) -> Bool {
         let ip = UInt32(bigEndian: addr.s_addr)
         let b0 = (ip >> 24) & 0xFF
@@ -429,10 +807,21 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }
-        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false }
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0 {
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+        }
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return false }
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            if bytes[4] == 0x00 && bytes[5] == 0x01 { return false }
+            if bytes[4..<12].allSatisfy({ $0 == 0 }) {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
+            }
+        }
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
             return isPublicIPv4(in_addr(s_addr: v4.bigEndian))
         }
         if (bytes[0] & 0xFE) == 0xFC { return false }
@@ -445,7 +834,7 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
     }
     #endif
 
-    private static func isSafePublicHost(_ rawHost: String) -> Bool {
+    static func isSafePublicHost(_ rawHost: String) -> Bool {
         let host = cleanHostLiteral(rawHost)
         guard !host.isEmpty, !isNonPublicOrLocalHostLiteral(host) else { return false }
         #if canImport(Darwin)
@@ -564,7 +953,8 @@ public enum AIProviderClient {
               AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil),
               let parsed = URL(string: trimmed),
               parsed.scheme?.lowercased() == "https",
-              let rawHost = parsed.host?.lowercased() else {
+              let rawHost = parsed.host?.lowercased(),
+              !AIProviderRedirectGuardDelegate.isNonPublicOrLocalHostLiteral(rawHost) else {
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
@@ -578,6 +968,10 @@ public enum AIProviderClient {
         guard let originURL = comps.url else { return }
 
         Task.detached(priority: .utility) {
+            guard !AIProviderRedirectGuardDelegate.isCloudMetadataHost(rawHost),
+                  AIProviderRedirectGuardDelegate.isSafePublicHost(rawHost) else {
+                return
+            }
             var req = URLRequest(url: originURL)
             req.httpMethod = "HEAD"
             req.timeoutInterval = 3
@@ -3766,7 +4160,14 @@ public enum AIProviderClient {
         }
 
         do {
+            if let host = built.request.url?.host,
+               AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
+                throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
+            }
             let (bytes, response) = try await streamingSession.bytes(for: built.request)
+            let task = bytes.task
+            redirectGuardDelegate.registerTask(task)
+            defer { redirectGuardDelegate.clearTaskState(for: task) }
             if let http = response as? HTTPURLResponse {
                 capturedStatus = http.statusCode
             }
@@ -3786,7 +4187,10 @@ public enum AIProviderClient {
                             lastPublishAt = now
                             await onLiveUpdate(makeSnapshot())
                         }
-                        if rawData.count > 2_000_000 { break }
+                        if rawData.count > 2_000_000 {
+                            task.cancel()
+                            break
+                        }
                         continue
                     }
                 }
@@ -3802,7 +4206,16 @@ public enum AIProviderClient {
                     lastPublishAt = now
                     await onLiveUpdate(makeSnapshot())
                 }
-                if rawData.count > 2_000_000 { break }
+                if rawData.count > 2_000_000 {
+                    task.cancel()
+                    break
+                }
+            }
+            _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+            if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+                rawData.removeAll(keepingCapacity: false)
+                extracted = ""
+                throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
             }
             if !lineBuffer.isEmpty {
                 try consumeInspectorSSELine(lineBuffer)
@@ -3884,19 +4297,37 @@ public enum AIProviderClient {
         _ request: URLRequest,
         onEvent: ([String: Any]) throws -> Void
     ) async throws -> String {
+        if let host = request.url?.host,
+           AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
+        }
         let (bytes, response) = try await streamingSession.bytes(for: request)
+        let task = bytes.task
+        redirectGuardDelegate.registerTask(task)
+        defer { redirectGuardDelegate.clearTaskState(for: task) }
+
         if let http = response as? HTTPURLResponse {
-            if let qKey = Self.currentQuotaAccountKey {
-                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
-            }
             if !(200..<300).contains(http.statusCode) {
                 var body = Data()
                 for try await byte in bytes {
                     try Task.checkCancellation()
                     body.append(byte)
-                    if body.count > 32_000 { break }
+                    if body.count > 32_000 {
+                        task.cancel()
+                        break
+                    }
+                }
+                _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+                if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+                    throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+                }
+                if let qKey = Self.currentQuotaAccountKey {
+                    AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
                 }
                 throw AIProviderError.http(http.statusCode, extractErrorMessage(body))
+            }
+            if let qKey = Self.currentQuotaAccountKey {
+                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
             }
         }
 
@@ -3999,6 +4430,7 @@ public enum AIProviderClient {
         }
 
         var pendingCR = false
+        var endedOnDoneMarker = false
         for try await byte in bytes {
             try Task.checkCancellation()
             if pendingCR {
@@ -4009,15 +4441,24 @@ public enum AIProviderClient {
                 if byte == 0x0D { pendingCR = true }
                 if try processLineBytes(lineBytes) {
                     lineBytes.removeAll(keepingCapacity: true)
+                    endedOnDoneMarker = true
+                    task.cancel()
                     break
                 }
                 lineBytes.removeAll(keepingCapacity: true)
             } else {
                 if lineBytes.count >= maxSSELineBytes {
+                    task.cancel()
                     throw AIProviderError.invalidResponse
                 }
                 lineBytes.append(byte)
             }
+        }
+        if !endedOnDoneMarker {
+            _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+        }
+        if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
         }
         if !lineBytes.isEmpty {
             _ = try processLineBytes(lineBytes)
@@ -4043,30 +4484,54 @@ public enum AIProviderClient {
         for request: URLRequest,
         maxBytes: Int
     ) async throws -> (Data, URLResponse) {
+        if let host = request.url?.host,
+           AIProviderRedirectGuardDelegate.isCloudMetadataHost(host) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed cloud metadata host.")
+        }
         let (bytes, response) = try await targetSession.bytes(for: request)
+        let task = bytes.task
+        redirectGuardDelegate.registerTask(task)
+        defer { redirectGuardDelegate.clearTaskState(for: task) }
+
         var data = Data()
         if let http = response as? HTTPURLResponse {
-            if let qKey = Self.currentQuotaAccountKey {
-                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
-            }
             if !(200..<300).contains(http.statusCode) {
                 for try await byte in bytes {
                     try Task.checkCancellation()
                     data.append(byte)
-                    if data.count >= 32_000 { break }
+                    if data.count >= 32_000 {
+                        task.cancel()
+                        break
+                    }
+                }
+                _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+                if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+                    throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+                }
+                if let qKey = Self.currentQuotaAccountKey {
+                    AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
                 }
                 throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
             }
             if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                task.cancel()
                 throw AIProviderError.invalidResponse
             }
         }
         for try await byte in bytes {
             try Task.checkCancellation()
             if data.count >= maxBytes {
+                task.cancel()
                 throw AIProviderError.invalidResponse
             }
             data.append(byte)
+        }
+        _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+        if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+        }
+        if let http = response as? HTTPURLResponse, let qKey = Self.currentQuotaAccountKey {
+            AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
         }
         return (data, response)
     }

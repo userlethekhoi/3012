@@ -19,9 +19,11 @@ public struct PendingSyncPairingProposal: Identifiable, Equatable, Sendable {
 
     public static func parse(rawString: String) -> PendingSyncPairingProposal? {
         let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("3012sync://"),
+        guard trimmed.count <= 4096,
+              trimmed.lowercased().hasPrefix("3012sync://"),
               let comps = URLComponents(string: trimmed),
-              let items = comps.queryItems else {
+              let items = comps.queryItems,
+              items.count <= 32 else {
             return nil
         }
 
@@ -142,6 +144,7 @@ public struct PCSyncCompanionSheet: View {
     @ObservedObject private var pcSync: PCSyncService
     @ObservedObject private var workspace: WorkspaceManager
     @ObservedObject private var preferences: EditorPreferences
+    @ObservedObject private var vaultService = BiometricVaultService.shared
     @Binding private var pendingPairingProposal: PendingSyncPairingProposal?
     @Environment(\.dismiss) private var dismiss
 
@@ -340,6 +343,14 @@ public struct PCSyncCompanionSheet: View {
                 case .incoming:
                     SyncReviewSheet(workspace: workspace)
                 }
+            }
+        }
+        .onDisappear {
+            pendingPairingProposal = nil
+        }
+        .onChange(of: vaultService.isLocked) { locked in
+            if locked {
+                pendingPairingProposal = nil
             }
         }
     }

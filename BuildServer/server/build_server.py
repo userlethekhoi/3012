@@ -861,10 +861,6 @@ class SyncRelayHub:
                     conn.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                try:
-                    conn.close()
-                except OSError:
-                    pass
         return existing
 
     def leave(self, client: SyncClient):
@@ -2013,7 +2009,7 @@ function encodeWsFrame(opcode, payloadBuf, masked) {
   return Buffer.concat([header, mask, body]);
 }
 
-function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
+function attachWsDecoder(socket, onMessage, onClose, isClient = false, requireMasked = false) {
   let buf = Buffer.alloc(0);
   let collecting = false;
   let frags = [];
@@ -2039,6 +2035,12 @@ function attachWsDecoder(socket, onMessage, onClose, isClient = false) {
       const fin = (b1 & 0x80) !== 0;
       const opcode = b1 & 0x0f;
       const masked = (b2 & 0x80) !== 0;
+      if (requireMasked && !masked) {
+        try { socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xea]), isClient)); } catch {}
+        try { socket.destroy(); } catch {}
+        fireClose();
+        return;
+      }
       let payloadLen = b2 & 0x7f;
       let offset = 2;
       if (payloadLen === 126) {
@@ -2359,6 +2361,11 @@ lanServer.on("upgrade", (req, socket) => {
         rejectAndClose("Qua nhieu lan thu sai, vui long doi");
         return;
       }
+      if (!msg || typeof msg !== "object") {
+        recordLanAuthFailure(remoteIp);
+        rejectAndClose("Sai Khoa Dong Bo");
+        return;
+      }
       const matchedPerm = constantTimeTokenMatch(msg.token, PERMANENT_KEY);
       const matchedPinRaw = Boolean(QUICK_PIN) && constantTimeTokenMatch(msg.token, QUICK_PIN);
       const matchedPin = !matchedPerm && matchedPinRaw;
@@ -2387,7 +2394,7 @@ lanServer.on("upgrade", (req, socket) => {
   }, () => {
     clearAuthTimer();
     lanClients.delete(client);
-  }, false);
+  }, false, true);
 });
 
 // Outbound Relay Connector (Zero-Knowledge AES-256-GCM via build.kaydus.xyz)
@@ -2478,10 +2485,11 @@ function connectRelayRoom(secret, isPinRoom = false) {
       attachWsDecoder(sock, (buf) => {
         let env;
         try { env = JSON.parse(buf.toString("utf8")); } catch { return; }
+        if (!env || typeof env !== "object") return;
         if (env.type === "relay_packet" && typeof env.p === "string") {
           let msg = null;
           try { msg = decryptE2EE(env.p, aesKey); } catch { return; }
-          if (!msg) return;
+          if (!msg || typeof msg !== "object") return;
           if (msg.type === "hello") {
             rc.sendApp({
               type: "welcome",
@@ -2566,10 +2574,11 @@ lanServer.listen(PORT, "0.0.0.0", () => {
   if (r1) relayConns.push(r1);
   if (QUICK_PIN && QUICK_PIN !== PERMANENT_KEY) {
     const rPin = connectRelayRoom(QUICK_PIN, true);
-    if (rPin) {
-      relayConns.push(rPin);
-      setTimeout(() => { QUICK_PIN = ""; rPin.close(); }, 180000);
-    }
+    if (rPin) relayConns.push(rPin);
+    setTimeout(() => {
+      QUICK_PIN = "";
+      if (rPin) rPin.close();
+    }, 180000);
   }
 });
 """

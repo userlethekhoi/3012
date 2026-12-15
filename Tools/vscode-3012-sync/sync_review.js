@@ -1,5 +1,10 @@
 /* Shared by the VS Code extension and the generated standalone Node companion. */
+function normalizeFsPath(p, pathMod = typeof require === "function" ? require("path") : null) {
+  const resolved = pathMod ? pathMod.resolve(p) : p;
+  return typeof process !== "undefined" && process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 function syncHasDirtyDocuments(fs, path, documents, targets) {
+  const normTargets = targets.map(target => normalizeFsPath(target, path));
   return documents.some(doc => {
     if (!doc.isDirty || !doc.uri?.fsPath) return false;
     let file = doc.uri.fsPath;
@@ -8,7 +13,11 @@ function syncHasDirtyDocuments(fs, path, documents, targets) {
       try { file = path.join(fs.realpathSync(path.dirname(file)), path.basename(file)); }
       catch { file = path.resolve(file); }
     }
-    return targets.some(target => file === target || file.startsWith(target + path.sep));
+    const normFile = normalizeFsPath(file, path);
+    return normTargets.some(target => {
+      const prefix = target.endsWith(path.sep) ? target : target + path.sep;
+      return normFile === target || normFile.startsWith(prefix);
+    });
   });
 }
 function makeSyncReview(fs, path, crypto, root, canWrite = () => true) {
@@ -141,4 +150,4 @@ function makeSyncReview(fs, path, crypto, root, canWrite = () => true) {
   }
   return { read, apply, root: base };
 }
-if (typeof module !== "undefined") module.exports = { makeSyncReview, syncHasDirtyDocuments };
+if (typeof module !== "undefined") module.exports = { makeSyncReview, syncHasDirtyDocuments, normalizeFsPath };

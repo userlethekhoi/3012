@@ -343,7 +343,7 @@ jobs:
           APP_VERSION=$(grep 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           TAG_NAME="v${APP_VERSION}-b${{ github.run_number }}"
           SHORT_SHA=$(git rev-parse --short HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%s)
+          COMMIT_MSG=$(git log -1 --pretty=%s | sed 's/|/\\|/g')
           IPA_SIZE=$(du -h 3012-Unsigned.ipa | cut -f1 | tr -d ' ')
           shasum -a 256 3012-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
           SHA256_VAL=$(grep '3012-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)

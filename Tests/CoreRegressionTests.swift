@@ -47,10 +47,11 @@ enum CoreRegressionTests {
         try await testV960HardeningRegressions()
         try await testV970DeepHardeningRegressions()
         testV980Pass3HardeningRegressions()
+        try testV990Pass4HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -7697,5 +7698,248 @@ enum CoreRegressionTests {
             precondition(parsedSkill.instruction.contains("Always run regression tests before shipping."))
             precondition(parsedSkill.instruction.contains("Keep diffs minimal and focused."))
         }
+    }
+
+    static func testV990Pass4HardeningRegressions() throws {
+        let fm = FileManager.default
+
+        // 1. Protected/sensitive path blocking across AgentContextSecretGuard, AgentFilePatchEngine, ProjectFileAccess & CommonJSModuleResolver
+        let blockedPaths = [
+            ".git/config",
+            ".GIT/hooks/pre-commit",
+            ".git./config",
+            ".3012meta/agent/memory.json",
+            ".3012/sync-backups/x",
+            ".3012vault/k"
+        ]
+        let allowedPaths = [
+            "Sources/App.swift",
+            "README.md"
+        ]
+        for path in blockedPaths {
+            precondition(AgentContextSecretGuard.isSensitivePath(path), "AgentContextSecretGuard must block: \(path)")
+            precondition(!AgentFilePatchEngine.isSafeRelativePath(path), "AgentFilePatchEngine must reject: \(path)")
+            precondition(ProjectFileAccess.isSensitivePath(path), "ProjectFileAccess must block: \(path)")
+        }
+        for path in allowedPaths {
+            precondition(!AgentContextSecretGuard.isSensitivePath(path), "AgentContextSecretGuard must allow: \(path)")
+            precondition(AgentFilePatchEngine.isSafeRelativePath(path), "AgentFilePatchEngine must allow: \(path)")
+            precondition(!ProjectFileAccess.isSensitivePath(path), "ProjectFileAccess must allow: \(path)")
+        }
+
+        let cjsRoot = try fixture()
+        defer { try? fm.removeItem(at: cjsRoot) }
+        let blockedCJSModules = [
+            ".git/config.json",
+            ".GIT/hooks/pre-commit.json",
+            ".git./config.json",
+            ".3012meta/agent/memory.json",
+            ".3012/sync-backups/x.json",
+            ".3012vault/k.json"
+        ]
+        for rel in blockedCJSModules {
+            let fileURL = cjsRoot.appendingPathComponent(rel)
+            try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try #"{"secret":true}"#.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        let allowedAppJS = cjsRoot.appendingPathComponent("Sources/App.js")
+        try fm.createDirectory(at: allowedAppJS.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "module.exports = 'ok';".write(to: allowedAppJS, atomically: true, encoding: .utf8)
+        let allowedReadmeJSON = cjsRoot.appendingPathComponent("README.json")
+        try #"{"doc":"ok"}"#.write(to: allowedReadmeJSON, atomically: true, encoding: .utf8)
+
+        let cjsResolver = CommonJSModuleResolver(root: cjsRoot)
+        for rel in blockedCJSModules {
+            do {
+                _ = try cjsResolver.resolve("./" + rel, from: "main.js")
+                fatalError("CommonJSModuleResolver must block sensitive module path: \(rel)")
+            } catch ProjectAgentFailure.invalidPath(_) {
+                // Expected security rejection
+            }
+        }
+        let resolvedApp = try cjsResolver.resolve("./Sources/App.js", from: "main.js")
+        precondition(resolvedApp.path == "Sources/App.js" && resolvedApp.source.contains("ok"))
+        let resolvedReadme = try cjsResolver.resolve("./README.json", from: "main.js")
+        precondition(resolvedReadme.path == "README.json" && resolvedReadme.json)
+
+        // 2. SQLiteRunnerCore: 1 MiB SQLITE_LIMIT_LENGTH cap, SQLITE_BLOB rendering, and safe maxCellWidth: 0
+        let zeroWidthTable = SQLiteRunnerCore.formatTable(
+            columns: ["id", "name"],
+            rows: [["1", "alpha"], ["2", "beta"]],
+            maxCellWidth: 0
+        )
+        precondition(!zeroWidthTable.isEmpty && zeroWidthTable.contains("(2 rows)"))
+        let negativeWidthTable = SQLiteRunnerCore.formatTable(
+            columns: ["col"],
+            rows: [["abcdef"]],
+            maxCellWidth: -5
+        )
+        precondition(!negativeWidthTable.isEmpty && negativeWidthTable.contains("…"))
+
+        #if canImport(SQLite3)
+        let overLimitBlob = SQLiteRunnerCore.execute(sql: "SELECT zeroblob(5000000);")
+        precondition(overLimitBlob.failed, "5 MB zeroblob must fail cleanly instead of OOM")
+        precondition(overLimitBlob.output.contains("[SQLite Error]"))
+
+        let hexBlob = SQLiteRunnerCore.execute(sql: "SELECT X'DEADBEEF' AS b;")
+        precondition(!hexBlob.failed && hexBlob.rowsReturned == 1)
+        precondition(hexBlob.output.contains("<BLOB 4B>"), "Expected <BLOB 4B> for 4-byte hex blob")
+        #endif
+
+        // 3. FreeLLMDirectoryCore: huge numeric fields (1e30) do not trap when converting to Int
+        let hugeMetricsJSON = #"""
+        {
+          "updated_at": "2026-12-15T00:00:00Z",
+          "model_count": 1e30,
+          "providers": [
+            {
+              "slug": "huge-metrics-provider",
+              "name": "Huge Metrics Provider",
+              "openai_base_url": "https://api.example.com/v1",
+              "signup_requirement": "registration",
+              "verified": true,
+              "openai_compatible": true,
+              "rpm": 1e30,
+              "rate_limit": 1e30,
+              "models": []
+            }
+          ]
+        }
+        """#
+        guard let hugeMetricsSnapshot = FreeLLMDirectoryCore.parseDirectoryJSON(Data(hugeMetricsJSON.utf8)) else {
+            fatalError("FreeLLMDirectoryCore.parseDirectoryJSON must handle 1e30 metrics without trapping")
+        }
+        precondition(hugeMetricsSnapshot.providers.count == 1)
+        precondition(hugeMetricsSnapshot.modelCount == 0)
+
+        // 4. AgentToolkitV3Core.applyUnifiedDiff: extreme line numbers fail cleanly without integer overflow trap
+        let baseDiffInput = "alpha\nbeta\n"
+        let overflowLineDiff = """
+        @@ -9223372036854775807,1 +1,1 @@
+        -alpha
+        +ALPHA
+        """
+        let overflowLineRes = AgentToolkitV3Core.applyUnifiedDiff(original: baseDiffInput, diffText: overflowLineDiff)
+        precondition(overflowLineRes.appliedHunks == 0)
+        precondition(overflowLineRes.failedHunks > 0)
+        precondition(overflowLineRes.errorSummary != nil)
+        precondition(overflowLineRes.updatedContent == baseDiffInput)
+
+        let overflowCountDiff = """
+        @@ -1,9223372036854775807 +1,1 @@
+        -alpha
+        +ALPHA
+        """
+        let overflowCountRes = AgentToolkitV3Core.applyUnifiedDiff(original: baseDiffInput, diffText: overflowCountDiff)
+        precondition(overflowCountRes.appliedHunks == 0 && overflowCountRes.failedHunks > 0 && overflowCountRes.updatedContent == baseDiffInput)
+
+        // 5. SSRF URL guards: OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL & AgentToolkitV3Core.isAllowedAgentHTTPURL
+        for blockedURL in [
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://kubernetes/",
+            "https://svc.kubernetes/",
+            "https://foo.corp/",
+            "https://foo.localnet/",
+            "https://a.123/",
+            "https://api.openai.com/v1\\evil",
+            "https://api.openai.com/v1\u{07}",
+            "https://api.openai.com/v1\nfoo"
+        ] {
+            precondition(
+                !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(blockedURL),
+                "OnDeviceAgentPolicyEvaluator must block: \(blockedURL)"
+            )
+        }
+        precondition(OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://api.openai.com/v1/models"))
+
+        for blockedAgentURL in [
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://kubernetes.default/",
+            "https://kubernetes.default.svc/",
+            "https://foo.corp/",
+            "https://a.123/",
+            "https://api.openai.com/v1\\evil",
+            "https://api.openai.com/v1\u{07}"
+        ] {
+            precondition(
+                !AgentToolkitV3Core.isAllowedAgentHTTPURL(blockedAgentURL, allowedLiveServerPort: nil),
+                "AgentToolkitV3Core must block: \(blockedAgentURL)"
+            )
+        }
+        precondition(AgentToolkitV3Core.isAllowedAgentHTTPURL("https://api.openai.com/v1/models", allowedLiveServerPort: nil))
+
+        // 6. AIQuotaAndUsageCore: absurd Retry-After and Codex reset deltas capped to <= 366 * 86_400 seconds
+        let quotaNow: TimeInterval = 1_765_000_000
+        let maxResetDelta: TimeInterval = 366 * 86_400
+        precondition(AIQuotaAndUsageCore.maxResetDeltaSeconds == maxResetDelta)
+
+        guard let cappedRetrySnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            ["Retry-After": "99999999999"],
+            accountKey: "acct-v990-retry",
+            now: quotaNow
+        ) else {
+            fatalError("Expected non-nil rate-limit snapshot for Retry-After header")
+        }
+        precondition(cappedRetrySnap.retryAfterSeconds != nil)
+        if let retrySec = cappedRetrySnap.retryAfterSeconds {
+            precondition(retrySec <= maxResetDelta && retrySec == maxResetDelta)
+        }
+        if let resetAt = cappedRetrySnap.primaryResetAt {
+            precondition(resetAt - quotaNow <= maxResetDelta)
+        }
+
+        guard let cappedCodexSnap = AIQuotaAndUsageCore.parseRateLimitHeaders(
+            [
+                "x-codex-primary-used-percent": "80",
+                "x-codex-primary-reset-after-seconds": "99999999999",
+                "x-codex-secondary-used-percent": "50",
+                "x-codex-secondary-reset-after-seconds": "99999999999"
+            ],
+            accountKey: "acct-v990-codex",
+            now: quotaNow
+        ) else {
+            fatalError("Expected non-nil rate-limit snapshot for Codex reset headers")
+        }
+        precondition(cappedCodexSnap.primaryResetAt != nil && cappedCodexSnap.weeklyResetAt != nil)
+        if let pReset = cappedCodexSnap.primaryResetAt {
+            precondition(pReset - quotaNow <= maxResetDelta && pReset - quotaNow == maxResetDelta)
+        }
+        if let wReset = cappedCodexSnap.weeklyResetAt {
+            precondition(wReset - quotaNow <= maxResetDelta && wReset - quotaNow == maxResetDelta)
+        }
+
+        // 7. DevOpsAndNetCore: VPSSSLCertStatus parsing with extreme now: Date values never traps
+        let sslCertOutput = """
+        notBefore=Jan  1 00:00:00 2026 GMT
+        notAfter=Dec 31 23:59:59 2027 GMT
+        subject=CN = example.com
+        """
+        if let certFarFuture = VPSOpsParser.parseSSLCertOutput(sslCertOutput, host: "example.com", now: Date(timeIntervalSince1970: 1e20)) {
+            precondition(certFarFuture.daysRemaining == -365_000 && certFarFuture.isExpired && certFarFuture.isExpiringSoon)
+        } else {
+            fatalError("Expected bounded VPSSSLCertStatus for extreme future date")
+        }
+        if let certFarPast = VPSOpsParser.parseSSLCertOutput(sslCertOutput, host: "example.com", now: Date(timeIntervalSince1970: -1e20)) {
+            precondition(certFarPast.daysRemaining == 365_000 && !certFarPast.isExpired && !certFarPast.isExpiringSoon)
+        } else {
+            fatalError("Expected bounded VPSSSLCertStatus for extreme past date")
+        }
+        precondition(VPSOpsParser.parseSSLCertOutput(sslCertOutput, host: "example.com", now: Date.distantFuture)?.isExpired == true)
+        precondition(VPSOpsParser.parseSSLCertOutput(sslCertOutput, host: "example.com", now: Date.distantPast)?.isExpired == false)
+        precondition(VPSOpsParser.parseSSLCertOutput(sslCertOutput, host: "example.com", now: Date(timeIntervalSince1970: .infinity)) == nil)
+
+        // 8. ProjectTestPresets: ignore symlinked package.json & Makefile pointing outside workspace
+        let presetBase = try fixture()
+        defer { try? fm.removeItem(at: presetBase) }
+        let presetWorkspace = presetBase.appendingPathComponent("ws")
+        try fm.createDirectory(at: presetWorkspace, withIntermediateDirectories: true)
+        let outsidePkg = presetBase.appendingPathComponent("outside_package.json")
+        try #"{"scripts":{"test":"echo blocked"}}"#.write(to: outsidePkg, atomically: true, encoding: .utf8)
+        let outsideMake = presetBase.appendingPathComponent("outside_Makefile")
+        try "test:\n\techo blocked\n".write(to: outsideMake, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: presetWorkspace.appendingPathComponent("package.json"), withDestinationURL: outsidePkg)
+        try fm.createSymbolicLink(at: presetWorkspace.appendingPathComponent("Makefile"), withDestinationURL: outsideMake)
+        let symlinkPresets = ProjectTestPresets.detect(in: presetWorkspace)
+        precondition(symlinkPresets.isEmpty, "ProjectTestPresets.detect must ignore symlinked manifests")
     }
 }

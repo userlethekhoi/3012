@@ -424,11 +424,14 @@ public final class PCSyncService: NSObject, ObservableObject {
 
                 if self.shouldStayConnected {
                     if !self.isConnected && !self.isRelayRoomActive {
+                        guard !self.isConnecting else { return }
                         await self.connectAuto()
                     } else if wasWiFi && !hasWiFi && self.transportMode == .wifiLAN {
+                        guard !self.isConnecting else { return }
                         self.appendLog("SYS", "Mất Wi-Fi -> tự động chuyển sang 4G/5G Relay...")
                         await self.connectAuto()
                     } else if !wasWiFi && hasWiFi && self.transportMode == .internet4G && !self.lanWebSocketURL.isEmpty {
+                        guard !self.isConnecting else { return }
                         self.appendLog("SYS", "Đã vào lại Wi-Fi -> thử chuyển nhanh sang LAN...")
                         self.probeAndUpgradeToLAN(
                             lanURL: self.lanWebSocketURL,
@@ -470,6 +473,49 @@ public final class PCSyncService: NSObject, ObservableObject {
             return false
         }
         return true
+    }
+
+    nonisolated private static func isValidLANWebSocketURL(_ raw: String) -> Bool {
+        guard isValidPairingRelayURL(raw),
+              let comps = URLComponents(string: raw),
+              comps.scheme?.lowercased() == "ws",
+              comps.user == nil,
+              comps.password == nil,
+              let port = comps.port,
+              (1024...65535).contains(port),
+              let host = comps.host,
+              !host.isEmpty else {
+            return false
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return false }
+            if part.count > 1 && part.first == "0" { return false }
+            guard part.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+                  let value = UInt8(part) else {
+                return false
+            }
+            octets.append(value)
+        }
+        if octets[0] == 10 { return true }
+        if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
+        if octets[0] == 192 && octets[1] == 168 { return true }
+        return false
+    }
+
+    private static func makeEphemeralWebSocketConfiguration(timeoutSeconds: TimeInterval = 60) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = timeoutSeconds
+        config.waitsForConnectivity = false
+        return config
     }
 
     nonisolated private static func isValidPairingToken(_ raw: String) -> Bool {
@@ -739,9 +785,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
         self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
         self.urlSession?.invalidateAndCancel()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = timeoutSeconds
-        config.waitsForConnectivity = false
+        let config = Self.makeEphemeralWebSocketConfiguration(timeoutSeconds: 60)
         let session = URLSession(configuration: config)
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 16 * 1024 * 1024
@@ -838,9 +882,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
         self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
         self.urlSession?.invalidateAndCancel()
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = timeoutSeconds
-        config.waitsForConnectivity = false
+        let config = Self.makeEphemeralWebSocketConfiguration(timeoutSeconds: 60)
         let session = URLSession(configuration: config)
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 16 * 1024 * 1024
@@ -904,13 +946,14 @@ public final class PCSyncService: NSObject, ObservableObject {
         task: URLSessionWebSocketTask,
         timeoutSeconds: TimeInterval
     ) async throws -> URLSessionWebSocketTask.Message {
-        try await withTaskCancellationHandler {
+        let safeSec = timeoutSeconds.isFinite ? max(0.5, min(timeoutSeconds, 300.0)) : 8.0
+        return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
                 group.addTask {
                     try await task.receive()
                 }
                 group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(max(0.5, timeoutSeconds) * 1_000_000_000))
+                    try await Task.sleep(nanoseconds: UInt64(safeSec * 1_000_000_000))
                     task.cancel(with: .goingAway, reason: nil)
                     throw URLError(.timedOut)
                 }
@@ -928,8 +971,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     private func probeAndUpgradeToLAN(lanURL: String, token: String, currentGen: UInt64) {
         let cleanLAN = lanURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isOnWiFi, !cleanLAN.isEmpty, !token.isEmpty,
-              !cleanLAN.contains("0.0.0.0"),
-              !cleanLAN.contains("127.0.0.1"),
+              Self.isValidLANWebSocketURL(cleanLAN),
               transportMode != .wifiLAN else {
             return
         }
@@ -937,10 +979,8 @@ public final class PCSyncService: NSObject, ObservableObject {
             guard let self, self.connectionGeneration == currentGen,
                   let url = URL(string: cleanLAN) else { return }
 
-            let cfg = URLSessionConfiguration.default
             // Timeout probe quickly via receiveMessageWithTimeout, but keep promoted LAN session healthy when idle
-            cfg.timeoutIntervalForRequest = 60
-            cfg.waitsForConnectivity = false
+            let cfg = Self.makeEphemeralWebSocketConfiguration(timeoutSeconds: 60)
             let lanSession = URLSession(configuration: cfg)
             let lanTask = lanSession.webSocketTask(with: url)
             lanTask.maximumMessageSize = 16 * 1024 * 1024
@@ -1145,10 +1185,11 @@ public final class PCSyncService: NSObject, ObservableObject {
                 return
 
             default:
-                break
+                return
             }
         }
 
+        guard !isSessionRelay else { return }
         dispatchAppProtocolMessage(envelope, generation: generation, modeForWelcome: directMode ?? .wifiLAN)
     }
 
@@ -1179,18 +1220,23 @@ public final class PCSyncService: NSObject, ObservableObject {
         case "welcome":
             remoteProjectName = (obj["projectName"] as? String) ?? ""
             remoteRootDir = (obj["rootDir"] as? String) ?? ""
-            if let wan = obj["wanUrl"] as? String, !wan.isEmpty {
+            if let wan = (obj["wanUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               Self.isValidPairingRelayURL(wan) {
                 discoveredWANURL = wan
                 if internetWebSocketURL.isEmpty {
                     internetWebSocketURL = wan
                 }
             }
-            let lanURL = (obj["lanUrl"] as? String) ?? ""
+            let rawLanURL = (obj["lanUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let validatedLanURL = Self.isValidLANWebSocketURL(rawLanURL) ? rawLanURL : ""
             let lanToken = (obj["lanToken"] as? String) ?? ""
-            if !lanURL.isEmpty, !lanURL.contains("0.0.0.0"), !lanURL.contains("127.0.0.1") {
-                lanWebSocketURL = lanURL
+            if !validatedLanURL.isEmpty {
+                lanWebSocketURL = validatedLanURL
             }
-            if let issuedPerm = obj["issuedPermanentKey"] as? String, !issuedPerm.isEmpty {
+            if activeSessionIsPinPairing,
+               let issuedPerm = obj["issuedPermanentKey"] as? String,
+               Self.isValidPairingToken(issuedPerm) {
+                activeSessionIsPinPairing = false
                 permanentSyncKey = issuedPerm
                 authToken = issuedPerm
                 autoConnectEnabled = true
@@ -1227,9 +1273,9 @@ public final class PCSyncService: NSObject, ObservableObject {
                 _ = await self.sendProtocolJSON(["type": "request_snapshot"], on: task)
                 self.appendLog("OUT", "Yêu cầu snapshot để xem trước; Outbox chưa gửi.")
 
-                if self.isSessionRelay && self.isOnWiFi && !lanURL.isEmpty {
+                if self.isSessionRelay && self.isOnWiFi && !validatedLanURL.isEmpty {
                     let probeTok = lanToken.isEmpty ? self.effectiveAuthToken() : lanToken
-                    self.probeAndUpgradeToLAN(lanURL: lanURL, token: probeTok, currentGen: generation)
+                    self.probeAndUpgradeToLAN(lanURL: validatedLanURL, token: probeTok, currentGen: generation)
                 }
             }
 
@@ -1396,25 +1442,47 @@ public final class PCSyncService: NSObject, ObservableObject {
         guard let task = webSocketTask, isConnected else {
             return (-1, "PC Sync chưa kết nối.")
         }
+        let safeSec = timeoutSeconds.isFinite ? max(1.0, min(timeoutSeconds, 300.0)) : 35.0
         let reqID = UUID().uuidString
-        let raw: (Int, String) = await withCheckedContinuation { continuation in
-            // Register continuation BEFORE sending to avoid early cmd_result race [PCSYNC-1]
-            continuationBox.setCommand(reqID, continuation)
-            Task { @MainActor [weak self] () -> Void in
-                guard let self else { return }
-                let sent = await self.sendProtocolJSON(["type": "exec_cmd", "id": reqID, "command": command], on: task)
-                if !sent {
-                    if let pending = self.continuationBox.takeCommand(reqID) {
-                        let res: (Int, String) = (-1, "Không gửi được lệnh tới PC.")
+        let box = continuationBox
+        let raw: (Int, String) = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Register continuation BEFORE sending to avoid early cmd_result race [PCSYNC-1]
+                box.setCommand(reqID, continuation)
+                if Task.isCancelled {
+                    if let pending = box.takeCommand(reqID) {
+                        let res: (Int, String) = (-1, "Đã hủy lệnh PC Sync.")
                         pending.resume(returning: res)
                     }
                     return
                 }
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                if let pending = self.continuationBox.takeCommand(reqID) {
-                    let res: (Int, String) = (-1, "Hết thời gian chờ phản hồi từ PC (\(Int(timeoutSeconds))s).")
-                    pending.resume(returning: res)
+                Task { @MainActor [weak self] () -> Void in
+                    guard let self else {
+                        if let pending = box.takeCommand(reqID) {
+                            let res: (Int, String) = (-1, "Disconnected from PC Sync")
+                            pending.resume(returning: res)
+                        }
+                        return
+                    }
+                    let sent = await self.sendProtocolJSON(["type": "exec_cmd", "id": reqID, "command": command], on: task)
+                    if !sent {
+                        if let pending = self.continuationBox.takeCommand(reqID) {
+                            let res: (Int, String) = (-1, "Không gửi được lệnh tới PC.")
+                            pending.resume(returning: res)
+                        }
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: UInt64(safeSec * 1_000_000_000))
+                    if let pending = self.continuationBox.takeCommand(reqID) {
+                        let res: (Int, String) = (-1, "Hết thời gian chờ phản hồi từ PC (\(Int(safeSec))s).")
+                        pending.resume(returning: res)
+                    }
                 }
+            }
+        } onCancel: {
+            if let pending = box.takeCommand(reqID) {
+                let res: (Int, String) = (-1, "Đã hủy lệnh PC Sync.")
+                pending.resume(returning: res)
             }
         }
         return (exitCode: raw.0, output: raw.1)
@@ -1495,25 +1563,41 @@ public final class PCSyncService: NSObject, ObservableObject {
         } catch { statusMessage = error.localizedDescription }
     }
 
-    private func requestPCReview(_ payload: [String: Any]) async throws -> PCReviewReply {
+    private func requestPCReview(_ payload: [String: Any], timeoutSeconds: TimeInterval = 25) async throws -> PCReviewReply {
         guard reviewProtocolAvailable, isConnected, let peer = remoteReviewPeerID, let socket = webSocketTask else {
             throw EditorContinuityFailure.invalid("Cập nhật VSIX từ Release hoặc dùng script companion mới do app tạo. Companion cũ chưa hỗ trợ kiểm tra phiên bản file.")
         }
+        let safeSec = timeoutSeconds.isFinite ? max(1.0, min(timeoutSeconds, 300.0)) : 35.0
         let id = UUID().uuidString
         var request = payload
         request["id"] = id
         request["peerID"] = peer
-        return try await withCheckedThrowingContinuation { continuation in
-            continuationBox.setReview(id, continuation)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !(await self.sendProtocolJSON(request, on: socket)) {
-                    self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("Cannot send PC review request"))
+        guard let wireText = encodeProtocolJSONText(request) else {
+            throw EditorContinuityFailure.invalid("Cannot encode PC review request")
+        }
+        let box = continuationBox
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                box.setReview(id, continuation)
+                if Task.isCancelled {
+                    box.takeReview(id)?.resume(throwing: CancellationError())
                     return
                 }
-                do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
-                self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("PC chưa xác nhận. Outbox được giữ lại; kiểm tra lại trạng thái trước khi thử tiếp."))
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        box.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("PC Sync disconnected"))
+                        return
+                    }
+                    if !(await self.sendWireText(wireText, on: socket)) {
+                        self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("Cannot send PC review request"))
+                        return
+                    }
+                    do { try await Task.sleep(nanoseconds: UInt64(safeSec * 1_000_000_000)) } catch { return }
+                    self.continuationBox.takeReview(id)?.resume(throwing: EditorContinuityFailure.invalid("PC chưa xác nhận. Outbox được giữ lại; kiểm tra lại trạng thái trước khi thử tiếp."))
+                }
             }
+        } onCancel: {
+            box.takeReview(id)?.resume(throwing: CancellationError())
         }
     }
 
@@ -1526,13 +1610,20 @@ public final class PCSyncService: NSObject, ObservableObject {
         let generation = connectionGeneration
         let key = boundWorkspaceStorageKey
         do {
+            if item.kind == "rename" {
+                guard let oldPath = item.oldPath, !oldPath.isEmpty, oldPath != item.path else {
+                    throw EditorContinuityFailure.stale
+                }
+            }
             let paths = item.kind == "rename" ? [item.oldPath ?? "", item.path] : [item.path]
             let reply = try await requestPCReview(["type": "review_read", "paths": paths])
             guard generation == connectionGeneration, key == boundWorkspaceStorageKey,
                   workspaceManager?.editorSessionStorageKey == key,
                   outbox.contains(item), let entries = reply.entries, let root = reply.root, root == remoteWorkspaceIdentity,
                   reply.peerID == remoteReviewPeerID,
-                  entries.count == paths.count, Set(entries.map(\.path)) == Set(paths),
+                  entries.count == paths.count,
+                  Set(entries.map(\.path)).count == entries.count,
+                  Set(entries.map(\.path)) == Set(paths),
                   entries.allSatisfy({ $0.revision.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }) else {
                 throw EditorContinuityFailure.stale
             }
@@ -1556,7 +1647,8 @@ public final class PCSyncService: NSObject, ObservableObject {
             guard manager.editorSessionStorageKey == key else { throw EditorContinuityFailure.stale }
             let local = try ProjectFileAccess.target(item.path, root: manager.rootURL)
             if item.kind == "upsert" {
-                guard let text = item.content, try String(contentsOf: local, encoding: .utf8) == text,
+                guard let text = item.content,
+                      TextFileTransaction.readSnapshot(at: local, maxBytes: WorkspaceManager.maxEditableFileBytes) == text,
                       manager.openTabs.first(where: { WorkspaceManager.canonicalPath($0.fileURL) == WorkspaceManager.canonicalPath(local) }).map({ $0.content == text }) ?? true else {
                     throw EditorContinuityFailure.stale
                 }
@@ -1569,7 +1661,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             change["oldPath"] = item.oldPath
             change["content"] = item.content
             change["isDir"] = item.isDir
-            let expected = Dictionary(uniqueKeysWithValues: outboxPreview.map { ($0.path, $0.revision) })
+            let expected = Dictionary(outboxPreview.map { ($0.path, $0.revision) }, uniquingKeysWith: { _, latest in latest })
             let reply = try await requestPCReview(["type": "review_apply", "root": root, "change": change, "expected": expected])
             guard generation == connectionGeneration, key == boundWorkspaceStorageKey,
                   manager.editorSessionStorageKey == key,
@@ -1626,15 +1718,36 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     // MARK: - Transport Encoding (Direct JSON or AES-256-GCM Relay Envelope)
-    private func sendProtocolJSON(_ dict: [String: Any], on task: URLSessionWebSocketTask) async -> Bool {
+    private func encodeProtocolJSONText(_ dict: [String: Any]) -> String? {
+        let wireObj: [String: Any]
         if isSessionRelay {
             guard let aesKey = activeRelayAESKey,
                   let sealedB64 = Self.sealRelayPayload(dict, key: aesKey) else {
-                return false
+                return nil
             }
-            return await sendRawJSON(["type": "relay_packet", "p": sealedB64], on: task)
+            wireObj = ["type": "relay_packet", "p": sealedB64]
+        } else {
+            wireObj = dict
         }
-        return await sendRawJSON(dict, on: task)
+        guard let data = try? JSONSerialization.data(withJSONObject: wireObj),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
+    }
+
+    private func sendWireText(_ text: String, on task: URLSessionWebSocketTask) async -> Bool {
+        do {
+            try await task.send(.string(text))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func sendProtocolJSON(_ dict: [String: Any], on task: URLSessionWebSocketTask) async -> Bool {
+        guard let text = encodeProtocolJSONText(dict) else { return false }
+        return await sendWireText(text, on: task)
     }
 
     private func sendRawJSON(_ dict: [String: Any], on task: URLSessionWebSocketTask) async -> Bool {

@@ -646,7 +646,11 @@ public enum VPSOpsParser {
         }
 
         let diffSeconds = expiresAt.timeIntervalSince(now)
-        let daysRemaining = Int(floor(diffSeconds / 86_400.0))
+        guard diffSeconds.isFinite else { return nil }
+        let rawDays = floor(diffSeconds / 86_400.0)
+        guard rawDays.isFinite else { return nil }
+        let clampedDays = min(max(rawDays, -365_000.0), 365_000.0)
+        let daysRemaining = Int(clampedDays)
         let isExpired = expiresAt < now
         let isExpiringSoon = daysRemaining <= 21
 

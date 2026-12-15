@@ -146,6 +146,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
     public var onEditingChanged: ((Bool) -> Void)?
     public var onAcceptGhostSuggestion: (() -> Void)? = nil
     public var onDismissGhostSuggestion: (() -> Void)? = nil
+    public var onFlushPendingEditForFile: ((URL, String, NSRange) -> Void)? = nil
 
     public init(
         fileURL: URL,
@@ -170,7 +171,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         onEditingChanged: ((Bool) -> Void)? = nil,
         inlineGhostSuggestion: String? = nil,
         onAcceptGhostSuggestion: (() -> Void)? = nil,
-        onDismissGhostSuggestion: (() -> Void)? = nil
+        onDismissGhostSuggestion: (() -> Void)? = nil,
+        onFlushPendingEditForFile: ((URL, String, NSRange) -> Void)? = nil
     ) {
         self.isEditable = isEditable
         self.fileURL = fileURL
@@ -195,6 +197,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         self.onEditingChanged = onEditingChanged
         self.onAcceptGhostSuggestion = onAcceptGhostSuggestion
         self.onDismissGhostSuggestion = onDismissGhostSuggestion
+        self.onFlushPendingEditForFile = onFlushPendingEditForFile
     }
 
     public init(
@@ -219,7 +222,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         onEditingChanged: ((Bool) -> Void)? = nil,
         ghostSuggestion: String?,
         onAcceptGhostSuggestion: (() -> Void)? = nil,
-        onDismissGhostSuggestion: (() -> Void)? = nil
+        onDismissGhostSuggestion: (() -> Void)? = nil,
+        onFlushPendingEditForFile: ((URL, String, NSRange) -> Void)? = nil
     ) {
         self.isEditable = isEditable
         self.fileURL = fileURL
@@ -244,6 +248,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         self.onEditingChanged = onEditingChanged
         self.onAcceptGhostSuggestion = onAcceptGhostSuggestion
         self.onDismissGhostSuggestion = onDismissGhostSuggestion
+        self.onFlushPendingEditForFile = onFlushPendingEditForFile
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -309,9 +314,10 @@ public struct RunestoneEditorView: UIViewRepresentable {
             guard let coord,
                   !coord.isInternalEdit,
                   coord.documentGate.acceptsEdits(for: coord.parent.fileURL.standardizedFileURL.path) else { return }
+            let previousText = coord.lastKnownText
             let updatedText = tv.text
             let updatedRange = tv.selectedRange
-            let didTextChange = (coord.lastKnownText != updatedText)
+            let didTextChange = (previousText != updatedText)
             coord.isInternalEdit = true
             coord.lastKnownText = updatedText
             MainActor.assumeIsolated {
@@ -320,13 +326,21 @@ public struct RunestoneEditorView: UIViewRepresentable {
             if didTextChange {
                 if coord.isUpdatingUIView {
                     let expectedURL = coord.parent.fileURL
+                    coord.recordPendingLocalSync(
+                        fileURL: expectedURL,
+                        previousText: previousText,
+                        updatedText: updatedText,
+                        updatedRange: updatedRange
+                    )
                     DispatchQueue.main.async { [weak coord] in
                         guard let coord,
                               coord.loadedFileURL == expectedURL,
                               coord.lastKnownText == updatedText else { return }
+                        coord.clearPendingLocalSyncIfMatching(fileURL: expectedURL, postEditText: updatedText)
                         coord.parent.onTextChange(updatedText, updatedRange)
                     }
                 } else {
+                    coord.pendingLocalSync = nil
                     coord.parent.onTextChange(updatedText, updatedRange)
                 }
             }
@@ -390,6 +404,14 @@ public struct RunestoneEditorView: UIViewRepresentable {
             ghostView.removeFromSuperview()
             coordinator.ghostView = nil
         }
+        if let pending = coordinator.pendingLocalSync {
+            coordinator.pendingLocalSync = nil
+            if let flush = coordinator.parent.onFlushPendingEditForFile {
+                Task { @MainActor in
+                    flush(pending.fileURL, pending.postEditText, pending.postRange)
+                }
+            }
+        }
         _ = coordinator.documentGate.begin("__dismantled__")
         coordinator.loadedFileURL = nil
         coordinator.loadedLanguage = nil
@@ -398,6 +420,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         coordinator.pendingCompletionRequest = nil
         coordinator.pendingQuickAction = nil
         coordinator.pendingToggleComment = false
+        coordinator.pendingLocalSync = nil
         coordinator.isInternalEdit = false
         coordinator.isUpdatingUIView = false
     }
@@ -424,9 +447,36 @@ public struct RunestoneEditorView: UIViewRepresentable {
         let fileChanged = context.coordinator.loadedFileURL != fileURL
         let languageChanged = context.coordinator.loadedLanguage != language
         let themeChanged = context.coordinator.loadedAppearanceSignature != signature
+
+        if fileChanged, let pending = context.coordinator.pendingLocalSync {
+            context.coordinator.pendingLocalSync = nil
+            DispatchQueue.main.async { [weak coord = context.coordinator] in
+                coord?.parent.onFlushPendingEditForFile?(pending.fileURL, pending.postEditText, pending.postRange)
+            }
+        }
+
+        if let pending = context.coordinator.pendingLocalSync,
+           pending.fileURL == fileURL,
+           text == pending.postEditText {
+            context.coordinator.pendingLocalSync = nil
+        }
+
+        let matchesPendingLocalEdit: Bool
+        if !fileChanged,
+           let pending = context.coordinator.pendingLocalSync,
+           pending.fileURL == fileURL,
+           text == pending.preEditText,
+           textView.text == pending.postEditText {
+            matchesPendingLocalEdit = true
+        } else {
+            matchesPendingLocalEdit = false
+        }
+
         // Capture incoming source changes before executing any pending editor action.
         // Checking afterwards can mistake the action's own edit for stale external text.
-        var incomingTextChanged = text != context.coordinator.lastKnownText && textView.text != text
+        var incomingTextChanged = !matchesPendingLocalEdit
+            && text != context.coordinator.lastKnownText
+            && textView.text != text
 
         if !isEditable {
             context.coordinator.pendingCompletionRequest = nil
@@ -449,7 +499,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
             } else if !incomingTextChanged || comp.replacement == text {
                 Coordinator.consumedRequests.markConsumed(comp.requestID)
                 if gateAccepts {
-                    if comp.range.location == 0 && comp.replacement == textView.text {
+                    if comp.range.location == 0
+                        && comp.range.length == (textView.text as NSString).length
+                        && comp.replacement == textView.text {
                         if let cursorOffset = comp.cursorOffset {
                             let updatedLen = (textView.text as NSString).length
                             let targetCursor = min(max(0, cursorOffset), updatedLen)
@@ -457,7 +509,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         }
                         appliedMatchingCompletion = incomingTextChanged
                     } else {
-                        let totalLen = (textView.text as NSString).length
+                        let previousText = textView.text
+                        let totalLen = (previousText as NSString).length
                         let safeLoc = min(max(0, comp.range.location), totalLen)
                         let safeLen = min(max(0, comp.range.length), totalLen - safeLoc)
                         context.coordinator.isInternalEdit = true
@@ -474,15 +527,25 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         context.coordinator.isInternalEdit = false
                         if !incomingTextChanged {
                             let expectedURL = fileURL
+                            context.coordinator.recordPendingLocalSync(
+                                fileURL: expectedURL,
+                                previousText: previousText,
+                                updatedText: updatedText,
+                                updatedRange: updatedRange
+                            )
                             DispatchQueue.main.async { [weak coord = context.coordinator] in
                                 guard let coord,
                                       coord.loadedFileURL == expectedURL,
                                       coord.lastKnownText == updatedText else { return }
+                                coord.clearPendingLocalSyncIfMatching(fileURL: expectedURL, postEditText: updatedText)
                                 coord.parent.onTextChange(updatedText, updatedRange)
                             }
                         } else {
                             appliedMatchingCompletion = true
                             incomingTextChanged = (text != context.coordinator.lastKnownText && textView.text != text)
+                            if !incomingTextChanged {
+                                context.coordinator.pendingLocalSync = nil
+                            }
                         }
                     }
                 } else {
@@ -516,6 +579,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
             if !isEditable {
                 context.coordinator.pendingToggleComment = false
             } else if stateReady {
+                let previousText = textView.text
                 context.coordinator.isInternalEdit = true
                 let toggled = ProCodingAccessoryBar.performToggleComment(in: textView, language: language)
                 if toggled {
@@ -525,10 +589,17 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     context.coordinator.lastKnownText = updatedText
                     context.coordinator.isInternalEdit = false
                     let expectedURL = fileURL
+                    context.coordinator.recordPendingLocalSync(
+                        fileURL: expectedURL,
+                        previousText: previousText,
+                        updatedText: updatedText,
+                        updatedRange: updatedRange
+                    )
                     DispatchQueue.main.async { [weak coord = context.coordinator] in
                         guard let coord,
                               coord.loadedFileURL == expectedURL,
                               coord.lastKnownText == updatedText else { return }
+                        coord.clearPendingLocalSyncIfMatching(fileURL: expectedURL, postEditText: updatedText)
                         coord.parent.onTextChange(updatedText, updatedRange)
                     }
                 } else {
@@ -549,6 +620,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
             } else {
                 let canExecuteNow = action.kind.isMutating ? stateReady : (!incomingTextChanged && gateAccepts)
                 if canExecuteNow {
+                    let previousText = textView.text
                     context.coordinator.isInternalEdit = true
                     let mutated = ProCodingAccessoryBar.performAction(action.kind, on: textView, language: language)
                     if mutated {
@@ -558,10 +630,17 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         context.coordinator.lastKnownText = updatedText
                         context.coordinator.isInternalEdit = false
                         let expectedURL = fileURL
+                        context.coordinator.recordPendingLocalSync(
+                            fileURL: expectedURL,
+                            previousText: previousText,
+                            updatedText: updatedText,
+                            updatedRange: updatedRange
+                        )
                         DispatchQueue.main.async { [weak coord = context.coordinator] in
                             guard let coord,
                                   coord.loadedFileURL == expectedURL,
                                   coord.lastKnownText == updatedText else { return }
+                            coord.clearPendingLocalSyncIfMatching(fileURL: expectedURL, postEditText: updatedText)
                             coord.parent.onTextChange(updatedText, updatedRange)
                         }
                     } else {
@@ -578,17 +657,30 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
         if willReloadState {
             let preservedRange = textView.selectedRange
+            let hasLivePendingLocalSync: Bool
+            if !fileChanged,
+               let pending = context.coordinator.pendingLocalSync,
+               pending.fileURL == fileURL,
+               text == pending.preEditText,
+               textView.text == pending.postEditText {
+                hasLivePendingLocalSync = true
+            } else {
+                hasLivePendingLocalSync = false
+            }
+            let codeToLoad = hasLivePendingLocalSync ? textView.text : text
             if fileChanged {
                 context.coordinator.pendingJumpLine = nil
                 context.coordinator.pendingSelectRange = nil
                 context.coordinator.pendingCompletionRequest = nil
                 context.coordinator.pendingQuickAction = nil
                 context.coordinator.pendingToggleComment = false
+            } else if externalTextChanged {
+                context.coordinator.pendingLocalSync = nil
             }
             context.coordinator.loadState(
                 into: textView,
                 fileURL: fileURL,
-                code: text,
+                code: codeToLoad,
                 language: language,
                 theme: preferences.makeRunestoneTheme(),
                 restoreSelection: fileChanged ? initialSelection : preservedRange
@@ -735,10 +827,42 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var pendingCompletionRequest: CompletionReplacementRequest? = nil
         var pendingQuickAction: EditorQuickActionKind? = nil
         var pendingToggleComment: Bool = false
+        var pendingLocalSync: (fileURL: URL, preEditText: String, postEditText: String, postRange: NSRange)? = nil
         var isAcceptingGhostSuggestion: Bool = false
         var ghostAnchorSelection: NSRange? = nil
         var lastDisplayedGhostText: String? = nil
         private var pinchStartFontSize: CGFloat = 14.0
+
+        func recordPendingLocalSync(
+            fileURL: URL,
+            previousText: String,
+            updatedText: String,
+            updatedRange: NSRange
+        ) {
+            if let existing = pendingLocalSync, existing.fileURL == fileURL {
+                pendingLocalSync = (
+                    fileURL: fileURL,
+                    preEditText: existing.preEditText,
+                    postEditText: updatedText,
+                    postRange: updatedRange
+                )
+            } else {
+                pendingLocalSync = (
+                    fileURL: fileURL,
+                    preEditText: previousText,
+                    postEditText: updatedText,
+                    postRange: updatedRange
+                )
+            }
+        }
+
+        func clearPendingLocalSyncIfMatching(fileURL: URL, postEditText: String) {
+            if let pending = pendingLocalSync,
+               pending.fileURL == fileURL,
+               pending.postEditText == postEditText {
+                pendingLocalSync = nil
+            }
+        }
 
         var hasActiveInlineGhostSuggestion: Bool {
             guard parent.preferences.enableInlineGhostText,
@@ -1022,7 +1146,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     if self.parent.isEditable {
                         if let pendingComp = self.pendingCompletionRequest {
                             self.pendingCompletionRequest = nil
-                            if pendingComp.range.location == 0 && pendingComp.replacement == textView.text {
+                            if pendingComp.range.location == 0
+                                && pendingComp.range.length == docLen
+                                && pendingComp.replacement == textView.text {
                                 if let cursorOffset = pendingComp.cursorOffset {
                                     let targetCursor = min(max(0, cursorOffset), docLen)
                                     textView.selectedRange = NSRange(location: targetCursor, length: 0)
@@ -1039,6 +1165,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                                 docLen = updatedLen
                                 self.ghostView?.isHidden = true
                                 self.lastKnownText = textView.text
+                                self.pendingLocalSync = nil
                                 self.parent.onTextChange(textView.text, textView.selectedRange)
                             }
                         }
@@ -1051,6 +1178,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                                 docLen = (textView.text as NSString).length
                                 self.ghostView?.isHidden = true
                                 self.lastKnownText = textView.text
+                                self.pendingLocalSync = nil
                                 self.parent.onTextChange(textView.text, textView.selectedRange)
                             }
                         }
@@ -1063,6 +1191,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                                 docLen = (textView.text as NSString).length
                                 self.ghostView?.isHidden = true
                                 self.lastKnownText = textView.text
+                                self.pendingLocalSync = nil
                                 self.parent.onTextChange(textView.text, textView.selectedRange)
                             }
                         }
@@ -1145,6 +1274,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     let updatedText = textView.text
                     let updatedRange = textView.selectedRange
                     lastKnownText = updatedText
+                    pendingLocalSync = nil
                     isInternalEdit = false
                     parent.onTextChange(updatedText, updatedRange)
                     return false
@@ -1170,6 +1300,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     let updatedText = textView.text
                     let updatedRange = textView.selectedRange
                     lastKnownText = updatedText
+                    pendingLocalSync = nil
                     isInternalEdit = false
                     parent.onTextChange(updatedText, updatedRange)
                     return false
@@ -1186,6 +1317,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                     let updatedText = textView.text
                     let updatedRange = textView.selectedRange
                     lastKnownText = updatedText
+                    pendingLocalSync = nil
                     isInternalEdit = false
                     parent.onTextChange(updatedText, updatedRange)
                     return false
@@ -1206,8 +1338,9 @@ public struct RunestoneEditorView: UIViewRepresentable {
         public func textViewDidChange(_ textView: TextView) {
             guard !isInternalEdit,
                   documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
+            let previousText = lastKnownText
             let updatedText = textView.text
-            guard updatedText != lastKnownText else { return }
+            guard updatedText != previousText else { return }
             let updatedRange = textView.selectedRange
             isInternalEdit = true
             lastKnownText = updatedText
@@ -1218,13 +1351,21 @@ public struct RunestoneEditorView: UIViewRepresentable {
             }
             if isUpdatingUIView {
                 let expectedURL = parent.fileURL
+                recordPendingLocalSync(
+                    fileURL: expectedURL,
+                    previousText: previousText,
+                    updatedText: updatedText,
+                    updatedRange: updatedRange
+                )
                 DispatchQueue.main.async { [weak self] in
                     guard let self,
                           self.loadedFileURL == expectedURL,
                           self.lastKnownText == updatedText else { return }
+                    self.clearPendingLocalSyncIfMatching(fileURL: expectedURL, postEditText: updatedText)
                     self.parent.onTextChange(updatedText, updatedRange)
                 }
             } else {
+                pendingLocalSync = nil
                 parent.onTextChange(updatedText, updatedRange)
             }
             MainActor.assumeIsolated {

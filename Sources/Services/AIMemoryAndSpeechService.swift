@@ -444,7 +444,7 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
                 return
             }
             Task { @MainActor [weak self] in
-                self?.stop()
+                self?.stop(fromInterruption: true)
             }
         }
         interruptionObserverBox.store(observer)
@@ -566,11 +566,20 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
     }
 
     public func stop() {
+        stop(fromInterruption: false)
+    }
+
+    public func stop(fromInterruption: Bool) {
         activeUtteranceToken = nil
         synthesizer.stopSpeaking(at: .immediate)
         isSpeaking = false
         speakingMessageID = nil
-        restoreAudioSessionAfterSpeech()
+        if fromInterruption {
+            ownsAudioSession = false
+            AudioKeepAliveCoordinator.shared.setSpeechPlaybackActive(false, deferSessionSync: true)
+        } else {
+            restoreAudioSessionAfterSpeech()
+        }
     }
 
     // MARK: AVSpeechSynthesizerDelegate

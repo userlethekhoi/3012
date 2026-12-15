@@ -364,6 +364,10 @@ public struct AIProIntelligenceSheet: View {
         }
     }
 
+    private var isApplyingCheckpointMutation: Bool {
+        projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
+    }
+
     @ViewBuilder
     private func proposedEditsSection(palette: IDEColorPalette) -> some View {
         let pendingCount = orchestrator.proposedEdits.filter { $0.state == .pending }.count
@@ -374,7 +378,9 @@ public struct AIProIntelligenceSheet: View {
                 Spacer()
                 if pendingCount > 0 {
                     IDEPillButton(prominence: .prominent, tint: .green) {
+                        guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                         Task {
+                            guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                             let applied = await orchestrator.applyAllProposedEdits(
                                 workspace: workspace,
                                 projectAgent: projectAgent
@@ -387,6 +393,7 @@ public struct AIProIntelligenceSheet: View {
                         Text(preferences.tr("Áp dụng tất cả (\(pendingCount))", "Accept All (\(pendingCount))"))
                             .font(.system(size: 11, weight: .bold))
                     }
+                    .disabled(isApplyingCheckpointMutation)
                 }
             }
 
@@ -440,7 +447,9 @@ public struct AIProIntelligenceSheet: View {
                         switch edit.state {
                         case .pending:
                             Button {
+                                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                 Task {
+                                    guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                     let ok = await orchestrator.applyProposedEdit(
                                         edit,
                                         workspace: workspace,
@@ -456,8 +465,10 @@ public struct AIProIntelligenceSheet: View {
                                     .foregroundColor(.green)
                             }
                             .buttonStyle(.borderless)
+                            .disabled(isApplyingCheckpointMutation)
 
                             Button {
+                                guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                                 orchestrator.rejectProposedEdit(id: edit.id)
                             } label: {
                                 Label(preferences.tr("Bỏ qua", "Reject"), systemImage: "xmark")
@@ -465,6 +476,7 @@ public struct AIProIntelligenceSheet: View {
                                     .foregroundColor(.red)
                             }
                             .buttonStyle(.borderless)
+                            .disabled(isApplyingCheckpointMutation)
                         case .applied:
                             Label(preferences.tr("Đã áp dụng", "Applied"), systemImage: "checkmark.seal.fill")
                                 .font(.system(size: 11, weight: .bold))
@@ -883,7 +895,9 @@ public struct AIProIntelligenceSheet: View {
 
             if !pendingEdits.isEmpty {
                 IDEPillButton(prominence: .prominent, tint: .green) {
+                    guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                     Task {
+                        guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                         let applied = await orchestrator.applyQueueTaskEdits(
                             taskID: task.id,
                             workspace: workspace,
@@ -897,6 +911,7 @@ public struct AIProIntelligenceSheet: View {
                     Text(preferences.tr("Áp dụng \(pendingEdits.count) đề xuất sửa file", "Apply \(pendingEdits.count) Proposed Edit(s)"))
                         .font(.system(size: 11, weight: .bold))
                 }
+                .disabled(isApplyingCheckpointMutation)
             }
         }
         .padding(11)

@@ -190,10 +190,16 @@ private struct CASWorkspaceScan: Sendable {
 }
 
 private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let stateLock = NSLock()
     private var _didConnectToBlockedPeerIP = false
     private var _didFinishMetrics = false
-    private var _metricsWaiter: CheckedContinuation<Void, Never>?
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     var didConnectToBlockedPeerIP: Bool {
         stateLock.lock()
@@ -207,22 +213,30 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
         return _didFinishMetrics
     }
 
-    private func installMetricsWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
         stateLock.lock()
-        defer { stateLock.unlock() }
         if _didFinishMetrics {
-            return false
+            stateLock.unlock()
+            return .alreadyFinished
         }
-        _metricsWaiter = continuation
-        return true
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
+        stateLock.unlock()
+        return .installed
     }
 
-    private func takeMetricsWaiter() -> CheckedContinuation<Void, Never>? {
+    private func drainMetricsWaiters() {
         stateLock.lock()
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
         stateLock.unlock()
-        return waiter
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
     }
 
     private func recordMetricsCheck(blocked: Bool) {
@@ -231,23 +245,33 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             _didConnectToBlockedPeerIP = true
         }
         _didFinishMetrics = true
-        let waiter = _metricsWaiter
-        _metricsWaiter = nil
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
         stateLock.unlock()
-        waiter?.resume()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 250_000_000) async {
-        if hasFinishedMetrics() { return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if !installMetricsWaiter(continuation) {
-                continuation.resume()
-                return
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
             }
-            Task.detached(priority: .utility) { [weak self] in
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                self?.takeMetricsWaiter()?.resume()
-            }
+        } onCancel: {
+            self.drainMetricsWaiters()
         }
     }
 
@@ -286,6 +310,14 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             task.cancel()
         }
         recordMetricsCheck(blocked: blocked)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        drainMetricsWaiters()
     }
 
     private struct Origin: Equatable {
@@ -473,6 +505,185 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             }
         }
         return resolvedCount > 0
+    }
+}
+
+private final class TheosBoundedUploadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxResponseBytes: Int
+    let redirectDelegate: TheosRedirectValidatingDelegate
+    private let lock = NSLock()
+    private var response: URLResponse?
+    private var buffer = Data()
+    private var exceededLimit = false
+    private var isResolved = false
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+    private var pendingResult: Result<(Data, URLResponse), Error>?
+    private weak var activeTask: URLSessionUploadTask?
+
+    init(maxResponseBytes: Int, redirectDelegate: TheosRedirectValidatingDelegate) {
+        self.maxResponseBytes = maxResponseBytes
+        self.redirectDelegate = redirectDelegate
+    }
+
+    func attach(task: URLSessionUploadTask, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+        lock.lock()
+        if isResolved {
+            let result = pendingResult ?? .failure(CancellationError())
+            pendingResult = nil
+            lock.unlock()
+            task.cancel()
+            continuation.resume(with: result)
+            return
+        }
+        if Task.isCancelled {
+            isResolved = true
+            lock.unlock()
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.activeTask = task
+        self.continuation = continuation
+        lock.unlock()
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        let shouldResolve = !isResolved
+        isResolved = true
+        let task = activeTask
+        activeTask = nil
+        let cont = continuation
+        continuation = nil
+        if shouldResolve && cont == nil {
+            pendingResult = .failure(CancellationError())
+        }
+        lock.unlock()
+        task?.cancel()
+        if shouldResolve {
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func resolve(_ result: Result<(Data, URLResponse), Error>) {
+        lock.lock()
+        guard !isResolved else {
+            lock.unlock()
+            return
+        }
+        isResolved = true
+        let cont = continuation
+        continuation = nil
+        activeTask = nil
+        if cont == nil {
+            pendingResult = result
+        }
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        redirectDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: request,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        redirectDelegate.urlSession(session, task: task, didFinishCollecting: metrics)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > Int64(maxResponseBytes) {
+            lock.lock()
+            self.response = response
+            self.exceededLimit = true
+            self.buffer.removeAll(keepingCapacity: false)
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        lock.lock()
+        self.response = response
+        self.buffer.removeAll(keepingCapacity: false)
+        if response.expectedContentLength > 0 && response.expectedContentLength <= Int64(maxResponseBytes) {
+            self.buffer.reserveCapacity(Int(response.expectedContentLength))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if exceededLimit || isResolved {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        if buffer.count + data.count > maxResponseBytes {
+            exceededLimit = true
+            buffer.removeAll(keepingCapacity: false)
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        redirectDelegate.urlSession(session, task: task, didCompleteWithError: error)
+        lock.lock()
+        let wasExceeded = exceededLimit
+        let capturedData = buffer
+        let capturedResponse = response ?? task.response
+        buffer.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        if wasExceeded {
+            resolve(.failure(NSError(
+                domain: "TheosBuildService",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "Build server response exceeds 8 MiB limit."]
+            )))
+            return
+        }
+        if redirectDelegate.didConnectToBlockedPeerIP {
+            resolve(.failure(NSError(
+                domain: "TheosBuildService",
+                code: -1003,
+                userInfo: [NSLocalizedDescriptionKey: "Blocked connection to link-local or cloud metadata address."]
+            )))
+            return
+        }
+        if let error {
+            resolve(.failure(error))
+            return
+        }
+        guard let capturedResponse else {
+            resolve(.failure(URLError(.badServerResponse)))
+            return
+        }
+        resolve(.success((capturedData, capturedResponse)))
     }
 }
 
@@ -906,7 +1117,7 @@ public final class TheosBuildService: ObservableObject {
         }
         if let makefileName {
             let mfURL = rootURL.appendingPathComponent(makefileName)
-            if let makefileText = try? String(contentsOf: mfURL, encoding: .utf8) {
+            if let makefileText = Self.readBoundedRegularUTF8String(at: mfURL, maxBytes: 2 * 1024 * 1024) {
                 let markers = ["THEOS", "tweak.mk", "application.mk", "tool.mk", "TWEAK_NAME"]
                 if markers.contains(where: { makefileText.contains($0) }) {
                     return true
@@ -1291,6 +1502,10 @@ public final class TheosBuildService: ObservableObject {
         for entry in files {
             let dest = root.appendingPathComponent(entry.relPath)
             try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard Self.isSafeNonSymlinkWriteTarget(dest) else {
+                buildStatusText = "Từ chối ghi đè symlink không hợp lệ: \(entry.relPath)"
+                continue
+            }
             do {
                 try entry.content.write(to: dest, atomically: true, encoding: .utf8)
                 let stdDest = dest.standardizedFileURL
@@ -2291,7 +2506,7 @@ public final class TheosBuildService: ObservableObject {
             for file in changedFiles {
                 guard !Task.isCancelled else { return nil }
                 do {
-                    let fileData = try Data(contentsOf: file.fileURL)
+                    let fileData = try Self.readBoundedRegularFileDataThrowing(at: file.fileURL, maxBytes: 64 * 1024 * 1024)
                     try await sshService.uploadDataViaSFTP(data: fileData, remotePath: "\(remoteProjDir)/\(file.relPath)")
                 } catch {
                     if Task.isCancelled { return nil }
@@ -2454,7 +2669,7 @@ public final class TheosBuildService: ObservableObject {
             .first(where: { fm.fileExists(atPath: $0.path) })
 
         guard let targetURL = makefileURL,
-              let rawContent = try? String(contentsOf: targetURL, encoding: .utf8) else {
+              let rawContent = Self.readBoundedRegularUTF8String(at: targetURL, maxBytes: 2 * 1024 * 1024) else {
             return isEnglish
                 ? "Makefile not found in project root."
                 : "Chưa thấy file Makefile / GNUmakefile ở thư mục gốc."
@@ -2596,6 +2811,11 @@ public final class TheosBuildService: ObservableObject {
         }
 
         let updatedContent = newLines.joined(separator: "\n")
+        guard Self.isSafeNonSymlinkWriteTarget(targetURL) else {
+            return isEnglish
+                ? "Refused to write Makefile because target is a symlink or non-regular file."
+                : "Từ chối ghi Makefile vì đích là symlink hoặc không phải tệp thường."
+        }
         do {
             try updatedContent.write(to: targetURL, atomically: true, encoding: .utf8)
             workspace.reloadTree()
@@ -2771,11 +2991,15 @@ public final class TheosBuildService: ObservableObject {
                 }
             }
 
+            let maxResponseBytes = 8 * 1024 * 1024
             let redirectDelegate = TheosRedirectValidatingDelegate()
+            let uploadDelegate: TheosBoundedUploadDelegate? = resolvedUploadURL != nil
+                ? TheosBoundedUploadDelegate(maxResponseBytes: maxResponseBytes, redirectDelegate: redirectDelegate)
+                : nil
             let session = Self.makeEphemeralTheosSession(
                 requestTimeout: requestTimeout,
                 resourceTimeout: resourceTimeout,
-                delegate: redirectDelegate
+                delegate: uploadDelegate ?? redirectDelegate
             )
             var sessionCompletedCleanly = false
             defer {
@@ -2787,10 +3011,17 @@ public final class TheosBuildService: ObservableObject {
             }
 
             do {
-                let maxResponseBytes = 8 * 1024 * 1024
                 let (data, resp): (Data, URLResponse)
-                if let resolvedUploadURL {
-                    (data, resp) = try await session.upload(for: req, fromFile: resolvedUploadURL)
+                if let resolvedUploadURL, let uploadDelegate {
+                    (data, resp) = try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
+                            let uploadTask = session.uploadTask(with: req, fromFile: resolvedUploadURL)
+                            uploadDelegate.attach(task: uploadTask, continuation: continuation)
+                        }
+                    } onCancel: {
+                        uploadDelegate.cancel()
+                        session.invalidateAndCancel()
+                    }
                 } else {
                     let (asyncBytes, response) = try await session.bytes(for: req)
                     if response.expectedContentLength > Int64(maxResponseBytes) {
@@ -2819,8 +3050,8 @@ public final class TheosBuildService: ObservableObject {
                     }
                     (data, resp) = (collected, response)
                 }
-                await redirectDelegate.waitForMetricsIfNeeded()
-                if redirectDelegate.didConnectToBlockedPeerIP {
+                let metricsVerified = await redirectDelegate.waitForMetricsIfNeeded()
+                if !metricsVerified || redirectDelegate.didConnectToBlockedPeerIP {
                     throw NSError(
                         domain: "TheosBuildService",
                         code: -1003,
@@ -3471,8 +3702,67 @@ public final class TheosBuildService: ObservableObject {
         return results
     }
 
+    nonisolated private static func readBoundedRegularFileData(at url: URL, maxBytes: Int) -> Data? {
+        try? readBoundedRegularFileDataThrowing(at: url, maxBytes: maxBytes)
+    }
+
+    nonisolated private static func readBoundedRegularFileDataThrowing(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Could not open regular file safely: \(url.lastPathComponent)"]
+            )
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            throw NSError(
+                domain: "TheosBuildService",
+                code: -1010,
+                userInfo: [NSLocalizedDescriptionKey: "Refused to read non-regular file: \(url.lastPathComponent)"]
+            )
+        }
+        guard st.st_size <= Int64(maxBytes) else {
+            throw NSError(
+                domain: "TheosBuildService",
+                code: -1011,
+                userInfo: [NSLocalizedDescriptionKey: "File exceeds size limit (\(maxBytes / (1024 * 1024)) MiB): \(url.lastPathComponent)"]
+            )
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard data.count <= maxBytes else {
+            throw NSError(
+                domain: "TheosBuildService",
+                code: -1011,
+                userInfo: [NSLocalizedDescriptionKey: "File exceeds size limit (\(maxBytes / (1024 * 1024)) MiB): \(url.lastPathComponent)"]
+            )
+        }
+        return data
+    }
+
+    nonisolated private static func readBoundedRegularUTF8String(at url: URL, maxBytes: Int = 2 * 1024 * 1024) -> String? {
+        guard let data = readBoundedRegularFileData(at: url, maxBytes: maxBytes) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    nonisolated private static func isSafeNonSymlinkWriteTarget(_ url: URL) -> Bool {
+        var st = Darwin.stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG)
+        }
+        return errno == ENOENT
+    }
+
     nonisolated private static func createCleanTheosZipData(workspaceRoot: URL) -> Data? {
         let fm = FileManager.default
+        let maxTotalZipBytes: Int64 = 128 * 1024 * 1024
+        var stagedBytes: Int64 = 0
         let stageID = UUID().uuidString
         let stageParent = fm.temporaryDirectory.appendingPathComponent("3012_stage_\(stageID)", isDirectory: true)
         let projectStage = stageParent.appendingPathComponent(workspaceRoot.lastPathComponent, isDirectory: true)
@@ -3537,6 +3827,16 @@ public final class TheosBuildService: ObservableObject {
                     if isDir {
                         try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
                     } else {
+                        var itemStat = Darwin.stat()
+                        guard Darwin.lstat(url.path, &itemStat) == 0,
+                              (UInt32(itemStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                              itemStat.st_size >= 0 else {
+                            continue
+                        }
+                        guard itemStat.st_size <= maxTotalZipBytes - stagedBytes else {
+                            return nil
+                        }
+                        stagedBytes += itemStat.st_size
                         try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try fm.copyItem(at: url, to: targetURL)
                     }
@@ -3544,7 +3844,7 @@ public final class TheosBuildService: ObservableObject {
             }
 
             try fm.zipItem(at: projectStage, to: destZip, shouldKeepParent: true)
-            return try Data(contentsOf: destZip)
+            return readBoundedRegularFileData(at: destZip, maxBytes: Int(maxTotalZipBytes))
         } catch {
             return nil
         }

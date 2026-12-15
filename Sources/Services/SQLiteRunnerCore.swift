@@ -22,19 +22,20 @@ public enum SQLiteRunnerCore {
     /// Formats query columns and rows into a clean fixed-width UTF-8 ASCII table.
     public static func formatTable(columns: [String], rows: [[String]], maxCellWidth: Int = 42) -> String {
         guard !columns.isEmpty else { return "" }
+        let safeMaxWidth = max(2, maxCellWidth)
         let safeRows = rows.map { row in
             (0..<columns.count).map { idx -> String in
                 let raw = idx < row.count ? row[idx] : "NULL"
                 let singleLine = raw.replacingOccurrences(of: "\r\n", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
-                if singleLine.count > maxCellWidth {
-                    return String(singleLine.prefix(maxCellWidth - 1)) + "…"
+                if singleLine.count > safeMaxWidth {
+                    return String(singleLine.prefix(safeMaxWidth - 1)) + "…"
                 }
                 return singleLine
             }
         }
 
-        var widths = columns.map { min(max($0.count, 1), maxCellWidth) }
+        var widths = columns.map { min(max($0.count, 1), safeMaxWidth) }
         for row in safeRows {
             for i in 0..<columns.count {
                 widths[i] = max(widths[i], row[i].count)
@@ -84,6 +85,8 @@ public enum SQLiteRunnerCore {
         }
         defer { sqlite3_close(handle) }
         _ = sqlite3_limit(handle, SQLITE_LIMIT_ATTACHED, 0)
+        _ = sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, 1_048_576)
+        _ = sqlite3_limit(handle, SQLITE_LIMIT_COLUMN, 128)
         guard sqlite3_set_authorizer(handle, { _, actionCode, arg1, _, _, _ -> Int32 in
             if actionCode == SQLITE_ATTACH || actionCode == SQLITE_DETACH {
                 return SQLITE_DENY
@@ -181,6 +184,9 @@ public enum SQLiteRunnerCore {
                                 let colType = sqlite3_column_type(statement, Int32(idx))
                                 if colType == SQLITE_NULL {
                                     row.append("NULL")
+                                } else if colType == SQLITE_BLOB {
+                                    let blobLen = sqlite3_column_bytes(statement, Int32(idx))
+                                    row.append("<BLOB \(blobLen)B>")
                                 } else if let textPtr = sqlite3_column_text(statement, Int32(idx)) {
                                     row.append(String(cString: textPtr))
                                 } else {

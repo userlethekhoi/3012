@@ -2309,9 +2309,19 @@ public struct CodeSnapPreviewSheet: View {
     private var checkerboardPattern: some View {
         GeometryReader { geo in
             let step: CGFloat = 12
-            let cols = Int(ceil(geo.size.width / step))
-            let rows = Int(ceil(geo.size.height / step))
             Path { path in
+                guard step > 0,
+                      geo.size.width.isFinite,
+                      geo.size.height.isFinite,
+                      geo.size.width > 0,
+                      geo.size.height > 0 else {
+                    return
+                }
+                let rawCols = ceil(geo.size.width / step)
+                let rawRows = ceil(geo.size.height / step)
+                guard rawCols.isFinite, rawRows.isFinite else { return }
+                let cols = Int(min(max(rawCols, 0), 256))
+                let rows = Int(min(max(rawRows, 0), 256))
                 for r in 0..<rows {
                     for c in 0..<cols where (r + c).isMultiple(of: 2) {
                         path.addRect(CGRect(x: CGFloat(c) * step, y: CGFloat(r) * step, width: step, height: step))

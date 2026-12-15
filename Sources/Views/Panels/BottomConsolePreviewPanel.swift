@@ -733,10 +733,16 @@ public struct BottomConsolePreviewPanel: View {
     }
 
     private func openCurrentPreviewInSafari() {
-        if let tunnelPort = selectedPreviewPort,
-           let url = URL(string: "http://localhost:\(tunnelPort)") {
+        guard !BiometricVaultService.shared.isLocked else { return }
+        if let tunnelPort = selectedPreviewPort {
             let tunnelActive = sshService.isConnected && sshService.activeTunnels.contains(where: { $0.localPort == tunnelPort })
-            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(preferences.keepServerInBackground && tunnelActive)
+            guard tunnelActive else {
+                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                selectedPreviewPort = nil
+                return
+            }
+            guard let url = URL(string: "http://127.0.0.1:\(tunnelPort)") else { return }
+            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(preferences.keepServerInBackground)
             UIApplication.shared.open(url)
             return
         }
@@ -1378,7 +1384,9 @@ private struct LiveServerWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let contentController = WKUserContentController()
         let consoleBridgeJS = """
@@ -1389,17 +1397,21 @@ private struct LiveServerWebView: UIViewRepresentable {
                 if (typeof x === 'object') { try { return JSON.stringify(x); } catch(e) { return String(x); } }
                 return String(x);
               }).join(' ');
-              window.webkit.messageHandlers.ide3012Console.postMessage({ level: level, message: msg });
+              if (msg.length > 4096) { msg = msg.slice(0, 4096); }
+              window.webkit.messageHandlers.ide3012Console.postMessage({
+                level: String(level || 'log').slice(0, 16),
+                message: msg
+              });
             } catch (_) {}
           }
           function sendNet(method, url, status, ms, preview) {
             try {
               window.webkit.messageHandlers.ide3012Network.postMessage({
-                method: String(method || 'GET').toUpperCase(),
-                url: String(url || ''),
+                method: String(method || 'GET').toUpperCase().slice(0, 16),
+                url: String(url || '').slice(0, 2048),
                 status: Number(status || 0),
                 durationMs: Math.max(0, Math.round(ms || 0)),
-                preview: String(preview || '').slice(0, 260)
+                preview: String(preview || '').slice(0, 512)
               });
             } catch (_) {}
           }
@@ -1457,7 +1469,7 @@ private struct LiveServerWebView: UIViewRepresentable {
           }
         })();
         """
-        let userScript = WKUserScript(source: consoleBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        let userScript = WKUserScript(source: consoleBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         contentController.addUserScript(userScript)
         let proxy = WeakScriptMessageProxy(target: context.coordinator)
         contentController.add(proxy, name: "ide3012Console")
@@ -1465,9 +1477,14 @@ private struct LiveServerWebView: UIViewRepresentable {
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         context.coordinator.loadedURL = url
+        context.coordinator.activePreviewPort = Coordinator.effectivePort(for: url)
         context.coordinator.lastReloadToken = reloadToken
+        if Coordinator.isAllowedLoopbackPreviewURL(url, expectedPort: context.coordinator.activePreviewPort) {
+            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
         LivePreviewSnapshotBridge.shared.register(webView: webView)
         return webView
     }
@@ -1476,10 +1493,13 @@ private struct LiveServerWebView: UIViewRepresentable {
         LivePreviewSnapshotBridge.shared.register(webView: webView)
         context.coordinator.onConsoleLog = onConsoleLog
         context.coordinator.onNetworkEvent = onNetworkEvent
+        context.coordinator.activePreviewPort = Coordinator.effectivePort(for: url)
         if context.coordinator.loadedURL != url {
             context.coordinator.loadedURL = url
             context.coordinator.lastReloadToken = reloadToken
-            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+            if Coordinator.isAllowedLoopbackPreviewURL(url, expectedPort: context.coordinator.activePreviewPort) {
+                webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+            }
         } else if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             webView.reload()
@@ -1541,13 +1561,24 @@ private struct LiveServerWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        LivePreviewSnapshotBridge.shared.unregisterIfCurrent(uiView)
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+        uiView.configuration.userContentController.removeAllUserScripts()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Console")
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Network")
+        LivePreviewSnapshotBridge.shared.unregisterIfCurrent(uiView)
+        uiView.loadHTMLString("", baseURL: nil)
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+        private static let maxConsoleMessageLength = 4_096
+        private static let maxNetworkURLLength = 2_048
+        private static let maxNetworkMethodLength = 16
+        private static let maxNetworkPreviewLength = 512
+
         var loadedURL: URL?
+        var activePreviewPort: Int?
         var lastReloadToken: Int = 0
         var lastEvalToken: Int = 0
         var lastDOMToken: Int = 0
@@ -1562,20 +1593,109 @@ private struct LiveServerWebView: UIViewRepresentable {
             self.onNetworkEvent = onNetworkEvent
         }
 
+        static func effectivePort(for url: URL) -> Int? {
+            guard url.scheme?.lowercased() == "http" else { return nil }
+            let port = url.port ?? 80
+            return (1...65535).contains(port) ? port : nil
+        }
+
+        static func isAllowedLoopbackPreviewURL(_ url: URL?, expectedPort: Int?) -> Bool {
+            guard let url,
+                  let expectedPort,
+                  (1...65535).contains(expectedPort),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http",
+                  let host = url.host?.lowercased(),
+                  (host == "127.0.0.1" || host == "localhost"),
+                  url.user == nil,
+                  url.password == nil else {
+                return false
+            }
+            let port = url.port ?? 80
+            return port == expectedPort
+        }
+
+        private static func boundedPrefix(_ raw: String, maxChars: Int) -> String {
+            guard raw.count > maxChars else { return raw }
+            return String(raw.prefix(maxChars))
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            // Cancel target="_blank" / window.open requests cleanly
+            guard let targetFrame = navigationAction.targetFrame else {
+                decisionHandler(.cancel)
+                return
+            }
+            guard let requestURL = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            if Self.isAllowedLoopbackPreviewURL(requestURL, expectedPort: activePreviewPort) {
+                decisionHandler(.allow)
+                return
+            }
+            let lowerAbs = requestURL.absoluteString.lowercased()
+            if lowerAbs == "about:blank" {
+                decisionHandler(.allow)
+                return
+            }
+            if !targetFrame.isMainFrame, requestURL.scheme?.lowercased() == "data" {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            return nil
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let body = message.body as? [String: Any] else { return }
+            guard message.frameInfo.isMainFrame,
+                  Self.isAllowedLoopbackPreviewURL(message.frameInfo.request.url, expectedPort: activePreviewPort),
+                  let body = message.body as? [String: Any] else {
+                return
+            }
             if message.name == "ide3012Console" {
-                let level = (body["level"] as? String) ?? "log"
-                let text = (body["message"] as? String) ?? ""
+                let rawLevel = ((body["level"] as? String) ?? "log").lowercased()
+                let allowedLevels: Set<String> = ["log", "warn", "error", "result"]
+                let level = allowedLevels.contains(rawLevel) ? rawLevel : "log"
+                let text = Self.boundedPrefix((body["message"] as? String) ?? "", maxChars: Self.maxConsoleMessageLength)
                 DispatchQueue.main.async { [weak self] in
                     self?.onConsoleLog(WebDevToolsLogEntry(level: level, message: text))
                 }
             } else if message.name == "ide3012Network" {
-                let method = (body["method"] as? String) ?? "GET"
-                let url = (body["url"] as? String) ?? ""
-                let status = (body["status"] as? Int) ?? 0
-                let durationMs = (body["durationMs"] as? Int) ?? 0
-                let preview = (body["preview"] as? String) ?? ""
+                let rawMethod = ((body["method"] as? String) ?? "GET")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                let method = rawMethod.isEmpty ? "GET" : Self.boundedPrefix(rawMethod, maxChars: Self.maxNetworkMethodLength)
+                let url = Self.boundedPrefix((body["url"] as? String) ?? "", maxChars: Self.maxNetworkURLLength)
+                let status: Int
+                if let intVal = body["status"] as? Int {
+                    status = max(0, min(999, intVal))
+                } else if let numVal = body["status"] as? NSNumber {
+                    status = max(0, min(999, numVal.intValue))
+                } else {
+                    status = 0
+                }
+                let durationMs: Int
+                if let intVal = body["durationMs"] as? Int {
+                    durationMs = max(0, intVal)
+                } else if let numVal = body["durationMs"] as? NSNumber {
+                    durationMs = max(0, numVal.intValue)
+                } else {
+                    durationMs = 0
+                }
+                let preview = Self.boundedPrefix((body["preview"] as? String) ?? "", maxChars: Self.maxNetworkPreviewLength)
                 DispatchQueue.main.async { [weak self] in
                     self?.onNetworkEvent(WebDevToolsNetworkEntry(
                         method: method,

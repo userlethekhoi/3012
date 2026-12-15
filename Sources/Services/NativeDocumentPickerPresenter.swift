@@ -131,6 +131,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         onPresented: (() -> Void)? = nil,
         onAborted: (() -> Void)? = nil
     ) {
+        guard !BiometricVaultService.shared.isLocked else {
+            onAborted?()
+            return
+        }
         guard !viewController.isBeingPresented, viewController.presentingViewController == nil else {
             return
         }
@@ -148,6 +152,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
 
         if retries > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] () -> Void in
+                guard !BiometricVaultService.shared.isLocked else {
+                    onAborted?()
+                    return
+                }
                 self?.presentWhenReady(
                     viewController,
                     retries: retries - 1,
@@ -167,6 +175,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         shouldPresent: (() -> Bool)? = nil
     ) {
         guard shouldPresent?() != false else { return }
+        guard !BiometricVaultService.shared.isLocked else {
+            onAborted?()
+            return
+        }
         guard !alert.isBeingPresented, alert.presentingViewController == nil else {
             return
         }
@@ -182,6 +194,11 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
 
         if retries > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] () -> Void in
+                guard shouldPresent?() != false else { return }
+                guard !BiometricVaultService.shared.isLocked else {
+                    onAborted?()
+                    return
+                }
                 self?.presentAlertWhenReady(alert, retries: retries - 1, onAborted: onAborted, shouldPresent: shouldPresent)
             }
         } else {
@@ -191,8 +208,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
 
     @MainActor
     public func presentShareSheet(for url: URL) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] () -> Void in
+            guard !BiometricVaultService.shared.isLocked else { return }
             self?.presentWhenReady(activity, retries: 20)
         }
     }
@@ -245,6 +264,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickURL: @escaping (URL) -> Void
     ) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !hasActiveOrPendingPicker else { return }
 
         var resolvedTypes: [UTType] = []
@@ -287,6 +307,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickResources: @escaping ([PickedDocumentResource]) -> Void
     ) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !hasActiveOrPendingPicker else { return }
 
         let picker: UIDocumentPickerViewController
@@ -364,7 +385,12 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             let delayNs = UInt64(initialDelay * 1_000_000_000)
             Task { @MainActor [weak self] () -> Void in
                 try? await Task.sleep(nanoseconds: delayNs)
-                self?.startPresentingPicker(picker, id: id)
+                guard let self else { return }
+                guard !BiometricVaultService.shared.isLocked else {
+                    self.clearCallbacks(for: id, controller: picker)
+                    return
+                }
+                self.startPresentingPicker(picker, id: id)
             }
         } else {
             startPresentingPicker(picker, id: id)
@@ -463,6 +489,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         onConfirm: @escaping (String) -> Void,
         onCancel: (() -> Void)? = nil
     ) {
+        guard !BiometricVaultService.shared.isLocked else {
+            onCancel?()
+            return
+        }
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addTextField { textField in
             textField.text = initialText
@@ -483,6 +513,10 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         )
         // Defer slightly so UIKit .contextMenu / Menu dismissal on iOS 15 finishes cleanly
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] () -> Void in
+            guard !BiometricVaultService.shared.isLocked else {
+                onCancel?()
+                return
+            }
             self?.presentAlertWhenReady(alert, retries: 24, onAborted: onCancel)
         }
     }
@@ -493,6 +527,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         initialDelay: TimeInterval = 0.08,
         onPickImages: @escaping ([UIImage]) -> Void
     ) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !hasActiveOrPendingPicker else { return }
 
         var config = PHPickerConfiguration(photoLibrary: .shared())
@@ -563,6 +598,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         onUnavailable: (() -> Void)? = nil,
         onPickImage: @escaping (UIImage) -> Void
     ) {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             onUnavailable?()
             return

@@ -30,9 +30,9 @@ public enum ProjectTestPresets {
         }
 
         // 1. Node.js / TypeScript (package.json)
-        let pkgURL = root.appendingPathComponent("package.json")
-        if let data = try? Data(contentsOf: pkgURL),
-           data.count <= 256 * 1024,
+        if let pkgURL = try? ProjectFileAccess.target("package.json", root: root),
+           let pkgText = TextFileTransaction.readSnapshot(at: pkgURL, maxBytes: 256 * 1024),
+           let data = pkgText.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let scripts = obj["scripts"] as? [String: String] {
             let preferredOrder = ["test", "build", "lint", "typecheck", "check", "start"]
@@ -42,7 +42,7 @@ public enum ProjectTestPresets {
                 add("npm \(key)", cmd, icon: icon)
             }
             for key in scripts.keys.sorted() where !preferredOrder.contains(key) && presets.count < 6 {
-                guard key.range(of: #"^[A-Za-z0-9:_-]+$"#, options: .regularExpression) != nil else { continue }
+                guard key.range(of: #"^[A-Za-z0-9][A-Za-z0-9:_-]*$"#, options: .regularExpression) != nil else { continue }
                 add("npm \(key)", "npm run \(key)", icon: "terminal")
             }
         }
@@ -80,8 +80,8 @@ public enum ProjectTestPresets {
         }
 
         // 7. Makefile targets (prioritizing test/build/package/check)
-        let makefileURL = root.appendingPathComponent("Makefile")
-        if let rawMake = try? String(contentsOf: makefileURL, encoding: .utf8) {
+        if let makefileURL = try? ProjectFileAccess.target("Makefile", root: root),
+           let rawMake = TextFileTransaction.readSnapshot(at: makefileURL, maxBytes: 256 * 1024) {
             let targets = parseMakefileTargets(rawMake)
             let priority = ["test", "check", "build", "package", "all", "clean"]
             for target in priority where targets.contains(target) {
@@ -112,7 +112,7 @@ public enum ProjectTestPresets {
                   !beforeColon.contains("="),
                   !beforeColon.contains("$"),
                   !beforeColon.contains("%"),
-                  beforeColon.range(of: #"^[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil else {
+                  beforeColon.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"#, options: .regularExpression) != nil else {
                 continue
             }
             if !seen.contains(beforeColon) {

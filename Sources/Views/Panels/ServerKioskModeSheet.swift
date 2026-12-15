@@ -23,7 +23,6 @@ public struct ServerKioskModeSheet: View {
     @State private var nowDate: Date = Date()
     @State private var copiedNotice: String? = nil
     @State private var expandedWebhookID: String? = nil
-    @State private var pendingDismissAction: (() -> Void)? = nil
 
     public init(
         liveServer: LiveServerService,
@@ -103,15 +102,7 @@ public struct ServerKioskModeSheet: View {
         }
         .onDisappear {
             disableKioskIdleLock()
-            guard let action = pendingDismissAction else { return }
-            pendingDismissAction = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: action)
         }
-    }
-
-    private func dismissAndRun(_ action: @escaping () -> Void) {
-        pendingDismissAction = action
-        dismiss()
     }
 
     // MARK: - Tab 0: Spare iPhone Server Kiosk Dashboard
@@ -225,7 +216,8 @@ public struct ServerKioskModeSheet: View {
                     }
                     Spacer()
                     Button(preferences.tr("Quản lý", "Manage")) {
-                        dismissAndRun { onOpenDaemonManager() }
+                        disableKioskIdleLock()
+                        onOpenDaemonManager()
                     }
                     .buttonStyle(.bordered)
                 }
@@ -423,7 +415,8 @@ public struct ServerKioskModeSheet: View {
                 .foregroundColor(.secondary)
 
                 Button {
-                    dismissAndRun { onOpenSSH() }
+                    disableKioskIdleLock()
+                    onOpenSSH()
                 } label: {
                     HStack {
                         Image(systemName: "terminal.fill")

@@ -555,7 +555,7 @@ public enum FreeLLMDirectoryCore {
         guard let unwrapped = value else { return nil }
         if unwrapped is Bool { return nil }
         if let i = unwrapped as? Int { return i }
-        if let d = unwrapped as? Double, d.isFinite { return Int(d) }
+        if let d = unwrapped as? Double, d.isFinite, abs(d) <= 1e15 { return Int(d) }
         if let s = unwrapped as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
     }

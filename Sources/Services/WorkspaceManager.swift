@@ -642,14 +642,62 @@ public final class WorkspaceManager: ObservableObject {
         return header + decoded
     }
 
-    private func readTextWithEncodingFallback(from url: URL) -> String? {
-        if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+    nonisolated private static let maxExternalImportFileBytes = 8 * 1024 * 1024
+
+    nonisolated private static func readBoundedExternalFileData(
+        at url: URL,
+        maxBytes: Int = WorkspaceManager.maxExternalImportFileBytes
+    ) -> (data: Data?, exceededLimit: Bool) {
+        let fd = Darwin.open(url.path, O_RDONLY)
+        guard fd >= 0 else { return (nil, false) }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0 else {
+            return (nil, false)
+        }
+        if st.st_size > Int64(maxBytes) {
+            return (nil, true)
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()) else {
+            return (nil, false)
+        }
+        if data.count > maxBytes {
+            return (nil, true)
+        }
+        return (data, false)
+    }
+
+    private func readTextWithEncodingFallback(
+        from url: URL,
+        maxBytes: Int = WorkspaceManager.maxEditableFileBytes
+    ) -> String? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+              st.st_size >= 0,
+              st.st_size <= Int64(maxBytes) else {
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? (handle.read(upToCount: maxBytes + 1) ?? Data()),
+              data.count <= maxBytes else {
+            return nil
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
             return utf8
         }
-        if let utf16 = try? String(contentsOf: url, encoding: .utf16) {
+        if let utf16 = String(data: data, encoding: .utf16) {
             return utf16
         }
-        if let latin1 = try? String(contentsOf: url, encoding: .isoLatin1) {
+        if let latin1 = String(data: data, encoding: .isoLatin1) {
             return latin1
         }
         return nil
@@ -1100,12 +1148,46 @@ public final class WorkspaceManager: ObservableObject {
     public func createFolder(named rawName: String, in directory: URL? = nil) {
         guard let safeName = sanitizedSafeRelativePath(rawName) else { return }
         let parent = directory ?? rootURL
-        let target = parent.appendingPathComponent(safeName, isDirectory: true)
-        let targetCanonical = canonicalPath(target)
-        guard targetCanonical.hasPrefix(canonicalPath(rootURL) + "/") || targetCanonical.hasPrefix(canonicalPath(parent) + "/") else {
+        let rootCanonical = canonicalPath(rootURL)
+        let rootPrefix = rootCanonical == "/" ? "/" : (rootCanonical + "/")
+        let parentCanonical = canonicalPath(parent)
+        guard parentCanonical == rootCanonical || parentCanonical.hasPrefix(rootPrefix) else {
             return
         }
+        guard !Self.isSymbolicLinkViaLstat(parent.path) else { return }
+        if parentCanonical.hasPrefix(rootPrefix) {
+            let parentRel = String(parentCanonical.dropFirst(rootPrefix.count))
+            guard !Self.hasSymlinkInRelativeChain(parentRel, under: rootURL) else { return }
+        }
+        if let parentLexRel = lexicalRelativePathIfUnderRoot(parent),
+           Self.hasSymlinkInRelativeChain(parentLexRel, under: rootURL) {
+            return
+        }
+
+        let target = parent.appendingPathComponent(safeName, isDirectory: true)
+        guard !Self.isSymbolicLinkViaLstat(target.path),
+              !Self.hasSymlinkInRelativeChain(safeName, under: parent) else {
+            return
+        }
+        let targetCanonical = canonicalPath(target)
+        guard targetCanonical.hasPrefix(rootPrefix) else {
+            return
+        }
+        let targetRel = String(targetCanonical.dropFirst(rootPrefix.count))
+        guard !Self.hasSymlinkInRelativeChain(targetRel, under: rootURL) else {
+            return
+        }
+        var existingStat = Darwin.stat()
+        if Darwin.lstat(target.path, &existingStat) == 0 {
+            guard (UInt32(existingStat.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR) else {
+                return
+            }
+        }
         try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        guard !Self.isSymbolicLinkViaLstat(target.path),
+              canonicalPath(target).hasPrefix(rootPrefix) else {
+            return
+        }
         reloadTree()
         if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(target) {
             onWorkspaceMutation?(.createDirectory(relativePath: insideRel))
@@ -1542,18 +1624,19 @@ public final class WorkspaceManager: ObservableObject {
             let fileName = res.url.lastPathComponent
             guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
             let dst = target.appendingPathComponent(fileName)
-            var fileData: Data? = try? Data(contentsOf: res.url)
-            if fileData == nil {
+            var readResult = Self.readBoundedExternalFileData(at: res.url)
+            if readResult.data == nil && !readResult.exceededLimit {
                 let coordinator = NSFileCoordinator(filePresenter: nil)
                 var coordErr: NSError?
                 coordinator.coordinate(readingItemAt: res.url, options: .withoutChanges, error: &coordErr) { coordURL in
-                    fileData = try? Data(contentsOf: coordURL)
+                    readResult = Self.readBoundedExternalFileData(at: coordURL)
                 }
             }
-            if let data = fileData {
+            if readResult.exceededLimit {
+                continue
+            }
+            if let data = readResult.data {
                 try? data.write(to: dst, options: .atomic)
-                importedCount += 1
-            } else if (try? fm.copyItem(at: res.url, to: dst)) != nil {
                 importedCount += 1
             }
         }
@@ -1690,16 +1773,25 @@ public final class WorkspaceManager: ObservableObject {
             return
         }
 
-        var fileData: Data? = try? Data(contentsOf: externalURL)
-        if fileData == nil {
+        var readResult = Self.readBoundedExternalFileData(at: externalURL)
+        if readResult.data == nil && !readResult.exceededLimit {
             let coordinator = NSFileCoordinator(filePresenter: nil)
             var coordErr: NSError?
             coordinator.coordinate(readingItemAt: externalURL, options: .withoutChanges, error: &coordErr) { coordURL in
-                fileData = try? Data(contentsOf: coordURL)
+                readResult = Self.readBoundedExternalFileData(at: coordURL)
             }
         }
 
-        guard let data = fileData else {
+        if readResult.exceededLimit {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+            statusBannerMessage = L10n.tr(
+                "File \(externalURL.lastPathComponent) vượt giới hạn nhập 8 MiB.",
+                "File \(externalURL.lastPathComponent) exceeds the 8 MiB import limit."
+            )
+            return
+        }
+
+        guard let data = readResult.data else {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
             statusBannerMessage = "Không đọc được file: \(externalURL.lastPathComponent)"
             return
