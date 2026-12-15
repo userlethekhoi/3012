@@ -433,7 +433,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                     } else if !wasWiFi && hasWiFi && self.transportMode == .internet4G && !self.lanWebSocketURL.isEmpty {
                         guard !self.isConnecting else { return }
                         self.appendLog("SYS", "Đã vào lại Wi-Fi -> thử chuyển nhanh sang LAN...")
-                        self.probeAndUpgradeToLAN(
+                        _ = await self.probeAndUpgradeToLAN(
                             lanURL: self.lanWebSocketURL,
                             token: self.effectiveAuthToken(),
                             currentGen: self.connectionGeneration
@@ -626,7 +626,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             quickPairPin = trimmed
             return true
         }
-        if trimmed.hasPrefix("3012-") && trimmed.count >= 12 {
+        if (trimmed.hasPrefix("3012-") || trimmed.hasPrefix("k3012_")) && trimmed.count >= 12 {
             guard Self.isValidPairingToken(trimmed) else { return false }
             permanentSyncKey = trimmed
             authToken = trimmed
@@ -968,85 +968,92 @@ public final class PCSyncService: NSObject, ObservableObject {
         }
     }
 
-    private func probeAndUpgradeToLAN(lanURL: String, token: String, currentGen: UInt64) {
+    @discardableResult
+    private func probeAndUpgradeToLAN(lanURL: String, token: String, currentGen: UInt64) async -> Bool {
         let cleanLAN = lanURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isOnWiFi, !cleanLAN.isEmpty, !token.isEmpty,
               Self.isValidLANWebSocketURL(cleanLAN),
-              transportMode != .wifiLAN else {
-            return
+              transportMode != .wifiLAN,
+              connectionGeneration == currentGen,
+              let url = URL(string: cleanLAN) else {
+            return false
         }
-        Task { @MainActor [weak self] () -> Void in
-            guard let self, self.connectionGeneration == currentGen,
-                  let url = URL(string: cleanLAN) else { return }
 
-            // Timeout probe quickly via receiveMessageWithTimeout, but keep promoted LAN session healthy when idle
-            let cfg = Self.makeEphemeralWebSocketConfiguration(timeoutSeconds: 60)
-            let lanSession = URLSession(configuration: cfg)
-            let lanTask = lanSession.webSocketTask(with: url)
-            lanTask.maximumMessageSize = 16 * 1024 * 1024
-            var promotedToActive = false
-            defer {
-                if !promotedToActive {
-                    lanTask.cancel(with: .goingAway, reason: nil)
-                    lanSession.invalidateAndCancel()
-                }
+        // Timeout probe quickly via receiveMessageWithTimeout, but keep promoted LAN session healthy when idle
+        let cfg = Self.makeEphemeralWebSocketConfiguration(timeoutSeconds: 60)
+        let lanSession = URLSession(configuration: cfg)
+        let lanTask = lanSession.webSocketTask(with: url)
+        lanTask.maximumMessageSize = 16 * 1024 * 1024
+        var promotedToActive = false
+        defer {
+            if !promotedToActive {
+                lanTask.cancel(with: .goingAway, reason: nil)
+                lanSession.invalidateAndCancel()
             }
-            lanTask.resume()
+        }
+        lanTask.resume()
 
-            let hello: [String: Any] = [
-                "type": "hello",
-                "token": token,
-                "client": "3012-iOS-LAN",
-                "version": "5.1.0"
-            ]
-            guard await self.sendRawJSON(hello, on: lanTask) else {
-                return
+        let hello: [String: Any] = [
+            "type": "hello",
+            "token": token,
+            "client": "3012-iOS-LAN",
+            "version": "5.1.0"
+        ]
+        guard await self.sendRawJSON(hello, on: lanTask) else {
+            return false
+        }
+
+        do {
+            let msg = try await self.receiveMessageWithTimeout(task: lanTask, timeoutSeconds: 1.5)
+            guard self.connectionGeneration == currentGen, self.shouldStayConnected else {
+                return false
+            }
+            let rawData: Data
+            switch msg {
+            case .string(let s): rawData = Data(s.utf8)
+            case .data(let d): rawData = d
+            @unknown default:
+                return false
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                  (obj["type"] as? String) == "welcome" else {
+                return false
             }
 
-            do {
-                let msg = try await self.receiveMessageWithTimeout(task: lanTask, timeoutSeconds: 1.5)
-                guard self.connectionGeneration == currentGen, self.shouldStayConnected else {
-                    return
-                }
-                let rawData: Data
-                switch msg {
-                case .string(let s): rawData = Data(s.utf8)
-                case .data(let d): rawData = d
-                @unknown default:
-                    return
-                }
-                guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
-                      (obj["type"] as? String) == "welcome" else {
-                    return
-                }
+            // Switch cleanly to ultra-fast <5ms direct Wi-Fi LAN socket
+            self.pingTimerBox.invalidate()
+            self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
+            self.urlSession?.invalidateAndCancel()
+            self.activeRelayRoomSecret = ""
+            self.isPeerOnlineInRelay = false
+            self.continuationBox.drainAll(
+                commandMessage: "Upgraded to Wi-Fi LAN; retry command",
+                reviewError: EditorContinuityFailure.stale
+            )
 
-                // Switch cleanly to ultra-fast <5ms direct Wi-Fi LAN socket
-                self.pingTimerBox.invalidate()
-                self.webSocketTask?.cancel(with: .normalClosure, reason: nil)
-                self.urlSession?.invalidateAndCancel()
-
-                self.connectionGeneration &+= 1
-                let lanGen = self.connectionGeneration
-                self.urlSession = lanSession
-                self.continuationBox.setActiveSession(lanSession)
-                self.webSocketTask = lanTask
-                promotedToActive = true
-                self.isSessionRelay = false
-                self.activeRelayAESKey = nil
-                self.isRelayRoomActive = false
-                self.isEndToEndEncrypted = false
-                self.activeHandshakeCompleted = true
-                self.transportMode = .wifiLAN
-                self.lanWebSocketURL = cleanLAN
-                self.statusMessage = "Đang đồng bộ '\(self.remoteProjectName.isEmpty ? "PC" : self.remoteProjectName)' (Wi-Fi LAN <5ms)"
-                self.appendLog("SYS", "Đã tự nâng cấp lên kết nối Wi-Fi LAN <5ms.")
-                self.startReceiveLoop(for: lanTask, generation: lanGen)
-                self.startPingLoop(generation: lanGen)
-                self.reviewProtocolAvailable = false
-                _ = await self.sendProtocolJSON(["type": "hello"], on: lanTask)
-            } catch {
-                // Handled by defer when not promoted.
-            }
+            self.connectionGeneration &+= 1
+            let lanGen = self.connectionGeneration
+            self.urlSession = lanSession
+            self.continuationBox.setActiveSession(lanSession)
+            self.webSocketTask = lanTask
+            promotedToActive = true
+            self.isSessionRelay = false
+            self.activeRelayAESKey = nil
+            self.isRelayRoomActive = false
+            self.isEndToEndEncrypted = false
+            self.activeHandshakeCompleted = true
+            self.transportMode = .wifiLAN
+            self.lanWebSocketURL = cleanLAN
+            self.statusMessage = "Đang đồng bộ '\(self.remoteProjectName.isEmpty ? "PC" : self.remoteProjectName)' (Wi-Fi LAN <5ms)"
+            self.appendLog("SYS", "Đã tự nâng cấp lên kết nối Wi-Fi LAN <5ms.")
+            self.startReceiveLoop(for: lanTask, generation: lanGen)
+            self.startPingLoop(generation: lanGen)
+            self.reviewProtocolAvailable = false
+            _ = await self.sendProtocolJSON(["type": "hello"], on: lanTask)
+            return true
+        } catch {
+            // Handled by defer when not promoted.
+            return false
         }
     }
 
@@ -1156,6 +1163,18 @@ public final class PCSyncService: NSObject, ObservableObject {
             case "relay_peer_left":
                 let role = (envelope["role"] as? String) ?? "pc"
                 if role == "pc" {
+                    let cleanPerm = permanentSyncKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanPerm.isEmpty && activeRelayRoomSecret != cleanPerm {
+                        let keepDesired = shouldStayConnected
+                        appendLog("SYS", "Phòng PIN tạm đã đóng -> tự động nối lại phòng Relay vĩnh viễn...")
+                        disconnectInternal(keepDesired: keepDesired)
+                        if keepDesired {
+                            Task { @MainActor [weak self] () -> Void in
+                                await self?.connectAuto()
+                            }
+                        }
+                        return
+                    }
                     isPeerOnlineInRelay = false
                     activeHandshakeCompleted = false
                     transportMode = .disconnected
@@ -1233,14 +1252,21 @@ public final class PCSyncService: NSObject, ObservableObject {
             if !validatedLanURL.isEmpty {
                 lanWebSocketURL = validatedLanURL
             }
+            var upgradedFromPinRelay = false
+            var migratedPermanentKey = ""
             if activeSessionIsPinPairing,
-               let issuedPerm = obj["issuedPermanentKey"] as? String,
+               let issuedPerm = (obj["issuedPermanentKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                Self.isValidPairingToken(issuedPerm) {
+                let shouldMigratePinRelay = isSessionRelay && activeRelayRoomSecret != issuedPerm
                 activeSessionIsPinPairing = false
                 permanentSyncKey = issuedPerm
                 authToken = issuedPerm
                 autoConnectEnabled = true
                 quickPairPin = ""
+                if shouldMigratePinRelay {
+                    upgradedFromPinRelay = true
+                    migratedPermanentKey = issuedPerm
+                }
                 appendLog("SYS", "Đã nhận & lưu Khóa Vĩnh Viễn E2EE tự động nối về sau!")
             }
 
@@ -1264,18 +1290,47 @@ public final class PCSyncService: NSObject, ObservableObject {
                 : "Đang đồng bộ '\(remoteProjectName)' (\(modeDesc))"
             appendLog("SYS", "Kết nối thành công (\(modeDesc))")
 
-            // Receive a preview first. Never flush offline changes without an explicit review.
-            Task { @MainActor [weak self] () -> Void in
-                guard let self, self.connectionGeneration == generation else { return }
-                guard self.connectionGeneration == generation,
-                      self.isConnected,
-                      let task = self.webSocketTask else { return }
-                _ = await self.sendProtocolJSON(["type": "request_snapshot"], on: task)
-                self.appendLog("OUT", "Yêu cầu snapshot để xem trước; Outbox chưa gửi.")
+            if upgradedFromPinRelay {
+                let permanentSecret = migratedPermanentKey
+                let probeTok = lanToken.isEmpty ? self.effectiveAuthToken() : lanToken
+                Task { @MainActor [weak self] () -> Void in
+                    guard let self, self.connectionGeneration == generation, self.shouldStayConnected else { return }
+                    if self.isOnWiFi && !validatedLanURL.isEmpty {
+                        let upgradedToLAN = await self.probeAndUpgradeToLAN(
+                            lanURL: validatedLanURL,
+                            token: probeTok,
+                            currentGen: generation
+                        )
+                        if upgradedToLAN {
+                            return
+                        }
+                    }
+                    guard self.connectionGeneration == generation, self.shouldStayConnected else { return }
+                    self.appendLog("SYS", "Chuyển từ phòng PIN tạm sang phòng Relay vĩnh viễn...")
+                    let migrated = await self.connectViaRelay(
+                        secret: permanentSecret,
+                        isPinPairing: false,
+                        timeoutSeconds: 8.0
+                    )
+                    if !migrated && self.shouldStayConnected && self.webSocketTask == nil {
+                        self.disconnectInternal(keepDesired: true)
+                        self.scheduleReconnectIfNeeded()
+                    }
+                }
+            } else {
+                // Receive a preview first. Never flush offline changes without an explicit review.
+                Task { @MainActor [weak self] () -> Void in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    guard self.connectionGeneration == generation,
+                          self.isConnected,
+                          let task = self.webSocketTask else { return }
+                    _ = await self.sendProtocolJSON(["type": "request_snapshot"], on: task)
+                    self.appendLog("OUT", "Yêu cầu snapshot để xem trước; Outbox chưa gửi.")
 
-                if self.isSessionRelay && self.isOnWiFi && !validatedLanURL.isEmpty {
-                    let probeTok = lanToken.isEmpty ? self.effectiveAuthToken() : lanToken
-                    self.probeAndUpgradeToLAN(lanURL: validatedLanURL, token: probeTok, currentGen: generation)
+                    if self.isSessionRelay && self.isOnWiFi && !validatedLanURL.isEmpty {
+                        let probeTok = lanToken.isEmpty ? self.effectiveAuthToken() : lanToken
+                        _ = await self.probeAndUpgradeToLAN(lanURL: validatedLanURL, token: probeTok, currentGen: generation)
+                    }
                 }
             }
 

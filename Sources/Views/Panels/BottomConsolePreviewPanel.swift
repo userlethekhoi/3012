@@ -1643,6 +1643,20 @@ private struct LiveServerWebView: UIViewRepresentable {
                 decisionHandler(.allow)
                 return
             }
+            if !targetFrame.isMainFrame, lowerAbs == "about:srcdoc" {
+                decisionHandler(.allow)
+                return
+            }
+            if requestURL.scheme?.lowercased() == "blob" {
+                let abs = requestURL.absoluteString
+                if abs.count > 5,
+                   abs.prefix(5).lowercased() == "blob:",
+                   let innerURL = URL(string: String(abs.dropFirst(5))),
+                   Self.isAllowedLoopbackPreviewURL(innerURL, expectedPort: activePreviewPort) {
+                    decisionHandler(.allow)
+                    return
+                }
+            }
             if !targetFrame.isMainFrame, requestURL.scheme?.lowercased() == "data" {
                 decisionHandler(.allow)
                 return

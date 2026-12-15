@@ -2738,8 +2738,11 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 lock.unlock()
                 cont?.resume(with: result)
-                // Drain metrics waiters WITHOUT setting _didFinishMetrics = true (fail-closed)
-                drainMetricsWaiters()
+                // Drain metrics waiters on failure WITHOUT setting _didFinishMetrics = true (fail-closed);
+                // on success, allow waitForMetricsIfNeeded's 500ms window to await didFinishCollecting.
+                if case .failure = result {
+                    drainMetricsWaiters()
+                }
             }
         }
 

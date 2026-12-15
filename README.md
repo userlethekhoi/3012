@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.9.0-2563eb?style=flat-square" alt="Version v9.9.0" />
+    <img src="https://img.shields.io/badge/Version-v9.10.0-2563eb?style=flat-square" alt="Version v9.10.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,15 @@
 
 ## Tổng quan
 
-**3012 v9.9.0** (Build `51`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.10.0** (Build `52`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.9.0 (Build 51) — Pass 4 Deep Security & Stability Hardening
+### Điểm mới nổi bật trên v9.10.0 (Build 52) — Pass 5 Deep Security, SSRF Parity & Reliability Hardening
+- **PC Sync 4G/5G Quick PIN Relay & Khóa VS Code `k3012_`:** Nâng cấp chuyển phòng mượt mà từ **Quick PIN** sang khóa cố định trên Relay 4G/5G kèm hỗ trợ chính thức định dạng khóa `k3012_` của tiện ích **VS Code Sync**, đồng thời chặn tiêm ký tự xuống dòng/Unicode separator trong script đồng bộ cục bộ (`PCSyncCompanionScript`).
+- **Privacy Blur đa cửa sổ iPadOS, Face ID & Điều phối Sheet (`ActiveRootSheet`):** Nâng cấp **Privacy Blur Window Shield** theo từng `UIWindowScene` trên iPadOS kèm khắc phục điều kiện tranh chấp khi mở khóa **Face ID**; làm mới bộ định tuyến `ActiveRootSheet` tránh kẹt modal và mở rộng `LiveServerWebView` hỗ trợ an toàn khung nội dung `srcdoc`/`blob:`.
+- **Bảo vệ Tập tin FIFO/Symlink (`O_NONBLOCK | O_NOFOLLOW`), `.3012/` & Trình sửa `.env`:** Áp dụng mở tệp với cờ `O_NONBLOCK | O_NOFOLLOW` chống treo FIFO và đánh tráo symlink, khóa chặt đường dẫn `.3012/` lồng nhau hoặc tên tệp kỹ năng không hợp lệ, và đảm bảo bảo toàn chuỗi khóa PEM chứa `\n` khi đọc/lưu khứ hồi trên **Visual `.env` Editor**.
+- **Đồng nhất Chống SSRF (Fail-Closed DNS/Peer-IP), SSE `[DONE]` & An toàn Vòng đời Theos/SSH:** Mở rộng hàng rào chống SSRF fail-closed kiểm tra cả DNS lẫn IP kết nối thực tế xuyên suốt `AIProvider` (kèm xử lý chuẩn `[DONE]` SSE), `Ecosystem`, `SecurityVault`, `PowerTools`, `DevOps`, `MCP`, `CodeRunner` và `OnDeviceAgent`; tăng độ an toàn khi hủy tiến trình **Theos Build** và giải phóng tài nguyên dứt điểm trong `deinit` của kết nối **SSH**.
+
+### Điểm nổi bật từ v9.9.0 — Pass 4 Deep Security & Stability Hardening
 - **Gia cố E2EE PC Sync Relay & Companion (`sync.mjs` / `sync_review.js` / VS Code Extension):** Bổ sung chuẩn hóa đường dẫn không phân biệt chữ hoa trên Windows (`normalizeFsPath`) cho cổng kiểm tra buffer chưa lưu (`syncHasDirtyDocuments`), siết giới hạn khung WebSocket, khóa chống dò mã PIN theo IP và bảo vệ đồng bộ nguyên tử hai chiều không cho phép ghi qua symlink hoặc phân đoạn nhạy cảm (`.git`, `.3012`, `.3012meta`, `.3012vault`).
 - **Privacy Blur Window Shield phủ trên mọi Modal & Sandbox `LiveServerWebView`:** Nâng lớp phủ **Privacy Blur** lên cấp cửa sổ `UIWindow` phủ kín cả sheet/modal khi chuyển ứng dụng; cách ly chặt hơn khung **Live Server Preview** (`LiveServerWebView`) và bảo vệ **khóa riêng Ed25519** trong **iOS Keychain**.
 - **Ổn định Trình soạn thảo, Điều phối Sheet & Âm thanh nền:** Đồng bộ chính xác trạng thái văn bản/con trỏ trên `RunestoneEditorView` và sửa lỗi chuyển tiếp `ActiveRootSheet`; tối ưu an toàn định tuyến âm thanh giữa `VoiceDictationService` và `AudioKeepAliveCoordinator` khi thu âm giọng nói song song chạy ngầm.

@@ -48,10 +48,11 @@ enum CoreRegressionTests {
         try await testV970DeepHardeningRegressions()
         testV980Pass3HardeningRegressions()
         try testV990Pass4HardeningRegressions()
+        testV910Pass5HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -7948,5 +7949,65 @@ enum CoreRegressionTests {
         try fm.createSymbolicLink(at: presetWorkspace.appendingPathComponent("Makefile"), withDestinationURL: outsideMake)
         let symlinkPresets = ProjectTestPresets.detect(in: presetWorkspace)
         precondition(symlinkPresets.isEmpty, "ProjectTestPresets.detect must ignore symlinked manifests")
+    }
+
+    static func testV910Pass5HardeningRegressions() {
+        // 1. Nested .3012 and malformed skill filename bypasses must be blocked across all guards,
+        // while exact root .3012 user configs and absolute workspace skill paths remain allowed.
+        let blockedDot3012BypassPaths = [
+            "sub/.3012/walkthrough.json",
+            "a/b/.3012/skills/foo.md",
+            ".3012/skills/ .env.md",
+            ".3012/skills/ .md",
+            ".3012/skills/foo\nbar.md",
+            ".3012/skills/foo:bar.md"
+        ]
+        for path in blockedDot3012BypassPaths {
+            precondition(
+                AgentContextSecretGuard.isSensitivePath(path),
+                "AgentContextSecretGuard must block nested/malformed .3012 path: \(path)"
+            )
+            precondition(
+                !AgentFilePatchEngine.isSafeRelativePath(path),
+                "AgentFilePatchEngine must reject nested/malformed .3012 path: \(path)"
+            )
+            precondition(
+                ProjectFileAccess.isSensitivePath(path),
+                "ProjectFileAccess must block nested/malformed .3012 path: \(path)"
+            )
+        }
+
+        let allowedRootDot3012Paths = [
+            ".3012/walkthrough.json",
+            ".3012/skills/swiftui-helper.md"
+        ]
+        for path in allowedRootDot3012Paths {
+            precondition(
+                !AgentContextSecretGuard.isSensitivePath(path),
+                "AgentContextSecretGuard must allow root user config path: \(path)"
+            )
+            precondition(
+                AgentFilePatchEngine.isSafeRelativePath(path),
+                "AgentFilePatchEngine must allow root user config path: \(path)"
+            )
+            precondition(
+                !ProjectFileAccess.isSensitivePath(path),
+                "ProjectFileAccess must allow root user config path: \(path)"
+            )
+        }
+
+        let allowedAbsoluteSkillPath = "/private/var/mobile/App/Proj/.3012/skills/swiftui-helper.md"
+        precondition(
+            !AgentContextSecretGuard.isSensitivePath(allowedAbsoluteSkillPath),
+            "AgentContextSecretGuard must allow absolute workspace .3012 skill path"
+        )
+        precondition(
+            !ProjectFileAccess.isSensitivePath(allowedAbsoluteSkillPath),
+            "ProjectFileAccess must allow absolute workspace .3012 skill path"
+        )
+        precondition(
+            !AgentFilePatchEngine.isSafeRelativePath(allowedAbsoluteSkillPath),
+            "AgentFilePatchEngine.isSafeRelativePath must still reject absolute paths"
+        )
     }
 }

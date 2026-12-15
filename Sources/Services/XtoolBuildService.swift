@@ -1477,7 +1477,7 @@ public final class XtoolBuildService: ObservableObject {
     }
 
     private nonisolated static func readBoundedRegularFileDataThrowing(at url: URL, maxBytes: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw XtoolInjectionError.invalidIPA("Không thể mở tệp thường an toàn: \(url.lastPathComponent)")
         }

@@ -303,15 +303,24 @@ private final class CloudAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         var blockedIP: String? = nil
+        var verifiedPublicPeerCount = 0
         for transaction in metrics.transactionMetrics {
+            if transaction.resourceFetchType == .localCache {
+                continue
+            }
             guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawAddress.isEmpty else {
-                continue
+                blockedIP = "unverified-peer"
+                break
             }
             if !Self.isPublicIPAddressString(rawAddress) {
                 blockedIP = rawAddress
                 break
             }
+            verifiedPublicPeerCount += 1
+        }
+        if blockedIP == nil && verifiedPublicPeerCount == 0 {
+            blockedIP = "unverified-peer"
         }
         if blockedIP != nil {
             task.cancel()
@@ -324,7 +333,9 @@ private final class CloudAPIRedirectSanitizer: NSObject, URLSessionTaskDelegate,
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        drainMetricsWaiters()
+        if error != nil {
+            drainMetricsWaiters()
+        }
     }
 }
 
@@ -2566,6 +2577,7 @@ public struct DevOpsCloudStudioSheet: View {
         let resolvedPublic = await Task.detached(priority: .userInitiated) {
             CloudAPIRedirectSanitizer.resolveAndValidatePublicHost(initialHost, port: initialPort)
         }.value
+        try Task.checkCancellation()
         guard resolvedPublic else {
             throw NSError(
                 domain: "DevOpsCloudStudioSheet",

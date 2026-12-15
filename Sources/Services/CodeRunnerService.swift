@@ -210,16 +210,35 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         defer { markMetricsFinished() }
+        if pinnedHost != nil {
+            var verifiedPublicPeerCount = 0
+            for tx in metrics.transactionMetrics {
+                if let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !remoteIP.isEmpty {
+                    guard CodeRunnerService.isPublicRemoteIPAddress(remoteIP) else {
+                        markBlocked()
+                        task.cancel()
+                        return
+                    }
+                    verifiedPublicPeerCount += 1
+                } else if !skipDNSValidationForTests && tx.resourceFetchType != .localCache {
+                    markBlocked()
+                    task.cancel()
+                    return
+                }
+            }
+            if !skipDNSValidationForTests && verifiedPublicPeerCount == 0 {
+                markBlocked()
+                task.cancel()
+                return
+            }
+            return
+        }
+
         for tx in metrics.transactionMetrics {
             if let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
                !remoteIP.isEmpty {
-                let isUnsafe: Bool
-                if pinnedHost != nil {
-                    isUnsafe = !CodeRunnerService.isPublicRemoteIPAddress(remoteIP)
-                } else {
-                    isUnsafe = CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP)
-                }
-                if isUnsafe {
+                if CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP) {
                     markBlocked()
                     task.cancel()
                     return

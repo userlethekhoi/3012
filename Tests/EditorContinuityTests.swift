@@ -19,6 +19,7 @@ enum EditorContinuityTests {
         try diskAndReview()
         try storeAndRestart()
         try FileProviderSyncTests.run()
+        companionScriptSanitization()
         if CommandLine.arguments.count > 1 {
             let support = try String(contentsOfFile: "Tools/vscode-3012-sync/sync_review.js", encoding: .utf8)
             let script = PCSyncCompanionScript.make(port: 30120, suggestedToken: "test-review",
@@ -149,5 +150,28 @@ enum EditorContinuityTests {
         expectFailure { _ = try store.load(key: "../outside") }
         try JSONEncoder().encode(state(key: key)).write(to: directory.appendingPathComponent(otherKey + ".json"))
         expectFailure { _ = try store.load(key: otherKey) }
+    }
+
+    static func companionScriptSanitization() {
+        let maliciousRelayURLs = [
+            "https://relay.example.com\nprocess.exit(1)",
+            "https://relay.example.com\rconsole.log(1)",
+            "https://relay.example.com\u{2028}alert(1)",
+            "https://relay.example.com\u{2029}evil()"
+        ]
+        for badRelay in maliciousRelayURLs {
+            let script = PCSyncCompanionScript.make(
+                port: 30120,
+                suggestedToken: "k3012_test_token\u{2028}bad",
+                relayBaseURL: badRelay,
+                reviewSupport: "// stub"
+            )
+            precondition(script.contains(PCSyncCompanionScript.defaultRelayBaseURL))
+            precondition(!script.contains("process.exit(1)"))
+            precondition(!script.contains("console.log(1)"))
+            precondition(!script.contains("alert(1)"))
+            precondition(!script.contains("evil()"))
+            precondition(!script.contains("\u{2028}") && !script.contains("\u{2029}"))
+        }
     }
 }

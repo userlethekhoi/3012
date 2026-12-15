@@ -24,6 +24,7 @@ public struct CPTestCaseItem: Identifiable, Codable, Equatable {
 private enum PowerToolsHTTPClientError: LocalizedError {
     case invalidURL
     case responseTooLarge(Int)
+    case unsafeRemoteHost(String)
 
     var errorDescription: String? {
         switch self {
@@ -32,6 +33,8 @@ private enum PowerToolsHTTPClientError: LocalizedError {
         case .responseTooLarge(let limit):
             let mb = max(1, limit / (1024 * 1024))
             return "Response exceeds \(mb) MiB safety limit"
+        case .unsafeRemoteHost(let target):
+            return "Blocked non-public or unverified remote host/IP (\(target))"
         }
     }
 }
@@ -175,11 +178,23 @@ private enum PowerToolsNetworkSecurity {
 }
 
 private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private enum WaiterInstallResult {
+        case installed
+        case alreadyFinished
+        case cancelled
+    }
+
     private let initialScheme: String
     private let initialHost: String
     private let initialPort: Int
-    private let initialWasPublic: Bool
+    let initialWasPublic: Bool
     private let secretHeaderNames: Set<String>
+
+    private let stateLock = NSLock()
+    private var _didFinishMetrics = false
+    private var _didConnectToNonPublicIP = false
+    private var _blockedPeerIP: String?
+    private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
     init(initialURL: URL, secretHeaderNames: Set<String> = []) {
         let scheme = initialURL.scheme?.lowercased() ?? ""
@@ -189,6 +204,90 @@ private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDele
         self.initialWasPublic = PowerToolsNetworkSecurity.isPublicHostURL(initialURL)
         self.secretHeaderNames = secretHeaderNames
         super.init()
+    }
+
+    var didConnectToNonPublicIP: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didConnectToNonPublicIP
+    }
+
+    var blockedPeerIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedPeerIP
+    }
+
+    private func hasFinishedMetrics() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _didFinishMetrics
+    }
+
+    private func installMetricsWaiter(_ continuation: CheckedContinuation<Bool, Never>) -> WaiterInstallResult {
+        stateLock.lock()
+        if _didFinishMetrics {
+            stateLock.unlock()
+            return .alreadyFinished
+        }
+        if Task.isCancelled {
+            stateLock.unlock()
+            return .cancelled
+        }
+        _metricsWaiters.append(continuation)
+        stateLock.unlock()
+        return .installed
+    }
+
+    private func drainMetricsWaiters() {
+        stateLock.lock()
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        let finished = _didFinishMetrics
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: finished)
+        }
+    }
+
+    private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
+        stateLock.lock()
+        if let nonPublicIP {
+            _didConnectToNonPublicIP = true
+            if _blockedPeerIP == nil {
+                _blockedPeerIP = nonPublicIP
+            }
+        }
+        _didFinishMetrics = true
+        let waiters = _metricsWaiters
+        _metricsWaiters.removeAll()
+        stateLock.unlock()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        guard initialWasPublic else { return true }
+        if hasFinishedMetrics() { return true }
+        if Task.isCancelled { return hasFinishedMetrics() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                switch installMetricsWaiter(continuation) {
+                case .installed:
+                    Task.detached(priority: .utility) { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                        self?.drainMetricsWaiters()
+                    }
+                case .alreadyFinished:
+                    continuation.resume(returning: true)
+                case .cancelled:
+                    continuation.resume(returning: false)
+                }
+            }
+        } onCancel: {
+            self.drainMetricsWaiters()
+        }
     }
 
     func urlSession(
@@ -238,6 +337,51 @@ private final class PowerToolsHTTPRedirectDelegate: NSObject, URLSessionTaskDele
         }
         completionHandler(sanitized)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        guard initialWasPublic else {
+            recordMetricsPeerIPCheck(nonPublicIP: nil)
+            return
+        }
+        var blockedIP: String? = nil
+        var verifiedPublicPeerCount = 0
+        for transaction in metrics.transactionMetrics {
+            if transaction.resourceFetchType == .localCache {
+                continue
+            }
+            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                blockedIP = "unverified-peer"
+                break
+            }
+            if !PowerToolsNetworkSecurity.isPublicIPAddress(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+            verifiedPublicPeerCount += 1
+        }
+        if blockedIP == nil && verifiedPublicPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
+        }
+        recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if error != nil {
+            drainMetricsWaiters()
+        }
+    }
 }
 
 private enum PowerToolsBoundedHTTPClient {
@@ -249,9 +393,27 @@ private enum PowerToolsBoundedHTTPClient {
         secretHeaderNames: Set<String> = [],
         maxBytes: Int = PowerToolsBoundedHTTPClient.maxResponseBytes
     ) async throws -> (statusCode: Int, data: Data) {
-        guard let initialURL = request.url else {
+        guard let initialURL = request.url,
+              let scheme = initialURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let initialHost = initialURL.host,
+              !initialHost.isEmpty else {
             throw PowerToolsHTTPClientError.invalidURL
         }
+
+        let initialWasPublic = PowerToolsNetworkSecurity.isPublicHostURL(initialURL)
+        if initialWasPublic {
+            let initialPort = initialURL.port ?? (scheme == "https" ? 443 : 80)
+            let hostToResolve = initialHost
+            let dnsOK = await Task.detached(priority: .userInitiated) {
+                PowerToolsNetworkSecurity.resolveAndValidatePublicHost(hostToResolve, port: initialPort)
+            }.value
+            try Task.checkCancellation()
+            guard dnsOK else {
+                throw PowerToolsHTTPClientError.unsafeRemoteHost(initialHost)
+            }
+        }
+
         var effectiveSecretHeaders = secretHeaderNames
         if let headers = request.allHTTPHeaderFields {
             for key in headers.keys where !PowerToolsNetworkSecurity.isSafeCrossOriginHeaderName(key) {
@@ -283,18 +445,38 @@ private enum PowerToolsBoundedHTTPClient {
         }
 
         let (asyncBytes, response) = try await session.bytes(for: request)
+        if initialWasPublic,
+           let finalURL = response.url,
+           !PowerToolsNetworkSecurity.isPublicHostURL(finalURL) {
+            asyncBytes.task.cancel()
+            throw PowerToolsHTTPClientError.unsafeRemoteHost(finalURL.host ?? initialHost)
+        }
         if response.expectedContentLength > Int64(maxBytes) {
+            asyncBytes.task.cancel()
             throw PowerToolsHTTPClientError.responseTooLarge(maxBytes)
         }
 
         var buffer = Data()
         buffer.reserveCapacity(min(maxBytes, 65_536))
         for try await byte in asyncBytes {
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                asyncBytes.task.cancel()
+                throw CancellationError()
+            }
             if buffer.count >= maxBytes {
+                asyncBytes.task.cancel()
                 throw PowerToolsHTTPClientError.responseTooLarge(maxBytes)
             }
             buffer.append(byte)
+        }
+
+        try Task.checkCancellation()
+        if initialWasPublic {
+            let metricsVerified = await delegate.waitForMetricsIfNeeded()
+            if !metricsVerified || delegate.didConnectToNonPublicIP {
+                let blockedTarget = delegate.blockedPeerIP ?? initialHost
+                throw PowerToolsHTTPClientError.unsafeRemoteHost(blockedTarget)
+            }
         }
 
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -2404,10 +2586,25 @@ public struct DeveloperPowerToolsSheet: View {
                 let next = inner.index(after: idx)
                 if next < inner.endIndex {
                     let escaped = inner[next]
-                    if escaped == "\"" || escaped == "\\" {
+                    switch escaped {
+                    case "n":
+                        result.append("\n")
+                        idx = inner.index(after: next)
+                        continue
+                    case "r":
+                        result.append("\r")
+                        idx = inner.index(after: next)
+                        continue
+                    case "t":
+                        result.append("\t")
+                        idx = inner.index(after: next)
+                        continue
+                    case "\"", "\\":
                         result.append(escaped)
                         idx = inner.index(after: next)
                         continue
+                    default:
+                        break
                     }
                 }
             }
@@ -2519,20 +2716,47 @@ public struct DeveloperPowerToolsSheet: View {
 
     private func formatEnvLine(key: String, value: String) -> String {
         let k = sanitizeEnvField(key).trimmingCharacters(in: .whitespacesAndNewlines)
-        let v = sanitizeEnvField(value)
-        let needsQuotes = v.contains("\"")
-            || v.contains("'")
-            || v.contains("\\")
-            || v.contains("#")
-            || v.contains("$")
-            || v.contains(where: { $0.isWhitespace })
+        let hasControlEscape = value.unicodeScalars.contains { scalar in
+            scalar == "\n"
+                || scalar == "\r"
+                || scalar == "\t"
+                || scalar.value == 0x85
+                || scalar.value == 0x2028
+                || scalar.value == 0x2029
+        }
+        let needsQuotes = hasControlEscape
+            || value.contains("\"")
+            || value.contains("'")
+            || value.contains("\\")
+            || value.contains("#")
+            || value.contains("$")
+            || value.contains(where: { $0.isWhitespace || $0.isNewline })
         if needsQuotes {
-            let escaped = v
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            var escaped = ""
+            escaped.reserveCapacity(value.count + 8)
+            for scalar in value.unicodeScalars {
+                switch scalar {
+                case "\\":
+                    escaped.append("\\\\")
+                case "\"":
+                    escaped.append("\\\"")
+                case "\n":
+                    escaped.append("\\n")
+                case "\r":
+                    escaped.append("\\r")
+                case "\t":
+                    escaped.append("\\t")
+                default:
+                    if scalar.value == 0x85 || scalar.value == 0x2028 || scalar.value == 0x2029 {
+                        escaped.append("\\n")
+                    } else {
+                        escaped.unicodeScalars.append(scalar)
+                    }
+                }
+            }
             return "\(k)=\"\(escaped)\""
         }
-        return "\(k)=\(v)"
+        return "\(k)=\(value)"
     }
 
     private func saveEnvPairs() {
@@ -2605,7 +2829,7 @@ public struct DeveloperPowerToolsSheet: View {
         let sanitizedPairs = envPairs.compactMap { item -> (key: String, value: String)? in
             let k = sanitizeEnvField(item.key).trimmingCharacters(in: .whitespacesAndNewlines)
             guard Self.isValidEnvKey(k) else { return nil }
-            return (key: k, value: sanitizeEnvField(item.value))
+            return (key: k, value: item.value)
         }
 
         var outputLines: [String] = []
@@ -2975,6 +3199,7 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
     private let onOpen: @Sendable (UInt64, String?) -> Void
     private let onClose: @Sendable (UInt64, Int, Data?) -> Void
     private let onComplete: @Sendable (UInt64, String?) -> Void
+    private let onSecurityViolation: @Sendable (UInt64, String) -> Void
 
     init(
         generation: UInt64,
@@ -2982,7 +3207,8 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
         secretHeaderNames: Set<String> = [],
         onOpen: @escaping @Sendable (UInt64, String?) -> Void,
         onClose: @escaping @Sendable (UInt64, Int, Data?) -> Void,
-        onComplete: @escaping @Sendable (UInt64, String?) -> Void
+        onComplete: @escaping @Sendable (UInt64, String?) -> Void,
+        onSecurityViolation: @escaping @Sendable (UInt64, String) -> Void
     ) {
         self.generation = generation
         let scheme = initialURL.scheme?.lowercased() ?? ""
@@ -2995,6 +3221,7 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
         self.onOpen = onOpen
         self.onClose = onClose
         self.onComplete = onComplete
+        self.onSecurityViolation = onSecurityViolation
         super.init()
     }
 
@@ -3003,6 +3230,13 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol protocol: String?
     ) {
+        if initialWasPublic,
+           let responseURL = webSocketTask.response?.url,
+           !PowerToolsNetworkSecurity.isPublicHostURL(responseURL) {
+            webSocketTask.cancel(with: .policyViolation, reason: nil)
+            onSecurityViolation(generation, responseURL.host ?? initialHost)
+            return
+        }
         onOpen(generation, `protocol`)
     }
 
@@ -3013,6 +3247,32 @@ private final class PowerToolsWebSocketDelegate: NSObject, URLSessionWebSocketDe
         reason: Data?
     ) {
         onClose(generation, closeCode.rawValue, reason)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        guard initialWasPublic else { return }
+        for tx in metrics.transactionMetrics {
+            if tx.resourceFetchType == .localCache {
+                continue
+            }
+            guard let rawAddress = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawAddress.isEmpty else {
+                continue
+            }
+            if !PowerToolsNetworkSecurity.isPublicIPAddress(rawAddress) {
+                if let wsTask = task as? URLSessionWebSocketTask {
+                    wsTask.cancel(with: .policyViolation, reason: nil)
+                } else {
+                    task.cancel()
+                }
+                onSecurityViolation(generation, rawAddress)
+                return
+            }
+        }
     }
 
     func urlSession(
@@ -3198,6 +3458,59 @@ private final class LiveWebSocketTesterController: ObservableObject {
             }
         }
 
+        isConnecting = true
+        isConnected = false
+        let safeShownURL = scrub(displayURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed)
+        statusDetail = safeShownURL
+        appendEntry(direction: .system, payload: "Connecting to \(safeShownURL)…")
+
+        if PowerToolsNetworkSecurity.isPublicHostURL(url) {
+            let hostToResolve = host
+            let portToResolve = url.port ?? (scheme == "wss" ? 443 : 80)
+            let capturedRequest = request
+            let capturedSecretHeaders = effectiveSecretHeaders
+            let dnsTask = Task { @MainActor [weak self] in
+                let dnsOK = await Task.detached(priority: .userInitiated) {
+                    PowerToolsNetworkSecurity.resolveAndValidatePublicHost(hostToResolve, port: portToResolve)
+                }.value
+                guard !Task.isCancelled, let self, self.connectionGeneration == gen else { return }
+                guard dnsOK else {
+                    self.handleDisconnect(
+                        generation: gen,
+                        isError: true,
+                        message: L10n.tr(
+                            "Đã chặn kết nối WebSocket: tên miền '\(hostToResolve)' phân giải về IP không công khai (SSRF DNS Guard).",
+                            "Blocked WebSocket connection: host '\(hostToResolve)' resolved to a non-public IP address (SSRF DNS Guard)."
+                        )
+                    )
+                    return
+                }
+                self.startWebSocketHandshake(
+                    generation: gen,
+                    url: url,
+                    request: capturedRequest,
+                    effectiveSecretHeaders: capturedSecretHeaders
+                )
+            }
+            cancellationBox.setReceiveTask(dnsTask)
+        } else {
+            startWebSocketHandshake(
+                generation: gen,
+                url: url,
+                request: request,
+                effectiveSecretHeaders: effectiveSecretHeaders
+            )
+        }
+    }
+
+    private func startWebSocketHandshake(
+        generation gen: UInt64,
+        url: URL,
+        request: URLRequest,
+        effectiveSecretHeaders: Set<String>
+    ) {
+        guard connectionGeneration == gen else { return }
+
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.httpCookieAcceptPolicy = .never
@@ -3249,20 +3562,25 @@ private final class LiveWebSocketTesterController: ObservableObject {
                         self.handleDisconnect(generation: completeGen, isError: false, message: "Disconnected")
                     }
                 }
+            },
+            onSecurityViolation: { [weak self] secGen, blockedIP in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == secGen else { return }
+                    self.handleDisconnect(
+                        generation: secGen,
+                        isError: true,
+                        message: L10n.tr(
+                            "Đã ngắt kết nối WebSocket: máy chủ phản hồi từ IP không công khai (\(blockedIP)).",
+                            "Disconnected WebSocket: remote peer resolved to a non-public IP address (\(blockedIP))."
+                        )
+                    )
+                }
             }
         )
 
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         let wsTask = session.webSocketTask(with: request)
         activeTask = wsTask
-        isConnecting = true
-        isConnected = false
-        let safeShownURL = scrub(displayURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed)
-        statusDetail = safeShownURL
-        cancellationBox.replace(session: session, webSocketTask: wsTask, receiveTask: nil)
-
-        wsTask.resume()
-        appendEntry(direction: .system, payload: "Connecting to \(safeShownURL)…")
 
         let loop = Task { [weak self] in
             while !Task.isCancelled {
@@ -3300,7 +3618,8 @@ private final class LiveWebSocketTesterController: ObservableObject {
                 }
             }
         }
-        cancellationBox.setReceiveTask(loop)
+        cancellationBox.replace(session: session, webSocketTask: wsTask, receiveTask: loop)
+        wsTask.resume()
     }
 
     func send(text: String, displayText: String? = nil, secretValues: [String] = []) async {

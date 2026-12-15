@@ -104,8 +104,10 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
-        context.coordinator.pendingInitialLoads += 1
-        webView.loadHTMLString(built.html, baseURL: nil)
+        context.coordinator.isStartingLoad = true
+        context.coordinator.pendingInitialLoads = min(context.coordinator.pendingInitialLoads + 1, 2)
+        context.coordinator.activeNavigation = webView.loadHTMLString(built.html, baseURL: nil)
+        context.coordinator.isStartingLoad = false
         return webView
     }
 
@@ -123,14 +125,18 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         context.coordinator.lastPaletteID = palette.id
         context.coordinator.lastBaseURL = baseDirectoryURL
         context.coordinator.allowsJavaScriptForCurrentDocument = built.hasMermaid
-        context.coordinator.pendingInitialLoads += 1
-        webView.loadHTMLString(built.html, baseURL: nil)
+        context.coordinator.isStartingLoad = true
+        context.coordinator.pendingInitialLoads = min(context.coordinator.pendingInitialLoads + 1, 2)
+        context.coordinator.activeNavigation = webView.loadHTMLString(built.html, baseURL: nil)
+        context.coordinator.isStartingLoad = false
     }
 
     public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         coordinator.pendingInitialLoads = 0
+        coordinator.activeNavigation = nil
+        coordinator.isStartingLoad = false
     }
 
     public final class Coordinator: NSObject, WKNavigationDelegate {
@@ -139,6 +145,8 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
         var lastBaseURL: URL? = nil
         var pendingInitialLoads: Int = 0
         var allowsJavaScriptForCurrentDocument: Bool = false
+        weak var activeNavigation: WKNavigation? = nil
+        var isStartingLoad: Bool = false
 
         public func webView(
             _ webView: WKWebView,
@@ -171,6 +179,38 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
             }
 
             decisionHandler(.cancel, preferences)
+        }
+
+        public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !isStartingLoad else { return }
+            if activeNavigation == nil || navigation === activeNavigation {
+                pendingInitialLoads = 0
+                activeNavigation = nil
+            }
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            guard !isStartingLoad else { return }
+            if activeNavigation == nil || navigation === activeNavigation {
+                pendingInitialLoads = 0
+                activeNavigation = nil
+            }
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            guard !isStartingLoad else { return }
+            if activeNavigation == nil || navigation === activeNavigation {
+                pendingInitialLoads = 0
+                activeNavigation = nil
+            }
         }
     }
 

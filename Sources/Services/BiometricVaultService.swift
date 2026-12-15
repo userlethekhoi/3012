@@ -2,6 +2,9 @@ import Combine
 import Foundation
 import LocalAuthentication
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Persisted UserDefaults Keys (#31, #32, #34)
 
@@ -117,11 +120,13 @@ public final class BiometricVaultService: ObservableObject {
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isPrivacyBlurActive: Bool = false
     @Published public private(set) var isAuthenticating: Bool = false
+    @Published public private(set) var isSuppressingPrivacyBlurAfterAuth: Bool = false
     @Published public private(set) var cachedBiometryType: LABiometryType = .none
     @Published public private(set) var isDeviceAuthAvailable: Bool = false
     @Published public var lastAuthError: String? = nil
 
     private var backgroundedAt: Date? = nil
+    private var postAuthBlurSuppressionTask: Task<Void, Never>? = nil
     private var isReloading: Bool = false
     private let defaults: UserDefaults
 
@@ -197,12 +202,71 @@ public final class BiometricVaultService: ObservableObject {
         return ok
     }
 
+    public func clearPostAuthPrivacyBlurSuppression() {
+        postAuthBlurSuppressionTask?.cancel()
+        postAuthBlurSuppressionTask = nil
+        if isSuppressingPrivacyBlurAfterAuth {
+            isSuppressingPrivacyBlurAfterAuth = false
+        }
+    }
+
+    private func beginAuthenticationCycle() {
+        postAuthBlurSuppressionTask?.cancel()
+        postAuthBlurSuppressionTask = nil
+        isAuthenticating = true
+        isSuppressingPrivacyBlurAfterAuth = true
+        isPrivacyBlurActive = false
+        lastAuthError = nil
+    }
+
+    private func finishAuthenticationCycle() {
+        isAuthenticating = false
+        #if canImport(UIKit)
+        let windowScenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let hasActiveScene = windowScenes.contains { $0.activationState == .foregroundActive }
+        let hasInactiveScene = windowScenes.contains { $0.activationState == .foregroundInactive }
+        #else
+        let hasActiveScene = false
+        let hasInactiveScene = false
+        #endif
+        if !hasActiveScene && hasInactiveScene {
+            schedulePostAuthBlurSuppressionFallback()
+        } else {
+            clearPostAuthPrivacyBlurSuppression()
+        }
+    }
+
+    private func schedulePostAuthBlurSuppressionFallback() {
+        postAuthBlurSuppressionTask?.cancel()
+        postAuthBlurSuppressionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled, !self.isAuthenticating else { return }
+            self.postAuthBlurSuppressionTask = nil
+            self.isSuppressingPrivacyBlurAfterAuth = false
+            #if canImport(UIKit)
+            let windowScenes = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+            let hasActiveScene = windowScenes.contains { $0.activationState == .foregroundActive }
+            let hasNonActiveScene = windowScenes.contains {
+                $0.activationState == .foregroundInactive || $0.activationState == .background
+            }
+            if !hasActiveScene && hasNonActiveScene && self.isPrivacyBlurEnabled && !self.isLocked {
+                self.isPrivacyBlurActive = true
+            }
+            #endif
+        }
+    }
+
     public func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
-            isPrivacyBlurActive = isPrivacyBlurEnabled
+            if !isAuthenticating && !isSuppressingPrivacyBlurAfterAuth {
+                isPrivacyBlurActive = isPrivacyBlurEnabled
+            }
 
         case .background:
+            clearPostAuthPrivacyBlurSuppression()
             if backgroundedAt == nil {
                 backgroundedAt = Date()
             }
@@ -212,6 +276,7 @@ public final class BiometricVaultService: ObservableObject {
             }
 
         case .active:
+            clearPostAuthPrivacyBlurSuppression()
             refreshBiometryCapabilities()
             isPrivacyBlurActive = false
             if !isDeviceAuthAvailable {
@@ -231,13 +296,13 @@ public final class BiometricVaultService: ObservableObject {
 
     public func authenticateAndUnlock(reason: String) async -> Bool {
         guard !isAuthenticating else { return false }
-        isAuthenticating = true
-        lastAuthError = nil
-        defer { isAuthenticating = false }
+        beginAuthenticationCycle()
+        defer { finishAuthenticationCycle() }
 
         let ok = await evaluateDeviceOwnerAuthentication(reason: reason)
         if ok {
             isLocked = false
+            isPrivacyBlurActive = false
             backgroundedAt = nil
             lastAuthError = nil
         }
@@ -250,9 +315,8 @@ public final class BiometricVaultService: ObservableObject {
             return true
         }
         guard !isAuthenticating else { return false }
-        isAuthenticating = true
-        lastAuthError = nil
-        defer { isAuthenticating = false }
+        beginAuthenticationCycle()
+        defer { finishAuthenticationCycle() }
 
         guard canUseDeviceAuthentication() else {
             lastAuthError = L10n.tr(

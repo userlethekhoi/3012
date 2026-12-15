@@ -761,12 +761,15 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
                 return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
             }
         }
-        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-            && bytes[4] == 0x00 && (bytes[5] == 0x00 || bytes[5] == 0x01)
-            && bytes[6..<12].allSatisfy({ $0 == 0 }) {
-            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
-            return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        // NAT64 local-use 64:ff9b:1::/48 (RFC 8215, block unconditionally) and well-known 64:ff9b::/96 (RFC 6052)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            if bytes[4] == 0x00 && bytes[5] == 0x01 {
+                return true
+            }
+            if bytes[4..<12].allSatisfy({ $0 == 0 }) {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isCloudMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+            }
         }
         // 6to4 2002::/16 (embedded IPv4 in bytes 2..5)
         if bytes[0] == 0x20 && bytes[1] == 0x02 {
@@ -4211,11 +4214,13 @@ public enum AIProviderClient {
                     break
                 }
             }
-            _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
-            if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+            try Task.checkCancellation()
+            let metricsVerified = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+            try Task.checkCancellation()
+            if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
                 rawData.removeAll(keepingCapacity: false)
                 extracted = ""
-                throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+                throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
             }
             if !lineBuffer.isEmpty {
                 try consumeInspectorSSELine(lineBuffer)
@@ -4317,9 +4322,11 @@ public enum AIProviderClient {
                         break
                     }
                 }
-                _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
-                if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
-                    throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+                try Task.checkCancellation()
+                let metricsVerified = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+                try Task.checkCancellation()
+                if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+                    throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
                 }
                 if let qKey = Self.currentQuotaAccountKey {
                     AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
@@ -4430,7 +4437,6 @@ public enum AIProviderClient {
         }
 
         var pendingCR = false
-        var endedOnDoneMarker = false
         for try await byte in bytes {
             try Task.checkCancellation()
             if pendingCR {
@@ -4441,7 +4447,6 @@ public enum AIProviderClient {
                 if byte == 0x0D { pendingCR = true }
                 if try processLineBytes(lineBytes) {
                     lineBytes.removeAll(keepingCapacity: true)
-                    endedOnDoneMarker = true
                     task.cancel()
                     break
                 }
@@ -4454,11 +4459,11 @@ public enum AIProviderClient {
                 lineBytes.append(byte)
             }
         }
-        if !endedOnDoneMarker {
-            _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
-        }
-        if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
-            throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+        try Task.checkCancellation()
+        let metricsVerified = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+        try Task.checkCancellation()
+        if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
         }
         if !lineBytes.isEmpty {
             _ = try processLineBytes(lineBytes)
@@ -4504,9 +4509,11 @@ public enum AIProviderClient {
                         break
                     }
                 }
-                _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
-                if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
-                    throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+                try Task.checkCancellation()
+                let metricsVerified = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+                try Task.checkCancellation()
+                if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+                    throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
                 }
                 if let qKey = Self.currentQuotaAccountKey {
                     AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
@@ -4526,9 +4533,11 @@ public enum AIProviderClient {
             }
             data.append(byte)
         }
-        _ = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
-        if redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
-            throw AIProviderError.unavailable("Blocked connection to disallowed peer IP address.")
+        try Task.checkCancellation()
+        let metricsVerified = await redirectGuardDelegate.waitForMetricsIfNeeded(for: task)
+        try Task.checkCancellation()
+        if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
+            throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
         }
         if let http = response as? HTTPURLResponse, let qKey = Self.currentQuotaAccountKey {
             AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)

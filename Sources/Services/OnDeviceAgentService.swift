@@ -409,7 +409,27 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         let targetPort = Self.effectivePort(for: targetURL)
         var sanitized = request
         if targetScheme != originalScheme || targetHost != originalHost || targetPort != originalPort {
+            let origMethod = (task.originalRequest?.httpMethod ?? "GET").uppercased()
+            let nextMethod = (request.httpMethod ?? "GET").uppercased()
+            let isSafeReadMethod = (origMethod == "GET" || origMethod == "HEAD")
+                && (nextMethod == "GET" || nextMethod == "HEAD")
+            if !isSafeReadMethod || request.httpBody != nil || request.httpBodyStream != nil {
+                markBlockedRedirect(targetAbsolute)
+                completionHandler(nil)
+                return
+            }
+            let sensitiveSubstrings = ["auth", "token", "key", "secret", "cookie"]
+            if let existingHeaders = sanitized.allHTTPHeaderFields {
+                for headerName in existingHeaders.keys {
+                    let lowered = headerName.lowercased()
+                    if lowered == "proxy-authorization"
+                        || sensitiveSubstrings.contains(where: { lowered.contains($0) }) {
+                        sanitized.setValue(nil, forHTTPHeaderField: headerName)
+                    }
+                }
+            }
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
         completionHandler(sanitized)

@@ -181,6 +181,7 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         if isCrossOrigin {
             var blockedLower: Set<String> = [
                 "authorization",
+                "proxy-authorization",
                 "cookie",
                 "mcp-session-id"
             ]
@@ -194,6 +195,7 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
                 }
             }
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
             sanitized.setValue(nil, forHTTPHeaderField: "Mcp-Session-Id")
             if !authHeaderName.isEmpty {
@@ -209,15 +211,25 @@ private final class SafeMCPRedirectDelegate: NSObject, URLSessionTaskDelegate, @
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         var blockedIP: String? = nil
+        var verifiedPublicPeerCount = 0
         for transaction in metrics.transactionMetrics {
-            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawAddress.isEmpty else {
-                continue
-            }
-            if !MCPClientService.isPublicIPAddressString(rawAddress) {
-                blockedIP = rawAddress
+            if let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAddress.isEmpty {
+                if !MCPClientService.isPublicIPAddressString(rawAddress) {
+                    blockedIP = rawAddress
+                    break
+                }
+                verifiedPublicPeerCount += 1
+            } else if transaction.resourceFetchType != .localCache {
+                blockedIP = "unverified-peer"
                 break
             }
+        }
+        if blockedIP == nil && verifiedPublicPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }

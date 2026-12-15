@@ -425,6 +425,12 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
         }
+        // IPv4-translated ::ffff:0:0:0/96 (SIIT)
+        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0 {
+            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+            return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+        }
         // IPv4-compatible IPv6 ::a.b.c.d (::/96, preserving ::1 loopback for local self-hosted builds)
         if bytes[0..<12].allSatisfy({ $0 == 0 }) {
             let isLoopback = bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1
@@ -433,10 +439,19 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
                 return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
             }
         }
-        // NAT64 well-known prefix 64:ff9b::/96
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
-            && bytes[4..<12].allSatisfy({ $0 == 0 }) {
-            let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+        // NAT64 local-use 64:ff9b:1::/48 (RFC 8215, block unconditionally) and well-known 64:ff9b::/96 (RFC 6052)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            if bytes[4] == 0x00 && bytes[5] == 0x01 {
+                return true
+            }
+            if bytes[4..<12].allSatisfy({ $0 == 0 }) {
+                let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
+            }
+        }
+        // 6to4 2002::/16 (embedded IPv4 in bytes 2..5)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            let v4 = (UInt32(bytes[2]) << 24) | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 8) | UInt32(bytes[5])
             return isBlockedMetadataOrLinkLocalIPv4(in_addr(s_addr: v4.bigEndian))
         }
         return false
@@ -3013,6 +3028,7 @@ public final class TheosBuildService: ObservableObject {
             do {
                 let (data, resp): (Data, URLResponse)
                 if let resolvedUploadURL, let uploadDelegate {
+                    try Task.checkCancellation()
                     (data, resp) = try await withTaskCancellationHandler {
                         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
                             let uploadTask = session.uploadTask(with: req, fromFile: resolvedUploadURL)
@@ -3020,7 +3036,6 @@ public final class TheosBuildService: ObservableObject {
                         }
                     } onCancel: {
                         uploadDelegate.cancel()
-                        session.invalidateAndCancel()
                     }
                 } else {
                     let (asyncBytes, response) = try await session.bytes(for: req)
@@ -3163,6 +3178,7 @@ public final class TheosBuildService: ObservableObject {
             }
 
             do {
+                try Task.checkCancellation()
                 let outcome = try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TheosBoundedDownloadDelegate.Outcome, Error>) in
                         let downloadTask = session.downloadTask(with: req)
@@ -3170,7 +3186,6 @@ public final class TheosBuildService: ObservableObject {
                     }
                 } onCancel: {
                     dlDelegate.cancel()
-                    session.invalidateAndCancel()
                 }
 
                 switch outcome {
@@ -3673,7 +3688,16 @@ public final class TheosBuildService: ObservableObject {
             if isSensitiveTheosPackagingPath(relPath: rel, itemName: name, isDirectory: false) {
                 continue
             }
-            guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size >= 0 else {
+                _ = Darwin.close(fd)
+                continue
+            }
+            let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             var hasher = SHA256()
             var fileSize: Int64 = 0
             var readFailed = false
@@ -3707,7 +3731,7 @@ public final class TheosBuildService: ObservableObject {
     }
 
     nonisolated private static func readBoundedRegularFileDataThrowing(at url: URL, maxBytes: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw NSError(
                 domain: NSPOSIXErrorDomain,

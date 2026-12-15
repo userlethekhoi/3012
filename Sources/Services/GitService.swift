@@ -1110,7 +1110,7 @@ public final class GitService: ObservableObject {
             let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
             guard fileType != UInt32(S_IFLNK) else { return [] }
             if fileType == UInt32(S_IFREG), st.st_size >= 0, st.st_size <= Int64(maxDiffReadBytes) {
-                let fd = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW)
+                let fd = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
                 if fd >= 0 {
                     defer { _ = Darwin.close(fd) }
                     var fSt = Darwin.stat()

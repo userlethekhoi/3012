@@ -648,7 +648,7 @@ public final class WorkspaceManager: ObservableObject {
         at url: URL,
         maxBytes: Int = WorkspaceManager.maxExternalImportFileBytes
     ) -> (data: Data?, exceededLimit: Bool) {
-        let fd = Darwin.open(url.path, O_RDONLY)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return (nil, false) }
         defer { _ = Darwin.close(fd) }
 
@@ -675,7 +675,7 @@ public final class WorkspaceManager: ObservableObject {
         from url: URL,
         maxBytes: Int = WorkspaceManager.maxEditableFileBytes
     ) -> String? {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
 

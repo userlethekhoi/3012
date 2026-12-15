@@ -121,11 +121,18 @@ enum ProjectFileAccess {
         return false
     }
 
-    static func isAllowedUserDot3012Path(rawSegments: [Substring]) -> Bool {
-        guard let dotIdx = rawSegments.firstIndex(where: { normalizedSegment($0) == ".3012" }) else {
-            return false
+    static func isAllowedUserDot3012Path(rawSegments: [Substring], requireRoot: Bool = true) -> Bool {
+        let dotIdx: Int
+        if requireRoot {
+            guard rawSegments.first == ".3012" else { return false }
+            dotIdx = 0
+        } else {
+            guard let foundIdx = rawSegments.firstIndex(where: { normalizedSegment($0) == ".3012" }),
+                  rawSegments[foundIdx] == ".3012" else {
+                return false
+            }
+            dotIdx = foundIdx
         }
-        guard rawSegments[dotIdx] == ".3012" else { return false }
         let suffix = Array(rawSegments[dotIdx...])
         if suffix.dropFirst().contains(where: { normalizedSegment($0) == ".3012" }) {
             return false
@@ -136,22 +143,27 @@ enum ProjectFileAccess {
         if suffix.count == 3, suffix[1] == "skills" {
             let name = String(suffix[2])
             let lower = name.lowercased()
-            return lower.hasSuffix(".md") && !name.hasPrefix(".") && name.count > 3
+            return name.trimmingCharacters(in: .whitespacesAndNewlines) == name
+                && !name.hasPrefix(".")
+                && lower.hasSuffix(".md")
+                && name.count > 3
+                && !name.contains(":")
+                && name.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
         }
         return false
     }
 
     static func isSensitivePath(_ rawPath: String) -> Bool {
-        let normalized = rawPath
-            .replacingOccurrences(of: "\\", with: "/")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let slashNormalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+        let isAbsolute = slashNormalized.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+        let normalized = slashNormalized.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !normalized.isEmpty else { return false }
 
         let rawSegments = normalized.split(separator: "/", omittingEmptySubsequences: true)
         let components = rawSegments.map { normalizedSegment($0) }
         guard let fileName = components.last, !fileName.isEmpty else { return false }
 
-        let allowDot3012 = isAllowedUserDot3012Path(rawSegments: rawSegments)
+        let allowDot3012 = isAllowedUserDot3012Path(rawSegments: rawSegments, requireRoot: !isAbsolute)
         if components.contains(where: { protectedSegments.contains($0) && !($0 == ".3012" && allowDot3012) }) {
             return true
         }

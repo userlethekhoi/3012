@@ -591,7 +591,7 @@ public final class LocalDaemonService: ObservableObject {
             var envText = ""
             var envReadSafe = !envExists
             if envIsRegular && envStat.st_size >= 0 && envStat.st_size <= Int64(maxDotEnvBytes) {
-                let fd = Darwin.open(envURL.path, O_RDONLY | O_NOFOLLOW)
+                let fd = Darwin.open(envURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
                 if fd >= 0 {
                     defer { _ = Darwin.close(fd) }
                     var fSt = Darwin.stat()

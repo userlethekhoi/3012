@@ -178,61 +178,106 @@ private final class PrivacyBlurWindowCoordinator: NSObject {
 
     private var shieldWindows: [ObjectIdentifier: UIWindow] = [:]
 
+    private var shouldAllowPrivacyShield: Bool {
+        let vault = BiometricVaultService.shared
+        return !vault.isLocked
+            && !vault.isAuthenticating
+            && !vault.isSuppressingPrivacyBlurAfterAuth
+            && vault.isPrivacyBlurEnabled
+    }
+
     private override init() {
         super.init()
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleWillResignActive),
-            name: UIApplication.willResignActiveNotification,
+            selector: #selector(handleSceneWillDeactivate(_:)),
+            name: UIScene.willDeactivateNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleDidBecomeActive),
-            name: UIApplication.didBecomeActiveNotification,
+            selector: #selector(handleSceneDidActivate(_:)),
+            name: UIScene.didActivateNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleSceneDidDisconnect),
+            selector: #selector(handleSceneDidEnterBackground(_:)),
+            name: UIScene.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSceneDidDisconnect(_:)),
             name: UIScene.didDisconnectNotification,
             object: nil
         )
     }
 
-    @objc nonisolated private func handleWillResignActive() {
+    @objc nonisolated private func handleSceneWillDeactivate(_ notification: Notification) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                let vault = BiometricVaultService.shared
-                if !vault.isLocked && (vault.isPrivacyBlurEnabled || vault.isPrivacyBlurActive) {
-                    self.setVisible(true)
-                }
+                let windowScene = notification.object as? UIWindowScene
+                self.processSceneWillDeactivate(windowScene)
             }
         } else {
             Task { @MainActor in
-                let vault = BiometricVaultService.shared
-                if !vault.isLocked && (vault.isPrivacyBlurEnabled || vault.isPrivacyBlurActive) {
-                    self.setVisible(true)
-                }
+                self.syncAllScenes()
             }
         }
     }
 
-    @objc nonisolated private func handleDidBecomeActive() {
+    @objc nonisolated private func handleSceneDidActivate(_ notification: Notification) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                self.setVisible(false)
+                if !BiometricVaultService.shared.isAuthenticating {
+                    BiometricVaultService.shared.clearPostAuthPrivacyBlurSuppression()
+                }
+                if let windowScene = notification.object as? UIWindowScene {
+                    self.tearDownShield(for: ObjectIdentifier(windowScene))
+                    self.syncScene(windowScene)
+                } else {
+                    self.syncAllScenes()
+                }
             }
         } else {
             Task { @MainActor in
-                self.setVisible(false)
+                if !BiometricVaultService.shared.isAuthenticating {
+                    BiometricVaultService.shared.clearPostAuthPrivacyBlurSuppression()
+                }
+                self.syncAllScenes()
             }
         }
     }
 
-    @objc nonisolated private func handleSceneDidDisconnect() {
+    @objc nonisolated private func handleSceneDidEnterBackground(_ notification: Notification) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
+                if !BiometricVaultService.shared.isAuthenticating {
+                    BiometricVaultService.shared.clearPostAuthPrivacyBlurSuppression()
+                }
+                if let windowScene = notification.object as? UIWindowScene {
+                    self.syncScene(windowScene)
+                } else {
+                    self.syncAllScenes()
+                }
+            }
+        } else {
+            Task { @MainActor in
+                if !BiometricVaultService.shared.isAuthenticating {
+                    BiometricVaultService.shared.clearPostAuthPrivacyBlurSuppression()
+                }
+                self.syncAllScenes()
+            }
+        }
+    }
+
+    @objc nonisolated private func handleSceneDidDisconnect(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if let windowScene = notification.object as? UIWindowScene {
+                    self.tearDownShield(for: ObjectIdentifier(windowScene))
+                }
                 self.pruneDisconnectedScenes()
             }
         } else {
@@ -242,44 +287,94 @@ private final class PrivacyBlurWindowCoordinator: NSObject {
         }
     }
 
-    func setVisible(_ visible: Bool) {
+    private func processSceneWillDeactivate(_ windowScene: UIWindowScene?) {
         pruneDisconnectedScenes()
-        guard visible else {
-            for window in shieldWindows.values {
-                window.isHidden = true
-                window.rootViewController = nil
+        guard shouldAllowPrivacyShield else {
+            hideAllShields()
+            return
+        }
+        guard let windowScene else {
+            syncAllScenes(visible: true)
+            return
+        }
+        if windowScene.activationState != .foregroundActive {
+            syncScene(windowScene, visible: true)
+        } else {
+            // `willDeactivateNotification` can fire immediately before UIKit transitions
+            // `activationState` from `.foregroundActive` to `.foregroundInactive`.
+            // Re-sync on the next main runloop turn so `.foregroundActive` scenes are never shielded.
+            Task { @MainActor [weak self, weak windowScene] in
+                guard let self, let windowScene else { return }
+                self.syncScene(windowScene, visible: self.shouldAllowPrivacyShield)
             }
-            shieldWindows.removeAll()
+        }
+    }
+
+    func syncAllScenes(visible: Bool? = nil) {
+        pruneDisconnectedScenes()
+        let allowShield = (visible ?? shouldAllowPrivacyShield) && shouldAllowPrivacyShield
+        guard allowShield else {
+            hideAllShields()
             return
         }
 
         for case let windowScene as UIWindowScene in UIApplication.shared.connectedScenes {
-            guard windowScene.activationState != .unattached else { continue }
-            let sceneID = ObjectIdentifier(windowScene)
-            let preferredStyle = windowScene.windows
-                .first(where: { $0 !== shieldWindows[sceneID] })?
-                .overrideUserInterfaceStyle ?? .unspecified
-
-            if let existing = shieldWindows[sceneID] {
-                existing.frame = windowScene.coordinateSpace.bounds
-                existing.windowLevel = UIWindow.Level.alert + 1
-                existing.overrideUserInterfaceStyle = preferredStyle
-                (existing.rootViewController as? PrivacyBlurShieldViewController)?.refreshLocalizedText()
-                existing.isHidden = false
-            } else {
-                let window = UIWindow(windowScene: windowScene)
-                window.frame = windowScene.coordinateSpace.bounds
-                window.windowLevel = UIWindow.Level.alert + 1
-                window.backgroundColor = .clear
-                window.overrideUserInterfaceStyle = preferredStyle
-                window.isUserInteractionEnabled = false
-                window.isAccessibilityElement = false
-                window.accessibilityElementsHidden = true
-                window.rootViewController = PrivacyBlurShieldViewController()
-                window.isHidden = false
-                shieldWindows[sceneID] = window
-            }
+            applySceneSync(windowScene, allowShield: true)
         }
+    }
+
+    func syncScene(_ windowScene: UIWindowScene, visible: Bool? = nil) {
+        pruneDisconnectedScenes()
+        let allowShield = (visible ?? shouldAllowPrivacyShield) && shouldAllowPrivacyShield
+        applySceneSync(windowScene, allowShield: allowShield)
+    }
+
+    private func applySceneSync(_ windowScene: UIWindowScene, allowShield: Bool) {
+        let sceneID = ObjectIdentifier(windowScene)
+        guard allowShield,
+              windowScene.activationState != .unattached,
+              windowScene.activationState != .foregroundActive else {
+            tearDownShield(for: sceneID)
+            return
+        }
+
+        let preferredStyle = windowScene.windows
+            .first(where: { $0 !== shieldWindows[sceneID] })?
+            .overrideUserInterfaceStyle ?? .unspecified
+
+        if let existing = shieldWindows[sceneID] {
+            existing.frame = windowScene.coordinateSpace.bounds
+            existing.windowLevel = UIWindow.Level.alert + 1
+            existing.overrideUserInterfaceStyle = preferredStyle
+            (existing.rootViewController as? PrivacyBlurShieldViewController)?.refreshLocalizedText()
+            existing.isHidden = false
+        } else {
+            let window = UIWindow(windowScene: windowScene)
+            window.frame = windowScene.coordinateSpace.bounds
+            window.windowLevel = UIWindow.Level.alert + 1
+            window.backgroundColor = .clear
+            window.overrideUserInterfaceStyle = preferredStyle
+            window.isUserInteractionEnabled = false
+            window.isAccessibilityElement = false
+            window.accessibilityElementsHidden = true
+            window.rootViewController = PrivacyBlurShieldViewController()
+            window.isHidden = false
+            shieldWindows[sceneID] = window
+        }
+    }
+
+    private func tearDownShield(for sceneID: ObjectIdentifier) {
+        guard let window = shieldWindows.removeValue(forKey: sceneID) else { return }
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+
+    private func hideAllShields() {
+        for window in shieldWindows.values {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        shieldWindows.removeAll()
     }
 
     private func pruneDisconnectedScenes() {
@@ -308,9 +403,11 @@ private struct App3012RootVaultContainer<Content: View>: View {
     }
 
     private var showLocalPrivacyBlur: Bool {
-        !vaultService.isLocked && (
-            vaultService.isPrivacyBlurActive || (vaultService.isPrivacyBlurEnabled && scenePhase != .active)
-        )
+        !vaultService.isLocked
+            && !vaultService.isAuthenticating
+            && !vaultService.isSuppressingPrivacyBlurAfterAuth
+            && vaultService.isPrivacyBlurEnabled
+            && scenePhase != .active
     }
 
     var body: some View {
@@ -333,21 +430,26 @@ private struct App3012RootVaultContainer<Content: View>: View {
             }
         }
         .onAppear {
-            PrivacyBlurWindowCoordinator.shared.setVisible(showLocalPrivacyBlur)
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
         }
-        .onChange(of: showLocalPrivacyBlur) { shouldShow in
-            PrivacyBlurWindowCoordinator.shared.setVisible(shouldShow)
+        .onChange(of: showLocalPrivacyBlur) { _ in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
         }
-        .onChange(of: scenePhase) { newPhase in
-            if newPhase == .active && !showLocalPrivacyBlur {
-                PrivacyBlurWindowCoordinator.shared.setVisible(false)
-            } else {
-                PrivacyBlurWindowCoordinator.shared.setVisible(showLocalPrivacyBlur)
-            }
+        .onChange(of: scenePhase) { _ in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
+        }
+        .onChange(of: vaultService.isAuthenticating) { _ in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
+        }
+        .onChange(of: vaultService.isSuppressingPrivacyBlurAfterAuth) { _ in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
+        }
+        .onChange(of: vaultService.isPrivacyBlurEnabled) { _ in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
         }
         .onChange(of: vaultService.isLocked) { locked in
+            PrivacyBlurWindowCoordinator.shared.syncAllScenes()
             if locked {
-                PrivacyBlurWindowCoordinator.shared.setVisible(false)
                 UIApplication.shared.sendAction(
                     #selector(UIResponder.resignFirstResponder),
                     to: nil,
@@ -442,21 +544,13 @@ struct App3012Main: App {
                 MainActor.assumeIsolated {
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
                     PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
-                    let vault = BiometricVaultService.shared
-                    let showBlur = !vault.isLocked && (
-                        vault.isPrivacyBlurActive || (vault.isPrivacyBlurEnabled && newPhase != .active)
-                    )
-                    PrivacyBlurWindowCoordinator.shared.setVisible(showBlur)
+                    PrivacyBlurWindowCoordinator.shared.syncAllScenes()
                 }
             } else {
                 Task { @MainActor in
                     BiometricVaultService.shared.handleScenePhaseChange(newPhase)
                     PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
-                    let vault = BiometricVaultService.shared
-                    let showBlur = !vault.isLocked && (
-                        vault.isPrivacyBlurActive || (vault.isPrivacyBlurEnabled && newPhase != .active)
-                    )
-                    PrivacyBlurWindowCoordinator.shared.setVisible(showBlur)
+                    PrivacyBlurWindowCoordinator.shared.syncAllScenes()
                 }
             }
         }
@@ -497,6 +591,8 @@ public struct MainIDEWorkspaceView: View {
     @State private var activeRootSheet: ActiveRootSheet? = nil
     @State private var pendingRootSheet: ActiveRootSheet? = nil
     @State private var isRootSheetDismissing: Bool = false
+    @State private var rootSheetDismissGeneration: UInt64 = 0
+    @State private var isRootSheetCurrentlyPresented: Bool = false
     @State private var pendingSyncPairingProposal: PendingSyncPairingProposal? = nil
 
     @State private var cachedActiveLineCount: Int = 1
@@ -1205,24 +1301,52 @@ public struct MainIDEWorkspaceView: View {
             }
     }
 
+    private func scheduleRootSheetDismissWatchdog() {
+        rootSheetDismissGeneration &+= 1
+        let capturedGen = rootSheetDismissGeneration
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard rootSheetDismissGeneration == capturedGen,
+                  activeRootSheet == nil,
+                  isRootSheetDismissing else {
+                return
+            }
+            presentQueuedRootSheetIfAny()
+        }
+    }
+
     private func presentRootSheet(_ target: ActiveRootSheet) {
         guard !vaultService.isLocked else { return }
         if activeRootSheet == target && !isRootSheetDismissing {
             return
         }
         if activeRootSheet != nil {
+            if !isRootSheetCurrentlyPresented {
+                pendingRootSheet = nil
+                isRootSheetDismissing = false
+                rootSheetDismissGeneration &+= 1
+                activeRootSheet = target
+            } else {
+                pendingRootSheet = target
+                isRootSheetDismissing = true
+                activeRootSheet = nil
+                scheduleRootSheetDismissWatchdog()
+            }
+        } else if isRootSheetDismissing {
             pendingRootSheet = target
-            isRootSheetDismissing = true
-            activeRootSheet = nil
-        } else if isRootSheetDismissing || pendingRootSheet != nil {
-            pendingRootSheet = target
+            scheduleRootSheetDismissWatchdog()
         } else {
+            pendingRootSheet = nil
             activeRootSheet = target
         }
     }
 
     private func presentQueuedRootSheetIfAny() {
+        rootSheetDismissGeneration &+= 1
         isRootSheetDismissing = false
+        if activeRootSheet == nil {
+            isRootSheetCurrentlyPresented = false
+        }
         guard !vaultService.isLocked, activeRootSheet == nil, let next = pendingRootSheet else {
             pendingRootSheet = nil
             return
@@ -1234,8 +1358,15 @@ public struct MainIDEWorkspaceView: View {
     private func dismissRootSheetProgrammatically() {
         pendingRootSheet = nil
         if activeRootSheet != nil {
-            isRootSheetDismissing = true
-            activeRootSheet = nil
+            if !isRootSheetCurrentlyPresented {
+                isRootSheetDismissing = false
+                rootSheetDismissGeneration &+= 1
+                activeRootSheet = nil
+            } else {
+                isRootSheetDismissing = true
+                activeRootSheet = nil
+                scheduleRootSheetDismissWatchdog()
+            }
         }
     }
 
@@ -1243,6 +1374,14 @@ public struct MainIDEWorkspaceView: View {
         content
             .sheet(item: $activeRootSheet, onDismiss: presentQueuedRootSheetIfAny) { sheet in
                 rootSheetContent(for: sheet, palette: palette)
+                    .onAppear {
+                        isRootSheetCurrentlyPresented = true
+                    }
+                    .onDisappear {
+                        if activeRootSheet == nil || activeRootSheet == sheet {
+                            isRootSheetCurrentlyPresented = false
+                        }
+                    }
             }
             .compatibleTextInputAlert(
                 preferences.tr("Tạo File Mới", "New File"),
@@ -5322,6 +5461,8 @@ public struct MainIDEWorkspaceView: View {
     private func dismissAllPresentedSheetsForVaultLock() {
         pendingRootSheet = nil
         isRootSheetDismissing = false
+        isRootSheetCurrentlyPresented = false
+        rootSheetDismissGeneration &+= 1
         activeRootSheet = nil
         pendingSyncPairingProposal = nil
         isAIChatFullScreenOnPad = false

@@ -7,6 +7,8 @@ enum PCSyncCompanionScript {
            let arr = String(data: data, encoding: .utf8),
            arr.hasPrefix("["), arr.hasSuffix("]") {
             return String(arr.dropFirst().dropLast())
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         }
         return "\"\""
     }
@@ -19,7 +21,10 @@ enum PCSyncCompanionScript {
     ) -> String {
         let keyLiteral = suggestedToken.isEmpty ? "3012-replace-with-your-key" : suggestedToken
         let relayClean = relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let relayDefault = relayClean.isEmpty ? defaultRelayBaseURL : relayClean
+        let relayHasUnsafeChars = relayClean.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F || scalar.value == 0x2028 || scalar.value == 0x2029
+        }
+        let relayDefault = (relayClean.isEmpty || relayHasUnsafeChars) ? defaultRelayBaseURL : relayClean
         let keyJS = jsStringLiteral(keyLiteral)
         let relayJS = jsStringLiteral(relayDefault)
         return """

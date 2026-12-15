@@ -183,6 +183,96 @@ private final class TunnelConnectionStore: @unchecked Sendable {
     }
 }
 
+private final class SSHRuntimeHandlesBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _tunnelListeners: [UInt16: NWListener] = [:]
+    let tunnelConnectionStore = TunnelConnectionStore()
+    private var _ptyTask: Task<Void, Never>?
+    private var _ptyWriterTask: Task<Void, Never>?
+    private var _ptyWriteContinuation: AsyncStream<ByteBuffer>.Continuation?
+
+    var ptyTask: Task<Void, Never>? {
+        get { lock.lock(); defer { lock.unlock() }; return _ptyTask }
+        set { lock.lock(); defer { lock.unlock() }; _ptyTask = newValue }
+    }
+
+    var ptyWriterTask: Task<Void, Never>? {
+        get { lock.lock(); defer { lock.unlock() }; return _ptyWriterTask }
+        set { lock.lock(); defer { lock.unlock() }; _ptyWriterTask = newValue }
+    }
+
+    var ptyWriteContinuation: AsyncStream<ByteBuffer>.Continuation? {
+        get { lock.lock(); defer { lock.unlock() }; return _ptyWriteContinuation }
+        set { lock.lock(); defer { lock.unlock() }; _ptyWriteContinuation = newValue }
+    }
+
+    func tunnelListener(forPort port: UInt16) -> NWListener? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _tunnelListeners[port]
+    }
+
+    func setTunnelListener(_ listener: NWListener, forPort port: UInt16) {
+        lock.lock()
+        _tunnelListeners[port] = listener
+        lock.unlock()
+    }
+
+    func removeTunnelListener(forPort port: UInt16) -> NWListener? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _tunnelListeners.removeValue(forKey: port)
+    }
+
+    func isCurrentTunnelListener(_ listener: NWListener, forPort port: UInt16) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _tunnelListeners[port] === listener
+    }
+
+    func removeTunnelListenerIfMatching(_ listener: NWListener, forPort port: UInt16) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _tunnelListeners[port] === listener else { return false }
+        _tunnelListeners.removeValue(forKey: port)
+        return true
+    }
+
+    func cancelAndClearPTYHandles(includeMainTask: Bool) {
+        lock.lock()
+        let task = includeMainTask ? _ptyTask : nil
+        if includeMainTask { _ptyTask = nil }
+        let cont = _ptyWriteContinuation
+        _ptyWriteContinuation = nil
+        let writer = _ptyWriterTask
+        _ptyWriterTask = nil
+        lock.unlock()
+
+        task?.cancel()
+        cont?.finish()
+        writer?.cancel()
+    }
+
+    func cancelAndClearAllTunnels() {
+        lock.lock()
+        let listeners = Array(_tunnelListeners.values)
+        _tunnelListeners.removeAll()
+        lock.unlock()
+
+        for listener in listeners {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+        }
+        tunnelConnectionStore.cancelAll()
+    }
+
+    func tearDownAll() {
+        cancelAndClearPTYHandles(includeMainTask: true)
+        cancelAndClearAllTunnels()
+    }
+}
+
 private final class MainActorClosureBox: @unchecked Sendable {
     private let action: () -> Void
     init(_ action: @escaping () -> Void) { self.action = action }
@@ -362,15 +452,26 @@ public final class SSHWorkspaceService: ObservableObject {
         }
     }
     private var sftpClient: SFTPClient?
-    private var ptyTask: Task<Void, Never>?
+    private let runtimeHandles = SSHRuntimeHandlesBox()
+    private var ptyTask: Task<Void, Never>? {
+        get { runtimeHandles.ptyTask }
+        set { runtimeHandles.ptyTask = newValue }
+    }
     private var ptyGeneration: UInt64 = 0
     private var ptyStdinWriter: TTYStdinWriter?
-    private var ptyWriteContinuation: AsyncStream<ByteBuffer>.Continuation?
-    private var ptyWriterTask: Task<Void, Never>?
+    private var ptyWriteContinuation: AsyncStream<ByteBuffer>.Continuation? {
+        get { runtimeHandles.ptyWriteContinuation }
+        set { runtimeHandles.ptyWriteContinuation = newValue }
+    }
+    private var ptyWriterTask: Task<Void, Never>? {
+        get { runtimeHandles.ptyWriterTask }
+        set { runtimeHandles.ptyWriterTask = newValue }
+    }
     private var pendingPTYCommands: [String] = []
     private var ptyRecentTail: String = ""
-    private var tunnelListeners: [UInt16: NWListener] = [:]
-    private let tunnelConnectionStore = TunnelConnectionStore()
+    private var tunnelConnectionStore: TunnelConnectionStore {
+        runtimeHandles.tunnelConnectionStore
+    }
     private let tunnelQueue = DispatchQueue(label: "com.dev.app3012.sshtunnel", qos: .userInitiated)
 
     // Mapping from local cached/mounted paths -> remote SFTP path so Editor tabs sync automatically on Save!
@@ -393,6 +494,10 @@ public final class SSHWorkspaceService: ObservableObject {
 
     deinit {
         hostKeyPromptGate.finish(accepted: false)
+        runtimeHandles.tearDownAll()
+        Task { @MainActor in
+            _ = AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+        }
     }
 
     // MARK: - Connection Lifecycle
@@ -528,25 +633,13 @@ public final class SSHWorkspaceService: ObservableObject {
     public func disconnect() async {
         connectGeneration &+= 1
         hostKeyPromptGate.finish(accepted: false)
-        ptyTask?.cancel()
-        ptyTask = nil
-        ptyWriteContinuation?.finish()
-        ptyWriteContinuation = nil
-        ptyWriterTask?.cancel()
-        ptyWriterTask = nil
+        runtimeHandles.tearDownAll()
         ptyStdinWriter = nil
         isPTYReady = false
         pendingPTYCommands.removeAll()
         ptyRecentTail = ""
         ptyScrollbackBuffer.removeAll()
 
-        for (_, listener) in tunnelListeners {
-            listener.stateUpdateHandler = nil
-            listener.newConnectionHandler = nil
-            listener.cancel()
-        }
-        tunnelListeners.removeAll()
-        tunnelConnectionStore.cancelAll()
         activeTunnels.removeAll()
         AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
         remoteFileBindings.removeAll()
@@ -1683,11 +1776,7 @@ public final class SSHWorkspaceService: ObservableObject {
     // MARK: - Interactive SSH PTY for SwiftTerm
     public func startInteractivePTYShell(cols: Int = 80, rows: Int = 24) {
         guard let client = sshClient else { return }
-        ptyTask?.cancel()
-        ptyWriteContinuation?.finish()
-        ptyWriteContinuation = nil
-        ptyWriterTask?.cancel()
-        ptyWriterTask = nil
+        runtimeHandles.cancelAndClearPTYHandles(includeMainTask: true)
         ptyStdinWriter = nil
         isPTYReady = false
         ptyRecentTail = ""
@@ -1698,10 +1787,7 @@ public final class SSHWorkspaceService: ObservableObject {
         ptyTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen {
-                    self.ptyWriteContinuation?.finish()
-                    self.ptyWriteContinuation = nil
-                    self.ptyWriterTask?.cancel()
-                    self.ptyWriterTask = nil
+                    self.runtimeHandles.cancelAndClearPTYHandles(includeMainTask: false)
                     self.ptyStdinWriter = nil
                     self.isPTYReady = false
                     self.ptyTask = nil
@@ -1783,10 +1869,7 @@ public final class SSHWorkspaceService: ObservableObject {
             } catch {
                 await MainActor.run {
                     guard let self, self.connectGeneration == gen, self.ptyGeneration == ptyGen else { return }
-                    self.ptyWriteContinuation?.finish()
-                    self.ptyWriteContinuation = nil
-                    self.ptyWriterTask?.cancel()
-                    self.ptyWriterTask = nil
+                    self.runtimeHandles.cancelAndClearPTYHandles(includeMainTask: false)
                     self.ptyStdinWriter = nil
                     self.isPTYReady = false
                     self.pendingPTYCommands.removeAll()
@@ -1860,7 +1943,7 @@ public final class SSHWorkspaceService: ObservableObject {
             )
             return
         }
-        if tunnelListeners[localPort] != nil {
+        if runtimeHandles.tunnelListener(forPort: localPort) != nil {
             stopLocalPortForward(localPort: localPort)
         }
         guard let nwPort = NWEndpoint.Port(rawValue: localPort) else { return }
@@ -1911,7 +1994,7 @@ public final class SSHWorkspaceService: ObservableObject {
                 switch state {
                 case .ready:
                     Task { @MainActor [weak self, weak listener] in
-                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
+                        guard let self, let listener, self.runtimeHandles.isCurrentTunnelListener(listener, forPort: localPort) else { return }
                         if !self.activeTunnels.contains(where: { $0.localPort == localPort }) {
                             self.activeTunnels.append(ActivePortTunnel(localPort: localPort, remoteHost: remoteHost, remotePort: remotePort))
                         }
@@ -1931,8 +2014,7 @@ public final class SSHWorkspaceService: ObservableObject {
                         listener?.newConnectionHandler = nil
                         listener?.cancel()
                         Task { @MainActor [weak self, weak listener] in
-                            guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
-                            self.tunnelListeners.removeValue(forKey: localPort)
+                            guard let self, let listener, self.runtimeHandles.removeTunnelListenerIfMatching(listener, forPort: localPort) else { return }
                             self.tunnelConnectionStore.cancelAll(forPort: localPort)
                             self.activeTunnels.removeAll { $0.localPort == localPort }
                             if self.activeTunnels.isEmpty {
@@ -1947,8 +2029,7 @@ public final class SSHWorkspaceService: ObservableObject {
                 case .failed(let err):
                     let message = err.localizedDescription
                     Task { @MainActor [weak self, weak listener] in
-                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
-                        self.tunnelListeners.removeValue(forKey: localPort)
+                        guard let self, let listener, self.runtimeHandles.removeTunnelListenerIfMatching(listener, forPort: localPort) else { return }
                         self.tunnelConnectionStore.cancelAll(forPort: localPort)
                         self.activeTunnels.removeAll { $0.localPort == localPort }
                         if self.activeTunnels.isEmpty {
@@ -1961,8 +2042,7 @@ public final class SSHWorkspaceService: ObservableObject {
                     }
                 case .cancelled:
                     Task { @MainActor [weak self, weak listener] in
-                        guard let self, let listener, self.tunnelListeners[localPort] === listener else { return }
-                        self.tunnelListeners.removeValue(forKey: localPort)
+                        guard let self, let listener, self.runtimeHandles.removeTunnelListenerIfMatching(listener, forPort: localPort) else { return }
                         self.tunnelConnectionStore.cancelAll(forPort: localPort)
                         self.activeTunnels.removeAll { $0.localPort == localPort }
                         if self.activeTunnels.isEmpty {
@@ -1974,7 +2054,7 @@ public final class SSHWorkspaceService: ObservableObject {
                 }
             }
 
-            tunnelListeners[localPort] = listener
+            runtimeHandles.setTunnelListener(listener, forPort: localPort)
             statusMessage = L10n.tr(
                 "Đang mở cổng forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)...",
                 "Starting port forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)..."
@@ -1986,7 +2066,7 @@ public final class SSHWorkspaceService: ObservableObject {
     }
 
     public func stopLocalPortForward(localPort: UInt16) {
-        if let oldListener = tunnelListeners.removeValue(forKey: localPort) {
+        if let oldListener = runtimeHandles.removeTunnelListener(forPort: localPort) {
             oldListener.stateUpdateHandler = nil
             oldListener.newConnectionHandler = nil
             oldListener.cancel()

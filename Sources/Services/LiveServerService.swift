@@ -1129,8 +1129,15 @@ public final class LiveServerService: ObservableObject {
                 return
             }
 
-            guard let attrs = try? fm.attributesOfItem(atPath: resolvedURL.path),
-                  let fileSizeNum = attrs[.size] as? NSNumber else {
+            let fd = Darwin.open(resolvedURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else {
+                let openErr = errno
+                if openErr == ELOOP {
+                    let forbidden = Data("403 Forbidden".utf8)
+                    let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
+                    self.sendAndClose(resp, on: connection)
+                    return
+                }
                 let escapedRel = Self.escapeHTML(relative)
                 let notFoundHTML = """
                 <html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;">
@@ -1142,8 +1149,20 @@ public final class LiveServerService: ObservableObject {
                 self.sendAndClose(resp, on: connection)
                 return
             }
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0,
+                  (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                  st.st_size >= 0,
+                  let totalFileBytes = Int(exactly: st.st_size) else {
+                _ = Darwin.close(fd)
+                let forbidden = Data("403 Forbidden".utf8)
+                let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/plain", body: forbidden, allowCORS: isLocalOwner)
+                self.sendAndClose(resp, on: connection)
+                return
+            }
+            let fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? fileHandle.close() }
 
-            let totalFileBytes = fileSizeNum.intValue
             let ext = resolvedURL.pathExtension.lowercased()
             let mime = Self.mimeType(for: ext)
             let isHTML = (ext == "html" || ext == "htm")
@@ -1183,10 +1202,8 @@ public final class LiveServerService: ObservableObject {
                         }
                         if let r = parsedRange {
                             do {
-                                let handle = try FileHandle(forReadingFrom: resolvedURL)
-                                defer { try? handle.close() }
-                                try handle.seek(toOffset: UInt64(r.lowerBound))
-                                guard let slice = try handle.read(upToCount: r.count), !slice.isEmpty else {
+                                try fileHandle.seek(toOffset: UInt64(r.lowerBound))
+                                guard let slice = try fileHandle.read(upToCount: r.count), !slice.isEmpty else {
                                     let resp = Self.buildHTTPResponse(
                                         status: "416 Range Not Satisfiable",
                                         contentType: "text/plain",
@@ -1248,8 +1265,19 @@ public final class LiveServerService: ObservableObject {
                 return
             }
 
-            guard var fileData = try? Data(contentsOf: resolvedURL) else {
+            guard var fileData = try? (fileHandle.read(upToCount: maxFullResponseBytes + 1) ?? Data()) else {
                 let resp = Self.buildHTTPResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Could not read file".utf8), allowCORS: isLocalOwner)
+                self.sendAndClose(resp, on: connection)
+                return
+            }
+            if fileData.count > maxFullResponseBytes {
+                let resp = Self.buildHTTPResponse(
+                    status: "413 Payload Too Large",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("File exceeds 32 MiB full-body limit. Request with HTTP Range headers for streaming.".utf8),
+                    allowCORS: isLocalOwner,
+                    extraHeaders: ["Accept-Ranges: bytes"]
+                )
                 self.sendAndClose(resp, on: connection)
                 return
             }
