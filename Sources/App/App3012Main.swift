@@ -200,7 +200,7 @@ private final class PrivacyBlurWindowCoordinator: NSObject {
         )
     }
 
-    nonisolated @objc private func handleWillResignActive() {
+    @objc nonisolated private func handleWillResignActive() {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 let vault = BiometricVaultService.shared
@@ -218,7 +218,7 @@ private final class PrivacyBlurWindowCoordinator: NSObject {
         }
     }
 
-    nonisolated @objc private func handleDidBecomeActive() {
+    @objc nonisolated private func handleDidBecomeActive() {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 self.setVisible(false)
@@ -230,7 +230,7 @@ private final class PrivacyBlurWindowCoordinator: NSObject {
         }
     }
 
-    nonisolated @objc private func handleSceneDidDisconnect() {
+    @objc nonisolated private func handleSceneDidDisconnect() {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 self.pruneDisconnectedScenes()
