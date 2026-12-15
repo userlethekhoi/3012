@@ -136,12 +136,12 @@ public enum GitHubPRCore {
         iso.formatOptions = [.withInternetDateTime]
 
         return arr.compactMap { item in
-            guard let id = item["id"] as? Int,
-                  let number = item["number"] as? Int,
+            guard let id = strictJSONInt(item["id"]),
+                  let number = strictJSONInt(item["number"]),
                   let title = item["title"] as? String else { return nil }
             let body = (item["body"] as? String) ?? ""
             let state = (item["state"] as? String) ?? "open"
-            let isDraft = (item["draft"] as? Bool) ?? false
+            let isDraft = strictJSONBool(item["draft"]) ?? false
             let user = item["user"] as? [String: Any]
             let author = (user?["login"] as? String) ?? "unknown"
             let head = (item["head"] as? [String: Any])?["ref"] as? String ?? ""
@@ -161,9 +161,9 @@ public enum GitHubPRCore {
                 baseRef: base,
                 htmlURL: htmlURL,
                 updatedAt: updatedAt,
-                additions: (item["additions"] as? Int) ?? 0,
-                deletions: (item["deletions"] as? Int) ?? 0,
-                changedFilesCount: (item["changed_files"] as? Int) ?? 0
+                additions: strictJSONInt(item["additions"]) ?? 0,
+                deletions: strictJSONInt(item["deletions"]) ?? 0,
+                changedFilesCount: strictJSONInt(item["changed_files"]) ?? 0
             )
         }
     }
@@ -177,8 +177,8 @@ public enum GitHubPRCore {
             return GitHubPRFileChange(
                 filename: filename,
                 status: (item["status"] as? String) ?? "modified",
-                additions: (item["additions"] as? Int) ?? 0,
-                deletions: (item["deletions"] as? Int) ?? 0,
+                additions: strictJSONInt(item["additions"]) ?? 0,
+                deletions: strictJSONInt(item["deletions"]) ?? 0,
                 patch: (item["patch"] as? String) ?? ""
             )
         }
@@ -194,15 +194,15 @@ public enum GitHubPRCore {
         return arr.compactMap { item in
             // GitHub's /issues endpoint includes PRs with a "pull_request" key — exclude them cleanly.
             if item["pull_request"] != nil { return nil }
-            guard let id = item["id"] as? Int,
-                  let number = item["number"] as? Int,
+            guard let id = strictJSONInt(item["id"]),
+                  let number = strictJSONInt(item["number"]),
                   let title = item["title"] as? String else { return nil }
             let body = (item["body"] as? String) ?? ""
             let state = (item["state"] as? String) ?? "open"
             let author = ((item["user"] as? [String: Any])?["login"] as? String) ?? "unknown"
             let rawLabels = (item["labels"] as? [[String: Any]]) ?? []
             let labels = rawLabels.compactMap { $0["name"] as? String }
-            let comments = (item["comments"] as? Int) ?? 0
+            let comments = strictJSONInt(item["comments"]) ?? 0
             let htmlURL = (item["html_url"] as? String) ?? "https://github.com/\(owner)/\(repo)/issues/\(number)"
             let updatedStr = (item["updated_at"] as? String) ?? (item["created_at"] as? String)
             let updatedAt = updatedStr.flatMap { iso.date(from: $0) } ?? Date()
@@ -234,5 +234,29 @@ public enum GitHubPRCore {
         let parts = cleaned.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard parts.count >= 2 else { return nil }
         return (parts[0], parts[1])
+    }
+
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
+    }
+
+    private static func strictJSONBool(_ value: Any?) -> Bool? {
+        guard let value, !(value is NSNull), isJSONBool(value) else { return nil }
+        return value as? Bool
+    }
+
+    private static func strictJSONInt(_ value: Any?) -> Int? {
+        guard let value, !(value is NSNull), !isJSONBool(value) else { return nil }
+        if let i = value as? Int { return i }
+        if let i64 = value as? Int64 { return Int(exactly: i64) }
+        if let u64 = value as? UInt64 { return Int(exactly: u64) }
+        return nil
     }
 }

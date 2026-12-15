@@ -1186,6 +1186,7 @@ public struct AIAgentSidePanel: View {
             showHistoryDrawer = false
             onDeviceAgent.stop()
             onDeviceAgent.clearLiveTodoItems()
+            onDeviceAgent.clearLastRunSummary()
             statusNotice = nil
             observedCheckpointRoot = WorkspaceManager.canonicalPath(newRoot)
             observedCheckpointStates = [:]
@@ -3354,6 +3355,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private func rollbackLastAgentRun() {
+        guard !BiometricVaultService.shared.isLocked else { return }
         guard !isBusy, !isRollingBackLastRun, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
             return
         }
@@ -3365,12 +3367,40 @@ public struct AIAgentSidePanel: View {
 
         isRollingBackLastRun = true
         let originRoot = workspace.rootURL
+        let originCanon = WorkspaceManager.canonicalPath(originRoot)
         Task {
             defer { isRollingBackLastRun = false }
+            await projectAgent.activate(originRoot)
+            guard !BiometricVaultService.shared.isLocked,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
+                return
+            }
             var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
+                if BiometricVaultService.shared.isLocked
+                    || WorkspaceManager.canonicalPath(workspace.rootURL) != originCanon {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
+                    return
+                }
+                if projectAgent.checkpoints.first(where: { $0.id == cpID })?.state == .restored {
+                    restoredIDs.append(cpID)
+                    continue
+                }
                 projectAgent.errorMessage = nil
                 await projectAgent.restore(cpID, workspace: workspace, ai: aiService)
+                let postState = projectAgent.checkpoints.first(where: { $0.id == cpID })?.state
+                if postState == .restored {
+                    restoredIDs.append(cpID)
+                }
+                if BiometricVaultService.shared.isLocked
+                    || WorkspaceManager.canonicalPath(workspace.rootURL) != originCanon {
+                    if !restoredIDs.isEmpty {
+                        reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+                    }
+                    return
+                }
                 if let err = projectAgent.errorMessage, !err.isEmpty {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
@@ -3381,7 +3411,7 @@ public struct AIAgentSidePanel: View {
                     )
                     return
                 }
-                if projectAgent.checkpoints.first(where: { $0.id == cpID })?.state == .applied {
+                guard postState == .restored else {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
                     }
@@ -3391,10 +3421,13 @@ public struct AIAgentSidePanel: View {
                     )
                     return
                 }
-                restoredIDs.append(cpID)
             }
             if !restoredIDs.isEmpty {
                 reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
+            }
+            guard !BiometricVaultService.shared.isLocked,
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
+                return
             }
             onDeviceAgent.clearLastRunSummary()
             statusNotice = preferences.tr(
@@ -4147,7 +4180,8 @@ public struct AIAgentSidePanel: View {
     }
 
     private func safeLiveFileSnapshot(for relPath: String, expectedRoot: URL) -> LiveFileSnapshotState {
-        guard workspace.rootURL == expectedRoot else { return .unreadableOrUnsafe }
+        let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
+        guard canonRoot == WorkspaceManager.canonicalPath(expectedRoot) else { return .unreadableOrUnsafe }
         let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !clean.isEmpty,
               WorkspaceManager.isSafeRelativeSyncPath(relPath),
@@ -4158,7 +4192,6 @@ public struct AIAgentSidePanel: View {
             return .unreadableOrUnsafe
         }
         let url = workspace.rootURL.appendingPathComponent(clean)
-        let canonRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
         let canonTarget = WorkspaceManager.canonicalPath(url)
         let rootPrefix = canonRoot.hasSuffix("/") ? canonRoot : (canonRoot + "/")
         guard canonTarget.hasPrefix(rootPrefix) else { return .unreadableOrUnsafe }
@@ -4215,9 +4248,10 @@ public struct AIAgentSidePanel: View {
         restoredCheckpointIDs: [UUID],
         root: URL
     ) {
-        guard !restoredCheckpointIDs.isEmpty, workspace.rootURL == root else { return }
-        let restoredIDSet = Set(restoredCheckpointIDs)
         let canonicalRoot = WorkspaceManager.canonicalPath(root)
+        guard !restoredCheckpointIDs.isEmpty,
+              WorkspaceManager.canonicalPath(workspace.rootURL) == canonicalRoot else { return }
+        let restoredIDSet = Set(restoredCheckpointIDs)
         let restoredPaths = checkpointAffectedPaths(for: restoredCheckpointIDs, root: root)
 
         let candidateMessageIDs = aiService.messages.compactMap { msg -> UUID? in

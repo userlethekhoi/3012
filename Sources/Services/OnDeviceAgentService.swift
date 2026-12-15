@@ -154,7 +154,7 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
         if hasFinishedMetrics() { return true }
         if Task.isCancelled { return hasFinishedMetrics() }
         return await withTaskCancellationHandler {
@@ -202,15 +202,35 @@ private final class SafeDocsRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         var blockedIP: String? = nil
+        var verifiedPeerCount = 0
         for transaction in metrics.transactionMetrics {
-            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawAddress.isEmpty else {
-                continue
+            if transaction.resourceFetchType == .localCache {
+                blockedIP = "local-cache"
+                break
+            }
+            let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if rawAddress.isEmpty {
+                let isSyntheticUnconnected = (transaction.resourceFetchType == .unknown)
+                    && transaction.connectStartDate == nil
+                    && transaction.domainLookupStartDate == nil
+                    && transaction.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                blockedIP = "unverified-peer"
+                break
             }
             if !OnDeviceAgentService.isPublicIPAddressString(rawAddress) {
                 blockedIP = rawAddress
                 break
             }
+            verifiedPeerCount += 1
+        }
+        if blockedIP == nil && verifiedPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }
@@ -325,7 +345,7 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
         if hasFinishedMetrics() { return true }
         if Task.isCancelled { return hasFinishedMetrics() }
         return await withTaskCancellationHandler {
@@ -345,17 +365,6 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         } onCancel: {
             self.drainMetricsWaiters()
         }
-    }
-
-    private static func normalizedIPString(_ raw: String) -> String {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
-            cleaned = String(cleaned.dropFirst().dropLast())
-        }
-        if let pct = cleaned.firstIndex(of: "%") {
-            cleaned = String(cleaned[..<pct])
-        }
-        return cleaned
     }
 
     private static func effectivePort(for url: URL) -> Int? {
@@ -441,10 +450,23 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         var blockedIP: String? = nil
+        var verifiedPeerCount = 0
         for transaction in metrics.transactionMetrics {
-            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawAddress.isEmpty else {
-                continue
+            if transaction.resourceFetchType == .localCache {
+                blockedIP = "local-cache"
+                break
+            }
+            let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if rawAddress.isEmpty {
+                let isSyntheticUnconnected = (transaction.resourceFetchType == .unknown)
+                    && transaction.connectStartDate == nil
+                    && transaction.domainLookupStartDate == nil
+                    && transaction.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                blockedIP = "unverified-peer"
+                break
             }
             let txURL = transaction.request.url
             let txHost = txURL?.host?.lowercased() ?? ""
@@ -454,17 +476,25 @@ private final class SafeAgentHTTPRedirectDelegate: NSObject, URLSessionTaskDeleg
                 && allowedLiveServerPort != nil
                 && txURL?.port == allowedLiveServerPort
             if txIsAllowedLoopback {
-                let normalized = Self.normalizedIPString(rawAddress)
-                if normalized != "127.0.0.1" && normalized != "::1" && normalized != "::ffff:127.0.0.1" {
+                guard let canonical = OnDeviceAgentService.canonicalIPAddressString(rawAddress),
+                      canonical == "127.0.0.1" || canonical == "::1" || canonical == "::ffff:127.0.0.1" else {
                     blockedIP = rawAddress
                     break
                 }
+                verifiedPeerCount += 1
                 continue
             }
             if !OnDeviceAgentService.isPublicIPAddressString(rawAddress) {
                 blockedIP = rawAddress
                 break
             }
+            verifiedPeerCount += 1
+        }
+        if blockedIP == nil && verifiedPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
+            task.cancel()
         }
         recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }
@@ -640,11 +670,11 @@ public final class OnDeviceAgentService: ObservableObject {
         var openTabBuffers: [String: String] = [:]
         var skippedOpenTabPaths = Set<String>()
         for tab in workspace.openTabs {
-            let stdPath = tab.fileURL.standardizedFileURL.path
+            let canonPath = WorkspaceManager.canonicalPath(tab.fileURL)
             if tab.isReadOnlyLargeFile || tab.content.utf8.count > 96 * 1024 {
-                skippedOpenTabPaths.insert(stdPath)
+                skippedOpenTabPaths.insert(canonPath)
             } else {
-                openTabBuffers[stdPath] = tab.content
+                openTabBuffers[canonPath] = tab.content
             }
         }
 
@@ -659,6 +689,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let buffersSnapshot = openTabBuffers
         let skippedSnapshot = skippedOpenTabPaths
         let candidatesSnapshot = candidates
+        let rootCanon = WorkspaceManager.canonicalPath(rootURL)
 
         semanticPrewarmTask = Task { @MainActor [weak self, weak workspace] in
             let builtIndex = await Task.detached(priority: .utility) { () -> CodebaseSemanticIndex in
@@ -669,10 +700,10 @@ public final class OnDeviceAgentService: ObservableObject {
                     if Task.isCancelled { break }
                     guard entries.count < maxFiles else { break }
                     if OnDeviceAgentService.hasSymlinkInRelativeChain(item.rel, under: rootURL) { continue }
-                    let stdPath = item.url.standardizedFileURL.path
-                    if skippedSnapshot.contains(stdPath) { continue }
+                    let canonPath = WorkspaceManager.canonicalPath(item.url)
+                    if skippedSnapshot.contains(canonPath) { continue }
                     let content: String?
-                    if let live = buffersSnapshot[stdPath] {
+                    if let live = buffersSnapshot[canonPath] {
                         content = live
                     } else {
                         content = TextFileTransaction.readSnapshot(at: item.url, maxBytes: 96 * 1024)
@@ -687,7 +718,7 @@ public final class OnDeviceAgentService: ObservableObject {
             }.value
 
             guard let self, !Task.isCancelled else { return }
-            if let workspace, workspace.rootURL == rootURL, self.semanticIndexMutationEpoch == startEpoch {
+            if let workspace, WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon, self.semanticIndexMutationEpoch == startEpoch {
                 self.semanticIndexCache = SemanticIndexCacheEntry(key: cacheKey, index: builtIndex)
             }
             self.semanticPrewarmTask = nil
@@ -700,8 +731,10 @@ public final class OnDeviceAgentService: ObservableObject {
             activeAIService = nil
             return
         }
-        ai.streamState.flushNow()
         let activeStreamID = ai.streamState.activeMessageID
+        if activeStreamID == msgID {
+            ai.streamState.flushNow()
+        }
         let liveText = ai.streamState.streamingText
         let liveReasoning = ai.streamState.streamingReasoning
         let currentCitations = turnWebCitations
@@ -729,7 +762,9 @@ public final class OnDeviceAgentService: ObservableObject {
                 msg.isStreaming = false
             }
         }
-        ai.streamState.finish()
+        if ai.streamState.activeMessageID == msgID {
+            ai.streamState.finish()
+        }
         ai.bumpStreamRevision()
         ai.flushHistoryToDisk()
         activeAssistantMessageID = nil
@@ -974,15 +1009,29 @@ public final class OnDeviceAgentService: ObservableObject {
             }
         }
 
+        let boundRootCanon = WorkspaceManager.canonicalPath(boundRoot)
+        let workspaceChangedNotice = L10n.tr(
+            "Dự án đã đổi — đã dừng Agent để bảo vệ dữ liệu.",
+            "Workspace changed — Agent stopped safely."
+        )
         await projectAgent.activate(boundRoot)
         guard self.activeRunID == runID, !Task.isCancelled else { return }
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+            abortForWorkspaceSwitch(
+                assistantMessageID: assistantMessageID,
+                in: aiService,
+                visibleNarrative: "",
+                notice: workspaceChangedNotice
+            )
+            return
+        }
 
         let rawWorkspaceRuleDocs = WorkspaceRulesLoader.load(from: boundRoot, maxTotalChars: 4000)
 
         // Zero-stall semantic retrieval: use warm in-memory index (<2ms) if ready; otherwise prewarm in background without blocking Turn 1!
         let semanticContextBlock: String
         if let cached = semanticIndexCache,
-           cached.key.workspaceRootPath == boundRoot.standardizedFileURL.path {
+           cached.key.workspaceRootPath == boundRootCanon {
             semanticContextBlock = Self.formatSemanticHits(cached.index.query(userPrompt, topK: 4), maxTotalChars: 6000)
             let currentTreeCount = workspace.flattenFiles(in: workspace.fileTree).count
             let currentKey = computeSemanticIndexCacheKey(workspace: workspace, fileTreeCount: currentTreeCount, maxFiles: 180)
@@ -1077,13 +1126,13 @@ public final class OnDeviceAgentService: ObservableObject {
 
         for turn in 1...effectiveMaxTurns {
             if Task.isCancelled || shouldStopLoop || self.activeRunID != runID { break }
-            guard workspace.rootURL == boundRoot else {
-                let msg = L10n.tr("Dự án đã đổi — đã dừng Agent để bảo vệ dữ liệu.", "Workspace changed — Agent stopped safely.")
-                statusBanner = msg
-                aiService.mutateMessage(assistantMessageID) {
-                    $0.text = fullVisibleNarrative.isEmpty ? msg : fullVisibleNarrative + "\n\n_\(msg)_"
-                    $0.isStreaming = false
-                }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                abortForWorkspaceSwitch(
+                    assistantMessageID: assistantMessageID,
+                    in: aiService,
+                    visibleNarrative: fullVisibleNarrative,
+                    notice: workspaceChangedNotice
+                )
                 return
             }
 
@@ -1109,6 +1158,15 @@ public final class OnDeviceAgentService: ObservableObject {
             )
 
             guard self.activeRunID == runID else { return }
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                abortForWorkspaceSwitch(
+                    assistantMessageID: assistantMessageID,
+                    in: aiService,
+                    visibleNarrative: fullVisibleNarrative,
+                    notice: workspaceChangedNotice
+                )
+                return
+            }
             if Task.isCancelled {
                 commitStoppedMessage(
                     assistantMessageID: assistantMessageID,
@@ -1158,7 +1216,9 @@ public final class OnDeviceAgentService: ObservableObject {
                     for: initialProfile,
                     excluding: failure.failedBackupIDs
                 )
-                aiService.streamState.finish()
+                if aiService.streamState.activeMessageID == assistantMessageID {
+                    aiService.streamState.finish()
+                }
                 aiService.bumpStreamRevision()
                 return
 
@@ -1392,7 +1452,9 @@ public final class OnDeviceAgentService: ObservableObject {
                         if let lastCheckpointID { $0.recordCheckpoint(lastCheckpointID) }
                         $0.isStreaming = false
                     }
-                    aiService.streamState.finish()
+                    if aiService.streamState.activeMessageID == assistantMessageID {
+                        aiService.streamState.finish()
+                    }
                     aiService.bumpStreamRevision()
 
                     statusBanner = L10n.tr(
@@ -1492,7 +1554,10 @@ public final class OnDeviceAgentService: ObservableObject {
                             nextSlot += 1
                             inFlight += 1
                             group.addTask { @MainActor [weak self] in
-                                guard let self, self.activeRunID == runID, !Task.isCancelled else {
+                                guard let self,
+                                      self.activeRunID == runID,
+                                      !Task.isCancelled,
+                                      WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
                                     return (item.index, false, "Cancelled", 0)
                                 }
                                 let t0 = Date()
@@ -1525,12 +1590,15 @@ public final class OnDeviceAgentService: ObservableObject {
                                     $0.durationMs = completed.durationMs
                                 }
                             }
-                            if nextSlot < runnableItems.count && !Task.isCancelled && self.activeRunID == runID {
+                            if nextSlot < runnableItems.count && !Task.isCancelled && self.activeRunID == runID && WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon {
                                 let item = runnableItems[nextSlot]
                                 nextSlot += 1
                                 inFlight += 1
                                 group.addTask { @MainActor [weak self] in
-                                    guard let self, self.activeRunID == runID, !Task.isCancelled else {
+                                    guard let self,
+                                          self.activeRunID == runID,
+                                          !Task.isCancelled,
+                                          WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
                                         return (item.index, false, "Cancelled", 0)
                                     }
                                     let t0 = Date()
@@ -1556,6 +1624,15 @@ public final class OnDeviceAgentService: ObservableObject {
                     }
 
                     guard self.activeRunID == runID else { return }
+                    guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                        abortForWorkspaceSwitch(
+                            assistantMessageID: assistantMessageID,
+                            in: aiService,
+                            visibleNarrative: fullVisibleNarrative,
+                            notice: workspaceChangedNotice
+                        )
+                        return
+                    }
                     executedTools += resultsByIndex.count
                     syncInlineToolSteps(to: assistantMessageID, in: aiService)
 
@@ -1574,9 +1651,14 @@ public final class OnDeviceAgentService: ObservableObject {
                     for planned in batch {
                         let invocation = planned.invocation
                         if Task.isCancelled || shouldStopLoop || self.activeRunID != runID { break }
-                        guard workspace.rootURL == boundRoot else {
-                            shouldStopLoop = true
-                            break
+                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                            abortForWorkspaceSwitch(
+                                assistantMessageID: assistantMessageID,
+                                in: aiService,
+                                visibleNarrative: fullVisibleNarrative,
+                                notice: workspaceChangedNotice
+                            )
+                            return
                         }
 
                         let toolLabel = invocation.tool == .mcpTool
@@ -1629,6 +1711,15 @@ public final class OnDeviceAgentService: ObservableObject {
                             aiService.streamState.setStatus(liveActivityLabel)
                             let choice = await requestApproval(runID: runID, invocation: invocation, reason: reason)
                             guard self.activeRunID == runID else { return }
+                            guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                                abortForWorkspaceSwitch(
+                                    assistantMessageID: assistantMessageID,
+                                    in: aiService,
+                                    visibleNarrative: fullVisibleNarrative,
+                                    notice: workspaceChangedNotice
+                                )
+                                return
+                            }
                             switch choice {
                             case .approveOnce:
                                 break
@@ -1692,6 +1783,15 @@ public final class OnDeviceAgentService: ObservableObject {
                             aiService: aiService
                         )
                         guard self.activeRunID == runID else { return }
+                        guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+                            abortForWorkspaceSwitch(
+                                assistantMessageID: assistantMessageID,
+                                in: aiService,
+                                visibleNarrative: fullVisibleNarrative,
+                                notice: workspaceChangedNotice
+                            )
+                            return
+                        }
                         let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
                         executedTools += 1
 
@@ -1734,6 +1834,15 @@ public final class OnDeviceAgentService: ObservableObject {
         }
 
         guard self.activeRunID == runID else { return }
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon else {
+            abortForWorkspaceSwitch(
+                assistantMessageID: assistantMessageID,
+                in: aiService,
+                visibleNarrative: fullVisibleNarrative,
+                notice: workspaceChangedNotice
+            )
+            return
+        }
         if Task.isCancelled || shouldStopLoop {
             commitStoppedMessage(
                 assistantMessageID: assistantMessageID,
@@ -1763,7 +1872,9 @@ public final class OnDeviceAgentService: ObservableObject {
                 if !finalCitations.isEmpty { $0.webCitations = finalCitations }
                 $0.isStreaming = false
             }
-            aiService.streamState.finish()
+            if aiService.streamState.activeMessageID == assistantMessageID {
+                aiService.streamState.finish()
+            }
             aiService.bumpStreamRevision()
             liveActivityLabel = ""
             AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
@@ -1774,6 +1885,34 @@ public final class OnDeviceAgentService: ObservableObject {
         }
     }
 
+    private func abortForWorkspaceSwitch(
+        assistantMessageID: UUID,
+        in aiService: AIAgentService,
+        visibleNarrative: String,
+        notice: String
+    ) {
+        let cancelDetail = L10n.tr("Dự án đã đổi — đã hủy thao tác.", "Workspace changed — action cancelled.")
+        for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .awaitingApproval {
+            steps[idx].status = .denied
+            steps[idx].detail = cancelDetail
+        }
+        syncInlineToolSteps(to: assistantMessageID, in: aiService)
+        statusBanner = notice
+        aiService.mutateMessage(assistantMessageID) {
+            $0.text = visibleNarrative.isEmpty ? notice : visibleNarrative + "\n\n_\(notice)_"
+            $0.isStreaming = false
+        }
+        if aiService.streamState.activeMessageID == assistantMessageID {
+            aiService.streamState.finish()
+        }
+        aiService.bumpStreamRevision()
+        if aiService.messages.contains(where: { $0.id == assistantMessageID }) {
+            aiService.flushHistoryToDisk()
+        }
+        activeAssistantMessageID = nil
+        activeAIService = nil
+    }
+
     private func commitStoppedMessage(
         assistantMessageID: UUID,
         in aiService: AIAgentService,
@@ -1782,7 +1921,9 @@ public final class OnDeviceAgentService: ObservableObject {
         thinkingDurationSec: Double,
         resolvedMetadata: (modelLabel: String, providerLabel: String, providerBrandID: String?)?
     ) {
-        aiService.streamState.flushNow()
+        if aiService.streamState.activeMessageID == assistantMessageID {
+            aiService.streamState.flushNow()
+        }
         let activeStreamID = aiService.streamState.activeMessageID
         let liveText = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingText : ""
         let liveReasoning = (activeStreamID == assistantMessageID) ? aiService.streamState.streamingReasoning : ""
@@ -1817,7 +1958,9 @@ public final class OnDeviceAgentService: ObservableObject {
             }
             $0.isStreaming = false
         }
-        aiService.streamState.finish()
+        if aiService.streamState.activeMessageID == assistantMessageID {
+            aiService.streamState.finish()
+        }
         aiService.bumpStreamRevision()
     }
 
@@ -2359,7 +2502,8 @@ public final class OnDeviceAgentService: ObservableObject {
     }
 
     private func readLiveText(url: URL, workspace: WorkspaceManager, maxBytes: Int) -> String? {
-        if let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+        let targetCanon = WorkspaceManager.canonicalPath(url)
+        if let tab = workspace.openTabs.first(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }) {
             if tab.isReadOnlyLargeFile {
                 return nil
             }
@@ -2372,7 +2516,8 @@ public final class OnDeviceAgentService: ObservableObject {
     }
 
     private func isReadOnlyLargeOpenTab(url: URL, workspace: WorkspaceManager) -> Bool {
-        workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL })?.isReadOnlyLargeFile ?? false
+        let targetCanon = WorkspaceManager.canonicalPath(url)
+        return workspace.openTabs.first(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon })?.isReadOnlyLargeFile ?? false
     }
 
     private func computeSemanticIndexCacheKey(
@@ -2383,17 +2528,17 @@ public final class OnDeviceAgentService: ObservableObject {
         var hasher = Hasher()
         hasher.combine(semanticIndexMutationEpoch)
         if let active = workspace.activeTab {
-            hasher.combine(active.fileURL.standardizedFileURL.path)
+            hasher.combine(WorkspaceManager.canonicalPath(active.fileURL))
             hasher.combine(active.content.utf8.count)
             hasher.combine(active.content.hashValue)
         }
         for tab in workspace.openTabs where tab.isDirty {
-            hasher.combine(tab.fileURL.standardizedFileURL.path)
+            hasher.combine(WorkspaceManager.canonicalPath(tab.fileURL))
             hasher.combine(tab.content.utf8.count)
             hasher.combine(tab.content.hashValue)
         }
         return SemanticIndexCacheKey(
-            workspaceRootPath: workspace.rootURL.standardizedFileURL.path,
+            workspaceRootPath: WorkspaceManager.canonicalPath(workspace.rootURL),
             fileTreeCount: fileTreeCount,
             activeTabHash: hasher.finalize(),
             maxFiles: maxFiles
@@ -2416,15 +2561,16 @@ public final class OnDeviceAgentService: ObservableObject {
         }
 
         let rootURL = workspace.rootURL
+        let rootCanon = WorkspaceManager.canonicalPath(rootURL)
         let startEpoch = semanticIndexMutationEpoch
         var openTabBuffers: [String: String] = [:]
         var skippedOpenTabPaths = Set<String>()
         for tab in workspace.openTabs {
-            let stdPath = tab.fileURL.standardizedFileURL.path
+            let canonPath = WorkspaceManager.canonicalPath(tab.fileURL)
             if tab.isReadOnlyLargeFile || tab.content.utf8.count > 96 * 1024 {
-                skippedOpenTabPaths.insert(stdPath)
+                skippedOpenTabPaths.insert(canonPath)
             } else {
-                openTabBuffers[stdPath] = tab.content
+                openTabBuffers[canonPath] = tab.content
             }
         }
 
@@ -2449,10 +2595,10 @@ public final class OnDeviceAgentService: ObservableObject {
                 if Task.isCancelled { break }
                 guard entries.count < limit else { break }
                 if OnDeviceAgentService.hasSymlinkInRelativeChain(item.rel, under: rootURL) { continue }
-                let stdPath = item.url.standardizedFileURL.path
-                if skippedSnapshot.contains(stdPath) { continue }
+                let canonPath = WorkspaceManager.canonicalPath(item.url)
+                if skippedSnapshot.contains(canonPath) { continue }
                 let content: String?
-                if let live = buffersSnapshot[stdPath] {
+                if let live = buffersSnapshot[canonPath] {
                     content = live
                 } else {
                     content = TextFileTransaction.readSnapshot(at: item.url, maxBytes: 96 * 1024)
@@ -2466,7 +2612,7 @@ public final class OnDeviceAgentService: ObservableObject {
             return idx
         }.value
 
-        if !Task.isCancelled && workspace.rootURL == rootURL && semanticIndexMutationEpoch == startEpoch {
+        if !Task.isCancelled && WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon && semanticIndexMutationEpoch == startEpoch {
             semanticIndexCache = SemanticIndexCacheEntry(key: cacheKey, index: builtIndex)
         }
         return builtIndex
@@ -3781,7 +3927,7 @@ public final class OnDeviceAgentService: ObservableObject {
         return (true, snapshot, nil)
     }
 
-    fileprivate nonisolated static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+    fileprivate nonisolated static func canonicalIPAddressString(_ rawAddress: String) -> String? {
         var cleaned = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
             cleaned = String(cleaned.dropFirst().dropLast())
@@ -3789,29 +3935,35 @@ public final class OnDeviceAgentService: ObservableObject {
         if let pct = cleaned.firstIndex(of: "%") {
             cleaned = String(cleaned[..<pct])
         }
-        guard !cleaned.isEmpty else { return false }
+        guard !cleaned.isEmpty else { return nil }
 
         var addr4 = in_addr()
         if Darwin.inet_pton(AF_INET, cleaned, &addr4) == 1 {
             var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
-                return false
+                return nil
             }
-            let ip = String(cString: buffer)
-            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(ip)/")
+            return String(cString: buffer)
         }
 
         var addr6 = in6_addr()
         if Darwin.inet_pton(AF_INET6, cleaned, &addr6) == 1 {
             var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
-                return false
+                return nil
             }
-            let ip = String(cString: buffer)
-            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(ip)]/")
+            return String(cString: buffer).lowercased()
         }
 
-        return false
+        return nil
+    }
+
+    fileprivate nonisolated static func isPublicIPAddressString(_ rawAddress: String) -> Bool {
+        guard let canonical = canonicalIPAddressString(rawAddress) else { return false }
+        if canonical.contains(":") {
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(canonical)]/")
+        }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(canonical)/")
     }
 
     fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {
@@ -3898,6 +4050,8 @@ public final class OnDeviceAgentService: ObservableObject {
         cfg.timeoutIntervalForResource = 12
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let delegate = SafeAgentHTTPRedirectDelegate(
             allowedLiveServerPort: allowedLiveServerPort,
             originalURL: url,
@@ -3956,7 +4110,7 @@ public final class OnDeviceAgentService: ObservableObject {
 
         let t0 = Date()
         do {
-            let (bytes, response) = try await session.bytes(for: req)
+            let (bytes, response) = try await session.bytes(for: req, delegate: delegate)
             if delegate.didBlockUnsafeRedirect {
                 let blockedTarget = delegate.blockedRedirectTarget
                     ?? (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location")
@@ -4082,6 +4236,8 @@ public final class OnDeviceAgentService: ObservableObject {
             cfg.timeoutIntervalForResource = 12
             cfg.httpShouldSetCookies = false
             cfg.httpCookieAcceptPolicy = .never
+            cfg.urlCache = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
             let delegate = SafeAgentHTTPRedirectDelegate(
                 allowedLiveServerPort: nil,
                 originalURL: url,
@@ -4101,7 +4257,7 @@ public final class OnDeviceAgentService: ObservableObject {
             req.setValue("en-US,en;q=0.9,vi;q=0.8", forHTTPHeaderField: "Accept-Language")
 
             do {
-                let (bytes, response) = try await session.bytes(for: req)
+                let (bytes, response) = try await session.bytes(for: req, delegate: delegate)
                 if delegate.didBlockUnsafeRedirect {
                     lastErrorDescription = "Blocked unsafe redirect during web search."
                     continue
@@ -4177,6 +4333,8 @@ public final class OnDeviceAgentService: ObservableObject {
         cfg.timeoutIntervalForResource = 12
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let delegate = SafeDocsRedirectDelegate()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -4188,7 +4346,7 @@ public final class OnDeviceAgentService: ObservableObject {
         req.setValue("text/plain, text/markdown, text/html, application/json;q=0.9", forHTTPHeaderField: "Accept")
 
         do {
-            let (bytes, response) = try await session.bytes(for: req)
+            let (bytes, response) = try await session.bytes(for: req, delegate: delegate)
             if let finalURL = response.url?.absoluteString,
                !OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(finalURL) {
                 return (false, "Blocked redirect to unsafe destination: \(finalURL)", [])

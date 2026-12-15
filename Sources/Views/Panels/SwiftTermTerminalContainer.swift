@@ -235,7 +235,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 localCWD = parent.workspace.rootURL
             }
             let cwd = localCWD ?? parent.workspace.rootURL
-            let dirName = (cwd.standardizedFileURL == parent.workspace.rootURL.standardizedFileURL)
+            let dirName = (WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(parent.workspace.rootURL))
                 ? "Workspace"
                 : cwd.lastPathComponent
             if let repl = activeREPL {
@@ -771,7 +771,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             case "files", "realpath":
                 let rel = parent.workspace.relativePath(for: cwd)
-                let label = (cwd.standardizedFileURL == parent.workspace.rootURL.standardizedFileURL) ? "" : "/\(rel)"
+                let label = (WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(parent.workspace.rootURL)) ? "" : "/\(rel)"
                 emit("Files.app : On My iPhone > 3012 > Workspace\(label)\n")
                 emit("Sandbox   : \(cwd.path)\n")
                 emit("Rights    : Read / Write / Create / Delete / Execute JS & Bots (Full App Container)\n")
@@ -1055,8 +1055,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 if !isCopy {
                     if sameParent && (isCaseOnlyRename || !dstExists) {
-                        parent.workspace.renameItem(at: src, to: dst.lastPathComponent)
-                        if !fm.fileExists(atPath: dst.path) {
+                        let renamed = parent.workspace.renameItem(at: src, to: dst.lastPathComponent)
+                        if !renamed {
                             emit("\u{001B}[31m\(cmd): failed to rename '\(paths[0])' to '\(paths[1])'\u{001B}[0m\n")
                         }
                         return
@@ -3043,7 +3043,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
         @MainActor
         private func workspaceRelativeLabel(_ url: URL) -> String {
-            if url.standardizedFileURL == parent.workspace.rootURL.standardizedFileURL {
+            if WorkspaceManager.canonicalPath(url) == WorkspaceManager.canonicalPath(parent.workspace.rootURL) {
                 return "Workspace"
             }
             return "Workspace\\" + parent.workspace.relativePath(for: url).replacingOccurrences(of: "/", with: "\\")

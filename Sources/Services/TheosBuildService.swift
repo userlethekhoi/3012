@@ -1537,8 +1537,8 @@ public final class TheosBuildService: ObservableObject {
             }
             do {
                 try entry.content.write(to: dest, atomically: true, encoding: .utf8)
-                let stdDest = dest.standardizedFileURL
-                if let tabIdx = workspace.openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == stdDest }) {
+                let destCanon = WorkspaceManager.canonicalPath(dest)
+                if let tabIdx = workspace.openTabs.firstIndex(where: { WorkspaceManager.canonicalPath($0.fileURL) == destCanon }) {
                     workspace.openTabs[tabIdx].content = entry.content
                     workspace.openTabs[tabIdx].savedContent = entry.content
                 }

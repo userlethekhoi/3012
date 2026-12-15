@@ -1706,7 +1706,8 @@ public final class XtoolBuildService: ObservableObject {
     }
 
     private func syncOpenTab(in workspace: WorkspaceManager, fileURL: URL, content: String) {
-        if let tabIdx = workspace.openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == fileURL.standardizedFileURL }) {
+        let targetCanon = WorkspaceManager.canonicalPath(fileURL)
+        if let tabIdx = workspace.openTabs.firstIndex(where: { WorkspaceManager.canonicalPath($0.fileURL) == targetCanon }) {
             workspace.openTabs[tabIdx].content = content
             workspace.openTabs[tabIdx].savedContent = content
         }

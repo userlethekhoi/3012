@@ -13,6 +13,7 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
 
     private let stateLock = NSLock()
     private var _didConnectToNonPublicIP = false
+    private var _blockedPeerIP: String?
     private var _didFinishMetrics = false
     private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
@@ -20,6 +21,12 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         stateLock.lock()
         defer { stateLock.unlock() }
         return _didConnectToNonPublicIP
+    }
+
+    var blockedPeerIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedPeerIP
     }
 
     private func hasFinishedMetrics() -> Bool {
@@ -54,10 +61,13 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         }
     }
 
-    private func recordMetricsPeerIPCheck(isNonPublic: Bool) {
+    private func recordMetricsPeerIPCheck(nonPublicIP: String?) {
         stateLock.lock()
-        if isNonPublic {
+        if let nonPublicIP {
             _didConnectToNonPublicIP = true
+            if _blockedPeerIP == nil {
+                _blockedPeerIP = nonPublicIP
+            }
         }
         _didFinishMetrics = true
         let waiters = _metricsWaiters
@@ -68,7 +78,7 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
         if hasFinishedMetrics() { return true }
         if Task.isCancelled { return hasFinishedMetrics() }
         return await withTaskCancellationHandler {
@@ -99,10 +109,26 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
             clean = String(clean[..<pctIdx])
         }
         guard !clean.isEmpty else { return false }
-        if clean.contains(":") {
-            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(String(cString: buffer))/")
         }
-        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(String(cString: buffer))]/")
+        }
+
+        return false
     }
 
     static func resolveAndValidatePublicHost(_ host: String) -> Bool {
@@ -214,21 +240,38 @@ private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDel
         task: URLSessionTask,
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
-        var foundNonPublic = false
+        var blockedIP: String? = nil
+        var verifiedPeerCount = 0
         for transaction in metrics.transactionMetrics {
-            guard let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawAddress.isEmpty else {
-                continue
-            }
-            if !Self.isPublicRemoteIPAddress(rawAddress) {
-                foundNonPublic = true
+            if transaction.resourceFetchType == .localCache {
+                blockedIP = "local-cache"
                 break
             }
+            let rawAddress = transaction.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if rawAddress.isEmpty {
+                let isSyntheticUnconnected = (transaction.resourceFetchType == .unknown)
+                    && transaction.connectStartDate == nil
+                    && transaction.domainLookupStartDate == nil
+                    && transaction.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                blockedIP = "unverified-peer"
+                break
+            }
+            if !Self.isPublicRemoteIPAddress(rawAddress) {
+                blockedIP = rawAddress
+                break
+            }
+            verifiedPeerCount += 1
         }
-        if foundNonPublic {
+        if blockedIP == nil && verifiedPeerCount == 0 {
+            blockedIP = "unverified-peer"
+        }
+        if blockedIP != nil {
             task.cancel()
         }
-        recordMetricsPeerIPCheck(isNonPublic: foundNonPublic)
+        recordMetricsPeerIPCheck(nonPublicIP: blockedIP)
     }
 
     func urlSession(
@@ -254,6 +297,7 @@ private final class GitArchiveSessionBox: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 300
         cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false
         let created = URLSession(configuration: cfg, delegate: GitHubRedirectSanitizerDelegate(), delegateQueue: nil)
@@ -1591,7 +1635,7 @@ public final class GitService: ObservableObject {
                 owner: owner,
                 repo: repo,
                 branch: currentBranch,
-                firstBootstrapFile: upsertPaths.first,
+                bootstrapCandidates: upsertPaths,
                 workspaceRoot: workspaceRoot,
                 commitMessage: commitMessage,
                 pat: pat
@@ -1897,7 +1941,7 @@ public final class GitService: ObservableObject {
         owner: String,
         repo: String,
         branch: String,
-        firstBootstrapFile: String?,
+        bootstrapCandidates: [String],
         workspaceRoot: URL,
         commitMessage: String,
         pat: String
@@ -1945,20 +1989,26 @@ public final class GitService: ObservableObject {
             }
         }
 
-        // Completely empty repository (HTTP 404/409): bootstrap first file via Contents API so Git Data API unlocks
-        if refHTTP == 404 || refHTTP == 409,
-           let firstPath = firstBootstrapFile {
-            let firstRead = Self.readBoundedRegularWorkspaceFile(
-                relativePath: firstPath,
-                workspaceRoot: workspaceRoot,
-                maxBytes: 2_000_000
-            )
-            if !firstRead.exceededLimit,
-               let firstData = firstRead.data,
-               let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + firstPath.split(separator: "/").map(String.init)) {
+        // Completely empty repository (HTTP 404/409): bootstrap first eligible file via Contents API so Git Data API unlocks
+        if refHTTP == 404 || refHTTP == 409, !bootstrapCandidates.isEmpty {
+            var skippedLargeBootstrapCount = 0
+            for candidatePath in bootstrapCandidates {
+                let candidateRead = Self.readBoundedRegularWorkspaceFile(
+                    relativePath: candidatePath,
+                    workspaceRoot: workspaceRoot,
+                    maxBytes: 2_000_000
+                )
+                if candidateRead.exceededLimit {
+                    skippedLargeBootstrapCount += 1
+                    continue
+                }
+                guard let candidateData = candidateRead.data,
+                      let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + candidatePath.split(separator: "/").map(String.init)) else {
+                    continue
+                }
                 let putBody: [String: Any] = [
                     "message": commitMessage.isEmpty ? "Initial commit from 3012 Mobile IDE" : commitMessage,
-                    "content": firstData.base64EncodedString(),
+                    "content": candidateData.base64EncodedString(),
                     "branch": branch
                 ]
                 var putReq = makeGitHubRequest(url: contentsURL, method: "PUT", pat: pat)
@@ -1970,9 +2020,16 @@ public final class GitService: ObservableObject {
                    let putJSON = try? JSONSerialization.jsonObject(with: putData) as? [String: Any],
                    let commitObj = putJSON["commit"] as? [String: Any],
                    let sha = commitObj["sha"] as? String {
-                    return (sha, firstPath)
+                    return (sha, candidatePath)
                 }
                 statusBanner = L10n.tr("Không khởi tạo được repo trống: \(githubErrorMessage(from: putData, statusCode: putHTTP))", "Failed bootstrapping empty repo: \(githubErrorMessage(from: putData, statusCode: putHTTP))")
+                return nil
+            }
+            if skippedLargeBootstrapCount > 0 {
+                statusBanner = L10n.tr(
+                    "Không thể khởi tạo repo trống qua GitHub REST API: \(skippedLargeBootstrapCount) file vượt quá giới hạn 2 MB. Hãy dùng Git SSH hoặc thêm file nhỏ hơn 2 MB.",
+                    "Cannot bootstrap empty repository via GitHub REST API: \(skippedLargeBootstrapCount) file(s) exceed the 2 MiB REST limit. Use SSH Git or add a file under 2 MiB."
+                )
                 return nil
             }
         }
@@ -2016,7 +2073,7 @@ public final class GitService: ObservableObject {
     public func pullFromGitHub(into workspaceRoot: URL, branchOverride: String? = nil, workspace: WorkspaceManager? = nil) async -> Bool {
         guard !isBusy else { return false }
         if let workspace {
-            guard workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL,
+            guard WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot),
                   workspace.saveAllTabs() else { return false }
         }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
@@ -2110,7 +2167,7 @@ public final class GitService: ObservableObject {
                 return false
             }
             if let workspace {
-                guard workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL,
+                guard WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot),
                       workspace.saveAllTabs() else {
                     statusBanner = L10n.tr("Project đã đổi hoặc chưa lưu được file; hủy Pull.", "Project changed or files could not be saved; pull cancelled.")
                     return false
@@ -2143,6 +2200,24 @@ public final class GitService: ObservableObject {
                 if let currentLocalText = TextFileTransaction.readSnapshot(at: localURL, maxBytes: 2 * 1024 * 1024),
                    currentLocalText == oldText {
                     FileTimelineAndArchiveService.shared.recordSnapshot(for: localURL, content: currentLocalText, label: "Before Git Pull Remove")
+                    try fm.removeItem(at: localURL)
+                    removedCount += 1
+                }
+            }
+            for (trackedRel, expectedHash) in previousBinaryBaseline where !archiveRelPaths.contains(trackedRel) && previousBaseline[trackedRel] == nil {
+                guard WorkspaceManager.isSafeRelativeSyncPath(trackedRel),
+                      !GitSecretScanHelper.hasSymlinkInRelativeChain(trackedRel, under: workspaceRoot),
+                      let localURL = try? ProjectFileAccess.target(trackedRel, root: workspaceRoot) else {
+                    continue
+                }
+                var st = Darwin.stat()
+                guard Darwin.lstat(localURL.path, &st) == 0,
+                      (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG),
+                      WorkspaceManager.canonicalPath(localURL).hasPrefix(workspaceRootPrefix) else {
+                    continue
+                }
+                if let localDigest = Self.computeFileSHA256Streaming(at: localURL),
+                   localDigest.hash == expectedHash {
                     try fm.removeItem(at: localURL)
                     removedCount += 1
                 }
@@ -2333,6 +2408,7 @@ public final class GitService: ObservableObject {
             let operation: EditorSyncReview.Operation
             let path: String
             let content: String?
+            let isBinary: Bool
         }
 
         struct PendingUpdate: Sendable {
@@ -2631,12 +2707,12 @@ public final class GitService: ObservableObject {
                     updates.append(PullPreflightOutput.PendingUpdate(source: srcURL, destination: dstURL, relativePath: rel))
                 } else {
                     let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
-                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
+                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText, isBinary: incomingText == nil))
                 }
             } else if baseline[rel] != nil || baselineBinaryHashes[rel] != nil {
                 // Tracked file was deleted locally -> conflict
                 let incomingText = TextFileTransaction.readSnapshot(at: srcURL, maxBytes: 2 * 1024 * 1024)
-                conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText))
+                conflicts.append(PullPreflightOutput.ConflictEntry(operation: .upsert, path: rel, content: incomingText, isBinary: incomingText == nil))
             } else {
                 updates.append(PullPreflightOutput.PendingUpdate(source: srcURL, destination: dstURL, relativePath: rel))
             }
@@ -2656,7 +2732,33 @@ public final class GitService: ObservableObject {
                     throw ProjectAgentFailure.invalidPath(rel)
                 }
                 if !fileMatchesUTF8TextChunked(at: localURL, expectedText: oldText) {
-                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .delete, path: rel, content: nil))
+                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .delete, path: rel, content: nil, isBinary: false))
+                }
+            }
+        }
+
+        for (rel, expectedHash) in baselineBinaryHashes where !archivePaths.contains(rel) && baseline[rel] == nil {
+            try Task.checkCancellation()
+            guard AgentFilePatchEngine.isSafeRelativePath(rel),
+                  !GitSecretScanHelper.hasSymlinkInRelativeChain(rel, under: workspaceRoot) else {
+                throw ProjectAgentFailure.invalidPath(rel)
+            }
+            let localURL = try ProjectFileAccess.target(rel, root: workspaceRoot)
+            var localStat = Darwin.stat()
+            if Darwin.lstat(localURL.path, &localStat) == 0 {
+                let localType = UInt32(localStat.st_mode) & UInt32(S_IFMT)
+                if localType == UInt32(S_IFLNK) {
+                    throw ProjectAgentFailure.invalidPath(rel)
+                }
+                let matchesExpected: Bool
+                if localType == UInt32(S_IFREG),
+                   let localDigest = computeFileSHA256Streaming(at: localURL) {
+                    matchesExpected = (localDigest.hash == expectedHash)
+                } else {
+                    matchesExpected = false
+                }
+                if !matchesExpected {
+                    conflicts.append(PullPreflightOutput.ConflictEntry(operation: .delete, path: rel, content: nil, isBinary: true))
                 }
             }
         }
@@ -2687,7 +2789,9 @@ public final class GitService: ObservableObject {
         if !preflight.conflicts.isEmpty {
             var binaryConflictPaths: [String] = []
             for item in preflight.conflicts {
-                if item.operation == .upsert {
+                if item.isBinary {
+                    binaryConflictPaths.append(item.path)
+                } else if item.operation == .upsert {
                     if let text = item.content {
                         workspace?.stageSyncReview(operation: .upsert, path: item.path, content: text, source: "Git Pull")
                     } else {

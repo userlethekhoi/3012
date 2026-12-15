@@ -864,6 +864,7 @@ public final class LocalDaemonService: ObservableObject {
         private let stateLock = NSLock()
         private var _didBlockUnsafeRedirect = false
         private var _didConnectToNonPublicIP = false
+        private var _blockedRemoteIP: String?
         private var _didFinishMetrics = false
         private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
@@ -879,15 +880,24 @@ public final class LocalDaemonService: ObservableObject {
             return _didConnectToNonPublicIP
         }
 
+        var blockedRemoteIP: String? {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _blockedRemoteIP
+        }
+
         private func markBlockedRedirect() {
             stateLock.lock()
             _didBlockUnsafeRedirect = true
             stateLock.unlock()
         }
 
-        private func markUnsafeRemoteIP() {
+        private func markUnsafeRemoteIP(_ reason: String) {
             stateLock.lock()
             _didConnectToNonPublicIP = true
+            if _blockedRemoteIP == nil {
+                _blockedRemoteIP = reason
+            }
             stateLock.unlock()
         }
 
@@ -934,7 +944,7 @@ public final class LocalDaemonService: ObservableObject {
             }
         }
 
-        func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+        func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
             if hasFinishedMetrics() { return true }
             if Task.isCancelled { return hasFinishedMetrics() }
             return await withTaskCancellationHandler {
@@ -954,17 +964,6 @@ public final class LocalDaemonService: ObservableObject {
             } onCancel: {
                 self.drainMetricsWaiters()
             }
-        }
-
-        private static func normalizedIPString(_ raw: String) -> String {
-            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") {
-                cleaned = String(cleaned.dropFirst().dropLast())
-            }
-            if let pct = cleaned.firstIndex(of: "%") {
-                cleaned = String(cleaned[..<pct])
-            }
-            return cleaned
         }
 
         private static func effectivePort(for url: URL) -> Int? {
@@ -1059,10 +1058,25 @@ public final class LocalDaemonService: ObservableObject {
             didFinishCollecting metrics: URLSessionTaskMetrics
         ) {
             defer { markMetricsFinished() }
+            var verifiedPeerCount = 0
             for tx in metrics.transactionMetrics {
-                guard let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !remoteIP.isEmpty else {
-                    continue
+                if tx.resourceFetchType == .localCache {
+                    markUnsafeRemoteIP("local-cache")
+                    task.cancel()
+                    return
+                }
+                let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if remoteIP.isEmpty {
+                    let isSyntheticUnconnected = (tx.resourceFetchType == .unknown)
+                        && tx.connectStartDate == nil
+                        && tx.domainLookupStartDate == nil
+                        && tx.response == nil
+                    if isSyntheticUnconnected {
+                        continue
+                    }
+                    markUnsafeRemoteIP("unverified-peer")
+                    task.cancel()
+                    return
                 }
                 let txURL = tx.request.url
                 let txHost = txURL?.host?.lowercased() ?? ""
@@ -1072,19 +1086,25 @@ public final class LocalDaemonService: ObservableObject {
                     && allowedLiveServerPort != nil
                     && txURL?.port == allowedLiveServerPort
                 if txIsAllowedLoopback {
-                    let normalized = Self.normalizedIPString(remoteIP)
-                    if normalized != "127.0.0.1" && normalized != "::1" && normalized != "::ffff:127.0.0.1" {
-                        markUnsafeRemoteIP()
+                    guard let canonical = LocalDaemonService.canonicalIPAddressString(remoteIP),
+                          canonical == "127.0.0.1" || canonical == "::1" || canonical == "::ffff:127.0.0.1" else {
+                        markUnsafeRemoteIP(remoteIP)
                         task.cancel()
                         return
                     }
+                    verifiedPeerCount += 1
                     continue
                 }
                 if !LocalDaemonService.isPublicRemoteIPAddress(remoteIP) {
-                    markUnsafeRemoteIP()
+                    markUnsafeRemoteIP(remoteIP)
                     task.cancel()
                     return
                 }
+                verifiedPeerCount += 1
+            }
+            if verifiedPeerCount == 0 {
+                markUnsafeRemoteIP("unverified-peer")
+                task.cancel()
             }
         }
 
@@ -1097,7 +1117,7 @@ public final class LocalDaemonService: ObservableObject {
         }
     }
 
-    nonisolated private static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+    nonisolated private static func canonicalIPAddressString(_ rawIP: String) -> String? {
         var clean = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("[") && clean.hasSuffix("]") {
             clean = String(clean.dropFirst().dropLast())
@@ -1105,11 +1125,35 @@ public final class LocalDaemonService: ObservableObject {
         if let pctIdx = clean.firstIndex(of: "%") {
             clean = String(clean[..<pctIdx])
         }
-        guard !clean.isEmpty else { return false }
-        if clean.contains(":") {
-            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+        guard !clean.isEmpty else { return nil }
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            return String(cString: buffer)
         }
-        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            return String(cString: buffer).lowercased()
+        }
+
+        return nil
+    }
+
+    nonisolated private static func isPublicRemoteIPAddress(_ rawIP: String) -> Bool {
+        guard let canonical = canonicalIPAddressString(rawIP) else { return false }
+        if canonical.contains(":") {
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(canonical)]/")
+        }
+        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(canonical)/")
     }
 
     nonisolated private static func resolveAndValidatePublicHost(_ host: String) -> Bool {
@@ -1209,6 +1253,7 @@ public final class LocalDaemonService: ObservableObject {
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
         cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
 
         let redirectGuard = DaemonHTTPRedirectGuard(
             initialWasLocalhost: initialWasLocalhost,
@@ -1218,7 +1263,7 @@ public final class LocalDaemonService: ObservableObject {
         let session = URLSession(configuration: cfg, delegate: redirectGuard, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
-        let (asyncBytes, response) = try await session.bytes(for: request)
+        let (asyncBytes, response) = try await session.bytes(for: request, delegate: redirectGuard)
         if redirectGuard.didBlockUnsafeRedirect || redirectGuard.didConnectToNonPublicIP {
             throw DaemonHTTPError.blockedURL
         }

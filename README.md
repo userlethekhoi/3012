@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.12.0-2563eb?style=flat-square" alt="Version v9.12.0" />
+    <img src="https://img.shields.io/badge/Version-v9.13.0-2563eb?style=flat-square" alt="Version v9.13.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,14 @@
 
 ## Tổng quan
 
-**3012 v9.12.0** (Build `54`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.13.0** (Build `55`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.12.0 (Build 54) — Pass 7 Deep Hardening, Process Lifecycle & Parser Safety
+### Điểm mới nổi bật trên v9.13.0 (Build 55) — Pass 8 Deep Hardening, Darwin JSON Type Safety & BuildQueue Cleanup
+- **Bảo vệ Kiểu JSON `NSNumber`/`CFBoolean` trên Darwin & Linux:** Đồng bộ kiểm tra kiểu chặt giữa số nguyên/số thực và boolean JSON xuyên suốt `AgentToolkitV3Core` (danh sách tác vụ Todo), `LocalAIAuthCore` (JWT `exp` & `LocalChatGPTAccountsCheckParser`), `GitProCore` (GitHub Gist) và `GitHubPRCore` (Pull Requests / Issues / Files), ngăn ép kiểu nhầm giữa `0`/`1` và `false`/`true` khi cầu nối `NSNumber` trên Darwin.
+- **Khắc phục Rò rỉ Khóa Workspace trong `BuildQueue.done()` (BuildServer):** Loại bỏ kiểm tra `still_queued` dư thừa để `active_ws_keys` chỉ theo dõi chính xác các tác vụ CAS đang chạy, tránh giữ khóa workspace vĩnh viễn khi tác vụ chờ bị hủy (`cancel`) hoặc bị thay thế bởi lần gửi mới (`submit`).
+- **Mở rộng Kiểm thử Hồi quy Pass 8:** Bổ sung `testV913Pass8HardeningRegressions()` trong `Tests/CoreRegressionTests.swift` kiểm tra parity Darwin/Linux cho các bộ phân tích JSON lõi cùng bài kiểm thử vòng đời `active_ws_keys` trong `BuildServer/tests/test_build_server.py`.
+
+### Điểm nổi bật từ v9.12.0 — Pass 7 Deep Hardening, Process Lifecycle & Parser Safety
 - **An toàn Core Parser, `NSNumber`/`Bool` trên Darwin & Giới hạn SQLite:** Khắc phục lỗi cắt chuỗi `\r\n` trên `OnDeviceAgentToolParser`, chống tràn `Int(Double)` trên `VPSOpsParser` (kẹp tỷ lệ dung lượng ổ đĩa tối đa `100%`) và `GitGraphCore` với mốc ngày cực trị, sửa nhận diện `NSNumber`/`Bool` cho `execution_count` (`JupyterNotebookCore`) và `model_count` (`FreeLLMDirectoryCore`), đồng thời bổ sung giới hạn câu lệnh trong `SQLiteRunnerCore` chống treo hoặc tăng bộ nhớ không giới hạn.
 - **Dọn dẹp Tiến trình Con/Cháu Đa Nền tảng (`run_supervisor.py` & PC Sync Companion):** Tải lười `ctypes` trong nhánh Linux và theo dõi nhóm tiến trình (`pgid_gone` / `pgid_alive`) trong `run_supervisor.py` để bảo đảm tiến trình con chống `SIGTERM` hoặc chạy nền trên macOS/BSD & Linux đều được kết thúc trước khi xác nhận hoàn tất; đồng bộ kiểm tra `process.kill(-pid, 0)` cho `exec_cmd` trên `PCSyncCompanionScript`.
 - **Khóa Workspace Nguyên tử & Bảo vệ `fs.watch` trên BuildServer:** Bổ sung `BuildQueue.try_acquire_workspace_lock()` khóa nguyên tử dưới `self.cond` loại bỏ tranh chấp TOCTOU giữa `prune_storage()` và `prune_workspace_locks()`, đồng thời gắn bộ lắng nghe `watcher.on("error", ...)` cho `fs.watch` trong mẫu `/sync.mjs`.

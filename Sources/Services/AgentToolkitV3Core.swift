@@ -2201,10 +2201,14 @@ public enum AgentToolkitV3Core {
             var rawID = ""
             if let idStr = dict["id"] as? String {
                 rawID = idStr.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if let idInt = dict["id"] as? Int {
+            } else if let idInt = strictJSONInt(dict["id"]) {
                 rawID = String(idInt)
-            } else if let idNum = dict["id"] as? NSNumber {
-                rawID = idNum.stringValue
+            } else if let raw = dict["id"], !(raw is NSNull), !isJSONBool(raw) {
+                if let idNum = raw as? NSNumber, idNum.doubleValue.isFinite {
+                    rawID = idNum.stringValue
+                } else if let idDouble = raw as? Double, idDouble.isFinite {
+                    rawID = String(idDouble)
+                }
             }
             if rawID.isEmpty {
                 rawID = "todo-\(items.count + 1)"
@@ -2236,10 +2240,10 @@ public enum AgentToolkitV3Core {
                 return .pending
             }
         }
-        if let doneBool = dict["done"] as? Bool, doneBool {
+        if let doneBool = strictJSONBool(dict["done"]), doneBool {
             return .done
         }
-        if let completedBool = dict["completed"] as? Bool, completedBool {
+        if let completedBool = strictJSONBool(dict["completed"]), completedBool {
             return .done
         }
         return .pending
@@ -2287,6 +2291,30 @@ public enum AgentToolkitV3Core {
     }
 
     // MARK: Shared Pure-Foundation Helpers
+
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
+    }
+
+    private static func strictJSONBool(_ value: Any?) -> Bool? {
+        guard let value, !(value is NSNull), isJSONBool(value) else { return nil }
+        return value as? Bool
+    }
+
+    private static func strictJSONInt(_ value: Any?) -> Int? {
+        guard let value, !(value is NSNull), !isJSONBool(value) else { return nil }
+        if let i = value as? Int { return i }
+        if let i64 = value as? Int64 { return Int(exactly: i64) }
+        if let u64 = value as? UInt64 { return Int(exactly: u64) }
+        return nil
+    }
 
     private static func splitLinesNormalized(_ text: String) -> [String] {
         text.replacingOccurrences(of: "\r\n", with: "\n")

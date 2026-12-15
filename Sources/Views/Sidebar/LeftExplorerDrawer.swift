@@ -694,7 +694,7 @@ public struct LeftExplorerDrawer: View {
                                     workspace.switchWorkspaceFolder(to: folderURL)
                                     liveServer.updateRootDirectory(workspace.rootURL)
                                 } label: {
-                                    if folderURL.standardizedFileURL == workspace.rootURL.standardizedFileURL {
+                                    if WorkspaceManager.canonicalPath(folderURL) == WorkspaceManager.canonicalPath(workspace.rootURL) {
                                         Label(folderURL.lastPathComponent, systemImage: "checkmark")
                                     } else {
                                         Label(folderURL.lastPathComponent, systemImage: "folder")
@@ -2287,6 +2287,9 @@ private struct FileNodeRow: View {
     }
 
     var body: some View {
+        let isSelected = activeURL.map {
+            WorkspaceManager.canonicalPath($0) == WorkspaceManager.canonicalPath(node.url)
+        } ?? false
         VStack(alignment: .leading, spacing: 1) {
             Button {
                 if node.isDirectory {
@@ -2316,7 +2319,7 @@ private struct FileNodeRow: View {
                     }
 
                     Text(node.name)
-                        .font(.system(size: 12.5, weight: activeURL == node.url ? .bold : .regular))
+                        .font(.system(size: 12.5, weight: isSelected ? .bold : .regular))
                         .foregroundColor(itemTitleColor)
                         .strikethrough(itemDiffStatus.isStrikethrough, color: itemTitleColor)
                         .lineLimit(1)
@@ -2348,7 +2351,7 @@ private struct FileNodeRow: View {
                 .padding(.leading, CGFloat(depth * 13))
                 .padding(.vertical, 5)
                 .padding(.horizontal, 5)
-                .background(activeURL == node.url ? Color(hex: palette.currentLineBackground) : Color.clear)
+                .background(isSelected ? Color(hex: palette.currentLineBackground) : Color.clear)
                 .cornerRadius(6)
             }
             .contextMenu {

@@ -678,6 +678,47 @@ public struct LocalAIAccountRecord: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+// MARK: - Strict JSON Helpers (Darwin & Linux Safe)
+
+private enum LocalAuthStrictJSON {
+    static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
+    }
+
+    static func strictJSONBool(_ value: Any?) -> Bool? {
+        guard let value, !(value is NSNull), isJSONBool(value) else { return nil }
+        return value as? Bool
+    }
+
+    static func strictJSONInt(_ value: Any?) -> Int? {
+        guard let value, !(value is NSNull), !isJSONBool(value) else { return nil }
+        if let i = value as? Int { return i }
+        if let i64 = value as? Int64 { return Int(exactly: i64) }
+        if let u64 = value as? UInt64 { return Int(exactly: u64) }
+        return nil
+    }
+
+    static func strictJSONDouble(_ value: Any?) -> Double? {
+        guard let value, !(value is NSNull), !isJSONBool(value) else { return nil }
+        if let d = value as? Double { return d.isFinite ? d : nil }
+        if let i = value as? Int { return Double(i) }
+        if let i64 = value as? Int64 { return Double(i64) }
+        if let u64 = value as? UInt64 { return Double(u64) }
+        if let n = value as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+}
+
 // MARK: - JWT Payload Decoder
 
 public struct LocalJWTClaims: Equatable, Sendable {
@@ -727,11 +768,11 @@ public struct LocalJWTClaims: Equatable, Sendable {
         let subject = nonEmptyString(json["sub"])
 
         let expiresAt: Date? = {
-            if let expNum = json["exp"] as? Double, expNum > 0 {
-                return Date(timeIntervalSince1970: expNum)
-            }
-            if let expInt = json["exp"] as? Int, expInt > 0 {
+            if let expInt = LocalAuthStrictJSON.strictJSONInt(json["exp"]), expInt > 0 {
                 return Date(timeIntervalSince1970: Double(expInt))
+            }
+            if let expNum = LocalAuthStrictJSON.strictJSONDouble(json["exp"]), expNum > 0 {
+                return Date(timeIntervalSince1970: expNum)
             }
             return nil
         }()
@@ -748,10 +789,10 @@ public struct LocalJWTClaims: Equatable, Sendable {
                 guard let orgID = nonEmptyString(org["id"]), !seenIDs.contains(orgID) else { continue }
                 seenIDs.insert(orgID)
                 let title = nonEmptyString(org["title"]) ?? nonEmptyString(org["name"]) ?? ""
-                let isPersonal = org["is_personal"] as? Bool
+                let isPersonal = LocalAuthStrictJSON.strictJSONBool(org["is_personal"])
                 let orgPlan = nonEmptyString(org["plan_type"]) ?? ((isPersonal == true) ? (planType ?? "plus") : "business")
                 let structure = nonEmptyString(org["structure"])
-                let deactivated = (org["is_deactivated"] as? Bool) ?? false
+                let deactivated = LocalAuthStrictJSON.strictJSONBool(org["is_deactivated"]) ?? false
                 let classification = WorkspaceClassification.classify(
                     planType: orgPlan,
                     isPersonalFlag: isPersonal,
@@ -832,7 +873,7 @@ public enum LocalChatGPTAccountsCheckParser {
             let planType = nonEmpty(accountObj["plan_type"])
                 ?? nonEmpty(entitlementObj?["subscription_plan"])
                 ?? ""
-            let isDeactivated = (accountObj["is_deactivated"] as? Bool) ?? false
+            let isDeactivated = LocalAuthStrictJSON.strictJSONBool(accountObj["is_deactivated"]) ?? false
             let isPersonalFlag: Bool? = structure.map { $0.lowercased() == "personal" }
             let classification = WorkspaceClassification.classify(
                 planType: planType,

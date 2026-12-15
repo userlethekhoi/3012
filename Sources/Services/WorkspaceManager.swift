@@ -617,7 +617,8 @@ public final class WorkspaceManager: ObservableObject {
             )
             return
         }
-        if let existing = openTabs.first(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(url) }) {
+        let urlCanon = Self.canonicalPath(url)
+        if let existing = openTabs.first(where: { Self.canonicalPath($0.fileURL) == urlCanon }) {
             activeTabID = existing.id
             return
         }
@@ -657,7 +658,7 @@ public final class WorkspaceManager: ObservableObject {
                 return
             }
         }
-        recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == url.standardizedFileURL }
+        recentlyClosedTabs.removeAll { Self.canonicalPath($0.fileURL) == urlCanon }
         var tab = OpenTab(fileURL: url, content: text)
         tab.isReadOnlyLargeFile = isReadOnlyLarge
         let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
@@ -859,8 +860,8 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func recordClosedTab(_ tab: OpenTab) {
-        let std = tab.fileURL.standardizedFileURL
-        recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == std }
+        let tabCanon = Self.canonicalPath(tab.fileURL)
+        recentlyClosedTabs.removeAll { Self.canonicalPath($0.fileURL) == tabCanon }
         recentlyClosedTabs.insert(
             ClosedTabRecord(
                 fileURL: tab.fileURL,
@@ -963,8 +964,8 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func moveTabToFront(_ tabID: URL) {
-        let stdID = tabID.standardizedFileURL
-        guard let idx = openTabs.firstIndex(where: { $0.id == stdID || $0.id == tabID }) else {
+        let targetCanon = Self.canonicalPath(tabID)
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID || Self.canonicalPath($0.fileURL) == targetCanon }) else {
             return
         }
         let tab = openTabs.remove(at: idx)
@@ -1078,7 +1079,7 @@ public final class WorkspaceManager: ObservableObject {
         let canonicalRel = String(targetCanon.dropFirst(rootPrefix.count))
         guard !AgentContextSecretGuard.isSensitivePath(canonicalRel),
               !AgentContextSecretGuard.isSensitivePath(targetCanon) else { return false }
-        let tab = openTabs.first { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }
+        let tab = openTabs.first { Self.canonicalPath($0.fileURL) == targetCanon }
         if let tab, tab.isReadOnlyLargeFile || tab.requiresDiskReview {
             return false
         }
@@ -1096,7 +1097,7 @@ public final class WorkspaceManager: ObservableObject {
             reportSaveError(error, at: targetURL)
             return false
         }
-        if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+        if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
             pendingAutoSaves[openTabs[idx].id]?.cancel()
             pendingAutoSaves[openTabs[idx].id] = nil
             openTabs[idx].content = newContent
@@ -1182,8 +1183,11 @@ public final class WorkspaceManager: ObservableObject {
         }
         guard let rel = sanitizedSafeRelativePath(edit.relativePath) else { return false }
         let target = rootURL.appendingPathComponent(rel)
-        guard canonicalPath(target).hasPrefix(canonicalPath(rootURL) + "/") else { return false }
-        let tab = openTabs.first { $0.fileURL.standardizedFileURL == target.standardizedFileURL }
+        let rootCanon = canonicalPath(rootURL)
+        let rootPrefix = rootCanon == "/" ? "/" : (rootCanon + "/")
+        let targetCanon = canonicalPath(target)
+        guard targetCanon.hasPrefix(rootPrefix) else { return false }
+        let tab = openTabs.first { Self.canonicalPath($0.fileURL) == targetCanon }
         do {
             try TextFileTransaction.validate(at: target, expected: edit.newContent,
                                              buffer: tab?.content, savedBuffer: tab?.savedContent)
@@ -1251,12 +1255,20 @@ public final class WorkspaceManager: ObservableObject {
         let rootFileType = rootExists ? (UInt32(rootStat.st_mode) & UInt32(S_IFMT)) : 0
         let isRootSymlink = rootExists && rootFileType == UInt32(S_IFLNK)
         let isDir = rootExists && rootFileType == UInt32(S_IFDIR)
-        let path = url.standardizedFileURL.path
-        let prefix = path + "/"
-        let insideRel = relativePathIfInsideRoot(url)
+        let targetCanon: String
+        if isRootSymlink {
+            let parentCanon = Self.canonicalPath(url.deletingLastPathComponent())
+            let parentPrefix = parentCanon == "/" ? "/" : (parentCanon + "/")
+            targetCanon = parentPrefix + url.lastPathComponent
+        } else {
+            targetCanon = Self.canonicalPath(url)
+        }
+        let targetPrefix = targetCanon == "/" ? "/" : (targetCanon + "/")
+        let insideRel = isRootSymlink ? nil : relativePathIfInsideRoot(url)
         var ghosts: [String: String] = [:]
         func capture(_ file: URL) {
-            if let buffer = openTabs.first(where: { $0.fileURL.standardizedFileURL == file.standardizedFileURL })?.content {
+            let fileCanon = Self.canonicalPath(file)
+            if let buffer = openTabs.first(where: { Self.canonicalPath($0.fileURL) == fileCanon })?.content {
                 ghosts[relativePath(for: file)] = buffer
             } else if let text = readTextWithEncodingFallback(from: file, maxBytes: 511_999) {
                 ghosts[relativePath(for: file)] = text
@@ -1279,6 +1291,14 @@ public final class WorkspaceManager: ObservableObject {
         } else if rootFileType == UInt32(S_IFREG) {
             capture(url)
         }
+        let matchingTabIDs = Set(openTabs.compactMap { tab -> URL? in
+            let tabCanon = Self.canonicalPath(tab.fileURL)
+            return (tabCanon == targetCanon || tabCanon.hasPrefix(targetPrefix)) ? tab.id : nil
+        })
+        let matchingClosedIndices = Set(recentlyClosedTabs.indices.filter { idx in
+            let closedCanon = Self.canonicalPath(recentlyClosedTabs[idx].fileURL)
+            return closedCanon == targetCanon || closedCanon.hasPrefix(targetPrefix)
+        })
         do {
             // External deletion is a separately reviewed Files/iCloud operation.
             try FileManager.default.removeItem(at: url)
@@ -1288,10 +1308,21 @@ public final class WorkspaceManager: ObservableObject {
         }
         deletedGhostContents.merge(ghosts) { _, latest in latest }
         saveDeletedGhostsMeta()
-        openTabs.removeAll { $0.fileURL.standardizedFileURL.path == path || $0.fileURL.standardizedFileURL.path.hasPrefix(prefix) }
-        recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL.path == path || $0.fileURL.standardizedFileURL.path.hasPrefix(prefix) }
+        openTabs.removeAll { tab in
+            if matchingTabIDs.contains(tab.id) { return true }
+            let tabCanon = Self.canonicalPath(tab.fileURL)
+            return tabCanon == targetCanon || tabCanon.hasPrefix(targetPrefix)
+        }
+        recentlyClosedTabs = recentlyClosedTabs.enumerated().compactMap { idx, rec in
+            if matchingClosedIndices.contains(idx) { return nil }
+            let closedCanon = Self.canonicalPath(rec.fileURL)
+            return (closedCanon == targetCanon || closedCanon.hasPrefix(targetPrefix)) ? nil : rec
+        }
         if let active = activeTabID, !openTabs.contains(where: { $0.id == active }) { activeTabID = openTabs.last?.id }
-        for key in externalSingleFileURLs.keys.filter({ $0 == path || $0.hasPrefix(prefix) }) {
+        for key in externalSingleFileURLs.keys.filter({
+            let keyCanon = Self.canonicalPath(URL(fileURLWithPath: $0))
+            return $0 == targetCanon || $0.hasPrefix(targetPrefix) || keyCanon == targetCanon || keyCanon.hasPrefix(targetPrefix)
+        }) {
             if let entry = externalSingleFileURLs.removeValue(forKey: key), entry.hasScope { entry.url.stopAccessingSecurityScopedResource() }
         }
         reloadTree()
@@ -1338,9 +1369,10 @@ public final class WorkspaceManager: ObservableObject {
         reloadTree()
     }
 
-    public func renameItem(at url: URL, to newName: String) {
-        guard !isApplyingAgentCheckpoint else { return }
-        guard saveAllTabs() else { return }
+    @discardableResult
+    public func renameItem(at url: URL, to newName: String) -> Bool {
+        guard !isApplyingAgentCheckpoint else { return false }
+        guard saveAllTabs() else { return false }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed != ".",
@@ -1348,50 +1380,51 @@ public final class WorkspaceManager: ObservableObject {
               trimmed != url.lastPathComponent,
               !trimmed.contains("/"),
               !trimmed.contains("\\"),
-              !trimmed.contains("\0") else { return }
+              !trimmed.contains("\0") else { return false }
 
         var srcStat = Darwin.stat()
-        guard Darwin.lstat(url.path, &srcStat) == 0 else { return }
+        guard Darwin.lstat(url.path, &srcStat) == 0 else { return false }
         let srcType = UInt32(srcStat.st_mode) & UInt32(S_IFMT)
-        guard srcType != UInt32(S_IFLNK) else { return }
+        guard srcType != UInt32(S_IFLNK) else { return false }
         let isDir = (srcType == UInt32(S_IFDIR))
 
         let rootCanon = canonicalPath(rootURL)
         let rootPrefix = rootCanon == "/" ? "/" : (rootCanon + "/")
         let srcCanon = canonicalPath(url)
-        guard srcCanon.hasPrefix(rootPrefix) else { return }
+        guard srcCanon.hasPrefix(rootPrefix) else { return false }
         let srcRel = String(srcCanon.dropFirst(rootPrefix.count))
-        guard !Self.hasSymlinkInRelativeChain(srcRel, under: rootURL) else { return }
+        guard !Self.hasSymlinkInRelativeChain(srcRel, under: rootURL) else { return false }
         if let srcLexRel = lexicalRelativePathIfUnderRoot(url),
            Self.hasSymlinkInRelativeChain(srcLexRel, under: rootURL) {
-            return
+            return false
         }
 
         let parentURL = url.deletingLastPathComponent()
-        guard !Self.isSymbolicLinkViaLstat(parentURL.path) else { return }
+        guard !Self.isSymbolicLinkViaLstat(parentURL.path) else { return false }
         let dest = parentURL.appendingPathComponent(trimmed)
         let destCanon = canonicalPath(dest)
-        guard destCanon.hasPrefix(rootPrefix) else { return }
+        guard destCanon.hasPrefix(rootPrefix) else { return false }
         let destRel = String(destCanon.dropFirst(rootPrefix.count))
-        guard !Self.hasSymlinkInRelativeChain(destRel, under: rootURL) else { return }
+        guard !Self.hasSymlinkInRelativeChain(destRel, under: rootURL) else { return false }
         if let destLexRel = lexicalRelativePathIfUnderRoot(dest),
            Self.hasSymlinkInRelativeChain(destLexRel, under: rootURL) {
-            return
+            return false
         }
 
         let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
         if !isCaseOnlyRename && (Self.lstatFileType(atPath: dest.path) != nil || FileManager.default.fileExists(atPath: dest.path)) {
             reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
-            return
+            return false
         }
         if isCaseOnlyRename && Self.isSymbolicLinkViaLstat(dest.path) {
-            return
+            return false
         }
-        let oldStd = url.standardizedFileURL.path
-        let oldPrefix = oldStd + "/"
+        let oldCanon = srcCanon
+        let oldPrefix = oldCanon == "/" ? "/" : (oldCanon + "/")
         let oldRel = relativePath(for: url)
-        let newRel = relativePath(for: dest)
         let insideOldBeforeMove = relativePathIfInsideRoot(url)
+        let oldTabCanons = openTabs.map { Self.canonicalPath($0.fileURL) }
+        let oldClosedTabCanons = recentlyClosedTabs.map { Self.canonicalPath($0.fileURL) }
 
         do {
             if isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
@@ -1407,6 +1440,8 @@ public final class WorkspaceManager: ObservableObject {
             } else {
                 try FileManager.default.moveItem(at: url, to: dest)
             }
+            let newRel = relativePath(for: dest)
+            let finalDestCanon = Self.canonicalPath(dest)
             if isDir {
                 let oldBaselinePrefix = oldRel + "/"
                 let matchingBaseKeys = baselineSnapshots.keys.filter { $0 == oldRel || $0.hasPrefix(oldBaselinePrefix) }
@@ -1427,11 +1462,24 @@ public final class WorkspaceManager: ObservableObject {
                 }
                 if !matchingGhostKeys.isEmpty { saveDeletedGhostsMeta() }
 
+                let matchingExternalKeys = externalSingleFileURLs.keys.filter {
+                    let keyCanon = Self.canonicalPath(URL(fileURLWithPath: $0))
+                    return $0 == oldCanon || $0.hasPrefix(oldPrefix) || keyCanon == oldCanon || keyCanon.hasPrefix(oldPrefix)
+                }
+                for k in matchingExternalKeys {
+                    if let entry = externalSingleFileURLs.removeValue(forKey: k) {
+                        let baseKey = (k == oldCanon || k.hasPrefix(oldPrefix)) ? k : Self.canonicalPath(URL(fileURLWithPath: k))
+                        let tail = String(baseKey.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let newKey = tail.isEmpty ? finalDestCanon : Self.canonicalPath(dest.appendingPathComponent(tail))
+                        externalSingleFileURLs[newKey] = entry
+                    }
+                }
+
                 let oldActiveID = activeTabID
                 for idx in openTabs.indices {
-                    let tPath = openTabs[idx].fileURL.standardizedFileURL.path
-                    if tPath == oldStd || tPath.hasPrefix(oldPrefix) {
-                        let tail = String(tPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let tPath = oldTabCanons[idx]
+                    if tPath == oldCanon || tPath.hasPrefix(oldPrefix) {
+                        let tail = String(tPath.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                         let newTabURL = tail.isEmpty ? dest : dest.appendingPathComponent(tail)
                         let oldTab = openTabs[idx]
                         var replacement = OpenTab(
@@ -1454,9 +1502,9 @@ public final class WorkspaceManager: ObservableObject {
                     }
                 }
                 for idx in recentlyClosedTabs.indices {
-                    let rPath = recentlyClosedTabs[idx].fileURL.standardizedFileURL.path
-                    if rPath == oldStd || rPath.hasPrefix(oldPrefix) {
-                        let tail = String(rPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let rPath = oldClosedTabCanons[idx]
+                    if rPath == oldCanon || rPath.hasPrefix(oldPrefix) {
+                        let tail = String(rPath.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                         let newRecURL = tail.isEmpty ? dest : dest.appendingPathComponent(tail)
                         let oldRec = recentlyClosedTabs[idx]
                         recentlyClosedTabs[idx] = ClosedTabRecord(
@@ -1478,10 +1526,10 @@ public final class WorkspaceManager: ObservableObject {
                     deletedGhostContents[newRel] = ghostVal
                     saveDeletedGhostsMeta()
                 }
-                if let entry = externalSingleFileURLs.removeValue(forKey: oldStd) {
-                    externalSingleFileURLs[dest.standardizedFileURL.path] = entry
+                if let entry = externalSingleFileURLs.removeValue(forKey: oldCanon) {
+                    externalSingleFileURLs[finalDestCanon] = entry
                 }
-                if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+                if let idx = openTabs.indices.first(where: { oldTabCanons[$0] == oldCanon }) {
                     let oldTab = openTabs[idx]
                     let wasActive = (activeTabID == oldTab.id)
                     openTabs.remove(at: idx)
@@ -1501,7 +1549,7 @@ public final class WorkspaceManager: ObservableObject {
                     openTabs.insert(updated, at: idx)
                     if wasActive { activeTabID = updated.id }
                 }
-                for idx in recentlyClosedTabs.indices where recentlyClosedTabs[idx].fileURL.standardizedFileURL == url.standardizedFileURL {
+                for idx in recentlyClosedTabs.indices where oldClosedTabCanons[idx] == oldCanon {
                     let oldRec = recentlyClosedTabs[idx]
                     recentlyClosedTabs[idx] = ClosedTabRecord(
                         fileURL: dest,
@@ -1523,7 +1571,11 @@ public final class WorkspaceManager: ObservableObject {
                let insideNew = relativePathIfInsideRoot(dest) ?? (newRel.isEmpty ? nil : newRel) {
                 onWorkspaceMutation?(.renameItem(oldRelativePath: insideOld, newRelativePath: insideNew, isDirectory: isDir))
             }
-        } catch { reportSaveError(error, at: url) }
+            return true
+        } catch {
+            reportSaveError(error, at: url)
+            return false
+        }
     }
 
     private func stableShortHash(_ input: String) -> String {
@@ -1564,11 +1616,12 @@ public final class WorkspaceManager: ObservableObject {
 
         let fm = FileManager.default
         let docsCanonical = canonicalPath(documentsDirectory)
+        let docsPrefix = docsCanonical == "/" ? "/" : (docsCanonical + "/")
         let targetCanonical = canonicalPath(externalURL)
         let rawFolderName = externalURL.lastPathComponent
         let safeFolderName = rawFolderName.isEmpty ? "ExternalProject" : rawFolderName
 
-        if targetCanonical == docsCanonical || targetCanonical.hasPrefix(docsCanonical + "/") {
+        if targetCanonical == docsCanonical || targetCanonical.hasPrefix(docsPrefix) {
             // Already inside Documents/ container -> full direct R/W
             if hasSecurityScope {
                 externalURL.stopAccessingSecurityScopedResource()
@@ -1601,7 +1654,7 @@ public final class WorkspaceManager: ObservableObject {
                 self.externalMirroredFolderURL = nil
                 self.externalMirrorHasSecurityScope = false
                 // The retained scope is owned separately; no legacy automatic write-back.
-                self.externalSingleFileURLs[externalURL.standardizedFileURL.path] = (externalURL, acquiredScope)
+                self.externalSingleFileURLs[targetCanonical] = (externalURL, acquiredScope)
                 self.directScopedRootURL = nil
                 self.directRootHasSecurityScope = false
             } else {
@@ -1635,7 +1688,7 @@ public final class WorkspaceManager: ObservableObject {
         if let previous = try? continuityStore.load(key: editorSessionKey) {
             _ = restoreEditorSession(previous, reopenRoot: false)
         } else { openPreferredEntryFile() }
-        if !targetCanonical.hasPrefix(docsCanonical + "/"), targetCanonical != docsCanonical {
+        if !targetCanonical.hasPrefix(docsPrefix), targetCanonical != docsCanonical {
             registerFileProviderLink(local: rootURL, source: externalURL, folder: true)
         }
         lastFolderOpenError = nil
@@ -1651,6 +1704,12 @@ public final class WorkspaceManager: ObservableObject {
 
     @discardableResult
     public func importCopiedItemsIntoProjectFolder(folderName rawName: String, resources: [PickedDocumentResource]) -> URL? {
+        guard !isApplyingAgentCheckpoint else {
+            for res in resources where res.hasSecurityScope {
+                res.url.stopAccessingSecurityScopedResource()
+            }
+            return nil
+        }
         guard !resources.isEmpty else { return nil }
         if resources.count == 1, resources[0].url.pathExtension.lowercased() == "zip" {
             let ok = importAndOpenZip(from: resources[0].url, hasSecurityScope: resources[0].hasSecurityScope)
@@ -1757,6 +1816,7 @@ public final class WorkspaceManager: ObservableObject {
                 zipURL.stopAccessingSecurityScopedResource()
             }
         }
+        guard !isApplyingAgentCheckpoint else { return false }
         guard saveAllTabs() else { return false }
         guard flushEditorSession() else { return false }
         continuityPaused = true
@@ -1839,10 +1899,12 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         let docsCanonical = canonicalPath(documentsDirectory)
+        let docsPrefix = docsCanonical == "/" ? "/" : (docsCanonical + "/")
         let inboxCanonical = canonicalPath(documentsDirectory.appendingPathComponent("Inbox", isDirectory: true))
+        let inboxPrefix = inboxCanonical == "/" ? "/" : (inboxCanonical + "/")
         let targetCanonical = canonicalPath(externalURL)
-        let isInboxURL = targetCanonical.hasPrefix(inboxCanonical + "/")
-        if !isTemporaryCopy && !isInboxURL && targetCanonical.hasPrefix(docsCanonical + "/") {
+        let isInboxURL = targetCanonical.hasPrefix(inboxPrefix)
+        if !isTemporaryCopy && !isInboxURL && targetCanonical.hasPrefix(docsPrefix) {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
             reloadTree()
             openFile(at: externalURL)
@@ -1908,13 +1970,14 @@ public final class WorkspaceManager: ObservableObject {
             try? FileManager.default.removeItem(at: externalURL)
         }
 
+        let destCanon = Self.canonicalPath(dest)
         if isTemporaryCopy || isInboxURL {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
         } else {
-            let destKey = dest.standardizedFileURL.path
+            let destKey = destCanon
             if let oldEntry = externalSingleFileURLs[destKey],
                oldEntry.hasScope,
-               oldEntry.url.standardizedFileURL != externalURL.standardizedFileURL {
+               Self.canonicalPath(oldEntry.url) != targetCanonical {
                 oldEntry.url.stopAccessingSecurityScopedResource()
             }
             externalSingleFileURLs[destKey] = (url: externalURL, hasScope: actualScope)
@@ -1922,7 +1985,7 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         reloadTree()
-        if let existingIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == dest.standardizedFileURL }) {
+        if let existingIdx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == destCanon }) {
             let refreshed = readTextWithEncodingFallback(from: dest) ?? openTabs[existingIdx].content
             openTabs[existingIdx].content = refreshed
             openTabs[existingIdx].savedContent = refreshed
@@ -2319,8 +2382,7 @@ public final class WorkspaceManager: ObservableObject {
             let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
             if vals?.isSymbolicLink == true { continue }
             if let fileSize = vals?.fileSize, fileSize > Self.maxEditableFileBytes { continue }
-            let stdURL = fileURL.standardizedFileURL
-            let openTab = openTabs.first(where: { $0.fileURL.standardizedFileURL == stdURL })
+            let openTab = openTabs.first(where: { Self.canonicalPath($0.fileURL) == fileCanon })
             if openTab?.isReadOnlyLargeFile == true { continue }
             let bufferContent = openTab?.content
             guard let content = bufferContent ?? readTextWithEncodingFallback(from: fileURL) else { continue }
@@ -2374,8 +2436,7 @@ public final class WorkspaceManager: ObservableObject {
                 || (relCheck.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false) {
                 continue
             }
-            let stdURL = fileURL.standardizedFileURL
-            let openIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == stdURL })
+            let openIdx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == fileCanon })
             if let openIdx, openTabs[openIdx].isReadOnlyLargeFile || openTabs[openIdx].requiresDiskReview {
                 continue
             }
@@ -2473,12 +2534,13 @@ public final class WorkspaceManager: ObservableObject {
         }
         guard isSafeRelativeSyncPath(rel) else { return }
         let targetURL = rootURL.appendingPathComponent(rel)
+        let targetCanon = Self.canonicalPath(targetURL)
         let prevSuppression = suppressOutboundSyncEvents
         suppressOutboundSyncEvents = true
         defer { suppressOutboundSyncEvents = prevSuppression }
 
         if recordConflictTimeline {
-            if let openIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }),
+            if let openIdx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }),
                openTabs[openIdx].isDirty,
                openTabs[openIdx].content != content {
                 FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: openTabs[openIdx].content, label: "PC Sync Conflict Backup")
@@ -2496,7 +2558,7 @@ public final class WorkspaceManager: ObservableObject {
         }
         deletedGhostContents.removeValue(forKey: rel)
 
-        if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+        if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
             let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
             pendingAutoSaves[openTabs[idx].id]?.cancel()
             pendingAutoSaves[openTabs[idx].id] = nil
@@ -2549,16 +2611,19 @@ public final class WorkspaceManager: ObservableObject {
         guard saveAllTabs() else { return }
 
         try? FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if srcURL.deletingLastPathComponent().standardizedFileURL == dstURL.deletingLastPathComponent().standardizedFileURL {
+        if Self.canonicalPath(srcURL.deletingLastPathComponent()) == Self.canonicalPath(dstURL.deletingLastPathComponent()) {
             renameItem(at: srcURL, to: dstURL.lastPathComponent)
         } else {
             let isDir = (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            let oldStd = srcURL.standardizedFileURL.path
-            let oldPrefix = oldStd + "/"
+            let oldCanon = Self.canonicalPath(srcURL)
+            let oldPrefix = oldCanon == "/" ? "/" : (oldCanon + "/")
+            let oldTabCanons = openTabs.map { Self.canonicalPath($0.fileURL) }
+            let oldClosedTabCanons = recentlyClosedTabs.map { Self.canonicalPath($0.fileURL) }
             do {
                 let dstCanon = Self.canonicalPath(dstURL)
-                if Self.canonicalPath(srcURL) == dstCanon { return }
+                if oldCanon == dstCanon { return }
                 try TextFileTransaction.moveWithoutReplacing(from: srcURL, to: dstURL)
+                let finalDstCanon = Self.canonicalPath(dstURL)
                 rebaseFileProviderLinks(from: srcURL, to: dstURL)
                 if isDir {
                     let oldBasePrefix = oldRelativePath + "/"
@@ -2580,10 +2645,23 @@ public final class WorkspaceManager: ObservableObject {
                     }
                     if !ghostKeys.isEmpty { saveDeletedGhostsMeta() }
 
+                    let matchingExternalKeys = externalSingleFileURLs.keys.filter {
+                        let keyCanon = Self.canonicalPath(URL(fileURLWithPath: $0))
+                        return $0 == oldCanon || $0.hasPrefix(oldPrefix) || keyCanon == oldCanon || keyCanon.hasPrefix(oldPrefix)
+                    }
+                    for k in matchingExternalKeys {
+                        if let entry = externalSingleFileURLs.removeValue(forKey: k) {
+                            let baseKey = (k == oldCanon || k.hasPrefix(oldPrefix)) ? k : Self.canonicalPath(URL(fileURLWithPath: k))
+                            let tail = String(baseKey.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                            let newKey = tail.isEmpty ? finalDstCanon : Self.canonicalPath(dstURL.appendingPathComponent(tail))
+                            externalSingleFileURLs[newKey] = entry
+                        }
+                    }
+
                     for idx in openTabs.indices {
-                        let tPath = openTabs[idx].fileURL.standardizedFileURL.path
-                        if tPath == oldStd || tPath.hasPrefix(oldPrefix) {
-                            let tail = String(tPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let tPath = oldTabCanons[idx]
+                        if tPath == oldCanon || tPath.hasPrefix(oldPrefix) {
+                            let tail = String(tPath.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                             let newTabURL = tail.isEmpty ? dstURL : dstURL.appendingPathComponent(tail)
                             let oldTab = openTabs[idx]
                             var updated = OpenTab(
@@ -2604,9 +2682,9 @@ public final class WorkspaceManager: ObservableObject {
                         }
                     }
                     for idx in recentlyClosedTabs.indices {
-                        let rPath = recentlyClosedTabs[idx].fileURL.standardizedFileURL.path
-                        if rPath == oldStd || rPath.hasPrefix(oldPrefix) {
-                            let tail = String(rPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let rPath = oldClosedTabCanons[idx]
+                        if rPath == oldCanon || rPath.hasPrefix(oldPrefix) {
+                            let tail = String(rPath.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                             let newRecURL = tail.isEmpty ? dstURL : dstURL.appendingPathComponent(tail)
                             let oldRec = recentlyClosedTabs[idx]
                             recentlyClosedTabs[idx] = ClosedTabRecord(
@@ -2628,10 +2706,10 @@ public final class WorkspaceManager: ObservableObject {
                         deletedGhostContents[newRelativePath] = ghostVal
                         saveDeletedGhostsMeta()
                     }
-                    if let entry = externalSingleFileURLs.removeValue(forKey: oldStd) {
-                        externalSingleFileURLs[dstURL.standardizedFileURL.path] = entry
+                    if let entry = externalSingleFileURLs.removeValue(forKey: oldCanon) {
+                        externalSingleFileURLs[finalDstCanon] = entry
                     }
-                    if let oldIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == srcURL.standardizedFileURL }) {
+                    if let oldIdx = openTabs.indices.first(where: { oldTabCanons[$0] == oldCanon }) {
                         let oldTab = openTabs[oldIdx]
                         var updated = OpenTab(
                             fileURL: dstURL,
@@ -2649,7 +2727,7 @@ public final class WorkspaceManager: ObservableObject {
                         openTabs[oldIdx] = updated
                         if activeTabID == oldTab.id { activeTabID = updated.id }
                     }
-                    for idx in recentlyClosedTabs.indices where recentlyClosedTabs[idx].fileURL.standardizedFileURL == srcURL.standardizedFileURL {
+                    for idx in recentlyClosedTabs.indices where oldClosedTabCanons[idx] == oldCanon {
                         let oldRec = recentlyClosedTabs[idx]
                         recentlyClosedTabs[idx] = ClosedTabRecord(
                             fileURL: dstURL,
@@ -2701,7 +2779,8 @@ public final class WorkspaceManager: ObservableObject {
         for (rel, content) in files {
             guard isSafeRelativeSyncPath(rel) else { continue }
             let targetURL = rootURL.appendingPathComponent(rel)
-            if let existing = openTabs.first(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL })?.content
+            let targetCanon = Self.canonicalPath(targetURL)
+            if let existing = openTabs.first(where: { Self.canonicalPath($0.fileURL) == targetCanon })?.content
                 ?? readTextWithEncodingFallback(from: targetURL),
                existing != content {
                 FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: existing, label: "PC Sync Pull")
@@ -2713,7 +2792,7 @@ public final class WorkspaceManager: ObservableObject {
                 reportSaveError(error, at: targetURL)
                 continue
             }
-            if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+            if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
                 let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
                 pendingAutoSaves[openTabs[idx].id]?.cancel()
                 pendingAutoSaves[openTabs[idx].id] = nil
@@ -3057,7 +3136,7 @@ extension WorkspaceManager {
             var stale = false
             let url = try URL(resolvingBookmarkData: bookmark, options: .withoutUI, relativeTo: nil, bookmarkDataIsStale: &stale)
             let scoped = url.startAccessingSecurityScopedResource()
-            let key = url.standardizedFileURL.path
+            let key = Self.canonicalPath(url)
             if root {
                 directScopedRootURL = url
                 directRootHasSecurityScope = scoped
@@ -3211,7 +3290,7 @@ extension WorkspaceManager {
 
     private func reviewBuffers(path: String, url: URL, recovery: Bool = false) -> [EditorReviewBuffer] {
         let canonical = Self.canonicalPath(url)
-        let prefix = canonical + "/"
+        let prefix = canonical == "/" ? "/" : (canonical + "/")
         return openTabs.filter { Self.canonicalPath($0.fileURL) == canonical || Self.canonicalPath($0.fileURL).hasPrefix(prefix) }.map { tab in
             EditorReviewBuffer(path: recovery ? path : relativePath(for: tab.fileURL), text: tab.content)
         }.sorted { $0.path < $1.path }
@@ -3219,10 +3298,11 @@ extension WorkspaceManager {
 
     private func normalizeReviewedTabs(_ url: URL) throws {
         let canonical = Self.canonicalPath(url)
+        let prefix = canonical == "/" ? "/" : (canonical + "/")
         for index in openTabs.indices {
             let old = openTabs[index]
             let path = Self.canonicalPath(old.fileURL)
-            guard path == canonical || path.hasPrefix(canonical + "/") else { continue }
+            guard path == canonical || path.hasPrefix(prefix) else { continue }
             let target = try ProjectFileAccess.target(relativePath(for: old.fileURL), root: rootURL)
             guard target != old.fileURL else { continue }
             var replacement = OpenTab(fileURL: target, content: old.content, languageOverride: old.languageOverride, isPinned: old.isPinned)
@@ -3232,7 +3312,11 @@ extension WorkspaceManager {
             replacement.isRecoveredDraft = old.isRecoveredDraft
             replacement.recoveryDiskBaseline = old.recoveryDiskBaseline
             replacement.requiresDiskReview = old.requiresDiskReview
-            if let scoped = externalSingleFileURLs.removeValue(forKey: old.fileURL.path) { externalSingleFileURLs[target.path] = scoped }
+            let targetKey = Self.canonicalPath(target)
+            if let scoped = externalSingleFileURLs.removeValue(forKey: path)
+                ?? (old.fileURL.path != path ? externalSingleFileURLs.removeValue(forKey: old.fileURL.path) : nil) {
+                externalSingleFileURLs[targetKey] = scoped
+            }
             pendingAutoSaves[old.id]?.cancel()
             pendingAutoSaves[old.id] = nil
             openTabs[index] = replacement
@@ -3421,7 +3505,8 @@ extension WorkspaceManager {
         guard !fileProviderLinks.contains(where: { !$0.isFolder && $0.local == editorResource(local) }) else { return }
         for folder in fileProviderLinks where folder.isFolder {
             guard let base = try? resolveEditorResource(folder.local, root: true) else { continue }
-            let prefix = Self.canonicalPath(base) + "/"
+            let baseCanon = Self.canonicalPath(base)
+            let prefix = baseCanon == "/" ? "/" : (baseCanon + "/")
             let path = Self.canonicalPath(local)
             guard path.hasPrefix(prefix) else { continue }
             let relative = String(path.dropFirst(prefix.count))
@@ -3443,10 +3528,11 @@ extension WorkspaceManager {
 
     private func rebaseFileProviderLinks(from old: URL, to new: URL) {
         let path = Self.canonicalPath(old)
+        let pathPrefix = path == "/" ? "/" : (path + "/")
         for index in fileProviderLinks.indices {
             guard let local = try? resolveEditorResource(fileProviderLinks[index].local, root: fileProviderLinks[index].isFolder) else { continue }
             let current = Self.canonicalPath(local)
-            guard current == path || current.hasPrefix(path + "/") else { continue }
+            guard current == path || current.hasPrefix(pathPrefix) else { continue }
             let tail = String(current.dropFirst(path.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             fileProviderLinks[index].local = editorResource(tail.isEmpty ? new : new.appendingPathComponent(tail))
         }

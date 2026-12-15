@@ -600,15 +600,11 @@ class BuildQueue:
                 unpin_set = job._pinned_blobs
                 job._pinned_blobs = set()
             if job.manifest is not None:
-                still_queued = any(
-                    j.manifest is not None and j.workspace_key == job.workspace_key
-                    for j in self.pending
-                )
                 still_running = any(
                     self.jobs.get(jid) and self.jobs[jid].manifest is not None and self.jobs[jid].workspace_key == job.workspace_key
                     for jid in self.running
                 )
-                if not still_queued and not still_running:
+                if not still_running:
                     self.active_ws_keys.discard(job.workspace_key)
             self.cond.notify_all()
         if unpin_set:

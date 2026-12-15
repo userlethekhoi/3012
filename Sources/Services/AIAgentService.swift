@@ -3357,7 +3357,7 @@ public final class AIAgentService: ObservableObject {
         }
 
         let relCWD = workspace.relativePath(for: cwd)
-        let displayDir = (cwd.standardizedFileURL == workspace.rootURL.standardizedFileURL) ? "." : relCWD
+        let displayDir = (WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(workspace.rootURL)) ? "." : relCWD
         onPrint("\u{001B}[36m[SCAN]\u{001B}[0m Reading files in \(displayDir) (Full Sandbox Access)...\n")
 
         let (scannedTree, scannedSnapshot) = collectDirectoryContext(cwd: cwd, workspace: workspace)
@@ -3633,7 +3633,7 @@ public final class AIAgentService: ObservableObject {
 
     private func resolveWorkspaceRelativePath(_ rawPath: String, cwd: URL, workspace: WorkspaceManager) -> String {
         let cleaned = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        if cwd.standardizedFileURL == workspace.rootURL.standardizedFileURL {
+        if WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(workspace.rootURL) {
             return cleaned
         }
         let relCWD = workspace.relativePath(for: cwd)

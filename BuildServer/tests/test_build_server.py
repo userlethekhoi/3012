@@ -301,6 +301,92 @@ class BuildServerPass6HardeningTests(unittest.TestCase):
         self.assertNotEqual(err_idx, -1, "SYNC_MJS_TEMPLATE must attach watcher.on(\"error\", ...)")
         self.assertIn("typeof watcher.on === \"function\"", template[watch_idx:err_idx])
 
+    def test_done_discards_active_ws_key_when_pending_job_cancelled_or_replaced(self):
+        with mock.patch.object(server, "CAS_STORE", self.cas):
+            # (a) job1 running on W, job2 queued on W, done(job1) -> cancel(job2) -> W released
+            job1, err = self.queue.submit(
+                uuid.uuid4().hex,
+                "device-ws-leak-cancel",
+                "127.0.0.1",
+                "rootless",
+                manifest={"projectName": "WsCancel", "files": []},
+                project_slug="WsCancel",
+            )
+            self.assertIsNone(err)
+            running1 = self.queue.next_job()
+            self.assertIs(running1, job1)
+            ws_cancel = job1.workspace_key
+            self.assertIn(ws_cancel, self.queue.active_ws_keys)
+
+            job2, err = self.queue.submit(
+                uuid.uuid4().hex,
+                "device-ws-leak-cancel",
+                "127.0.0.1",
+                "rootless",
+                manifest={"projectName": "WsCancel", "files": []},
+                project_slug="WsCancel",
+            )
+            self.assertIsNone(err)
+            self.assertEqual(job2.workspace_key, ws_cancel)
+
+            self.queue.done(job1)
+            self.assertNotIn(ws_cancel, self.queue.active_ws_keys)
+            # While job2 is still queued, try_acquire_workspace_lock still protects ws_cancel via self.pending
+            self.assertIsNone(self.queue.try_acquire_workspace_lock(ws_cancel))
+
+            self.queue.cancel(job2)
+            self.assertEqual(job2.state, "cancelled")
+            self.assertNotIn(ws_cancel, self.queue.active_ws_keys)
+            lk1 = self.queue.try_acquire_workspace_lock(ws_cancel)
+            self.assertIsNotNone(lk1)
+            lk1.release()
+
+            # (b) job1 running on W, job2 queued on W, done(job1) -> submit(job3 on W2) replacing job2 -> W released
+            job_r1, err = self.queue.submit(
+                uuid.uuid4().hex,
+                "device-ws-leak-replace",
+                "127.0.0.1",
+                "rootless",
+                manifest={"projectName": "WsOld", "files": []},
+                project_slug="WsOld",
+            )
+            self.assertIsNone(err)
+            running_r1 = self.queue.next_job()
+            self.assertIs(running_r1, job_r1)
+            ws_old = job_r1.workspace_key
+            self.assertIn(ws_old, self.queue.active_ws_keys)
+
+            job_r2, err = self.queue.submit(
+                uuid.uuid4().hex,
+                "device-ws-leak-replace",
+                "127.0.0.1",
+                "rootless",
+                manifest={"projectName": "WsOld", "files": []},
+                project_slug="WsOld",
+            )
+            self.assertIsNone(err)
+            self.assertEqual(job_r2.workspace_key, ws_old)
+
+            self.queue.done(job_r1)
+            self.assertNotIn(ws_old, self.queue.active_ws_keys)
+            self.assertIsNone(self.queue.try_acquire_workspace_lock(ws_old))
+
+            job_r3, err = self.queue.submit(
+                uuid.uuid4().hex,
+                "device-ws-leak-replace",
+                "127.0.0.1",
+                "rootless",
+                manifest={"projectName": "WsNew", "files": []},
+                project_slug="WsNew",
+            )
+            self.assertIsNone(err)
+            self.assertNotEqual(job_r3.workspace_key, ws_old)
+            self.assertEqual(job_r2.state, "cancelled")
+            self.assertNotIn(ws_old, self.queue.active_ws_keys)
+            lk2 = self.queue.try_acquire_workspace_lock(ws_old)
+            self.assertIsNotNone(lk2)
+            lk2.release()
+
 
 if __name__ == "__main__":
     unittest.main()

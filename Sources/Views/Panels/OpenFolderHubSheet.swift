@@ -64,7 +64,7 @@ public struct OpenFolderHubSheet: View {
 
                 Section {
                     ForEach(workspace.availableWorkspaces, id: \.path) { folderURL in
-                        let isActive = folderURL.standardizedFileURL.path == workspace.rootURL.standardizedFileURL.path
+                        let isActive = WorkspaceManager.canonicalPath(folderURL) == WorkspaceManager.canonicalPath(workspace.rootURL)
                         Button {
                             guard !BiometricVaultService.shared.isLocked else { return }
                             workspace.switchWorkspaceFolder(to: folderURL, hasSecurityScope: false)

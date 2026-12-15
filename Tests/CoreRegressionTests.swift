@@ -51,10 +51,11 @@ enum CoreRegressionTests {
         testV910Pass5HardeningRegressions()
         try testV911Pass6HardeningRegressions()
         try testV912Pass7HardeningRegressions()
+        try testV913Pass8HardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8260,5 +8261,173 @@ enum CoreRegressionTests {
                 "PCSyncCompanionScript exec_cmd must not unconditionally clear killTimer on shell exit"
             )
         }
+    }
+
+    static func testV913Pass8HardeningRegressions() throws {
+        // 1. AgentToolkitV3Core.parseTodoItems: Darwin/Linux NSNumber vs Bool strictness
+        let todoJSON = #"""
+        [
+          {"id": true, "title": "Fix 5 tests", "completed": 1},
+          {"id": 1, "title": "Real numeric id task", "completed": true},
+          {"id": false, "title": "Numeric done flag", "done": 1}
+        ]
+        """#
+        let parsedTodos = AgentToolkitV3Core.parseTodoItems(from: todoJSON)
+        precondition(parsedTodos.count == 3, "Expected 3 todo items")
+        precondition(parsedTodos[0].title == "Fix 5 tests")
+        precondition(parsedTodos[0].id == "todo-1" && parsedTodos[0].id != "1", "id: true must not coerce to \"1\"")
+        precondition(parsedTodos[0].status == .pending, "completed: 1 must stay .pending, not .done")
+        precondition(parsedTodos[1].id == "1", "Real numeric id 1 must parse as \"1\"")
+        precondition(parsedTodos[1].status == .done, "Real boolean completed: true must parse as .done")
+        precondition(parsedTodos[2].id == "todo-3" && parsedTodos[2].id != "0", "id: false must not coerce to \"0\"")
+        precondition(parsedTodos[2].status == .pending, "done: 1 must stay .pending, not .done")
+
+        // 2. LocalJWTClaims.decodeJWT & LocalChatGPTAccountsCheckParser.parse: strict exp & is_deactivated types
+        let jwtHeader = LocalAuthBase64URL.encode(Data(#"{"alg":"none","typ":"JWT"}"#.utf8))
+        let boolExpPayload = LocalAuthBase64URL.encode(
+            Data(#"{"sub":"u-bool","email":"bool@example.com","exp":true}"#.utf8)
+        )
+        guard let boolExpClaims = LocalJWTClaims.decodeJWT("\(jwtHeader).\(boolExpPayload).") else {
+            fatalError("LocalJWTClaims.decodeJWT must decode payload when exp is boolean")
+        }
+        precondition(boolExpClaims.expiresAt == nil, "JWT exp: true must yield expiresAt == nil")
+
+        let numericExpPayload = LocalAuthBase64URL.encode(
+            Data(#"{"sub":"u-num","email":"num@example.com","exp":1900000000}"#.utf8)
+        )
+        guard let numericExpClaims = LocalJWTClaims.decodeJWT("\(jwtHeader).\(numericExpPayload).") else {
+            fatalError("LocalJWTClaims.decodeJWT must decode numeric exp")
+        }
+        precondition(numericExpClaims.expiresAt == Date(timeIntervalSince1970: 1_900_000_000))
+
+        let accountsCheckJSON = #"""
+        {
+          "account_ordering": ["acct_num_flag", "acct_bool_flag"],
+          "accounts": {
+            "acct_num_flag": {
+              "account": {
+                "account_id": "acct_num_flag",
+                "name": "Numeric Flag WS",
+                "structure": "workspace",
+                "plan_type": "team",
+                "is_deactivated": 1
+              }
+            },
+            "acct_bool_flag": {
+              "account": {
+                "account_id": "acct_bool_flag",
+                "name": "Real Deactivated WS",
+                "structure": "workspace",
+                "plan_type": "team",
+                "is_deactivated": true
+              }
+            }
+          }
+        }
+        """#
+        let parsedAccounts = LocalChatGPTAccountsCheckParser.parse(Data(accountsCheckJSON.utf8))
+        precondition(parsedAccounts.count == 2)
+        precondition(parsedAccounts[0].id == "acct_num_flag")
+        precondition(parsedAccounts[0].isDeactivated == false, "is_deactivated: 1 must not coerce to true")
+        precondition(parsedAccounts[1].id == "acct_bool_flag")
+        precondition(parsedAccounts[1].isDeactivated == true, "is_deactivated: true must parse as true")
+
+        // 3. GitHubGistCore (GitProCore.swift): strict public/truncated booleans & size integer
+        let gistCoercionJSON = #"""
+        {
+          "id": "gist-pass8-coerce",
+          "description": "Strict JSON type check",
+          "public": 1,
+          "html_url": "https://gist.github.com/gist-pass8-coerce",
+          "updated_at": "2026-12-15T00:00:00Z",
+          "files": {
+            "main.swift": {
+              "filename": "main.swift",
+              "language": "Swift",
+              "size": true,
+              "raw_url": "https://gist.githubusercontent.com/raw/main.swift",
+              "content": "print(12345)",
+              "truncated": 1
+            }
+          }
+        }
+        """#
+        guard let coercedGist = GitHubGistCore.parseSingleGist(from: Data(gistCoercionJSON.utf8)) else {
+            fatalError("GitHubGistCore.parseSingleGist failed")
+        }
+        precondition(coercedGist.isPublic == false, "Gist public: 1 must not coerce to true")
+        precondition(coercedGist.files.count == 1)
+        precondition(coercedGist.files[0].isTruncated == false, "Gist truncated: 1 must not coerce to true")
+        precondition(
+            coercedGist.files[0].size == "print(12345)".utf8.count,
+            "Gist size: true must not coerce to 1 and should fall back to content byte count"
+        )
+
+        let gistValidJSON = #"""
+        [
+          {
+            "id": "gist-pass8-valid",
+            "description": "Valid Gist types",
+            "public": true,
+            "html_url": "https://gist.github.com/gist-pass8-valid",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "files": {
+              "a.txt": {
+                "filename": "a.txt",
+                "language": "Text",
+                "size": 1,
+                "raw_url": "https://gist.githubusercontent.com/raw/a.txt",
+                "content": "hello",
+                "truncated": true
+              }
+            }
+          }
+        ]
+        """#
+        let validGists = GitHubGistCore.parseGistList(from: Data(gistValidJSON.utf8))
+        precondition(validGists.count == 1)
+        precondition(validGists[0].isPublic == true)
+        precondition(validGists[0].files.count == 1)
+        precondition(validGists[0].files[0].isTruncated == true)
+        precondition(validGists[0].files[0].size == 1)
+
+        // 4. GitHubPRCore.parsePullRequests: strict draft boolean & number integer
+        let prTypesJSON = #"""
+        [
+          {
+            "id": 1001,
+            "number": true,
+            "title": "Boolean number PR must be rejected",
+            "state": "open",
+            "draft": false
+          },
+          {
+            "id": 1002,
+            "number": 42,
+            "title": "Numeric draft PR",
+            "state": "open",
+            "draft": 1,
+            "user": { "login": "octocat" },
+            "head": { "ref": "feat-pass8" },
+            "base": { "ref": "main" }
+          },
+          {
+            "id": 1003,
+            "number": 1,
+            "title": "Real number 1 and draft true PR",
+            "state": "open",
+            "draft": true,
+            "user": { "login": "octocat" },
+            "head": { "ref": "feat-valid" },
+            "base": { "ref": "main" }
+          }
+        ]
+        """#
+        let parsedPRs = GitHubPRCore.parsePullRequests(from: Data(prTypesJSON.utf8), owner: "o", repo: "r")
+        precondition(parsedPRs.count == 2, "PR with number: true must be dropped")
+        precondition(parsedPRs[0].id == 1002 && parsedPRs[0].number == 42)
+        precondition(parsedPRs[0].isDraft == false, "PR draft: 1 must not coerce to true")
+        precondition(parsedPRs[1].id == 1003 && parsedPRs[1].number == 1)
+        precondition(parsedPRs[1].isDraft == true, "PR draft: true must parse as true")
     }
 }

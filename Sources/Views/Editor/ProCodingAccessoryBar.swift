@@ -996,7 +996,7 @@ public final class ProCodingAccessoryBar: UIInputView {
                 return true
             }
 
-            if trimmedSnippet.hasPrefix(openTrim) && trimmedSnippet.hasSuffix(closeTrim) {
+            if trimmedSnippet.count >= openTrim.count + closeTrim.count, trimmedSnippet.hasPrefix(openTrim), trimmedSnippet.hasSuffix(closeTrim) {
                 var unwrapped = trimmedSnippet
                 if unwrapped.hasPrefix(openToken) {
                     unwrapped.removeFirst(openToken.count)

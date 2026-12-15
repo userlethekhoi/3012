@@ -1132,6 +1132,7 @@ public struct MainIDEWorkspaceView: View {
                 }
                 onDeviceAgent.activePlan = nil
                 onDeviceAgent.clearLiveTodoItems()
+                onDeviceAgent.clearLastRunSummary()
                 rootDropRunID &+= 1
                 rootDropImportTask?.cancel()
                 rootDropImportTask = nil

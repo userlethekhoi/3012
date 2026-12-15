@@ -1522,7 +1522,7 @@ public enum GitHubGistCore {
     private static func parseGistObject(_ dict: [String: Any], iso: ISO8601DateFormatter) -> GitHubGistItem? {
         guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
         let description = (dict["description"] as? String) ?? ""
-        let isPublic = (dict["public"] as? Bool) ?? false
+        let isPublic = strictJSONBool(dict["public"]) ?? false
         let htmlURL = (dict["html_url"] as? String) ?? "https://gist.github.com/\(id)"
         let dateStr = (dict["updated_at"] as? String) ?? (dict["created_at"] as? String)
         let updatedAt = dateStr.flatMap { iso.date(from: $0) } ?? Date()
@@ -1535,9 +1535,9 @@ public enum GitHubGistCore {
                 let filename = (fileObj["filename"] as? String) ?? key
                 let language = (fileObj["language"] as? String) ?? "Text"
                 let content = (fileObj["content"] as? String) ?? ""
-                let size = (fileObj["size"] as? Int) ?? content.utf8.count
+                let size = strictJSONInt(fileObj["size"]) ?? content.utf8.count
                 let rawURL = (fileObj["raw_url"] as? String) ?? ""
-                let isTruncated = (fileObj["truncated"] as? Bool) ?? false
+                let isTruncated = strictJSONBool(fileObj["truncated"]) ?? false
                 parsedFiles.append(GitHubGistFile(
                     filename: filename,
                     language: language,
@@ -1557,5 +1557,29 @@ public enum GitHubGistCore {
             updatedAt: updatedAt,
             files: parsedFiles
         )
+    }
+
+    private static func isJSONBool(_ value: Any) -> Bool {
+        #if os(Linux)
+        return value is Bool
+        #else
+        if let num = value as? NSNumber, type(of: num) == type(of: NSNumber(value: true)) {
+            return true
+        }
+        return false
+        #endif
+    }
+
+    private static func strictJSONBool(_ value: Any?) -> Bool? {
+        guard let value, !(value is NSNull), isJSONBool(value) else { return nil }
+        return value as? Bool
+    }
+
+    private static func strictJSONInt(_ value: Any?) -> Int? {
+        guard let value, !(value is NSNull), !isJSONBool(value) else { return nil }
+        if let i = value as? Int { return i }
+        if let i64 = value as? Int64 { return Int(exactly: i64) }
+        if let u64 = value as? UInt64 { return Int(exactly: u64) }
+        return nil
     }
 }

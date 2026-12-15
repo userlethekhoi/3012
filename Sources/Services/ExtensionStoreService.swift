@@ -58,6 +58,7 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
     private let stateLock = NSLock()
     private var _didBlockUnsafeRedirect = false
     private var _didConnectToNonPublicIP = false
+    private var _blockedRemoteIP: String?
     private var _didFinishMetrics = false
     private var _metricsWaiters: [CheckedContinuation<Bool, Never>] = []
 
@@ -67,15 +68,24 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         return _didBlockUnsafeRedirect || _didConnectToNonPublicIP
     }
 
+    var blockedRemoteIP: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _blockedRemoteIP
+    }
+
     private func markBlockedRedirect() {
         stateLock.lock()
         _didBlockUnsafeRedirect = true
         stateLock.unlock()
     }
 
-    private func markUnsafeRemoteIP() {
+    private func markUnsafeRemoteIP(_ reason: String) {
         stateLock.lock()
         _didConnectToNonPublicIP = true
+        if _blockedRemoteIP == nil {
+            _blockedRemoteIP = reason
+        }
         stateLock.unlock()
     }
 
@@ -122,7 +132,7 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
         if hasFinishedMetrics() { return true }
         if Task.isCancelled { return hasFinishedMetrics() }
         return await withTaskCancellationHandler {
@@ -178,14 +188,36 @@ private final class ExtensionStoreRedirectDelegate: NSObject, URLSessionTaskDele
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         defer { markMetricsFinished() }
+        var verifiedPeerCount = 0
         for tx in metrics.transactionMetrics {
-            if let remoteIP = tx.remoteAddress, !remoteIP.isEmpty {
-                if !ExtensionStoreService.isPublicRemoteIPAddress(remoteIP) {
-                    markUnsafeRemoteIP()
-                    task.cancel()
-                    return
-                }
+            if tx.resourceFetchType == .localCache {
+                markUnsafeRemoteIP("local-cache")
+                task.cancel()
+                return
             }
+            let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if remoteIP.isEmpty {
+                let isSyntheticUnconnected = (tx.resourceFetchType == .unknown)
+                    && tx.connectStartDate == nil
+                    && tx.domainLookupStartDate == nil
+                    && tx.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                markUnsafeRemoteIP("unverified-peer")
+                task.cancel()
+                return
+            }
+            if !ExtensionStoreService.isPublicRemoteIPAddress(remoteIP) {
+                markUnsafeRemoteIP(remoteIP)
+                task.cancel()
+                return
+            }
+            verifiedPeerCount += 1
+        }
+        if verifiedPeerCount == 0 {
+            markUnsafeRemoteIP("unverified-peer")
+            task.cancel()
         }
     }
 
@@ -218,6 +250,8 @@ public final class ExtensionStoreService: ObservableObject {
     @Published public private(set) var installingID: String?
     @Published public var storeMessage: String = "Kho Open VSX sẵn sàng — tải trực tiếp gói .vsix (Themes & Snippets) chuẩn VS Code."
 
+    private var searchGeneration: UInt64 = 0
+
     nonisolated private static let maxSearchResponseBytes = 5 * 1024 * 1024
     nonisolated private static let maxVSIXDownloadBytes = 25 * 1024 * 1024
     nonisolated private static let maxVSIXEntryCount = 2_000
@@ -247,10 +281,26 @@ public final class ExtensionStoreService: ObservableObject {
             clean = String(clean[..<pctIdx])
         }
         guard !clean.isEmpty else { return false }
-        if clean.contains(":") {
-            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(clean)]/")
+
+        var addr4 = in_addr()
+        if Darwin.inet_pton(AF_INET, clean, &addr4) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET, &addr4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(String(cString: buffer))/")
         }
-        return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://\(clean)/")
+
+        var addr6 = in6_addr()
+        if Darwin.inet_pton(AF_INET6, clean, &addr6) == 1 {
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard Darwin.inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return false
+            }
+            return OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL("https://[\(String(cString: buffer))]/")
+        }
+
+        return false
     }
 
     fileprivate nonisolated static func resolveAndValidatePublicHost(_ host: String) -> Bool {
@@ -320,6 +370,7 @@ public final class ExtensionStoreService: ObservableObject {
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false
         cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
@@ -348,7 +399,7 @@ public final class ExtensionStoreService: ObservableObject {
         req.timeoutInterval = 20
         req.setValue("3012-Mobile-IDE/9.0", forHTTPHeaderField: "User-Agent")
 
-        let (asyncBytes, response) = try await session.bytes(for: req)
+        let (asyncBytes, response) = try await session.bytes(for: req, delegate: delegate)
         if delegate.hasSecurityViolation {
             throw ExtensionStoreNetworkError.unsafeRedirectOrRemoteIP
         }
@@ -389,7 +440,7 @@ public final class ExtensionStoreService: ObservableObject {
         req.timeoutInterval = 30
         req.setValue("3012-Mobile-IDE/9.0", forHTTPHeaderField: "User-Agent")
 
-        let (asyncBytes, response) = try await session.bytes(for: req)
+        let (asyncBytes, response) = try await session.bytes(for: req, delegate: delegate)
         if delegate.hasSecurityViolation {
             throw ExtensionStoreNetworkError.unsafeRedirectOrRemoteIP
         }
@@ -615,11 +666,19 @@ public final class ExtensionStoreService: ObservableObject {
         ]
         guard let url = comps.url else { return }
 
+        searchGeneration &+= 1
+        let gen = searchGeneration
+
         isSearching = true
-        defer { isSearching = false }
+        defer {
+            if self.searchGeneration == gen {
+                self.isSearching = false
+            }
+        }
 
         do {
             let (data, _) = try await Self.fetchBoundedData(from: url, maxBytes: Self.maxSearchResponseBytes)
+            guard self.searchGeneration == gen else { return }
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let exts = root["extensions"] as? [[String: Any]] else { return }
 
@@ -643,13 +702,16 @@ public final class ExtensionStoreService: ObservableObject {
                     downloadVSIXURL: dl
                 ))
             }
+            guard self.searchGeneration == gen else { return }
             self.searchResults = items
         } catch {
+            guard self.searchGeneration == gen else { return }
             self.storeMessage = "Không kết nối được Open VSX: \(error.localizedDescription)"
         }
     }
 
     public func installVSIXExtension(_ item: OpenVSXExtensionItem, into preferences: EditorPreferences) async {
+        guard installingID == nil else { return }
         guard !BiometricVaultService.shared.isLocked else {
             storeMessage = L10n.tr(
                 "Đã hủy cài đặt vì ứng dụng đang bị khóa.",
@@ -665,7 +727,11 @@ public final class ExtensionStoreService: ObservableObject {
         }
         installingID = item.id
         storeMessage = "Đang tải và giải nén \(item.displayName).vsix..."
-        defer { installingID = nil }
+        defer {
+            if installingID == item.id {
+                installingID = nil
+            }
+        }
 
         do {
             let tempFile = try await Self.downloadVSIXToTempFile(from: dlURL, maxBytes: Self.maxVSIXDownloadBytes)

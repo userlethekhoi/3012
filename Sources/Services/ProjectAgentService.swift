@@ -90,7 +90,9 @@ public final class ProjectAgentService: ObservableObject {
         do {
             let changes = edits.map { ProjectFileChange(path: $0.relativePath, before: $0.previousContent, after: $0.newContent) }
             let checkpoint = try await repository.apply(changes: changes, label: "AI • \(edits.count) files", messageID: messageID, editIDs: edits.map(\.id))
-            workspace.finishCheckpointMutation(checkpoint.changes, restoring: false)
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(requestedRoot) {
+                workspace.finishCheckpointMutation(checkpoint.changes, restoring: false)
+            }
             for edit in edits { ai.markEditState(messageID: messageID, editID: edit.id, newState: .applied) }
             if self.root == root {
                 checkpoints = try await repository.checkpoints()
@@ -98,8 +100,10 @@ public final class ProjectAgentService: ObservableObject {
                 errorMessage = nil
             }
         } catch {
-            workspace.reloadOpenTabsFromDisk()
-            workspace.reloadTree()
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(requestedRoot) {
+                workspace.reloadOpenTabsFromDisk()
+                workspace.reloadTree()
+            }
             if self.root == root {
                 errorMessage = error.localizedDescription
                 checkpoints = (try? await repository.checkpoints()) ?? checkpoints
@@ -119,7 +123,9 @@ public final class ProjectAgentService: ObservableObject {
         defer { isApplying = false; workspace.endAgentCheckpoint() }
         do {
             let checkpoint = try await repository.restore(id)
-            workspace.finishCheckpointMutation(checkpoint.changes, restoring: true)
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(requestedRoot) {
+                workspace.finishCheckpointMutation(checkpoint.changes, restoring: true)
+            }
             if let messageID = checkpoint.messageID {
                 for editID in checkpoint.editIDs { ai.markEditState(messageID: messageID, editID: editID, newState: .pending) }
             }
@@ -129,8 +135,10 @@ public final class ProjectAgentService: ObservableObject {
                 errorMessage = nil
             }
         } catch {
-            workspace.reloadOpenTabsFromDisk()
-            workspace.reloadTree()
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(requestedRoot) {
+                workspace.reloadOpenTabsFromDisk()
+                workspace.reloadTree()
+            }
             if self.root == root { errorMessage = error.localizedDescription }
         }
     }
@@ -159,11 +167,15 @@ public final class ProjectAgentService: ObservableObject {
         defer { isApplying = false; workspace.endAgentCheckpoint() }
         do {
             let checkpoint = try await repository.apply(changes: changes, label: label, messageID: nil, editIDs: [])
-            workspace.finishCheckpointMutation(checkpoint.changes, restoring: false)
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(project) {
+                workspace.finishCheckpointMutation(checkpoint.changes, restoring: false)
+            }
             if root == project { checkpoints = try await repository.checkpoints() }
         } catch {
-            workspace.reloadOpenTabsFromDisk()
-            workspace.reloadTree()
+            if WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(project) {
+                workspace.reloadOpenTabsFromDisk()
+                workspace.reloadTree()
+            }
             if self.root == project {
                 self.checkpoints = (try? await repository.checkpoints()) ?? self.checkpoints
             }
