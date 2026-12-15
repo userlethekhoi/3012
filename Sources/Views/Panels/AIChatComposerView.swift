@@ -281,18 +281,14 @@ struct AIChatComposerView: View {
                     pendingImagesStrip
                 }
 
-                // Auto-growing multi-line text input (1-5 lines on iOS 16+ with Return newline; single-line on iOS 15)
+                // Auto-growing multi-line text input (1-5 lines on iOS 16+ with Return newline; single-line on iOS 15).
+                // Intentionally omits `ToolbarItemGroup(placement: .keyboard)` so iOS 26+ Liquid Glass floating
+                // keyboard capsules never collide with or add a dead gap beneath this floating composer pill.
                 Group {
                     if #available(iOS 16.0, *) {
                         TextField(placeholderText, text: $promptInput, axis: .vertical)
                             .lineLimit(1...5)
                             .focused($isPromptFocused)
-                            .studioKeyboardDismissToolbar(
-                                isVietnamese: isVietnamese,
-                                isVisible: isPromptFocused,
-                                onInsertMention: isPromptFocused ? { insertAtEnd("@") } : nil,
-                                onInsertSlash: isPromptFocused ? { insertAtEnd("/") } : nil
-                            )
                     } else {
                         TextField(placeholderText, text: $promptInput)
                             .focused($isPromptFocused)
@@ -300,12 +296,6 @@ struct AIChatComposerView: View {
                             .onSubmit {
                                 handlePrimaryAction()
                             }
-                            .studioKeyboardDismissToolbar(
-                                isVietnamese: isVietnamese,
-                                isVisible: isPromptFocused,
-                                onInsertMention: isPromptFocused ? { insertAtEnd("@") } : nil,
-                                onInsertSlash: isPromptFocused ? { insertAtEnd("/") } : nil
-                            )
                     }
                 }
                 .font(.system(size: 14.5))
@@ -356,6 +346,21 @@ struct AIChatComposerView: View {
                         }
                     }
                     .frame(height: 28)
+
+                    if isPromptFocused {
+                        Button {
+                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            dismissKeyboard()
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isVietnamese ? "Ẩn bàn phím" : "Dismiss Keyboard")
+                    }
 
                     voiceDictationButton
 

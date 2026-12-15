@@ -924,6 +924,7 @@ public struct AIAgentSidePanel: View {
     @State private var lastAutoSpokenMessageID: UUID? = nil
     @State private var observedCheckpointRoot: String = ""
     @State private var observedCheckpointStates: [UUID: ProjectCheckpoint.State] = [:]
+    @State private var measuredPanelWidth: CGFloat = 0
 
     public init(
         aiService: AIAgentService,
@@ -1026,119 +1027,138 @@ public struct AIAgentSidePanel: View {
         let palette = preferences.activePalette
         let theme = StudioAIChatTheme.resolve(for: palette)
 
-        GeometryReader { containerGeo in
-            ZStack(alignment: .leading) {
-                mainChatWorkspace(palette: palette, theme: theme)
+        ZStack(alignment: .leading) {
+            mainChatWorkspace(palette: palette, theme: theme)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Zero-size decoupled lifecycle bridge for `onDeviceAgent.isRunning`
-                StudioAgentLifecycleObserver(
-                    onDeviceAgent: onDeviceAgent,
-                    isAgentRunning: $isAgentRunning
-                ) {
-                    refreshContextBudget()
-                    handleBusyTransition()
-                    drainQueuedPromptIfIdle()
-                }
+            // Zero-size decoupled lifecycle bridge for `onDeviceAgent.isRunning`
+            StudioAgentLifecycleObserver(
+                onDeviceAgent: onDeviceAgent,
+                isAgentRunning: $isAgentRunning
+            ) {
+                refreshContextBudget()
+                handleBusyTransition()
+                drainQueuedPromptIfIdle()
+            }
 
-                if showHistoryDrawer {
-                    Color.black.opacity(theme.isDark ? 0.46 : 0.30)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            dismissKeyboard()
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                showHistoryDrawer = false
-                            }
+            if showHistoryDrawer {
+                let effectiveWidth = measuredPanelWidth > 0 ? measuredPanelWidth : 390
+                let drawerWidth = min(312, max(256, effectiveWidth * 0.82))
+
+                Color.black.opacity(theme.isDark ? 0.46 : 0.30)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        dismissKeyboard()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showHistoryDrawer = false
                         }
-                        .transition(.opacity)
-                        .zIndex(1)
+                    }
+                    .transition(.opacity)
+                    .zIndex(1)
 
-                    let drawerWidth = min(312, max(256, containerGeo.size.width * 0.82))
-                    AIChatHistoryDrawer(
-                        aiService: aiService,
-                        projectPath: workspace.rootURL.path,
-                        palette: palette,
-                        isVietnamese: isVN,
-                        onSelectSession: { sessionID in
-                            dismissKeyboard()
-                            if aiService.activeSessionID != sessionID {
-                                stopActiveGeneration()
-                            }
-                            aiService.switchSession(to: sessionID)
+                AIChatHistoryDrawer(
+                    aiService: aiService,
+                    projectPath: workspace.rootURL.path,
+                    palette: palette,
+                    isVietnamese: isVN,
+                    onSelectSession: { sessionID in
+                        dismissKeyboard()
+                        if aiService.activeSessionID != sessionID {
+                            stopActiveGeneration()
+                        }
+                        aiService.switchSession(to: sessionID)
+                        onDeviceAgent.activePlan = nil
+                        onDeviceAgent.clearLastRunSummary()
+                        onDeviceAgent.clearLiveTodoItems()
+                        autoFollowBottom = true
+                        refreshContextBudget()
+                    },
+                    onCreateNewSession: {
+                        startFreshChat()
+                    },
+                    onDeleteSession: { sessionID in
+                        let deletingActive = (aiService.activeSessionID == sessionID)
+                        if deletingActive {
+                            stopActiveGeneration()
+                        }
+                        aiService.deleteSession(id: sessionID)
+                        if deletingActive {
                             onDeviceAgent.activePlan = nil
                             onDeviceAgent.clearLastRunSummary()
                             onDeviceAgent.clearLiveTodoItems()
-                            autoFollowBottom = true
-                            refreshContextBudget()
-                        },
-                        onCreateNewSession: {
-                            startFreshChat()
-                        },
-                        onDeleteSession: { sessionID in
-                            let deletingActive = (aiService.activeSessionID == sessionID)
-                            if deletingActive {
-                                stopActiveGeneration()
-                            }
-                            aiService.deleteSession(id: sessionID)
-                            if deletingActive {
-                                onDeviceAgent.activePlan = nil
-                                onDeviceAgent.clearLastRunSummary()
-                                onDeviceAgent.clearLiveTodoItems()
-                            }
-                            refreshContextBudget()
-                        },
-                        onOpenQuotaUsage: {
-                            dismissKeyboard()
-                            activeSheet = .quotaUsage
-                        },
-                        onOpenAISettings: {
-                            dismissKeyboard()
-                            activeSheet = .config
-                        },
-                        onOpenProjectTools: {
-                            dismissKeyboard()
-                            activeSheet = .projectTools(initialCommand: nil)
-                        },
-                        onOpenAIArena: {
-                            dismissKeyboard()
-                            activeSheet = .aiArena
-                        },
-                        onOpenSkillCreator: {
-                            dismissKeyboard()
-                            activeSheet = .skillCreator
-                        },
-                        onOpenMemoryManager: {
-                            dismissKeyboard()
-                            activeSheet = .memoryManager
-                        },
-                        onExportSessionMarkdown: { sessionID in
-                            dismissKeyboard()
-                            exportSessionToMarkdown(sessionID: sessionID)
-                        },
-                        onDismiss: {
-                            dismissKeyboard()
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                showHistoryDrawer = false
-                            }
                         }
-                    )
-                    .frame(width: drawerWidth)
-                    .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
-                    .gesture(
-                        DragGesture(minimumDistance: 16)
-                            .onEnded { value in
-                                if value.translation.width < -50 {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        showHistoryDrawer = false
-                                    }
+                        refreshContextBudget()
+                    },
+                    onOpenQuotaUsage: {
+                        dismissKeyboard()
+                        activeSheet = .quotaUsage
+                    },
+                    onOpenAISettings: {
+                        dismissKeyboard()
+                        activeSheet = .config
+                    },
+                    onOpenProjectTools: {
+                        dismissKeyboard()
+                        activeSheet = .projectTools(initialCommand: nil)
+                    },
+                    onOpenAIArena: {
+                        dismissKeyboard()
+                        activeSheet = .aiArena
+                    },
+                    onOpenSkillCreator: {
+                        dismissKeyboard()
+                        activeSheet = .skillCreator
+                    },
+                    onOpenMemoryManager: {
+                        dismissKeyboard()
+                        activeSheet = .memoryManager
+                    },
+                    onExportSessionMarkdown: { sessionID in
+                        dismissKeyboard()
+                        exportSessionToMarkdown(sessionID: sessionID)
+                    },
+                    onDismiss: {
+                        dismissKeyboard()
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showHistoryDrawer = false
+                        }
+                    }
+                )
+                .frame(width: drawerWidth)
+                .shadow(color: Color.black.opacity(0.28), radius: 14, x: 4, y: 0)
+                .gesture(
+                    DragGesture(minimumDistance: 16)
+                        .onEnded { value in
+                            if value.translation.width < -50 {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    showHistoryDrawer = false
                                 }
                             }
-                    )
-                    .transition(.move(edge: .leading))
-                    .zIndex(2)
-                }
+                        }
+                )
+                .transition(.move(edge: .leading))
+                .zIndex(2)
             }
         }
-        .background(theme.canvas)
+        .background(
+            ZStack {
+                theme.canvas.ignoresSafeArea()
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            if proxy.size.width > 0 && measuredPanelWidth != proxy.size.width {
+                                measuredPanelWidth = proxy.size.width
+                            }
+                        }
+                        .onChange(of: proxy.size.width) { newWidth in
+                            if newWidth > 0 && measuredPanelWidth != newWidth {
+                                measuredPanelWidth = newWidth
+                            }
+                        }
+                }
+                .allowsHitTesting(false)
+            }
+        )
         .onAppear {
             isAgentRunning = onDeviceAgent.isRunning
             wasBusyForAutoSpeak = isBusy

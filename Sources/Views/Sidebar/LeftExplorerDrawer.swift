@@ -94,7 +94,6 @@ public struct LeftExplorerDrawer: View {
     @State private var showNewRemoteFolderAlert: Bool = false
     @State private var remoteNewName: String = ""
     @State private var tunnelPortString: String = "3000"
-    @FocusState private var isTunnelPortFocused: Bool
     @State private var isProvisioningVPS: Bool = false
     @State private var isRunningSFTPAction: Bool = false
     @State private var provisionOutputText: String? = nil
@@ -1857,18 +1856,14 @@ public struct LeftExplorerDrawer: View {
                         HStack(spacing: 6) {
                             TextField("Cổng (1024-65535)", text: $tunnelPortString)
                                 .keyboardType(.numberPad)
-                                .focused($isTunnelPortFocused)
                                 .font(.system(size: 12, design: .monospaced))
                                 .padding(6)
                                 .background(Color(hex: palette.editorBackground))
                                 .foregroundColor(Color(hex: palette.foreground))
                                 .cornerRadius(6)
-                                .studioKeyboardDismissToolbar(
-                                    isVietnamese: preferences.appLanguage == .vietnamese,
-                                    isVisible: isTunnelPortFocused
-                                )
 
                             Button("Forward") {
+                                StudioKeyboardDismiss.dismiss()
                                 guard !vaultService.isLocked, sshService.isConnected else { return }
                                 if let p = validatedTunnelPort {
                                     sshService.startLocalPortForward(localPort: p, remotePort: p)

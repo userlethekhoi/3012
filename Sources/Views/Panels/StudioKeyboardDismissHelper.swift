@@ -256,7 +256,8 @@ public struct StudioWindowTapKeyboardDismissView: UIViewRepresentable {
             }
             if responder is UITextField
                 || responder is UITextView
-                || responder is UISearchBar {
+                || responder is UISearchBar
+                || (responder as? UITextInput) != nil {
                 return responder
             }
             return nil
@@ -274,7 +275,8 @@ public struct StudioWindowTapKeyboardDismissView: UIViewRepresentable {
                     || node is UIPickerView
                     || node is UINavigationBar
                     || node is UITabBar
-                    || node is UIToolbar {
+                    || node is UIToolbar
+                    || (node as? UITextInput) != nil {
                     return true
                 }
 

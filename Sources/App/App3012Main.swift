@@ -585,6 +585,8 @@ public struct MainIDEWorkspaceView: View {
     @State private var showRightAIPanel: Bool = false
     @State private var isAIChatFullScreenOnPad: Bool = false
     @State private var isWideWorkspaceLayout: Bool = false
+    @State private var workspaceWidth: CGFloat = 0
+    @State private var hasResolvedWorkspaceLayout: Bool = false
     @State private var showBottomPanel: Bool = false
     @State private var bottomTab: BottomPanelTab = .terminal
     @State private var bottomDetent: BottomPanelDetent = .half
@@ -676,8 +678,8 @@ public struct MainIDEWorkspaceView: View {
 
             GeometryReader { geo in
                 let isWideLayout = geo.size.width >= 680
-                let isPadAIFullScreen = !isFullScreenZenMode && showRightAIPanel && isWideLayout && isAIChatFullScreenOnPad
-                let isCompactAIFullScreen = showRightAIPanel && !isWideLayout
+                let isPadAIFullScreen = !isFullScreenZenMode && showRightAIPanel && isWideWorkspaceLayout && isAIChatFullScreenOnPad
+                let isCompactAIFullScreen = showRightAIPanel && !isWideWorkspaceLayout
 
                 ZStack(alignment: .topTrailing) {
                     VStack(spacing: 0) {
@@ -752,7 +754,7 @@ public struct MainIDEWorkspaceView: View {
                             .clipped()
 
                             // Side-by-side (or toggleable full-screen) Coding Agent Panel when screen is wide (Landscape iPhone / iPad)
-                            if !isFullScreenZenMode && showRightAIPanel && isWideLayout {
+                            if !isFullScreenZenMode && showRightAIPanel && isWideWorkspaceLayout {
                                 rightAISplitSection(totalWidth: geo.size.width, palette: palette)
                             }
                         }
@@ -784,14 +786,10 @@ public struct MainIDEWorkspaceView: View {
                     }
                 }
                 .onAppear {
-                    if isWideWorkspaceLayout != isWideLayout {
-                        isWideWorkspaceLayout = isWideLayout
-                    }
+                    syncWorkspaceGeometry(width: geo.size.width)
                 }
-                .onChange(of: isWideLayout) { wide in
-                    if isWideWorkspaceLayout != wide {
-                        isWideWorkspaceLayout = wide
-                    }
+                .onChange(of: geo.size.width) { newWidth in
+                    syncWorkspaceGeometry(width: newWidth)
                 }
                 .gesture(
                     DragGesture(minimumDistance: 22, coordinateSpace: .local)
@@ -804,6 +802,7 @@ public struct MainIDEWorkspaceView: View {
                                 }
                             } else if value.startLocation.x > geo.size.width - 24 && value.translation.width < -55 {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    isFullScreenZenMode = false
                                     showRightAIPanel = true
                                 }
                             }
@@ -812,144 +811,173 @@ public struct MainIDEWorkspaceView: View {
             }
             .ignoresSafeArea(
                 .container,
-                edges: (!isFullScreenZenMode && (showBottomPanel || (showRightAIPanel && isAIChatFullScreenOnPad))) ? [] : .bottom
+                edges: (!isFullScreenZenMode && (showBottomPanel || showRightAIPanel)) ? [] : .bottom
             )
 
-            // Portrait Overlay Drawers Layer (Respects Safe Area & Keyboard)
-            GeometryReader { overlayGeo in
-                let isWideLayout = overlayGeo.size.width >= 680
+            // Left Explorer Drawer Overlay (Direct ZStack siblings so .opacity and .move(edge: .leading) transitions animate natively)
+            if showLeftExplorer {
+                let drawerWidth = min((workspaceWidth > 0 ? workspaceWidth : 390) * 0.86, 350)
 
-                ZStack(alignment: .leading) {
-                    // Dimming Backdrop for Left Explorer Drawer Only (AI Chat on iPhone is 100% full-screen edge-to-edge)
-                    if showLeftExplorer {
-                        Color.black.opacity(0.42)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showLeftExplorer = false
-                                }
-                            }
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showLeftExplorer = false
+                        }
                     }
+                    .transition(.opacity)
+                    .zIndex(9)
 
+                HStack(spacing: 0) {
                     // Full 5-Tab VS Code Activity Sidebar Drawer (Explorer, Search, Git, SSH/SFTP, OpenVSX)
-                    if showLeftExplorer {
-                        LeftExplorerDrawer(
-                            workspace: workspace,
-                            preferences: preferences,
-                            liveServer: liveServer,
-                            gitService: gitService,
-                            sshService: sshService,
-                            extStore: extStore,
-                            timelineService: timelineService,
-                            pcSync: pcSyncService,
-                            onInsertSnippet: { snippetBody in
-                                insertTextIntoActiveTab(snippetBody)
-                            },
-                            onOpenTheosBuilder: {
-                                showLeftExplorer = false
-                                presentRootSheet(.theosBuilder)
-                            },
-                            onOpenXtoolBuilder: {
-                                showLeftExplorer = false
-                                presentRootSheet(.xtoolBuilder)
-                            },
-                            onRequestOpenSingleFile: {
-                                presentWorkspaceDocumentPicker(.singleFile)
-                            },
-                            onRequestOpenFolder: {
-                                showLeftExplorer = false
-                                presentRootSheet(.openFolderHub)
-                            },
-                            onRequestImportZip: {
-                                presentWorkspaceDocumentPicker(.zip)
-                            },
-                            onOpenPCSyncSheet: {
-                                showLeftExplorer = false
-                                presentRootSheet(.pcSync)
-                            },
-                            onOpenLiveShareSheet: {
-                                showLeftExplorer = false
-                                liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
-                                presentRootSheet(.liveShare)
-                            },
-                            onOpenPowerToolsSheet: {
-                                showLeftExplorer = false
-                                presentRootSheet(.powerTools)
-                            },
-                            onOpenGitHubSheet: { tab in
-                                showLeftExplorer = false
-                                presentRootSheet(.github(initialTab: tab))
-                            },
-                            onJumpToSearchHit: { url, line in
-                                guard !vaultService.isLocked else { return }
-                                let targetCanon = WorkspaceManager.canonicalPath(url).lowercased()
-                                workspace.openFile(at: url)
-                                showLeftExplorer = false
-                                guard let opened = workspace.activeTab,
-                                      WorkspaceManager.canonicalPath(opened.fileURL).lowercased() == targetCanon else { return }
-                                let targetTabID = opened.id
-                                if opened.language == .markdown && markdownMode == .preview {
-                                    markdownMode = .editor
-                                }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    guard !vaultService.isLocked,
-                                          let current = workspace.activeTab,
-                                          current.id == targetTabID,
-                                          WorkspaceManager.canonicalPath(current.fileURL).lowercased() == targetCanon else { return }
-                                    triggerJumpToLine(max(1, line))
-                                }
-                            },
-                            onOpenSettings: {
-                                showLeftExplorer = false
-                                presentRootSheet(.settings)
-                            },
-                            onCloseDrawer: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showLeftExplorer = false
-                                }
+                    LeftExplorerDrawer(
+                        workspace: workspace,
+                        preferences: preferences,
+                        liveServer: liveServer,
+                        gitService: gitService,
+                        sshService: sshService,
+                        extStore: extStore,
+                        timelineService: timelineService,
+                        pcSync: pcSyncService,
+                        onInsertSnippet: { snippetBody in
+                            insertTextIntoActiveTab(snippetBody)
+                        },
+                        onOpenTheosBuilder: {
+                            showLeftExplorer = false
+                            presentRootSheet(.theosBuilder)
+                        },
+                        onOpenXtoolBuilder: {
+                            showLeftExplorer = false
+                            presentRootSheet(.xtoolBuilder)
+                        },
+                        onRequestOpenSingleFile: {
+                            presentWorkspaceDocumentPicker(.singleFile)
+                        },
+                        onRequestOpenFolder: {
+                            showLeftExplorer = false
+                            presentRootSheet(.openFolderHub)
+                        },
+                        onRequestImportZip: {
+                            presentWorkspaceDocumentPicker(.zip)
+                        },
+                        onOpenPCSyncSheet: {
+                            showLeftExplorer = false
+                            presentRootSheet(.pcSync)
+                        },
+                        onOpenLiveShareSheet: {
+                            showLeftExplorer = false
+                            liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
+                            presentRootSheet(.liveShare)
+                        },
+                        onOpenPowerToolsSheet: {
+                            showLeftExplorer = false
+                            presentRootSheet(.powerTools)
+                        },
+                        onOpenGitHubSheet: { tab in
+                            showLeftExplorer = false
+                            presentRootSheet(.github(initialTab: tab))
+                        },
+                        onJumpToSearchHit: { url, line in
+                            guard !vaultService.isLocked else { return }
+                            let targetCanon = WorkspaceManager.canonicalPath(url).lowercased()
+                            workspace.openFile(at: url)
+                            showLeftExplorer = false
+                            guard let opened = workspace.activeTab,
+                                  WorkspaceManager.canonicalPath(opened.fileURL).lowercased() == targetCanon else { return }
+                            let targetTabID = opened.id
+                            if opened.language == .markdown && markdownMode == .preview {
+                                markdownMode = .editor
                             }
-                        )
-                        .frame(width: min(overlayGeo.size.width * 0.86, 350))
-                        .transition(.move(edge: .leading))
-                        .zIndex(10)
-                    }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                guard !vaultService.isLocked,
+                                      let current = workspace.activeTab,
+                                      current.id == targetTabID,
+                                      WorkspaceManager.canonicalPath(current.fileURL).lowercased() == targetCanon else { return }
+                                triggerJumpToLine(max(1, line))
+                            }
+                        },
+                        onOpenSettings: {
+                            showLeftExplorer = false
+                            presentRootSheet(.settings)
+                        },
+                        onCloseDrawer: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showLeftExplorer = false
+                            }
+                        }
+                    )
+                    .frame(width: drawerWidth)
 
-                    // Full-Screen Mobile AI Chat Workspace (100% edge-to-edge on iPhone / compact width)
-                    if showRightAIPanel && !isWideLayout {
-                        AIAgentSidePanel(
-                            aiService: aiService,
-                            onDeviceAgent: onDeviceAgent,
-                            workspace: workspace,
-                            runner: runner,
-                            preferences: preferences,
-                            projectAgent: projectAgent,
-                            sshService: sshService,
-                            intelligence: intelligence,
-                            gitService: gitService,
-                            theosService: theosService,
-                            onClose: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showRightAIPanel = false
-                                }
-                            },
-                            isFullScreenMode: true,
-                            onToggleFullScreen: nil,
-                            onCaptureLivePreview: {
-                                await LivePreviewSnapshotBridge.shared.captureJPEGData()
-                            },
-                            onInsertCodeInEditor: { code in
-                                insertAICodeAtCursor(code)
-                            }
-                        )
-                        .frame(width: overlayGeo.size.width, height: overlayGeo.size.height)
-                        .background(Color(hex: palette.editorBackground).ignoresSafeArea())
-                        .transition(.move(edge: .trailing))
-                        .zIndex(11)
-                    }
+                    Spacer(minLength: 0)
                 }
+                .transition(.move(edge: .leading))
+                .zIndex(10)
+            }
+
+            // Full-Screen Mobile AI Chat Workspace (100% edge-to-edge on iPhone / compact width).
+            // Presented directly inside the root ZStack (outside GeometryReader) so SwiftUI's native
+            // keyboard safe-area avoidance animates cleanly in lockstep on iOS 15-27 without clipping.
+            if showRightAIPanel && !isWideWorkspaceLayout {
+                AIAgentSidePanel(
+                    aiService: aiService,
+                    onDeviceAgent: onDeviceAgent,
+                    workspace: workspace,
+                    runner: runner,
+                    preferences: preferences,
+                    projectAgent: projectAgent,
+                    sshService: sshService,
+                    intelligence: intelligence,
+                    gitService: gitService,
+                    theosService: theosService,
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showRightAIPanel = false
+                        }
+                    },
+                    isFullScreenMode: true,
+                    onToggleFullScreen: nil,
+                    onCaptureLivePreview: {
+                        await LivePreviewSnapshotBridge.shared.captureJPEGData()
+                    },
+                    onInsertCodeInEditor: { code in
+                        insertAICodeAtCursor(code)
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(hex: palette.editorBackground).ignoresSafeArea())
+                .transition(.move(edge: .trailing))
+                .zIndex(11)
             }
 
             rootDropFeedbackOverlays(palette: palette)
+        }
+    }
+
+    private func syncWorkspaceGeometry(width: CGFloat) {
+        guard width > 0 else { return }
+        if workspaceWidth != width {
+            workspaceWidth = width
+        }
+        let wide = width >= 680
+        if isWideWorkspaceLayout != wide {
+            isWideWorkspaceLayout = wide
+        }
+        if !hasResolvedWorkspaceLayout {
+            hasResolvedWorkspaceLayout = true
+            consumePendingNotificationOpenAIChatIfReady()
+        }
+    }
+
+    private func consumePendingNotificationOpenAIChatIfReady() {
+        guard hasResolvedWorkspaceLayout,
+              App3012NotificationDelegate.pendingOpenAIChatOnAppear,
+              !vaultService.isLocked else {
+            return
+        }
+        App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            isFullScreenZenMode = false
+            showRightAIPanel = true
         }
     }
 
@@ -1086,14 +1114,7 @@ public struct MainIDEWorkspaceView: View {
                 refreshIntelligenceForActiveTab()
                 scheduleStickyScopeUpdate(immediate: true)
                 scheduleActiveTabMetricsUpdate(immediate: true)
-                if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
-                    guard !vaultService.isLocked else { return }
-                    App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        isFullScreenZenMode = false
-                        showRightAIPanel = true
-                    }
-                }
+                consumePendingNotificationOpenAIChatIfReady()
             }
             .onChange(of: scenePhase) { newPhase in
                 PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
@@ -2201,6 +2222,9 @@ public struct MainIDEWorkspaceView: View {
             onToggleAI: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     showRightAIPanel.toggle()
+                    if showRightAIPanel {
+                        isFullScreenZenMode = false
+                    }
                 }
             },
             onTriggerGoToLine: {
@@ -3608,6 +3632,9 @@ public struct MainIDEWorkspaceView: View {
             Button("") {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     showRightAIPanel.toggle()
+                    if showRightAIPanel {
+                        isFullScreenZenMode = false
+                    }
                 }
             }
             .keyboardShortcut("i", modifiers: .command)

@@ -768,7 +768,7 @@ public final class PerformanceWatchdogService: ObservableObject {
     }
 
     nonisolated private static func resolveAppVersion() -> String {
-        let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.13.0"
+        let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.14.0"
         let buildNumber = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "0"
         return "\(shortVersion) (\(buildNumber))"
     }

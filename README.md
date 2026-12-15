@@ -24,7 +24,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
-    <img src="https://img.shields.io/badge/Version-v9.13.0-2563eb?style=flat-square" alt="Version v9.13.0" />
+    <img src="https://img.shields.io/badge/Version-v9.14.0-2563eb?style=flat-square" alt="Version v9.14.0" />
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
     <a href="LICENSE">
@@ -37,9 +37,13 @@
 
 ## Tổng quan
 
-**3012 v9.13.0** (Build `55`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012 v9.14.0** (Build `56`, `com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native mã nguồn mở (**Open-Core GNU AGPLv3**) dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc chuẩn **VS Code** & **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
-### Điểm mới nổi bật trên v9.13.0 (Build 55) — Pass 8 Deep Hardening, Darwin JSON Type Safety & BuildQueue Cleanup
+### Điểm mới nổi bật trên v9.14.0 (Build 56) — iOS 26/27 Liquid Glass Keyboard & Composer Layout Fix
+- **Khắc phục triệt để lỗi đè khung nhập AI Chat trên iOS 26/27 (Liquid Glass):** Gỡ bỏ thanh `ToolbarItemGroup(placement: .keyboard)` động gây nổi viên nang kính đè lên khung chat và tạo khoảng trống thừa trên bàn phím (`AIChatComposerView`, `LeftExplorerDrawer`), thay bằng nút hạ bàn phím tích hợp gọn ngay trong hàng nút của khung nhập khi đang gõ kết hợp chạm khoảng trống (`UITextInput`) và vuốt xuống tương tác.
+- **Tránh bàn phím native không trễ/lệch khung:** Loại bỏ 2 lớp `GeometryReader` và khung chiều cao cứng bọc quanh `AIAgentSidePanel` (`App3012Main`, `AIAgentSidePanel`), đồng thời hoàn thiện vùng an toàn đáy cho chế độ AI chia đôi màn hình trên iPad.
+
+### Điểm nổi bật từ v9.13.0 — Pass 8 Deep Hardening, Darwin JSON Type Safety & BuildQueue Cleanup
 - **Bảo vệ Kiểu JSON `NSNumber`/`CFBoolean` trên Darwin & Linux:** Đồng bộ kiểm tra kiểu chặt giữa số nguyên/số thực và boolean JSON xuyên suốt `AgentToolkitV3Core` (danh sách tác vụ Todo), `LocalAIAuthCore` (JWT `exp` & `LocalChatGPTAccountsCheckParser`), `GitProCore` (GitHub Gist) và `GitHubPRCore` (Pull Requests / Issues / Files), ngăn ép kiểu nhầm giữa `0`/`1` và `false`/`true` khi cầu nối `NSNumber` trên Darwin.
 - **Khắc phục Rò rỉ Khóa Workspace trong `BuildQueue.done()` (BuildServer):** Loại bỏ kiểm tra `still_queued` dư thừa để `active_ws_keys` chỉ theo dõi chính xác các tác vụ CAS đang chạy, tránh giữ khóa workspace vĩnh viễn khi tác vụ chờ bị hủy (`cancel`) hoặc bị thay thế bởi lần gửi mới (`submit`).
 - **Mở rộng Kiểm thử Hồi quy Pass 8:** Bổ sung `testV913Pass8HardeningRegressions()` trong `Tests/CoreRegressionTests.swift` kiểm tra parity Darwin/Linux cho các bộ phân tích JSON lõi cùng bài kiểm thử vòng đời `active_ws_keys` trong `BuildServer/tests/test_build_server.py`.
