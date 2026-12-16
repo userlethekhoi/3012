@@ -366,7 +366,7 @@ public struct AIChatSession: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-private final class FreeLLMDirectoryRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class FreeLLMDirectoryRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let stateLock = NSLock()
     private var _unsafeRemoteIP: String? = nil
     private var _didFinishMetrics: Bool = false
@@ -892,6 +892,16 @@ public final class AIAgentService: ObservableObject {
             Task { @MainActor [weak self] () -> Void in
                 await self?.useLocalAccount(accountID: record.id, workspaceID: record.selectedWorkspaceID)
             }
+        }
+        CloudAccountService.shared.onAccountSynced = { [weak self] models, user, gatewayBase in
+            self?.syncCloudAccountAIProfile(models: models, user: user, gatewayBaseURL: gatewayBase)
+        }
+        if CloudAccountService.shared.isSignedIn {
+            syncCloudAccountAIProfile(
+                models: CloudAccountService.shared.gatewayModels,
+                user: CloudAccountService.shared.user,
+                gatewayBaseURL: CloudAccountService.shared.aiGatewayBaseURL
+            )
         }
     }
 
@@ -1965,7 +1975,7 @@ public final class AIAgentService: ObservableObject {
         }
         var hydrated = hydratedProfile(raw)
         let resolvedAuth: (apiKey: String, extraHeaders: [String: String])
-        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
+        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || hydrated.presetID == CloudAccountCore.cloudPresetID || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
             do {
                 resolvedAuth = try await resolveOutboundAuth(for: hydrated)
             } catch {
@@ -2019,6 +2029,9 @@ public final class AIAgentService: ObservableObject {
     public func apiKey(for profile: AIProviderProfile) -> String {
         let stored = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
         if !stored.isEmpty { return stored }
+        if profile.presetID == CloudAccountCore.cloudPresetID {
+            return CloudAccountService.shared.sessionToken
+        }
         if profile.presetID == "github_models" {
             return GitHubAccountService.shared.activeToken
         }
@@ -2032,6 +2045,9 @@ public final class AIAgentService: ObservableObject {
         }
         if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
             return localAuth.hasCredentials(for: profile)
+        }
+        if profile.presetID == CloudAccountCore.cloudPresetID {
+            return !apiKey(for: profile).isEmpty
         }
         if profile.localAccountID != nil && localAuth.hasCredentials(for: profile) {
             return true
@@ -2053,6 +2069,9 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func isProfileFreeTier(_ profile: AIProviderProfile) -> Bool {
+        if profile.presetID == CloudAccountCore.cloudPresetID {
+            return false
+        }
         let presetLower = profile.presetID.lowercased()
         let modelLower = profile.resolvedModelID.lowercased()
         let nameLower = profile.name.lowercased()
@@ -2139,6 +2158,16 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func resolveOutboundAuth(for profile: AIProviderProfile) async throws -> (apiKey: String, extraHeaders: [String: String]) {
+        if profile.presetID == CloudAccountCore.cloudPresetID {
+            let directKey = apiKey(for: profile)
+            guard !directKey.isEmpty else {
+                throw AIProviderError.unavailable(L10n.tr(
+                    "Vui lòng đăng nhập tài khoản 3012 Cloud trong Cài đặt để dùng 3012 Cloud AI.",
+                    "Please sign in to your 3012 Cloud account in Settings to use 3012 Cloud AI."
+                ))
+            }
+            return (directKey, ["X-3012-Device-ID": CloudAccountService.shared.deviceID])
+        }
         if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
             let resolved = try await localAuth.validAccessToken(for: profile)
             var headers: [String: String] = [:]
@@ -2177,7 +2206,7 @@ public final class AIAgentService: ObservableObject {
         }
         var hydrated = hydratedProfile(raw)
         let resolvedAuth: (apiKey: String, extraHeaders: [String: String])
-        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
+        if hydrated.format == .chatgptLocalOAuth || hydrated.format == .githubCopilot || hydrated.presetID == CloudAccountCore.cloudPresetID || (hydrated.localAccountID != nil && apiKey(for: hydrated).isEmpty) {
             do {
                 resolvedAuth = try await resolveOutboundAuth(for: hydrated)
             } catch {
@@ -2932,6 +2961,7 @@ public final class AIAgentService: ObservableObject {
             defaults.removeObject(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
             clearCachedCloudBootstrapState()
             cloudBootstrapBaseURL = CloudBootstrapCore.defaultBaseURL
+            CloudAccountService.shared.handleBaseURLChanged()
             return true
         }
         guard CloudBootstrapCore.isValidCustomBaseURL(trimmed) else {
@@ -2941,7 +2971,83 @@ public final class AIAgentService: ObservableObject {
         defaults.set(normalized, forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
         clearCachedCloudBootstrapState()
         cloudBootstrapBaseURL = normalized
+        CloudAccountService.shared.handleBaseURLChanged()
         return true
+    }
+
+    /// Auto-provisions or updates the unified `3012 Cloud AI` provider profile from live Cloud Account models.
+    public func syncCloudAccountAIProfile(
+        models: [CloudGatewayModel],
+        user: CloudUserProfile?,
+        gatewayBaseURL: String
+    ) {
+        let existingIdx = profiles.firstIndex(where: { $0.presetID == CloudAccountCore.cloudPresetID })
+        guard let user else {
+            if let idx = existingIdx {
+                var copy = profiles[idx]
+                let manualKey = KeychainVault.loadString(forKey: copy.keychainAccount) ?? ""
+                if manualKey.isEmpty {
+                    copy.name = "3012 Cloud AI"
+                    copy.cachedModels = []
+                    copy.lastModelRefresh = nil
+                    updateProfile(copy)
+                }
+            }
+            return
+        }
+
+        let mappedModels: [AIModelInfo] = models.map { item in
+            AIModelInfo(
+                id: item.id,
+                displayName: item.displayName,
+                contextWindow: item.contextWindow > 0 ? item.contextWindow : nil
+            )
+        }
+
+        if let idx = existingIdx {
+            var copy = profiles[idx]
+            copy.baseURL = gatewayBaseURL
+            copy.name = "3012 Cloud (\(user.planName))"
+            copy.brandID = AIProviderBrand.cloud3012.rawValue
+            if !mappedModels.isEmpty {
+                copy.cachedModels = mappedModels
+                copy.lastModelRefresh = Date()
+                if copy.fixedModelID.isEmpty || !mappedModels.contains(where: { $0.id == copy.fixedModelID }) {
+                    copy.fixedModelID = mappedModels[0].id
+                }
+            }
+            updateProfile(copy)
+        } else if let preset = AIProviderPreset.preset(id: CloudAccountCore.cloudPresetID) {
+            var created = AIProviderProfile(preset: preset)
+            created.baseURL = gatewayBaseURL
+            created.name = "3012 Cloud (\(user.planName))"
+            created.brandID = AIProviderBrand.cloud3012.rawValue
+            created.selectionMode = .fixed
+            created.cachedModels = mappedModels
+            created.fixedModelID = mappedModels.first?.id ?? ""
+            created.lastModelRefresh = mappedModels.isEmpty ? nil : Date()
+            profiles.insert(created, at: 0)
+            persistProfiles()
+            let currentPreset = activeProfile?.presetID ?? ""
+            if activeProfile == nil || currentPreset == "builtin_free_ai" || currentPreset == "ai_horde_free" {
+                setActiveProfile(created.id)
+            }
+        }
+    }
+
+    public func activateCloudAccountAIProfile() {
+        if let existing = profiles.first(where: { $0.presetID == CloudAccountCore.cloudPresetID }) {
+            setActiveProfile(existing.id)
+        } else if let user = CloudAccountService.shared.user {
+            syncCloudAccountAIProfile(
+                models: CloudAccountService.shared.gatewayModels,
+                user: user,
+                gatewayBaseURL: CloudAccountService.shared.aiGatewayBaseURL
+            )
+            if let created = profiles.first(where: { $0.presetID == CloudAccountCore.cloudPresetID }) {
+                setActiveProfile(created.id)
+            }
+        }
     }
 
     /// Syncs remote AI models, in-app update notices, announcements, and feature flags from 3012 Cloud.
@@ -3454,6 +3560,7 @@ public final class AIAgentService: ObservableObject {
     public func refreshModels(for profileID: UUID, announceChanges: Bool = true) async -> Bool {
         guard let profile = self.profile(id: profileID), !refreshingProfileIDs.contains(profileID) else { return false }
         let isLocalManaged = (profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot)
+            || profile.presetID == CloudAccountCore.cloudPresetID
             || (profile.localAccountID != nil && apiKey(for: profile).isEmpty)
         let key = apiKey(for: profile)
         if !isLocalManaged && profile.requiresAPIKey && key.isEmpty {
@@ -4486,7 +4593,7 @@ public final class AIAgentService: ObservableObject {
                 }
             } else {
                 let outboundAuth: (apiKey: String, extraHeaders: [String: String])
-                if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || (profile.localAccountID != nil && apiKey.isEmpty) {
+                if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot || profile.presetID == CloudAccountCore.cloudPresetID || (profile.localAccountID != nil && apiKey.isEmpty) {
                     do {
                         outboundAuth = try await resolveOutboundAuth(for: profile)
                     } catch {

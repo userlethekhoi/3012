@@ -100,9 +100,10 @@ private enum AgentPanelAlert: Identifiable {
 
 // MARK: - Decoupled Leaf Subviews (Prevent Message Timeline Invalidations)
 
-/// Leaf observer that ONLY re-renders when `AIQuotaTrackerService.shared` updates.
+/// Leaf observer that ONLY re-renders when `AIQuotaTrackerService.shared` or `CloudAccountService.shared` updates.
 private struct StudioActiveQuotaPill: View {
     @ObservedObject private var quotaTracker = AIQuotaTrackerService.shared
+    @ObservedObject private var cloudAccount = CloudAccountService.shared
     let profile: AIProviderProfile?
     let localAccounts: [LocalAIAccountRecord]
     let theme: StudioAIChatTheme
@@ -110,7 +111,30 @@ private struct StudioActiveQuotaPill: View {
     var body: some View {
         Group {
             let _ = quotaTracker.revision
-            if let profile {
+            if let profile, profile.presetID == CloudAccountCore.cloudPresetID, cloudAccount.isSignedIn {
+                if let q = cloudAccount.quota {
+                    let peakFrac = max(q.dayRequestUsedFraction, q.dayTokenUsedFraction)
+                    let dotColor = peakFrac >= 0.75 ? StudioProgressBar.statusColor(for: peakFrac) : theme.positive
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 5, height: 5)
+                        Text(q.dailyRequestsLimit > 0 ? "\(q.planName) • \(q.dayRequestsRemaining)" : q.planName)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(peakFrac >= 0.85 ? dotColor : theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                } else if let u = cloudAccount.user {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(theme.positive)
+                            .frame(width: 5, height: 5)
+                        Text(u.planName)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                }
+            } else if let profile {
                 let status = quotaTracker.status(for: profile, localAccounts: localAccounts)
                 if !status.policy.isUnlimitedLocal {
                     let primaryFrac = status.primarySummary.usedFraction ?? 0

@@ -371,13 +371,14 @@ private final class TheosRedirectValidatingDelegate: NSObject, URLSessionTaskDel
                 completionHandler(nil)
                 return
             }
-            let sensitive: Set<String> = ["x-device-id", "authorization", "cookie"]
+            let sensitive: Set<String> = ["x-device-id", "x-3012-pro-token", "authorization", "cookie"]
             if let headers = sanitized.allHTTPHeaderFields {
                 for key in headers.keys where sensitive.contains(key.lowercased()) {
                     sanitized.setValue(nil, forHTTPHeaderField: key)
                 }
             }
             sanitized.setValue(nil, forHTTPHeaderField: "X-Device-ID")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-3012-Pro-Token")
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         }
@@ -1837,17 +1838,23 @@ public final class TheosBuildService: ObservableObject {
                 files: scan.files
             )
             let manifestData = try JSONEncoder().encode(manifestObj)
+            var casSubmitHeaders: [String: String] = [
+                "Content-Type": "application/json",
+                "X-Device-ID": deviceID,
+                "X-Package-Scheme": packageScheme.rawValue,
+                "X-Clean-Build": wasCleanRequested ? "1" : "0"
+            ]
+            if CloudAccountCore.isOfficialProBuildHost(effectiveBase),
+               let proToken = await CloudAccountService.shared.validBuildServerProToken() {
+                casSubmitHeaders["X-3012-Pro-Token"] = proToken
+                appendLog("[3012] Đã kích hoạt hàng đợi BuildServer Pro ưu tiên.\n", runner: runner)
+            }
 
             var submitResult = try await performTheosRequest(
                 primaryBaseURL: effectiveBase,
                 escapedPath: "v1/builds/cas",
                 method: "POST",
-                headers: [
-                    "Content-Type": "application/json",
-                    "X-Device-ID": deviceID,
-                    "X-Package-Scheme": packageScheme.rawValue,
-                    "X-Clean-Build": wasCleanRequested ? "1" : "0"
-                ],
+                headers: casSubmitHeaders,
                 body: manifestData,
                 requestTimeout: 60,
                 resourceTimeout: 90,
@@ -1874,12 +1881,7 @@ public final class TheosBuildService: ObservableObject {
                     primaryBaseURL: effectiveBase,
                     escapedPath: "v1/builds/cas",
                     method: "POST",
-                    headers: [
-                        "Content-Type": "application/json",
-                        "X-Device-ID": deviceID,
-                        "X-Package-Scheme": packageScheme.rawValue,
-                        "X-Clean-Build": wasCleanRequested ? "1" : "0"
-                    ],
+                    headers: casSubmitHeaders,
                     body: manifestData,
                     requestTimeout: 60,
                     resourceTimeout: 90,
@@ -2038,15 +2040,21 @@ public final class TheosBuildService: ObservableObject {
         buildStatusText = "Đang tải lên máy chủ build..."
 
         do {
+            var legacyHeaders: [String: String] = [
+                "Content-Type": "application/zip",
+                "X-Device-ID": deviceID,
+                "X-Package-Scheme": packageScheme.rawValue
+            ]
+            if CloudAccountCore.isOfficialProBuildHost(primaryBase),
+               let proToken = await CloudAccountService.shared.validBuildServerProToken() {
+                legacyHeaders["X-3012-Pro-Token"] = proToken
+                appendLog("[3012] Đã kích hoạt hàng đợi BuildServer Pro ưu tiên.\n", runner: runner)
+            }
             let uploadResult = try await performTheosRequest(
                 primaryBaseURL: primaryBase,
                 escapedPath: "v1/builds",
                 method: "POST",
-                headers: [
-                    "Content-Type": "application/zip",
-                    "X-Device-ID": deviceID,
-                    "X-Package-Scheme": packageScheme.rawValue
-                ],
+                headers: legacyHeaders,
                 body: zipData,
                 requestTimeout: 150,
                 resourceTimeout: 240,

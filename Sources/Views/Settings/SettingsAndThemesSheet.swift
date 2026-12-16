@@ -10,6 +10,7 @@ public struct SettingsAndThemesSheet: View {
     @ObservedObject var daemonService: LocalDaemonService
     @ObservedObject var aiService: AIAgentService
     @ObservedObject private var watchdog = PerformanceWatchdogService.shared
+    @ObservedObject private var cloudAccount = CloudAccountService.shared
     var onOpenDaemonManager: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
@@ -21,6 +22,8 @@ public struct SettingsAndThemesSheet: View {
     @State private var showCloudEndpointEditor: Bool = false
     @State private var cloudEndpointDraft: String = ""
     @State private var cloudEndpointFeedback: String? = nil
+    @State private var cloudEmailDraft: String = ""
+    @State private var cloudOTPDraft: String = ""
 
     public init(
         preferences: EditorPreferences,
@@ -48,7 +51,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.15.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.16.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -203,10 +206,13 @@ public struct SettingsAndThemesSheet: View {
                     ))
                 }
 
-                // MARK: - 1c. 3012 Cloud Remote Catalog & App Updates
+                // MARK: - 1c. 3012 Cloud Account, Subscription Quota & AI Gateway
+                cloudAccountSection
+
+                // MARK: - 1d. 3012 Cloud Remote Catalog & App Updates
                 Section {
-                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.15.0"
-                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "57"
+                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.16.0"
+                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "58"
                     let sourceText = aiService.cloudBootstrapSourceLabel.isEmpty
                         ? preferences.tr("Dự phòng cục bộ", "Built-in Fallback")
                         : aiService.cloudBootstrapSourceLabel
@@ -778,6 +784,290 @@ public struct SettingsAndThemesSheet: View {
     }
 
     @ViewBuilder
+    private var cloudAccountSection: some View {
+        Section {
+            if cloudAccount.isSignedIn, let user = cloudAccount.user {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "person.crop.circle.fill.badge.checkmark")
+                            .font(.system(size: 26))
+                            .foregroundColor(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(user.displayName)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                Text(user.planName)
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.16))
+                                    .foregroundColor(.accentColor)
+                                    .cornerRadius(4)
+                            }
+                            Text("@\(user.username) • \(user.email)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(cloudAccount.quota?.formattedCreditUSD ?? user.formattedCreditUSD)
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            if cloudAccount.hasPriorityBuildAccess {
+                                Label("Pro Build", systemImage: "bolt.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.orange)
+                            }
+                        }
+                    }
+
+                    if let q = cloudAccount.quota {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if q.dailyRequestsLimit > 0 {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(preferences.tr("Lượt AI hôm nay", "Daily AI Requests"))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("\(q.dayRequestsUsed) / \(q.dailyRequestsLimit) (\(preferences.tr("còn", "left") ) \(q.dayRequestsRemaining))")
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    }
+                                    ProgressView(value: q.dayRequestUsedFraction)
+                                        .tint(q.dayRequestUsedFraction >= 0.85 ? .orange : Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                                }
+                            }
+                            if q.dailyTokensLimit > 0 {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text(preferences.tr("Token trọng số hôm nay", "Daily Weighted Tokens"))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                        Spacer()
+                                        Text("\(CloudAccountCore.formatCompactCount(q.dayTokensUsed)) / \(CloudAccountCore.formatCompactCount(q.dailyTokensLimit))")
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    }
+                                    ProgressView(value: q.dayTokenUsedFraction)
+                                        .tint(q.dayTokenUsedFraction >= 0.85 ? .orange : .accentColor)
+                                }
+                            }
+                            HStack(spacing: 12) {
+                                if q.monthlyRequestsLimit > 0 {
+                                    Text(preferences.tr(
+                                        "Tháng: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit) lượt",
+                                        "Month: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit) reqs"
+                                    ))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                }
+                                Text("\(cloudAccount.gatewayModels.count) models")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                if let src = cloudAccount.lastBillingSource {
+                                    Text("• \(src == "plan_quota" ? preferences.tr("Hạn mức gói", "Plan quota") : (src == "credit_wallet" ? preferences.tr("Ví Credit", "Credit") : "Free"))")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.vertical, 4)
+
+                if aiService.activeProfile?.presetID != CloudAccountCore.cloudPresetID {
+                    Button {
+                        aiService.activateCloudAccountAIProfile()
+                    } label: {
+                        Label(
+                            preferences.tr("Dùng 3012 Cloud AI làm mặc định", "Use 3012 Cloud AI as Default"),
+                            systemImage: "icloud.and.arrow.up"
+                        )
+                        .font(.system(size: 14, weight: .semibold))
+                    }
+                }
+
+                Button {
+                    Task { @MainActor () -> Void in
+                        _ = await cloudAccount.refreshAccountAndQuota(silent: false)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if cloudAccount.isLoading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(preferences.tr("Đồng bộ gói, quota & danh sách model", "Sync Plan, Quota & Models"))
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+                }
+                .disabled(cloudAccount.isLoading)
+
+                if CloudBootstrapCore.defaultDistribution != "appstore",
+                   let portalURL = CloudAccountCore.webPortalURL(path: "/dashboard") {
+                    Button {
+                        guard !BiometricVaultService.shared.isLocked else { return }
+                        UIApplication.shared.open(portalURL)
+                    } label: {
+                        Label(
+                            preferences.tr("Mở Cổng Web 3012 Cloud (Nâng gói / Credit)", "Open 3012 Cloud Web Portal"),
+                            systemImage: "safari"
+                        )
+                        .font(.system(size: 13.5, weight: .medium))
+                    }
+                }
+
+                Button(role: .destructive) {
+                    Task { @MainActor () -> Void in
+                        await cloudAccount.signOut()
+                    }
+                } label: {
+                    Label(
+                        preferences.tr("Đăng xuất 3012 Cloud", "Sign Out of 3012 Cloud"),
+                        systemImage: "rectangle.portrait.and.arrow.right"
+                    )
+                    .font(.system(size: 13.5, weight: .medium))
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(preferences.tr(
+                        "Đăng nhập chung tài khoản với 3012.kaydus.xyz để đồng bộ gói cước, quota AI theo gói (9Router / Gateway) và hàng đợi BuildServer Pro ngay trên iPhone.",
+                        "Sign in with your 3012.kaydus.xyz account to sync your subscription plan, AI Gateway quotas, and Pro BuildServer priority queue."
+                    ))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                    if cloudAccount.authProviders.githubOAuth || cloudAccount.authProviders.googleOAuth {
+                        HStack(spacing: 10) {
+                            if cloudAccount.authProviders.githubOAuth {
+                                Button {
+                                    Task { @MainActor () -> Void in
+                                        _ = await cloudAccount.signInWithOAuth(.github)
+                                    }
+                                } label: {
+                                    Label("GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(cloudAccount.isAuthenticating)
+                            }
+                            if cloudAccount.authProviders.googleOAuth {
+                                Button {
+                                    Task { @MainActor () -> Void in
+                                        _ = await cloudAccount.signInWithOAuth(.google)
+                                    }
+                                } label: {
+                                    Label("Google", systemImage: "globe")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(cloudAccount.isAuthenticating)
+                            }
+                        }
+                    }
+
+                    if let pendingEmail = cloudAccount.otpPendingEmail {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(preferences.tr("Nhập mã OTP 6 số gửi tới \(pendingEmail)", "Enter the 6-digit OTP sent to \(pendingEmail)"))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            TextField("123456", text: $cloudOTPDraft)
+                                .keyboardType(.numberPad)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                .padding(8)
+                                .background(Color.secondary.opacity(0.10))
+                                .cornerRadius(8)
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    let code = cloudOTPDraft
+                                    Task { @MainActor () -> Void in
+                                        if await cloudAccount.verifyEmailOTP(email: pendingEmail, code: code) {
+                                            cloudOTPDraft = ""
+                                            cloudEmailDraft = ""
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if cloudAccount.isAuthenticating {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Text(preferences.tr("Xác nhận & Đăng nhập", "Verify & Sign In"))
+                                            .font(.system(size: 13, weight: .semibold))
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(cloudAccount.isAuthenticating || cloudOTPDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
+
+                                Button(preferences.tr("Đổi email", "Change Email")) {
+                                    cloudOTPDraft = ""
+                                    cloudAccount.cancelPendingOTP()
+                                }
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(.top, 2)
+                    } else {
+                        HStack(spacing: 8) {
+                            TextField(
+                                preferences.tr("email@domain.com", "email@domain.com"),
+                                text: $cloudEmailDraft
+                            )
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .font(.system(size: 13.5))
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.10))
+                            .cornerRadius(8)
+
+                            Button {
+                                let email = cloudEmailDraft
+                                Task { @MainActor () -> Void in
+                                    _ = await cloudAccount.requestEmailOTP(email: email)
+                                }
+                            } label: {
+                                if cloudAccount.isAuthenticating {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text(preferences.tr("Gửi OTP", "Send OTP"))
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(cloudAccount.isAuthenticating || !cloudEmailDraft.contains("@"))
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .onAppear {
+                    Task { @MainActor () -> Void in
+                        await cloudAccount.refreshAuthProviders()
+                    }
+                }
+            }
+
+            if let err = cloudAccount.errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            } else if let status = cloudAccount.statusMessage, !status.isEmpty {
+                Text(status)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text(preferences.tr("Tài khoản 3012 Cloud (App ↔ Web)", "3012 Cloud Account (App ↔ Web)"))
+        }
+    }
+
     private var performanceWatchdogSection: some View {
         let freezeCount = watchdog.events.filter { $0.kind == .mainThreadFreeze }.count
         let uncleanCount = watchdog.events.filter { $0.kind == .uncleanExit }.count

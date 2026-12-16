@@ -3,7 +3,7 @@ import Foundation
 enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
     case openai, codex, claude, deepseek, antigravity, gemini, openrouter, xai, mistral, groq
     case together, fireworks, kimi, qwen, zai, apple, ollama, lmstudio
-    case kilo, aihorde, github, cerebras
+    case kilo, aihorde, github, cerebras, cloud3012
 
     var assetName: String { "AIProvider-" + rawValue }
     var sfSymbolName: String? {
@@ -12,6 +12,7 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case .aihorde: return "server.rack"
         case .github: return "chevron.left.forwardslash.chevron.right"
         case .cerebras: return "cube"
+        case .cloud3012: return "icloud.fill"
         default: return nil
         }
     }
@@ -39,6 +40,7 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case .aihorde: return "AI Horde"
         case .github: return "GitHub"
         case .cerebras: return "Cerebras"
+        case .cloud3012: return "3012 Cloud"
         }
     }
     static func provider(_ presetID: String) -> AIProviderBrand? {
@@ -51,6 +53,7 @@ enum AIProviderBrand: String, CaseIterable, Codable, Sendable {
         case "ai_horde_free", "ai-horde", "aihorde": return .aihorde
         case "github_models", "github_copilot", "github-models", "github": return .github
         case "cerebras": return .cerebras
+        case "cloud_3012", "3012-cloud", "3012_cloud": return .cloud3012
         case "google", "google-ai-studio", "google-gemini": return .gemini
         case "mistral-ai": return .mistral
         case "together-ai": return .together

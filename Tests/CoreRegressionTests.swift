@@ -53,10 +53,11 @@ enum CoreRegressionTests {
         try testV912Pass7HardeningRegressions()
         try testV913Pass8HardeningRegressions()
         testV915CloudBootstrapRegressions()
+        testV916CloudAccountAndQuotaRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, CloudBootstrapCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, V915CloudBootstrapRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, CloudBootstrapCore, CloudAccountCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, V915CloudBootstrapRegressions, V916CloudAccountAndQuotaRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8719,5 +8720,158 @@ enum CoreRegressionTests {
             CloudBootstrapCore.parseBootstrapJSON(Data(invalidSchemaVersionJSON.utf8)) == nil,
             "Boolean schema_version must be rejected"
         )
+    }
+
+    static func testV916CloudAccountAndQuotaRegressions() {
+        // 1. Preset & Brand wiring
+        precondition(AIProviderPreset.preset(id: CloudAccountCore.cloudPresetID) != nil)
+        precondition(AIProviderBrand.provider(CloudAccountCore.cloudPresetID) == .cloud3012)
+        precondition(CloudAccountCore.aiGatewayBaseURL(baseURL: nil) == "https://api.3012.kaydus.xyz/v1/ai")
+        precondition(CloudAccountCore.aiGatewayBaseURL(baseURL: "http://127.0.0.1:8788") == "https://api.3012.kaydus.xyz/v1/ai")
+
+        // 2. PKCE & OAuth start URL validation
+        let pkce = PKCEPair.generate()
+        precondition(CloudAccountCore.isValidPKCEChallenge(pkce.challenge))
+        precondition(!CloudAccountCore.isValidPKCEChallenge("too-short"))
+        precondition(!CloudAccountCore.isValidPKCEChallenge(String(repeating: "a", count: 44) + "!"))
+        let ghStart = CloudAccountCore.oauthStartURL(baseURL: nil, provider: .github, codeChallenge: pkce.challenge)
+        precondition(ghStart?.absoluteString.hasPrefix("https://api.3012.kaydus.xyz/v1/auth/oauth/github/start?") == true)
+        precondition(ghStart?.absoluteString.contains("client=ios") == true)
+        precondition(ghStart?.absoluteString.contains("code_challenge=\(pkce.challenge)") == true)
+        precondition(CloudAccountCore.oauthStartURL(baseURL: nil, provider: .google, codeChallenge: "bad") == nil)
+
+        // 3. Gateway & Pro Build host guards
+        let validGateway = URL(string: "https://api.3012.kaydus.xyz/v1/ai/chat/completions")!
+        let wrongPathGateway = URL(string: "https://api.3012.kaydus.xyz/v1/auth/me")!
+        let foreignGateway = URL(string: "https://api.openai.com/v1/ai/chat/completions")!
+        precondition(CloudAccountCore.isMatchingCloudGatewayURL(validGateway, configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayURL(wrongPathGateway, configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayURL(foreignGateway, configuredBaseURL: nil))
+        precondition(CloudAccountCore.isOfficialProBuildHost(URL(string: "https://build.kaydus.xyz/v1/builds/cas")!))
+        precondition(!CloudAccountCore.isOfficialProBuildHost(URL(string: "http://build.kaydus.xyz/v1/builds/cas")!))
+        precondition(!CloudAccountCore.isOfficialProBuildHost(URL(string: "https://evil.example.com/v1/builds/cas")!))
+
+        // 4. OAuth callback parsing (strict scheme/host/path/code)
+        let okCallback = URL(string: "app3012auth://cloud/callback?code=AbCdEfGhIjKlMnOpQrStUvWxYz012345")!
+        switch CloudAccountCore.parseOAuthCallbackCode(from: okCallback) {
+        case .success(let code):
+            precondition(code == "AbCdEfGhIjKlMnOpQrStUvWxYz012345")
+        case .failure(let err):
+            fatalError("Expected valid callback code, got \(err)")
+        }
+        let errCallback = URL(string: "app3012auth://cloud/callback?error=access_denied")!
+        if case .success = CloudAccountCore.parseOAuthCallbackCode(from: errCallback) {
+            fatalError("Expected error callback to fail")
+        }
+        let badSchemeCallback = URL(string: "https://cloud/callback?code=AbCdEfGhIjKlMnOpQrStUvWxYz012345")!
+        if case .success = CloudAccountCore.parseOAuthCallbackCode(from: badSchemeCallback) {
+            fatalError("Expected wrong scheme callback to fail")
+        }
+        let badHostCallback = URL(string: "app3012auth://other/callback?code=AbCdEfGhIjKlMnOpQrStUvWxYz012345")!
+        if case .success = CloudAccountCore.parseOAuthCallbackCode(from: badHostCallback) {
+            fatalError("Expected wrong host callback to fail")
+        }
+
+        // 5. Strict JSON parsing (auth providers, session, quota, models, build token)
+        let validProvidersJSON = #"{"email_otp":true,"github_oauth":true,"google_oauth":false,"local_dev_mode":false}"#
+        guard let prov = CloudAccountCore.parseAuthProvidersJSON(Data(validProvidersJSON.utf8)) else {
+            fatalError("Expected valid auth providers JSON")
+        }
+        precondition(prov.emailOTP && prov.githubOAuth && !prov.googleOAuth && !prov.localDevMode)
+        let coercedProvidersJSON = #"{"email_otp":1,"github_oauth":1}"#
+        precondition(CloudAccountCore.parseAuthProvidersJSON(Data(coercedProvidersJSON.utf8)) == nil)
+
+        let sessionJSON = #"""
+        {
+          "token": "3012_sess_abcdefghijklmnopqrstuvwxyz123456",
+          "expires_at": "2027-01-15T00:00:00Z",
+          "user": {
+            "id": "usr_123",
+            "username": "thanhdora",
+            "display_name": "ThanhDora",
+            "email": "dev@example.com",
+            "avatar_url": "http://127.0.0.1/evil.png",
+            "role": "admin",
+            "credit_microusd": 5250000,
+            "plan_id": "plan_pro",
+            "plan_slug": "pro",
+            "plan_name": "Pro",
+            "plan_expires_at": null,
+            "priority_build": true
+          }
+        }
+        """#
+        guard let sess = CloudAccountCore.parseSessionResponseJSON(Data(sessionJSON.utf8)) else {
+            fatalError("Expected valid session payload")
+        }
+        precondition(sess.user.username == "thanhdora")
+        precondition(sess.user.avatarURL.isEmpty, "Non-HTTPS loopback avatar_url must be stripped")
+        precondition(sess.user.priorityBuild)
+        precondition(sess.user.formattedCreditUSD == "$5.25")
+        let badTokenSession = sessionJSON.replacingOccurrences(of: "3012_sess_", with: "invalid_tok_")
+        precondition(CloudAccountCore.parseSessionResponseJSON(Data(badTokenSession.utf8)) == nil)
+
+        let quotaJSON = #"""
+        {
+          "plan": {"id":"plan_starter","slug":"starter","name":"Starter","priority_build":false,"expires_at":"2027-02-01T00:00:00Z"},
+          "credit_microusd": 1500000,
+          "limits": {
+            "rpm": 30, "rph": 400,
+            "daily_requests": 300, "monthly_requests": 6000,
+            "daily_tokens": 1000000, "weekly_tokens": 5000000, "monthly_tokens": 18000000,
+            "max_api_keys": 5, "allowed_tiers": ["free","standard"], "allowed_models": []
+          },
+          "usage": {
+            "day_requests": 42, "month_requests": 500,
+            "day_tokens": 120000, "week_tokens": 450000, "month_tokens": 1200000,
+            "active_api_keys": 2
+          }
+        }
+        """#
+        guard let quota = CloudAccountCore.parseQuotaJSON(Data(quotaJSON.utf8)) else {
+            fatalError("Expected valid quota snapshot")
+        }
+        precondition(quota.dayRequestsRemaining == 258)
+        precondition(quota.monthRequestsRemaining == 5500)
+        precondition(quota.dayTokensRemaining == 880000)
+
+        // 6. Live telemetry header ingestion
+        let rawHeaders: [AnyHashable: Any] = [
+            "X-3012-Balance-MicroUSD": "1480000",
+            "X-3012-Cost-MicroUSD": "20000",
+            "X-3012-Billing-Source": "plan_quota",
+            "X-3012-Day-Requests-Remaining": "257",
+            "X-3012-Day-Tokens-Remaining": "875000",
+            "X-3012-Plan": "starter"
+        ]
+        let telemetry = CloudAccountCore.parseGatewayTelemetryHeaders(rawHeaders)
+        precondition(!telemetry.isEmpty)
+        precondition(telemetry.billingSource == "plan_quota")
+        let updatedQuota = quota.applyingLiveTelemetry(telemetry)
+        precondition(updatedQuota.creditMicroUSD == 1_480_000)
+        precondition(updatedQuota.dayRequestsUsed == 43)
+        precondition(updatedQuota.dayTokensUsed == 125_000)
+
+        // 7. Gateway models & build token parsing
+        let modelsJSON = #"""
+        {
+          "object": "list",
+          "data": [
+            {"id":"3012-coding-pro","display_name":"3012 Coding Pro","owned_by":"9router","provider_kind":"ninerouter","tier":"pro","billing_mode":"hybrid","quota_weight_bps":20000,"badge":"2x","context_window":200000,"supports_tools":true,"supports_vision":true},
+            {"id":"3012-coding-pro","display_name":"Duplicate","owned_by":"9router"}
+          ]
+        }
+        """#
+        let parsedModels = CloudAccountCore.parseGatewayModelsJSON(Data(modelsJSON.utf8))
+        precondition(parsedModels.count == 1)
+        precondition(parsedModels[0].providerKind == "ninerouter" && parsedModels[0].billingMode == "hybrid" && parsedModels[0].quotaWeightBps == 20000)
+
+        let buildTokJSON = #"{"token":"eyJhbGciOiJIUzI1NiJ9.payload.signature12345","expires_in_sec":900,"header":"X-3012-Pro-Token"}"#
+        guard let buildTok = CloudAccountCore.parseBuildTokenJSON(Data(buildTokJSON.utf8)) else {
+            fatalError("Expected valid build token payload")
+        }
+        precondition(buildTok.header == "X-3012-Pro-Token" && buildTok.expiresInSec == 900)
+        precondition(CloudAccountCore.formatCompactCount(1_250_000) == "1.2M" || CloudAccountCore.formatCompactCount(1_250_000) == "1.3M")
+        precondition(CloudAccountCore.formatCompactCount(42_500) == "42.5K")
     }
 }

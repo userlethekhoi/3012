@@ -715,6 +715,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
+        AIProviderPreset(id: CloudAccountCore.cloudPresetID, name: "3012 Cloud AI", format: .openAICompatible,
+                         baseURL: CloudAccountCore.aiGatewayBaseURL(baseURL: nil), requiresAPIKey: false, isLocal: false,
+                         symbol: "icloud.fill", defaultModelFilter: "",
+                         note: "Dùng chung tài khoản, gói quota và AI Gateway của 3012 Cloud (không cần tự nhập API Key)"),
         AIProviderPreset(id: "builtin_free_ai", name: "Kilo AI Gateway (Free • 0 Key)", format: .openAICompatible,
                          baseURL: FreeLLMDirectoryCore.kiloGatewayBaseURL, requiresAPIKey: false, isLocal: false,
                          symbol: "terminal", defaultModelFilter: ":free, kilo-auto/free, openrouter/free",

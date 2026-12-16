@@ -1023,6 +1023,7 @@ public struct MainIDEWorkspaceView: View {
                     cloudBootstrapLaunchTask?.cancel()
                     cloudBootstrapLaunchTask = Task { @MainActor () -> Void in
                         await aiService.refreshFreeLLMDirectory(force: false)
+                        await CloudAccountService.shared.restoreSessionOnLaunch()
                     }
                 }
                 scheduleProjectAgentActivation(for: workspace.rootURL)

@@ -1621,9 +1621,17 @@ public enum AIProviderClient {
             "api.deepseek.com",
             "api.groq.com",
             "api.x.ai",
-            "api.cerebras.ai"
+            "api.cerebras.ai",
+            "api.3012.kaydus.xyz"
         ]
-        return hosts.contains(where: { hostMatches(base, domain: $0) })
+        if hosts.contains(where: { hostMatches(base, domain: $0) }) {
+            return true
+        }
+        if let baseURL = URL(string: base) {
+            let configured = UserDefaults.standard.string(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+            return CloudAccountCore.isMatchingCloudGatewayURL(baseURL, configuredBaseURL: configured)
+        }
+        return false
     }
 
     private static func streamGitHubCopilotEvents(
@@ -4346,11 +4354,24 @@ public enum AIProviderClient {
                 if let qKey = Self.currentQuotaAccountKey {
                     AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
                 }
+                CloudAccountService.ingestHTTPResponseHeaders(http.allHeaderFields, requestURL: request.url)
+                if http.statusCode == 401,
+                   let reqURL = request.url,
+                   let authHeader = request.value(forHTTPHeaderField: "Authorization"),
+                   authHeader.hasPrefix("Bearer 3012_sess_") {
+                    let configured = UserDefaults.standard.string(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+                    if CloudAccountCore.isMatchingCloudGatewayURL(reqURL, configuredBaseURL: configured) {
+                        Task { @MainActor in
+                            CloudAccountService.shared.markSessionUnauthorized()
+                        }
+                    }
+                }
                 throw AIProviderError.http(http.statusCode, extractErrorMessage(body))
             }
             if let qKey = Self.currentQuotaAccountKey {
                 AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
             }
+            CloudAccountService.ingestHTTPResponseHeaders(http.allHeaderFields, requestURL: request.url)
         }
 
         let maxSSELineBytes = 4 * 1024 * 1024

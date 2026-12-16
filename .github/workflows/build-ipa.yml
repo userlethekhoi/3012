@@ -94,6 +94,7 @@ jobs:
             Sources/Services/CommonJSModuleResolver.swift \
             Sources/Services/FreeLLMDirectoryCore.swift \
             Sources/Services/CloudBootstrapCore.swift \
+            Sources/Services/CloudAccountCore.swift \
             Sources/Models/AIProviderBrand.swift \
             Sources/Models/AIProviderModels.swift \
             Sources/Services/EditorDocumentGate.swift \
