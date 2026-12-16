@@ -195,9 +195,10 @@ public final class CloudAccountService: ObservableObject {
             let callbackURL = try await runWebAuthSession(startURL: startURL)
             switch CloudAccountCore.parseOAuthCallbackCode(from: callbackURL) {
             case .failure(let err):
+                let detail = err.localizedDescription
                 errorMessage = L10n.tr(
-                    "Đăng nhập \(provider.displayName) thất bại: \(err)",
-                    "\(provider.displayName) sign-in failed: \(err)"
+                    "Đăng nhập \(provider.displayName) thất bại: \(detail)",
+                    "\(provider.displayName) sign-in failed: \(detail)"
                 )
                 return false
             case .success(let code):
@@ -242,6 +243,10 @@ public final class CloudAccountService: ObservableObject {
             cont?.resume(with: result)
         }
 
+        private struct UncheckedSendableSessionBox: @unchecked Sendable {
+            let session: ASWebAuthenticationSession
+        }
+
         func cancel() {
             lock.lock()
             guard !resumed else {
@@ -254,8 +259,15 @@ public final class CloudAccountService: ObservableObject {
             continuation = nil
             session = nil
             lock.unlock()
-            Task { @MainActor in
-                active?.cancel()
+            if let active {
+                let box = UncheckedSendableSessionBox(session: active)
+                if Thread.isMainThread {
+                    box.session.cancel()
+                } else {
+                    DispatchQueue.main.async {
+                        box.session.cancel()
+                    }
+                }
             }
             cont?.resume(throwing: LocalOAuthError.cancelled)
         }

@@ -2,6 +2,17 @@ import Foundation
 
 // MARK: - 3012 Cloud Account & Quota Models (Pure Foundation, Linux/iOS Safe)
 
+public enum CloudOAuthCallbackError: LocalizedError, Equatable, Sendable {
+    case message(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .message(let text):
+            return text
+        }
+    }
+}
+
 public enum CloudOAuthProvider: String, CaseIterable, Codable, Sendable {
     case github
     case google
@@ -447,26 +458,26 @@ public enum CloudAccountCore {
 
     // MARK: - OAuth Callback Validation
 
-    public static func parseOAuthCallbackCode(from url: URL) -> Result<String, String> {
+    public static func parseOAuthCallbackCode(from url: URL) -> Result<String, CloudOAuthCallbackError> {
         guard let scheme = url.scheme?.lowercased(), scheme == callbackScheme else {
-            return .failure("Scheme callback không hợp lệ.")
+            return .failure(.message("Scheme callback không hợp lệ."))
         }
         guard let host = url.host?.lowercased(), host == callbackHost else {
-            return .failure("Host callback không hợp lệ.")
+            return .failure(.message("Host callback không hợp lệ."))
         }
         let normalizedPath = url.path.hasSuffix("/") && url.path.count > 1
             ? String(url.path.dropLast())
             : url.path
         guard normalizedPath == callbackPath else {
-            return .failure("Đường dẫn callback không hợp lệ.")
+            return .failure(.message("Đường dẫn callback không hợp lệ."))
         }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return .failure("Không thể phân tích callback URL.")
+            return .failure(.message("Không thể phân tích callback URL."))
         }
         let items = components.queryItems ?? []
         if let err = items.first(where: { $0.name == "error" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
            !err.isEmpty {
-            return .failure(err)
+            return .failure(.message(err))
         }
         guard let rawCode = items.first(where: { $0.name == "code" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
               rawCode.count >= 16,
@@ -478,7 +489,7 @@ public enum CloudAccountCore {
                       || (u >= 0x61 && u <= 0x7A)
                       || u == 0x2D || u == 0x5F
               }) else {
-            return .failure("Thiếu mã xác thực PKCE từ 3012 Cloud.")
+            return .failure(.message("Thiếu mã xác thực PKCE từ 3012 Cloud."))
         }
         return .success(rawCode)
     }

@@ -830,7 +830,7 @@ public struct SettingsAndThemesSheet: View {
                                             .font(.caption)
                                             .foregroundColor(.secondary)
                                         Spacer()
-                                        Text("\(q.dayRequestsUsed) / \(q.dailyRequestsLimit) (\(preferences.tr("còn", "left") ) \(q.dayRequestsRemaining))")
+                                        Text("\(q.dayRequestsUsed) / \(q.dailyRequestsLimit) (\(preferences.tr("còn", "left")) \(q.dayRequestsRemaining))")
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     }
                                     ProgressView(value: q.dayRequestUsedFraction)
