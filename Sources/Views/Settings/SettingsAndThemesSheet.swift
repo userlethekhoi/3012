@@ -1068,6 +1068,7 @@ public struct SettingsAndThemesSheet: View {
         }
     }
 
+    @ViewBuilder
     private var performanceWatchdogSection: some View {
         let freezeCount = watchdog.events.filter { $0.kind == .mainThreadFreeze }.count
         let uncleanCount = watchdog.events.filter { $0.kind == .uncleanExit }.count
