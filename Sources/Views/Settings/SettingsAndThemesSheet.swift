@@ -929,6 +929,7 @@ public struct SettingsAndThemesSheet: View {
                     )
                     .font(.system(size: 13.5, weight: .medium))
                 }
+                .disabled(cloudAccount.isAuthenticating || cloudAccount.isSigningOut)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(preferences.tr(

@@ -8,6 +8,7 @@ public struct AIQuotaUsageSheet: View {
     @ObservedObject private var localAuth: LocalAIAuthService
     @ObservedObject private var codexAccount: CodexAccountService
     @ObservedObject private var quotaTracker: AIQuotaTrackerService
+    @ObservedObject private var cloudAccount: CloudAccountService
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -19,6 +20,7 @@ public struct AIQuotaUsageSheet: View {
         self._localAuth = ObservedObject(wrappedValue: aiService.localAuth)
         self._codexAccount = ObservedObject(wrappedValue: aiService.codexAccount)
         self._quotaTracker = ObservedObject(wrappedValue: AIQuotaTrackerService.shared)
+        self._cloudAccount = ObservedObject(wrappedValue: CloudAccountService.shared)
     }
 
     private var isVN: Bool {
@@ -111,7 +113,12 @@ public struct AIQuotaUsageSheet: View {
                 let providerLabel = AIChatBrandingHelper.providerDisplayName(for: profile)
                 let modelShort = AIChatBrandingHelper.shortModelName(aiService.modelName, fallback: providerLabel)
                 let wsBadge = workspaceClassificationBadge(for: profile)
-                let hasLiveMetric = status.primarySummary.isLiveServerMetric || status.weeklySummary.isLiveServerMetric
+                let activeCloudQuota: CloudQuotaSnapshot? = isMatchingCloud3012Profile(profile)
+                    ? cloudAccount.quota
+                    : nil
+                let hasLiveMetric = (activeCloudQuota != nil)
+                    || status.primarySummary.isLiveServerMetric
+                    || status.weeklySummary.isLiveServerMetric
 
                 // Hero Header
                 HStack(alignment: .top, spacing: 11) {
@@ -164,9 +171,8 @@ public struct AIQuotaUsageSheet: View {
                                     )
                                 }
 
-                                let planTitle = AIChatBrandingHelper.sanitizedName(status.policy.planTitle)
-                                if !planTitle.isEmpty {
-                                    Text(planTitle)
+                                if let cloudQ = activeCloudQuota {
+                                    Text(cloudQ.planName)
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundColor(theme.accent)
                                         .padding(.horizontal, 7)
@@ -176,6 +182,36 @@ public struct AIQuotaUsageSheet: View {
                                         .overlay(
                                             Capsule().stroke(theme.accent.opacity(0.28), lineWidth: 0.5)
                                         )
+
+                                    workspacePill(
+                                        label: cloudQ.formattedCreditUSD,
+                                        icon: "creditcard.fill",
+                                        color: theme.positive,
+                                        theme: theme
+                                    )
+
+                                    if cloudQ.priorityBuild || cloudAccount.hasPriorityBuildAccess {
+                                        workspacePill(
+                                            label: "Pro Build",
+                                            icon: "bolt.fill",
+                                            color: .orange,
+                                            theme: theme
+                                        )
+                                    }
+                                } else {
+                                    let planTitle = AIChatBrandingHelper.sanitizedName(status.policy.planTitle)
+                                    if !planTitle.isEmpty {
+                                        Text(planTitle)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundColor(theme.accent)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2.5)
+                                            .background(theme.accent.opacity(theme.isDark ? 0.14 : 0.10))
+                                            .clipShape(Capsule())
+                                            .overlay(
+                                                Capsule().stroke(theme.accent.opacity(0.28), lineWidth: 0.5)
+                                            )
+                                    }
                                 }
                             }
                         }
@@ -201,36 +237,40 @@ public struct AIQuotaUsageSheet: View {
                     StudioProgressBar(progress: contextUsage.clampedRatio, theme: theme, height: 4)
                 }
 
-                // Row 2: Primary Hourly / Session / Daily Quota
-                quotaWindowRow(
-                    title: status.primarySummary.window.localizedLabel(isVietnamese: isVN),
-                    summary: status.primarySummary,
-                    liveSnapshot: status.liveHeaderSnapshot,
-                    isWeekly: false,
-                    isUnlimitedLocal: status.policy.isUnlimitedLocal,
-                    now: now,
-                    theme: theme
-                )
+                if let cloudQ = activeCloudQuota {
+                    cloudHeroQuotaRows(cloudQ, theme: theme)
+                } else {
+                    // Row 2: Primary Hourly / Session / Daily Quota
+                    quotaWindowRow(
+                        title: status.primarySummary.window.localizedLabel(isVietnamese: isVN),
+                        summary: status.primarySummary,
+                        liveSnapshot: status.liveHeaderSnapshot,
+                        isWeekly: false,
+                        isUnlimitedLocal: status.policy.isUnlimitedLocal,
+                        now: now,
+                        theme: theme
+                    )
 
-                // Explicit 1-Hour Rolling micro-metric when primary window is 5h or 24h
-                if status.primarySummary.window != .oneHour {
-                    hourlyRollingMicroRow(
-                        hourly: status.hourlySummary,
+                    // Explicit 1-Hour Rolling micro-metric when primary window is 5h or 24h
+                    if status.primarySummary.window != .oneHour {
+                        hourlyRollingMicroRow(
+                            hourly: status.hourlySummary,
+                            now: now,
+                            theme: theme
+                        )
+                    }
+
+                    // Row 3: Weekly Quota (7d)
+                    quotaWindowRow(
+                        title: status.weeklySummary.window.localizedLabel(isVietnamese: isVN),
+                        summary: status.weeklySummary,
+                        liveSnapshot: status.liveHeaderSnapshot,
+                        isWeekly: true,
+                        isUnlimitedLocal: status.policy.isUnlimitedLocal,
                         now: now,
                         theme: theme
                     )
                 }
-
-                // Row 3: Weekly Quota (7d)
-                quotaWindowRow(
-                    title: status.weeklySummary.window.localizedLabel(isVietnamese: isVN),
-                    summary: status.weeklySummary,
-                    liveSnapshot: status.liveHeaderSnapshot,
-                    isWeekly: true,
-                    isUnlimitedLocal: status.policy.isUnlimitedLocal,
-                    now: now,
-                    theme: theme
-                )
 
                 if let retrySec = status.liveHeaderSnapshot?.retryAfterSeconds, retrySec > 0 {
                     let retryReset = AIQuotaAndUsageCore.formatResetCountdown(
@@ -425,6 +465,156 @@ public struct AIQuotaUsageSheet: View {
         )
     }
 
+    // MARK: - 3012 Cloud Live Quota Rows
+
+    @ViewBuilder
+    private func cloudHeroQuotaRows(
+        _ q: CloudQuotaSnapshot,
+        theme: StudioAIChatTheme
+    ) -> some View {
+        if q.dailyRequestsLimit > 0 {
+            let pct = Int((q.dayRequestUsedFraction * 100.0).rounded())
+            cloudQuotaProgressRow(
+                title: tr("Lượt AI hôm nay (24h)", "Daily AI Requests (24h)"),
+                metric: "\(q.dayRequestsUsed) / \(q.dailyRequestsLimit) req (\(pct)%)",
+                detail: tr("Còn lại \(q.dayRequestsRemaining) lượt", "\(q.dayRequestsRemaining) requests remaining"),
+                fraction: q.dayRequestUsedFraction,
+                theme: theme
+            )
+        }
+
+        if q.dailyTokensLimit > 0 {
+            let pct = Int((q.dayTokenUsedFraction * 100.0).rounded())
+            let usedStr = CloudAccountCore.formatCompactCount(q.dayTokensUsed)
+            let limitStr = CloudAccountCore.formatCompactCount(q.dailyTokensLimit)
+            let leftStr = CloudAccountCore.formatCompactCount(q.dayTokensRemaining)
+            cloudQuotaProgressRow(
+                title: tr("Token trọng số hôm nay", "Daily Weighted Tokens"),
+                metric: "\(usedStr) / \(limitStr) (\(pct)%)",
+                detail: tr("Còn lại \(leftStr) token", "\(leftStr) tokens remaining"),
+                fraction: q.dayTokenUsedFraction,
+                theme: theme
+            )
+        }
+
+        if q.monthlyRequestsLimit > 0 {
+            let pct = Int((q.monthRequestUsedFraction * 100.0).rounded())
+            cloudQuotaProgressRow(
+                title: tr("Lượt AI trong tháng", "Monthly AI Requests"),
+                metric: "\(q.monthRequestsUsed) / \(q.monthlyRequestsLimit) req (\(pct)%)",
+                detail: tr("Còn lại \(q.monthRequestsRemaining) lượt", "\(q.monthRequestsRemaining) requests remaining"),
+                fraction: q.monthRequestUsedFraction,
+                theme: theme
+            )
+        }
+
+        if q.monthlyTokensLimit > 0 {
+            let pct = Int((q.monthTokenUsedFraction * 100.0).rounded())
+            let usedStr = CloudAccountCore.formatCompactCount(q.monthTokensUsed)
+            let limitStr = CloudAccountCore.formatCompactCount(q.monthlyTokensLimit)
+            cloudQuotaProgressRow(
+                title: tr("Token trọng số tháng", "Monthly Weighted Tokens"),
+                metric: "\(usedStr) / \(limitStr) (\(pct)%)",
+                detail: tr("Gói \(q.planName) · \(cloudAccount.gatewayModels.count) models", "\(q.planName) plan · \(cloudAccount.gatewayModels.count) models"),
+                fraction: q.monthTokenUsedFraction,
+                theme: theme
+            )
+        }
+
+        HStack(spacing: 6) {
+            Image(systemName: "icloud.and.arrow.up")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(theme.accent)
+
+            Text(tr("Ví Credit:", "Credit:"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+
+            Text(q.formattedCreditUSD)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(theme.positive)
+
+            if q.rpmLimit > 0 || q.rphLimit > 0 {
+                Text("· \(q.rpmLimit) RPM / \(q.rphLimit) RPH")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let src = cloudAccount.lastBillingSource {
+                Text(
+                    src == "plan_quota"
+                        ? tr("Hạn mức gói", "Plan quota")
+                        : (src == "credit_wallet" ? tr("Ví Credit", "Credit") : "Free")
+                )
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(theme.elevatedChip)
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(theme.border, lineWidth: 0.5)
+        )
+    }
+
+    private func cloudQuotaProgressRow(
+        title: String,
+        metric: String,
+        detail: String,
+        fraction: Double,
+        theme: StudioAIChatTheme
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Text(metric)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(StudioProgressBar.statusColor(for: fraction))
+                    .lineLimit(1)
+            }
+
+            StudioProgressBar(progress: fraction, theme: theme, height: 4)
+
+            Text(detail)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+        }
+    }
+
+    private func isMatchingCloud3012Profile(_ profile: AIProviderProfile) -> Bool {
+        profile.presetID == CloudAccountCore.cloudPresetID
+            && profile.format != .customPost
+            && CloudAccountCore.isMatchingCloudGatewayBaseURL(
+                profile.baseURL,
+                configuredBaseURL: aiService.cloudBootstrapBaseURL
+            )
+    }
+
+    private func isCloud3012Status(_ status: AIAccountQuotaStatus) -> Bool {
+        aiService.profiles.contains { profile in
+            isMatchingCloud3012Profile(profile)
+                && quotaTracker.accountKey(for: profile) == status.accountKey
+        }
+    }
+
+    private var hasCloud3012ProfileInProfiles: Bool {
+        aiService.profiles.contains { isMatchingCloud3012Profile($0) }
+    }
+
     // MARK: - 2. All Connected Accounts & Providers List
 
     private func connectedAccountsSection(
@@ -433,13 +623,18 @@ public struct AIQuotaUsageSheet: View {
         now: TimeInterval,
         theme: StudioAIChatTheme
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let standaloneCloudQuota: CloudQuotaSnapshot? = (cloudAccount.isSignedIn && !hasCloud3012ProfileInProfiles)
+            ? cloudAccount.quota
+            : nil
+        let totalCount = statuses.count + (standaloneCloudQuota != nil ? 1 : 0)
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(tr("Tất cả tài khoản & AI đã kết nối", "All Connected Accounts & AI"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(theme.textSecondary)
                 Spacer()
-                Text("\(statuses.count)")
+                Text("\(totalCount)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(theme.textSecondary)
                     .padding(.horizontal, 7)
@@ -449,7 +644,7 @@ public struct AIQuotaUsageSheet: View {
                     .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
             }
 
-            if statuses.isEmpty {
+            if totalCount == 0 {
                 Text(tr(
                     "Chưa có dữ liệu tài khoản nào.",
                     "No connected accounts tracked yet."
@@ -466,17 +661,159 @@ public struct AIQuotaUsageSheet: View {
                 )
             } else {
                 VStack(spacing: 10) {
-                    ForEach(statuses) { status in
-                        accountCompactCard(
-                            status: status,
-                            isActive: status.accountKey == activeAccountKey,
-                            now: now,
+                    if let cloudQ = standaloneCloudQuota {
+                        cloudAccountCompactCard(
+                            displayName: "3012 Cloud (\(cloudQ.planName))",
+                            quota: cloudQ,
+                            isActive: false,
                             theme: theme
                         )
+                    }
+                    ForEach(statuses) { status in
+                        if isCloud3012Status(status), let cloudQ = cloudAccount.quota {
+                            cloudAccountCompactCard(
+                                displayName: status.displayName,
+                                quota: cloudQ,
+                                isActive: status.accountKey == activeAccountKey,
+                                theme: theme
+                            )
+                        } else {
+                            accountCompactCard(
+                                status: status,
+                                isActive: status.accountKey == activeAccountKey,
+                                now: now,
+                                theme: theme
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func cloudAccountCompactCard(
+        displayName: String,
+        quota q: CloudQuotaSnapshot,
+        isActive: Bool,
+        theme: StudioAIChatTheme
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                AIProviderLogo(
+                    brand: .cloud3012,
+                    size: 17,
+                    tint: theme.textPrimary
+                )
+                .frame(width: 28, height: 28)
+                .background(theme.elevatedChip)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(theme.border, lineWidth: 0.5)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(AIChatBrandingHelper.sanitizedName(displayName))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(theme.textPrimary)
+                            .lineLimit(1)
+
+                        if isActive {
+                            Circle()
+                                .fill(theme.accent)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Text("\(q.planName) · \(q.formattedCreditUSD)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.textSecondary)
+                            .lineLimit(1)
+
+                        if q.priorityBuild || cloudAccount.hasPriorityBuildAccess {
+                            workspacePill(
+                                label: "Pro Build",
+                                icon: "bolt.fill",
+                                color: .orange,
+                                theme: theme
+                            )
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                metricSourceBadge(isLiveServer: true, theme: theme)
+            }
+
+            HStack(spacing: 12) {
+                cloudCompactMetricColumn(
+                    label: tr("Lượt/Ngày", "Daily Reqs"),
+                    value: q.dailyRequestsLimit > 0
+                        ? "\(q.dayRequestsUsed)/\(q.dailyRequestsLimit)"
+                        : "\(q.dayRequestsUsed) req",
+                    sublabel: q.monthlyRequestsLimit > 0
+                        ? tr("Tháng: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit)", "Mo: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit)")
+                        : tr("Còn \(q.dayRequestsRemaining)", "\(q.dayRequestsRemaining) left"),
+                    fraction: q.dayRequestUsedFraction,
+                    theme: theme
+                )
+
+                cloudCompactMetricColumn(
+                    label: tr("Token/Ngày", "Daily Tokens"),
+                    value: q.dailyTokensLimit > 0
+                        ? "\(CloudAccountCore.formatCompactCount(q.dayTokensUsed))/\(CloudAccountCore.formatCompactCount(q.dailyTokensLimit))"
+                        : CloudAccountCore.formatCompactCount(q.dayTokensUsed),
+                    sublabel: q.monthlyTokensLimit > 0
+                        ? tr("Tháng: \(CloudAccountCore.formatCompactCount(q.monthTokensUsed))/\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))", "Mo: \(CloudAccountCore.formatCompactCount(q.monthTokensUsed))/\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))")
+                        : "\(q.rpmLimit) RPM",
+                    fraction: q.dayTokenUsedFraction,
+                    theme: theme
+                )
+            }
+        }
+        .padding(12)
+        .background(theme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    isActive ? theme.accent.opacity(0.40) : theme.border,
+                    lineWidth: isActive ? 0.8 : 0.5
+                )
+        )
+    }
+
+    private func cloudCompactMetricColumn(
+        label: String,
+        value: String,
+        sublabel: String,
+        fraction: Double,
+        theme: StudioAIChatTheme
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(value)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(StudioProgressBar.statusColor(for: fraction))
+                    .lineLimit(1)
+            }
+
+            StudioProgressBar(progress: fraction, theme: theme, height: 4)
+
+            Text(sublabel)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func accountCompactCard(
@@ -671,8 +1008,8 @@ public struct AIQuotaUsageSheet: View {
                     .padding(.top, 1)
 
                 Text(tr(
-                    "Khi máy chủ nhà cung cấp trả về HTTP rate-limit headers (OpenAI, ChatGPT/Codex 5h & 7d, Anthropic, OpenRouter, Kilo), bảng này hiển thị trực tiếp số liệu Live Server. Khi không có header từ server, bộ đếm trượt cục bộ tách biệt theo từng tài khoản và từng Workspace Personal / Business sẽ ước tính request & token.",
-                    "When providers return HTTP rate-limit headers (OpenAI, ChatGPT/Codex 5h & 7d, Anthropic, OpenRouter, Kilo), Live Server metrics are shown directly. Otherwise, an isolated per-account and Personal / Business local rolling counter tracks requests and tokens."
+                    "Khi máy chủ nhà cung cấp trả về dữ liệu hạn mức trực tiếp (3012 Cloud, OpenAI, ChatGPT/Codex 5h & 7d, Anthropic, OpenRouter, Kilo), bảng này hiển thị trực tiếp số liệu Live Server. Khi không có header từ server, bộ đếm trượt cục bộ tách biệt theo từng tài khoản và từng Workspace Personal / Business sẽ ước tính request & token.",
+                    "When providers return live quota data or HTTP rate-limit headers (3012 Cloud, OpenAI, ChatGPT/Codex 5h & 7d, Anthropic, OpenRouter, Kilo), Live Server metrics are shown directly. Otherwise, an isolated per-account and Personal / Business local rolling counter tracks requests and tokens."
                 ))
                 .font(.system(size: 11.5))
                 .foregroundColor(theme.textSecondary)
@@ -832,6 +1169,7 @@ public struct AIQuotaUsageSheet: View {
         }
         let low = status.displayName.lowercased()
         let fallbackBrand: AIProviderBrand? = {
+            if low.contains("3012 cloud") || low.contains("cloud_3012") { return .cloud3012 }
             if low.contains("chatgpt") || low.contains("openai") { return .openai }
             if low.contains("claude") { return .claude }
             if low.contains("gemini") { return .gemini }

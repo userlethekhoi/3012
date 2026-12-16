@@ -111,9 +111,19 @@ private struct StudioActiveQuotaPill: View {
     var body: some View {
         Group {
             let _ = quotaTracker.revision
-            if let profile, profile.presetID == CloudAccountCore.cloudPresetID, cloudAccount.isSignedIn {
+            if let profile,
+               profile.presetID == CloudAccountCore.cloudPresetID,
+               profile.format != .customPost,
+               CloudAccountCore.isMatchingCloudGatewayBaseURL(
+                   profile.baseURL,
+                   configuredBaseURL: cloudAccount.currentBaseURL
+               ),
+               cloudAccount.isSignedIn {
                 if let q = cloudAccount.quota {
-                    let peakFrac = max(q.dayRequestUsedFraction, q.dayTokenUsedFraction)
+                    let peakFrac = max(
+                        max(q.dayRequestUsedFraction, q.dayTokenUsedFraction),
+                        max(q.monthRequestUsedFraction, q.monthTokenUsedFraction)
+                    )
                     let dotColor = peakFrac >= 0.75 ? StudioProgressBar.statusColor(for: peakFrac) : theme.positive
                     HStack(spacing: 4) {
                         Circle()
@@ -1089,13 +1099,13 @@ public struct AIAgentSidePanel: View {
                         dismissKeyboard()
                         if aiService.activeSessionID != sessionID {
                             stopActiveGeneration()
+                            aiService.switchSession(to: sessionID)
+                            onDeviceAgent.activePlan = nil
+                            onDeviceAgent.clearLastRunSummary()
+                            onDeviceAgent.clearLiveTodoItems()
+                            autoFollowBottom = true
+                            refreshContextBudget()
                         }
-                        aiService.switchSession(to: sessionID)
-                        onDeviceAgent.activePlan = nil
-                        onDeviceAgent.clearLastRunSummary()
-                        onDeviceAgent.clearLiveTodoItems()
-                        autoFollowBottom = true
-                        refreshContextBudget()
                     },
                     onCreateNewSession: {
                         startFreshChat()
@@ -1606,7 +1616,7 @@ public struct AIAgentSidePanel: View {
                 .fill(theme.border)
                 .frame(height: 0.5)
 
-            if aiService.messages.isEmpty {
+            if !aiService.hasActiveUserMessages {
                 emptyCanvasView(theme: theme)
             } else {
                 chatTimelineView(palette: palette, theme: theme)
@@ -1972,11 +1982,11 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
-            if !aiService.messages.isEmpty {
+            if aiService.hasActiveUserMessages {
                 Divider()
                 Button {
                     dismissKeyboard()
-                    if let activeID = aiService.activeSessionID {
+                    if aiService.canExportActiveSession, let activeID = aiService.activeSessionID {
                         exportSessionToMarkdown(sessionID: activeID)
                     }
                 } label: {
@@ -1985,7 +1995,7 @@ public struct AIAgentSidePanel: View {
                         systemImage: "square.and.arrow.up"
                     )
                 }
-                .disabled(aiService.activeSessionID == nil)
+                .disabled(!aiService.canExportActiveSession)
                 Button(role: .destructive) {
                     stopActiveGeneration()
                     aiService.clearConversation()
@@ -3366,11 +3376,22 @@ public struct AIAgentSidePanel: View {
     private func handleEditAndResend(message: AIChatMessage) {
         guard !isBusy, message.role == .user else { return }
         let savedImages = message.attachedImages
+        let previousSessionID = aiService.activeSessionID
         stopActiveGeneration()
         onDeviceAgent.activePlan = nil
         if let originalText = aiService.prepareEditAndResend(messageID: message.id) {
-            editDraftText = originalText
-            editDraftImages = savedImages
+            let sessionChanged = (previousSessionID != aiService.activeSessionID)
+            if sessionChanged {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    guard aiService.activeSessionID == nil else { return }
+                    editDraftText = originalText
+                    editDraftImages = savedImages
+                }
+            } else {
+                editDraftText = originalText
+                editDraftImages = savedImages
+            }
             refreshContextBudget()
         }
     }

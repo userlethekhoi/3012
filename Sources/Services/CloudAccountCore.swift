@@ -217,6 +217,16 @@ public struct CloudQuotaSnapshot: Codable, Equatable, Sendable {
         return min(1.0, max(0.0, Double(dayTokensUsed) / Double(dailyTokensLimit)))
     }
 
+    public var monthRequestUsedFraction: Double {
+        guard monthlyRequestsLimit > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(monthRequestsUsed) / Double(monthlyRequestsLimit)))
+    }
+
+    public var monthTokenUsedFraction: Double {
+        guard monthlyTokensLimit > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(monthTokensUsed) / Double(monthlyTokensLimit)))
+    }
+
     public var formattedCreditUSD: String {
         CloudAccountCore.formatMicroUSD(creditMicroUSD)
     }
@@ -359,6 +369,7 @@ public enum CloudAccountCore {
     public static let defaultWebPortalURL = "https://3012.kaydus.xyz"
 
     public static let sessionTokenKeychainKey = "app3012.cloud.sessionToken.v1"
+    public static let sessionOriginKeychainKey = "app3012.cloud.sessionOrigin.v1"
     public static let deviceIDKeychainKey = "app3012.cloud.deviceID.v1"
     public static let cachedUserDefaultsKey = "app3012.cloud.cachedUser.v1"
     public static let cachedQuotaDefaultsKey = "app3012.cloud.cachedQuota.v1"
@@ -435,6 +446,8 @@ public enum CloudAccountCore {
         guard let base = URL(string: origin),
               requestURL.scheme?.lowercased() == "https",
               base.scheme?.lowercased() == "https",
+              requestURL.user == nil,
+              requestURL.password == nil,
               let reqHost = requestURL.host?.lowercased(),
               let baseHost = base.host?.lowercased(),
               reqHost == baseHost else {
@@ -443,8 +456,99 @@ public enum CloudAccountCore {
         let reqPort = requestURL.port ?? 443
         let basePort = base.port ?? 443
         guard reqPort == basePort else { return false }
+        guard !requestURL.pathComponents.contains(".."),
+              !requestURL.path.split(separator: "/").contains("..") else {
+            return false
+        }
+        guard let rawEncodedPath = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              let decodedPath = rawEncodedPath.removingPercentEncoding else {
+            return false
+        }
+        let loweredEncoded = rawEncodedPath.lowercased()
+        let decodedLower = decodedPath.lowercased()
+        if decodedLower.split(separator: "/").contains("..")
+            || loweredEncoded.contains("%2f")
+            || loweredEncoded.contains("%5c")
+            || decodedLower.contains("\\") {
+            return false
+        }
         let basePath = base.path.hasSuffix("/") ? String(base.path.dropLast()) : base.path
-        return requestURL.path.hasPrefix(basePath + "/v1/ai")
+        let gatewayPrefix = basePath + "/v1/ai"
+        let rawPath = requestURL.path
+        let stdPath = requestURL.standardized.path
+        let rawMatches = (rawPath == gatewayPrefix || rawPath.hasPrefix(gatewayPrefix + "/"))
+        let stdMatches = (stdPath == gatewayPrefix || stdPath.hasPrefix(gatewayPrefix + "/"))
+        return rawMatches && stdMatches
+    }
+
+    /// Checks whether a raw profile Base URL string targets the configured 3012 Cloud AI Gateway.
+    public static func isMatchingCloudGatewayBaseURL(_ rawBaseURL: String, configuredBaseURL: String?) -> Bool {
+        let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return false }
+        return isMatchingCloudGatewayURL(url, configuredBaseURL: configuredBaseURL)
+    }
+
+    private static func strictOriginURL(from rawBaseURL: String?) -> URL? {
+        let resolved: String
+        if let rawBaseURL {
+            var trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                resolved = CloudBootstrapCore.defaultBaseURL
+            } else {
+                while trimmed.hasSuffix("/") {
+                    trimmed.removeLast()
+                }
+                guard !trimmed.isEmpty, CloudBootstrapCore.isValidCustomBaseURL(trimmed) else {
+                    return nil
+                }
+                resolved = trimmed
+            }
+        } else {
+            resolved = CloudBootstrapCore.defaultBaseURL
+        }
+        guard let url = URL(string: resolved),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    /// Compares two 3012 Cloud API base URLs by normalized HTTPS origin (scheme, host, port, base path).
+    /// Fails closed (`false`) if either non-empty input fails strict public HTTPS validation.
+    public static func isSameCloudOrigin(_ lhsBaseURL: String?, _ rhsBaseURL: String?) -> Bool {
+        guard let left = strictOriginURL(from: lhsBaseURL),
+              let right = strictOriginURL(from: rhsBaseURL),
+              let leftHost = left.host?.lowercased(),
+              let rightHost = right.host?.lowercased(),
+              leftHost == rightHost else {
+            return false
+        }
+        let leftPort = left.port ?? 443
+        let rightPort = right.port ?? 443
+        guard leftPort == rightPort else { return false }
+        let leftPath = left.path.hasSuffix("/") ? String(left.path.dropLast()) : left.path
+        let rightPath = right.path.hasSuffix("/") ? String(right.path.dropLast()) : right.path
+        return leftPath == rightPath
+    }
+
+    /// Checks whether a `github_models` Base URL targets an official GitHub Models HTTPS host
+    /// (`models.inference.ai.azure.com` or `models.github.ai`).
+    public static func isAllowedGitHubModelsBaseURL(_ rawBaseURL: String) -> Bool {
+        let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              (url.port == nil || url.port == 443) else {
+            return false
+        }
+        return host == "models.inference.ai.azure.com" || host == "models.github.ai"
     }
 
     /// Checks whether a BuildServer URL targets the official Pro-enabled host (`build.kaydus.xyz`).

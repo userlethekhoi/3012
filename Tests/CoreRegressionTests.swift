@@ -54,10 +54,11 @@ enum CoreRegressionTests {
         try testV913Pass8HardeningRegressions()
         testV915CloudBootstrapRegressions()
         testV916CloudAccountAndQuotaRegressions()
+        testV917ChatHistoryAndCloudHardeningRegressions()
         #if os(Linux)
         try testLinuxRunner()
         #endif
-        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, CloudBootstrapCore, CloudAccountCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, V915CloudBootstrapRegressions, V916CloudAccountAndQuotaRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
+        print("Core regression tests passed: file conflicts, ordered diff, project memory, multi-file checkpoints, test snapshots, SSH test protocol, file_patch/secret guard, tar archive, presets, CodeSnap, CodeSnapV8, LocalAIAuth, AgentEngineV2, Phase0RegressionFixes, FreeLLMDirectoryCore, CloudBootstrapCore, CloudAccountCore, GitMergeConflictCore, MCPClientCore, HTTPCollectionCore, AIStreamPerformanceCore, OnDeviceAgentMCPPolicy, AgentToolkitV3Core, AIQuotaAndUsageCore, OnDeviceAgentV3ToolsPolicy, AIWebSearchAndMemoryCore, V960HardeningRegressions, V970DeepHardeningRegressions, V980Pass3HardeningRegressions, V990Pass4HardeningRegressions, V910Pass5HardeningRegressions, V911Pass6HardeningRegressions, V912Pass7HardeningRegressions, V913Pass8HardeningRegressions, V915CloudBootstrapRegressions, V916CloudAccountAndQuotaRegressions, V917ChatHistoryAndCloudHardeningRegressions, OnDeviceAgent, GitHubPR, SQLite3, WebhookInspector, SkillHub, AIWorkspaceIndexCore, EditorProToolsCore, GitProCore, DebugAndTestingCore, DevOpsAndNetCore, SecurityAndSyncCore, ProductivityAndWalkthroughCore and EcosystemMarketplaceCore.")
     }
 
     static func expectFailure(file: StaticString = #file, line: UInt = #line, _ operation: () throws -> Void) {
@@ -8873,5 +8874,213 @@ enum CoreRegressionTests {
         precondition(buildTok.header == "X-3012-Pro-Token" && buildTok.expiresInSec == 900)
         precondition(CloudAccountCore.formatCompactCount(1_250_000) == "1.2M" || CloudAccountCore.formatCompactCount(1_250_000) == "1.3M")
         precondition(CloudAccountCore.formatCompactCount(42_500) == "42.5K")
+    }
+
+    static func testV917ChatHistoryAndCloudHardeningRegressions() {
+        // 1. ChatSessionHistoryCore: strict >= 1 user message rule
+        precondition(!ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: []))
+        precondition(!ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: ["system"]))
+        precondition(!ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: ["system", "system"]))
+        precondition(!ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: ["assistant"]))
+        precondition(ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: ["user"]))
+        precondition(ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: [" User "]))
+        precondition(ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: ["system", "user", "assistant"]))
+
+        // 2. Live eligibility & history filtering (active session uses live roles, never leaks empty drafts)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let idEmptyDraft = UUID()
+        let idSystemOnly = UUID()
+        let idRealOldPinned = UUID()
+        let idRealNewest = UUID()
+        let idActiveCleared = UUID()
+        let idActiveJustSent = UUID()
+
+        let entries: [ChatSessionHistoryEntry] = [
+            ChatSessionHistoryEntry(id: idEmptyDraft, workspacePath: "/proj/a", isPinned: false, updatedAt: now.addingTimeInterval(50), messageRoles: []),
+            ChatSessionHistoryEntry(id: idSystemOnly, workspacePath: "/proj/a", isPinned: false, updatedAt: now.addingTimeInterval(40), messageRoles: ["system"]),
+            ChatSessionHistoryEntry(id: idRealOldPinned, workspacePath: "/proj/a", isPinned: true, updatedAt: now.addingTimeInterval(-3600), messageRoles: ["user", "assistant"]),
+            ChatSessionHistoryEntry(id: idRealNewest, workspacePath: "/proj/a", isPinned: false, updatedAt: now.addingTimeInterval(10), messageRoles: ["user"]),
+            ChatSessionHistoryEntry(id: idActiveCleared, workspacePath: "/proj/a", isPinned: false, updatedAt: now.addingTimeInterval(20), messageRoles: ["user", "assistant"])
+        ]
+
+        // When active session was cleared live (activeRoles == []), it must be excluded from history immediately.
+        let filteredWhenCleared = ChatSessionHistoryCore.filterHistoryEligible(
+            entries,
+            activeSessionID: idActiveCleared,
+            activeRoles: []
+        )
+        precondition(filteredWhenCleared.map(\.id) == [idRealOldPinned, idRealNewest])
+
+        // When an active session stored with [] receives its first live user message, it becomes eligible immediately.
+        let liveDraftEntry = ChatSessionHistoryEntry(id: idActiveJustSent, workspacePath: "/proj/a", isPinned: false, updatedAt: now.addingTimeInterval(60), messageRoles: [])
+        precondition(ChatSessionHistoryCore.isHistoryEligible(entry: liveDraftEntry, activeSessionID: idActiveJustSent, activeRoles: ["user"]))
+        precondition(!ChatSessionHistoryCore.isHistoryEligible(entry: liveDraftEntry, activeSessionID: idActiveJustSent, activeRoles: ["system"]))
+
+        // 3. Persistence pruning: purges abandoned empty drafts & workspacePath == nil ghosts without evicting real history
+        var mixedEntries: [ChatSessionHistoryEntry] = []
+        var realProjectAIDs: [UUID] = []
+        for i in 0..<12 {
+            let sid = UUID()
+            realProjectAIDs.append(sid)
+            mixedEntries.append(ChatSessionHistoryEntry(
+                id: sid,
+                workspacePath: "/proj/a",
+                isPinned: false,
+                updatedAt: now.addingTimeInterval(TimeInterval(i * 10)),
+                messageRoles: ["user", "assistant"]
+            ))
+        }
+        // Add 10 empty drafts in /proj/a and 5 workspacePath == nil ghosts (including system-only and welcome-only)
+        let activeEmptyGhostID = UUID()
+        mixedEntries.append(ChatSessionHistoryEntry(id: activeEmptyGhostID, workspacePath: nil, isPinned: false, updatedAt: now.addingTimeInterval(5000), messageRoles: []))
+        for i in 0..<10 {
+            mixedEntries.append(ChatSessionHistoryEntry(
+                id: UUID(),
+                workspacePath: "/proj/a",
+                isPinned: false,
+                updatedAt: now.addingTimeInterval(TimeInterval(1000 + i)),
+                messageRoles: i % 2 == 0 ? [] : ["system"]
+            ))
+        }
+        for i in 0..<5 {
+            mixedEntries.append(ChatSessionHistoryEntry(
+                id: UUID(),
+                workspacePath: nil,
+                isPinned: false,
+                updatedAt: now.addingTimeInterval(TimeInterval(2000 + i)),
+                messageRoles: i == 0 ? ["assistant"] : []
+            ))
+        }
+        let realGlobalID = UUID()
+        mixedEntries.append(ChatSessionHistoryEntry(
+            id: realGlobalID,
+            workspacePath: nil,
+            isPinned: false,
+            updatedAt: now.addingTimeInterval(-100),
+            messageRoles: ["user"]
+        ))
+
+        let prunedIDs = ChatSessionHistoryCore.pruneForPersistence(
+            mixedEntries,
+            activeSessionID: activeEmptyGhostID,
+            activeRoles: [],
+            maxPerProject: 15,
+            maxTotal: 60
+        )
+        precondition(prunedIDs.count == 13, "All 12 real /proj/a sessions + 1 real legacy global session must survive; all 16 empty ghosts must be pruned")
+        precondition(!prunedIDs.contains(activeEmptyGhostID), "Even active 0-user-message draft must never be persisted")
+        precondition(prunedIDs.contains(realGlobalID))
+        for realID in realProjectAIDs {
+            precondition(prunedIDs.contains(realID), "Empty drafts must never evict real history")
+        }
+
+        // Verify per-project cap enforcement on 20 real sessions (2 pinned + 18 unpinned -> 15 kept)
+        var capEntries: [ChatSessionHistoryEntry] = []
+        let pinned1 = UUID()
+        let pinned2 = UUID()
+        capEntries.append(ChatSessionHistoryEntry(id: pinned1, workspacePath: "/proj/cap", isPinned: true, updatedAt: now.addingTimeInterval(-1000), messageRoles: ["user"]))
+        capEntries.append(ChatSessionHistoryEntry(id: pinned2, workspacePath: "/proj/cap", isPinned: true, updatedAt: now.addingTimeInterval(-2000), messageRoles: ["user"]))
+        for i in 0..<18 {
+            capEntries.append(ChatSessionHistoryEntry(
+                id: UUID(),
+                workspacePath: "/proj/cap",
+                isPinned: false,
+                updatedAt: now.addingTimeInterval(TimeInterval(i)),
+                messageRoles: ["user"]
+            ))
+        }
+        let cappedIDs = ChatSessionHistoryCore.pruneForPersistence(
+            capEntries,
+            activeSessionID: nil,
+            activeRoles: [],
+            maxPerProject: 15,
+            maxTotal: 60
+        )
+        precondition(cappedIDs.count == 15)
+        precondition(cappedIDs[0] == pinned1 && cappedIDs[1] == pinned2)
+
+        // 4. Timestamp stability (didMessagesChange) & title derivation
+        let msgA = UUID()
+        let msgB = UUID()
+        let fp1 = [ChatMessageFingerprint(id: msgA, roleRaw: "user", text: "Hello")]
+        let fp1Copy = [ChatMessageFingerprint(id: msgA, roleRaw: "user", text: "Hello")]
+        let fp2 = [
+            ChatMessageFingerprint(id: msgA, roleRaw: "user", text: "Hello"),
+            ChatMessageFingerprint(id: msgB, roleRaw: "assistant", text: "Hi there")
+        ]
+        let fp1Edited = [ChatMessageFingerprint(id: msgA, roleRaw: "user", text: "Hello world")]
+        precondition(!ChatSessionHistoryCore.didMessagesChange(previous: fp1, current: fp1Copy))
+        precondition(!ChatSessionHistoryCore.didMessagesChange(previous: [], current: []))
+        precondition(ChatSessionHistoryCore.didMessagesChange(previous: fp1, current: fp2))
+        precondition(ChatSessionHistoryCore.didMessagesChange(previous: fp1, current: fp1Edited))
+        precondition(ChatSessionHistoryCore.defaultTitle(fromUserTexts: ["   \n  ", "Fix   chat\nsession bug in 3012"]) == "Fix chat session bug in 3012")
+        precondition(ChatSessionHistoryCore.defaultTitle(fromUserTexts: ["   "]) == "Phiên mới")
+
+        // 5. CloudAccountCore origin-binding, gateway boundary & GitHub Models host validation
+        precondition(!CloudAccountCore.sessionOriginKeychainKey.isEmpty)
+        precondition(CloudAccountCore.sessionOriginKeychainKey != CloudAccountCore.sessionTokenKeychainKey)
+        precondition(CloudAccountCore.isSameCloudOrigin(nil, "https://api.3012.kaydus.xyz"))
+        precondition(CloudAccountCore.isSameCloudOrigin("   ", "https://api.3012.kaydus.xyz"))
+        precondition(CloudAccountCore.isSameCloudOrigin("https://API.3012.KAYDUS.XYZ:443/", "https://api.3012.kaydus.xyz"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("https://api.3012.kaydus.xyz", "https://custom.cloud.example.com"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("https://custom.cloud.example.com", "https://custom.cloud.example.com/sub"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("https://custom.cloud.example.com:8443", "https://custom.cloud.example.com"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("http://127.0.0.1:8788", "https://custom.cloud.example.com"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("http://127.0.0.1:8788", "https://api.3012.kaydus.xyz"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("http://evil.example.com", nil))
+        precondition(!CloudAccountCore.isSameCloudOrigin("http://127.0.0.1:8788", "http://127.0.0.1:8788"))
+        precondition(!CloudAccountCore.isSameCloudOrigin("/", nil))
+        precondition(!CloudAccountCore.isSameCloudOrigin("///", "https://api.3012.kaydus.xyz"))
+
+        precondition(CloudAccountCore.isMatchingCloudGatewayBaseURL("https://api.3012.kaydus.xyz/v1/ai", configuredBaseURL: nil))
+        precondition(CloudAccountCore.isMatchingCloudGatewayBaseURL("https://api.3012.kaydus.xyz/v1/ai/chat/completions", configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayBaseURL("https://api.3012.kaydus.xyz/v1/ai-evil/chat", configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayURL(URL(string: "https://api.3012.kaydus.xyz/v1/ai/../auth/me")!, configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayURL(URL(string: "https://api.3012.kaydus.xyz/v1/ai/%2e%2e/auth/me")!, configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayBaseURL("https://api.3012.kaydus.xyz/v1/ai/../auth/me", configuredBaseURL: nil))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayBaseURL("https://user:pass@api.3012.kaydus.xyz/v1/ai/chat/completions", configuredBaseURL: nil))
+        precondition(CloudAccountCore.isMatchingCloudGatewayBaseURL("https://cloud.myteam.dev/v1/ai", configuredBaseURL: "https://cloud.myteam.dev"))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayBaseURL("https://api.3012.kaydus.xyz/v1/ai", configuredBaseURL: "https://cloud.myteam.dev"))
+        precondition(!CloudAccountCore.isMatchingCloudGatewayBaseURL("https://evil.example.com/v1/ai", configuredBaseURL: "https://cloud.myteam.dev"))
+
+        precondition(CloudAccountCore.isAllowedGitHubModelsBaseURL("https://models.inference.ai.azure.com"))
+        precondition(CloudAccountCore.isAllowedGitHubModelsBaseURL("https://models.inference.ai.azure.com/chat/completions"))
+        precondition(CloudAccountCore.isAllowedGitHubModelsBaseURL("https://models.github.ai/inference"))
+        precondition(CloudAccountCore.isAllowedGitHubModelsBaseURL("https://MODELS.GITHUB.AI:443/inference"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL("http://models.github.ai/inference"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL("https://models.github.ai:8443/inference"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL("https://models.github.ai.evil.com/v1"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL("https://user@models.github.ai/v1"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL("https://evil.example.com/v1"))
+        precondition(!CloudAccountCore.isAllowedGitHubModelsBaseURL(""))
+
+        // 6. CloudQuotaSnapshot monthly fraction helpers
+        let monthlyQuota = CloudQuotaSnapshot(
+            planID: "plan_pro",
+            planSlug: "pro",
+            planName: "Pro",
+            planExpiresAt: nil,
+            priorityBuild: true,
+            creditMicroUSD: 2_500_000,
+            rpmLimit: 60,
+            rphLimit: 600,
+            dailyRequestsLimit: 500,
+            monthlyRequestsLimit: 10_000,
+            dailyTokensLimit: 2_000_000,
+            weeklyTokensLimit: 10_000_000,
+            monthlyTokensLimit: 40_000_000,
+            dayRequestsUsed: 250,
+            monthRequestsUsed: 2_500,
+            dayTokensUsed: 500_000,
+            weekTokensUsed: 2_000_000,
+            monthTokensUsed: 10_000_000,
+            activeAPIKeys: 1,
+            maxAPIKeys: 5,
+            allowedTiers: ["free", "pro"],
+            allowedModels: []
+        )
+        precondition(abs(monthlyQuota.monthRequestUsedFraction - 0.25) < 0.0001)
+        precondition(abs(monthlyQuota.monthTokenUsedFraction - 0.25) < 0.0001)
+        precondition(abs(max(monthlyQuota.dayRequestUsedFraction, monthlyQuota.dayTokenUsedFraction) - 0.5) < 0.0001)
     }
 }

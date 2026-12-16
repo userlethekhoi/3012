@@ -33,6 +33,7 @@ public final class CloudAccountService: ObservableObject {
     @Published public private(set) var authProviders: CloudAuthProvidersInfo = CloudAuthProvidersInfo()
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var isAuthenticating: Bool = false
+    @Published public private(set) var isSigningOut: Bool = false
     @Published public private(set) var otpPendingEmail: String? = nil
     @Published public private(set) var statusMessage: String? = nil
     @Published public private(set) var errorMessage: String? = nil
@@ -47,8 +48,10 @@ public final class CloudAccountService: ObservableObject {
     private let presentationAnchor = CloudWebAuthPresentationAnchor()
     private var cachedBuildToken: (token: String, expiresAt: Date)? = nil
     private var hasRestoredOnLaunch: Bool = false
+    private var sessionGeneration: UInt64 = 0
 
     private init() {
+        reconcileStoredSessionOriginOnLaunch()
         loadCachedProfileAndQuota()
     }
 
@@ -60,9 +63,46 @@ public final class CloudAccountService: ObservableObject {
         )
     }
 
-    public var sessionToken: String {
+    private func rawStoredSessionToken() -> String {
         (KeychainVault.loadString(forKey: CloudAccountCore.sessionTokenKeychainKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func storedSessionOrigin() -> String? {
+        guard let raw = KeychainVault.loadString(forKey: CloudAccountCore.sessionOriginKeychainKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private func reconcileStoredSessionOriginOnLaunch() {
+        let rawToken = rawStoredSessionToken()
+        guard !rawToken.isEmpty else {
+            KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
+            return
+        }
+        if let origin = storedSessionOrigin() {
+            if !CloudAccountCore.isSameCloudOrigin(origin, currentBaseURL) {
+                sessionGeneration &+= 1
+                KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
+                KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
+                clearCachedProfileAndQuota()
+            }
+        } else {
+            KeychainVault.saveString(currentBaseURL, forKey: CloudAccountCore.sessionOriginKeychainKey)
+        }
+    }
+
+    public var sessionToken: String {
+        let token = rawStoredSessionToken()
+        guard !token.isEmpty else { return "" }
+        if let origin = storedSessionOrigin(),
+           !CloudAccountCore.isSameCloudOrigin(origin, currentBaseURL) {
+            return ""
+        }
+        return token
     }
 
     public var isSignedIn: Bool {
@@ -108,7 +148,7 @@ public final class CloudAccountService: ObservableObject {
     }
 
     public func applyGatewayTelemetry(_ telemetry: CloudGatewayTelemetryHeaders) {
-        guard !telemetry.isEmpty else { return }
+        guard isSignedIn, !telemetry.isEmpty else { return }
         if let src = telemetry.billingSource {
             lastBillingSource = src
         }
@@ -122,9 +162,18 @@ public final class CloudAccountService: ObservableObject {
         }
     }
 
-    public func markSessionUnauthorized() {
-        guard !sessionToken.isEmpty || user != nil else { return }
+    public func markSessionUnauthorized(ifMatchingToken failedToken: String? = nil) {
+        let currentToken = sessionToken
+        if let failedToken {
+            let trimmedFailed = failedToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedFailed.isEmpty, trimmedFailed == currentToken else {
+                return
+            }
+        }
+        guard !currentToken.isEmpty || user != nil else { return }
+        sessionGeneration &+= 1
         KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
+        KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
         cachedBuildToken = nil
         user = nil
         quota = nil
@@ -151,6 +200,33 @@ public final class CloudAccountService: ObservableObject {
 
     public func handleBaseURLChanged() {
         cachedBuildToken = nil
+        let rawToken = rawStoredSessionToken()
+        let savedOrigin = storedSessionOrigin()
+        let hasLocalSession = !rawToken.isEmpty || user != nil
+        if hasLocalSession {
+            let originMatches = savedOrigin.map {
+                CloudAccountCore.isSameCloudOrigin($0, currentBaseURL)
+            } ?? false
+            if !originMatches {
+                sessionGeneration &+= 1
+                KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
+                KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
+                user = nil
+                quota = nil
+                gatewayModels = []
+                otpPendingEmail = nil
+                lastBillingSource = nil
+                lastSyncedAt = nil
+                sessionExpiredNotice = false
+                errorMessage = nil
+                statusMessage = L10n.tr(
+                    "Đã đăng xuất 3012 Cloud vì máy chủ API đã thay đổi.",
+                    "Signed out of 3012 Cloud because the API server origin changed."
+                )
+                clearCachedProfileAndQuota()
+                onAccountSynced?([], nil, aiGatewayBaseURL)
+            }
+        }
         Task { @MainActor in
             await refreshAuthProviders()
             if isSignedIn {
@@ -160,10 +236,12 @@ public final class CloudAccountService: ObservableObject {
     }
 
     public func refreshAuthProviders() async {
-        guard let url = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/auth/providers") else {
+        let requestedOrigin = currentBaseURL
+        guard let url = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/auth/providers") else {
             return
         }
         if let result = try? await performCloudRequest(url: url, method: "GET", bearerToken: nil, jsonBody: nil),
+           CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL),
            (200...299).contains(result.statusCode),
            let info = CloudAccountCore.parseAuthProvidersJSON(result.data) {
             authProviders = info
@@ -181,9 +259,10 @@ public final class CloudAccountService: ObservableObject {
         sessionExpiredNotice = false
         defer { isAuthenticating = false }
 
+        let startOrigin = currentBaseURL
         let pkce = PKCEPair.generate()
         guard let startURL = CloudAccountCore.oauthStartURL(
-            baseURL: currentBaseURL,
+            baseURL: startOrigin,
             provider: provider,
             codeChallenge: pkce.challenge
         ) else {
@@ -193,6 +272,9 @@ public final class CloudAccountService: ObservableObject {
 
         do {
             let callbackURL = try await runWebAuthSession(startURL: startURL)
+            guard CloudAccountCore.isSameCloudOrigin(startOrigin, currentBaseURL) else {
+                return false
+            }
             switch CloudAccountCore.parseOAuthCallbackCode(from: callbackURL) {
             case .failure(let err):
                 let detail = err.localizedDescription
@@ -202,7 +284,7 @@ public final class CloudAccountService: ObservableObject {
                 )
                 return false
             case .success(let code):
-                return await exchangePKCECode(code: code, verifier: pkce.verifier)
+                return await exchangePKCECode(code: code, verifier: pkce.verifier, expectedOrigin: startOrigin)
             }
         } catch LocalOAuthError.cancelled {
             statusMessage = L10n.tr("Đã hủy đăng nhập.", "Sign-in cancelled.")
@@ -220,13 +302,28 @@ public final class CloudAccountService: ObservableObject {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<URL, Error>?
         private var resumed = false
+        private var pendingResult: Result<URL, Error>?
         private weak var session: ASWebAuthenticationSession?
 
-        func install(_ continuation: CheckedContinuation<URL, Error>, session: ASWebAuthenticationSession) {
+        func install(_ continuation: CheckedContinuation<URL, Error>, session: ASWebAuthenticationSession) -> Bool {
             lock.lock()
+            if resumed {
+                let result = pendingResult ?? .failure(LocalOAuthError.cancelled)
+                pendingResult = nil
+                lock.unlock()
+                continuation.resume(with: result)
+                return false
+            }
+            if Task.isCancelled {
+                resumed = true
+                lock.unlock()
+                continuation.resume(throwing: LocalOAuthError.cancelled)
+                return false
+            }
             self.continuation = continuation
             self.session = session
             lock.unlock()
+            return true
         }
 
         func resume(with result: Result<URL, Error>) {
@@ -239,6 +336,9 @@ public final class CloudAccountService: ObservableObject {
             let cont = continuation
             continuation = nil
             session = nil
+            if cont == nil {
+                pendingResult = result
+            }
             lock.unlock()
             cont?.resume(with: result)
         }
@@ -258,6 +358,9 @@ public final class CloudAccountService: ObservableObject {
             let active = session
             continuation = nil
             session = nil
+            if cont == nil {
+                pendingResult = .failure(LocalOAuthError.cancelled)
+            }
             lock.unlock()
             if let active {
                 let box = UncheckedSendableSessionBox(session: active)
@@ -297,7 +400,9 @@ public final class CloudAccountService: ObservableObject {
                 }
                 session.presentationContextProvider = presentationAnchor
                 session.prefersEphemeralWebBrowserSession = false
-                gate.install(continuation, session: session)
+                guard gate.install(continuation, session: session) else {
+                    return
+                }
                 self.activeWebAuthSession = session
                 if !session.start() {
                     self.activeWebAuthSession = nil
@@ -309,8 +414,8 @@ public final class CloudAccountService: ObservableObject {
         }
     }
 
-    private func exchangePKCECode(code: String, verifier: String) async -> Bool {
-        guard let url = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/auth/pkce/exchange") else {
+    private func exchangePKCECode(code: String, verifier: String, expectedOrigin: String) async -> Bool {
+        guard let url = CloudAccountCore.endpointURL(baseURL: expectedOrigin, path: "/v1/auth/pkce/exchange") else {
             errorMessage = L10n.tr("URL máy chủ 3012 Cloud không hợp lệ.", "Invalid 3012 Cloud endpoint URL.")
             return false
         }
@@ -324,19 +429,24 @@ public final class CloudAccountService: ObservableObject {
                     "code_verifier": verifier
                 ]
             )
+            guard CloudAccountCore.isSameCloudOrigin(expectedOrigin, currentBaseURL) else {
+                return false
+            }
             guard (200...299).contains(result.statusCode),
                   let session = CloudAccountCore.parseSessionResponseJSON(result.data) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
                     ?? L10n.tr("Đổi mã đăng nhập thất bại (HTTP \(result.statusCode)).", "PKCE exchange failed (HTTP \(result.statusCode)).")
                 return false
             }
-            applySignedInSession(session)
+            applySignedInSession(session, origin: expectedOrigin)
             _ = await refreshAccountAndQuota(silent: true)
-            statusMessage = L10n.tr(
-                "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
-                "Signed in as @\(session.user.username) (\(session.user.planName))."
-            )
-            return true
+            if isSignedIn {
+                statusMessage = L10n.tr(
+                    "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
+                    "Signed in as @\(session.user.username) (\(session.user.planName))."
+                )
+            }
+            return isSignedIn
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -396,7 +506,8 @@ public final class CloudAccountService: ObservableObject {
             errorMessage = L10n.tr("Mã OTP phải gồm đúng 6 chữ số.", "OTP code must be 6 digits.")
             return false
         }
-        guard let url = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/auth/otp/verify") else {
+        let requestedOrigin = currentBaseURL
+        guard let url = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/auth/otp/verify") else {
             errorMessage = L10n.tr("URL máy chủ 3012 Cloud không hợp lệ.", "Invalid 3012 Cloud endpoint URL.")
             return false
         }
@@ -418,6 +529,9 @@ public final class CloudAccountService: ObservableObject {
                     "client_type": "ios"
                 ]
             )
+            guard CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
+                return false
+            }
             guard (200...299).contains(result.statusCode),
                   let session = CloudAccountCore.parseSessionResponseJSON(result.data) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
@@ -425,13 +539,15 @@ public final class CloudAccountService: ObservableObject {
                 return false
             }
             otpPendingEmail = nil
-            applySignedInSession(session)
+            applySignedInSession(session, origin: requestedOrigin)
             _ = await refreshAccountAndQuota(silent: true)
-            statusMessage = L10n.tr(
-                "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
-                "Signed in as @\(session.user.username) (\(session.user.planName))."
-            )
-            return true
+            if isSignedIn {
+                statusMessage = L10n.tr(
+                    "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
+                    "Signed in as @\(session.user.username) (\(session.user.planName))."
+                )
+            }
+            return isSignedIn
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -448,6 +564,8 @@ public final class CloudAccountService: ObservableObject {
 
     @discardableResult
     public func refreshAccountAndQuota(silent: Bool = false) async -> Bool {
+        let startGen = sessionGeneration
+        let requestedOrigin = currentBaseURL
         let token = sessionToken
         guard token.hasPrefix("3012_sess_") else {
             if !silent {
@@ -463,9 +581,9 @@ public final class CloudAccountService: ObservableObject {
         }
         defer { isLoading = false }
 
-        guard let meURL = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/auth/me"),
-              let quotaURL = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/account/quota"),
-              let modelsURL = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/ai/models") else {
+        guard let meURL = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/auth/me"),
+              let quotaURL = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/account/quota"),
+              let modelsURL = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/ai/models") else {
             if !silent {
                 errorMessage = L10n.tr("URL 3012 Cloud không hợp lệ.", "Invalid 3012 Cloud endpoint URL.")
             }
@@ -474,8 +592,13 @@ public final class CloudAccountService: ObservableObject {
 
         do {
             let meResult = try await performCloudRequest(url: meURL, method: "GET", bearerToken: token, jsonBody: nil)
+            guard sessionGeneration == startGen,
+                  sessionToken == token,
+                  CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
+                return false
+            }
             if meResult.statusCode == 401 || meResult.statusCode == 403 {
-                markSessionUnauthorized()
+                markSessionUnauthorized(ifMatchingToken: token)
                 return false
             }
             guard (200...299).contains(meResult.statusCode),
@@ -489,13 +612,25 @@ public final class CloudAccountService: ObservableObject {
             user = freshUser
             sessionExpiredNotice = false
 
-            if let quotaRes = try? await performCloudRequest(url: quotaURL, method: "GET", bearerToken: token, jsonBody: nil),
+            let quotaRes = try? await performCloudRequest(url: quotaURL, method: "GET", bearerToken: token, jsonBody: nil)
+            guard sessionGeneration == startGen,
+                  sessionToken == token,
+                  CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
+                return false
+            }
+            if let quotaRes,
                (200...299).contains(quotaRes.statusCode),
                let freshQuota = CloudAccountCore.parseQuotaJSON(quotaRes.data) {
                 quota = freshQuota
             }
 
-            if let modelsRes = try? await performCloudRequest(url: modelsURL, method: "GET", bearerToken: token, jsonBody: nil),
+            let modelsRes = try? await performCloudRequest(url: modelsURL, method: "GET", bearerToken: token, jsonBody: nil)
+            guard sessionGeneration == startGen,
+                  sessionToken == token,
+                  CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
+                return false
+            }
+            if let modelsRes,
                (200...299).contains(modelsRes.statusCode) {
                 gatewayModels = CloudAccountCore.parseGatewayModelsJSON(modelsRes.data)
             }
@@ -511,7 +646,7 @@ public final class CloudAccountService: ObservableObject {
             }
             return true
         } catch {
-            if !silent {
+            if !silent, sessionGeneration == startGen {
                 errorMessage = error.localizedDescription
             }
             return false
@@ -525,13 +660,20 @@ public final class CloudAccountService: ObservableObject {
         if let cached = cachedBuildToken, cached.expiresAt > Date().addingTimeInterval(30) {
             return cached.token
         }
+        let startGen = sessionGeneration
+        let requestedOrigin = currentBaseURL
         let token = sessionToken
         guard token.hasPrefix("3012_sess_"),
-              let url = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/account/build-token") else {
+              let url = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/account/build-token") else {
             return nil
         }
         do {
             let res = try await performCloudRequest(url: url, method: "POST", bearerToken: token, jsonBody: [:])
+            guard sessionGeneration == startGen,
+                  sessionToken == token,
+                  CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
+                return nil
+            }
             guard (200...299).contains(res.statusCode),
                   let payload = CloudAccountCore.parseBuildTokenJSON(res.data) else {
                 return nil
@@ -547,12 +689,20 @@ public final class CloudAccountService: ObservableObject {
     // MARK: - Sign Out
 
     public func signOut() async {
-        let token = sessionToken
-        if token.hasPrefix("3012_sess_"),
-           let url = CloudAccountCore.endpointURL(baseURL: currentBaseURL, path: "/v1/auth/logout") {
-            _ = try? await performCloudRequest(url: url, method: "POST", bearerToken: token, jsonBody: [:])
-        }
+        guard !isSigningOut else { return }
+        isSigningOut = true
+        defer { isSigningOut = false }
+
+        let oldToken = sessionToken
+        let logoutOrigin = storedSessionOrigin() ?? currentBaseURL
+        let logoutURL = oldToken.hasPrefix("3012_sess_")
+            ? CloudAccountCore.endpointURL(baseURL: logoutOrigin, path: "/v1/auth/logout")
+            : nil
+        let currentDeviceID = deviceID
+
+        sessionGeneration &+= 1
         KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
+        KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
         cachedBuildToken = nil
         user = nil
         quota = nil
@@ -565,12 +715,29 @@ public final class CloudAccountService: ObservableObject {
         statusMessage = L10n.tr("Đã đăng xuất khỏi 3012 Cloud.", "Signed out of 3012 Cloud.")
         clearCachedProfileAndQuota()
         onAccountSynced?([], nil, aiGatewayBaseURL)
+
+        if let logoutURL {
+            Task.detached(priority: .utility) {
+                _ = try? await CloudAccountService.performCloudHTTPRequest(
+                    url: logoutURL,
+                    method: "POST",
+                    bearerToken: oldToken,
+                    deviceID: currentDeviceID,
+                    bodyData: Data("{}".utf8)
+                )
+            }
+        }
     }
 
     // MARK: - Private Helpers
 
-    private func applySignedInSession(_ session: CloudSessionPayload) {
+    private func applySignedInSession(_ session: CloudSessionPayload, origin: String) {
+        sessionGeneration &+= 1
         KeychainVault.saveString(session.token, forKey: CloudAccountCore.sessionTokenKeychainKey)
+        KeychainVault.saveString(
+            CloudBootstrapCore.normalizedBaseURL(origin),
+            forKey: CloudAccountCore.sessionOriginKeychainKey
+        )
         cachedBuildToken = nil
         user = session.user
         sessionExpiredNotice = false
@@ -610,7 +777,7 @@ public final class CloudAccountService: ObservableObject {
         defaults.removeObject(forKey: CloudAccountCore.cachedQuotaDefaultsKey)
     }
 
-    private struct CloudHTTPResponse {
+    private struct CloudHTTPResponse: Sendable {
         let statusCode: Int
         let data: Data
     }
@@ -620,6 +787,23 @@ public final class CloudAccountService: ObservableObject {
         method: String,
         bearerToken: String?,
         jsonBody: [String: Any]?
+    ) async throws -> CloudHTTPResponse {
+        let bodyData = try jsonBody.map { try JSONSerialization.data(withJSONObject: $0) }
+        return try await Self.performCloudHTTPRequest(
+            url: url,
+            method: method,
+            bearerToken: bearerToken,
+            deviceID: deviceID,
+            bodyData: bodyData
+        )
+    }
+
+    nonisolated private static func performCloudHTTPRequest(
+        url: URL,
+        method: String,
+        bearerToken: String?,
+        deviceID: String,
+        bodyData: Data?
     ) async throws -> CloudHTTPResponse {
         guard CloudBootstrapCore.isStrictPublicHTTPSURL(url.absoluteString),
               let host = url.host,
@@ -666,9 +850,9 @@ public final class CloudAccountService: ObservableObject {
         if let bearerToken, !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        if let jsonBody {
+        if let bodyData {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
+            request.httpBody = bodyData
         }
 
         let maxBytes = 2 * 1024 * 1024

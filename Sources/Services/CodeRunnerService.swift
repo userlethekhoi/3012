@@ -107,7 +107,7 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         }
     }
 
-    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 500_000_000) async -> Bool {
+    func waitForMetricsIfNeeded(timeoutNanoseconds: UInt64 = 2_000_000_000) async -> Bool {
         if hasFinishedMetrics() { return true }
         if Task.isCancelled { return hasFinishedMetrics() }
         return await withTaskCancellationHandler {
@@ -218,40 +218,45 @@ private final class CodeRunnerRedirectDelegate: NSObject, URLSessionTaskDelegate
         didFinishCollecting metrics: URLSessionTaskMetrics
     ) {
         defer { markMetricsFinished() }
-        if pinnedHost != nil {
-            var verifiedPublicPeerCount = 0
-            for tx in metrics.transactionMetrics {
-                if let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !remoteIP.isEmpty {
-                    guard CodeRunnerService.isPublicRemoteIPAddress(remoteIP) else {
-                        markBlocked()
-                        task.cancel()
-                        return
-                    }
-                    verifiedPublicPeerCount += 1
-                } else if !skipDNSValidationForTests && tx.resourceFetchType != .localCache {
-                    markBlocked()
-                    task.cancel()
-                    return
-                }
-            }
-            if !skipDNSValidationForTests && verifiedPublicPeerCount == 0 {
+        var verifiedPeerCount = 0
+        for tx in metrics.transactionMetrics {
+            if !skipDNSValidationForTests && tx.resourceFetchType == .localCache {
                 markBlocked()
                 task.cancel()
                 return
             }
-            return
-        }
-
-        for tx in metrics.transactionMetrics {
-            if let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !remoteIP.isEmpty {
-                if CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP) {
+            let remoteIP = tx.remoteAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if remoteIP.isEmpty {
+                if skipDNSValidationForTests {
+                    continue
+                }
+                let isSyntheticUnconnected = (tx.resourceFetchType == .unknown)
+                    && tx.connectStartDate == nil
+                    && tx.domainLookupStartDate == nil
+                    && tx.response == nil
+                if isSyntheticUnconnected {
+                    continue
+                }
+                markBlocked()
+                task.cancel()
+                return
+            }
+            if pinnedHost != nil {
+                guard CodeRunnerService.isPublicRemoteIPAddress(remoteIP) else {
                     markBlocked()
                     task.cancel()
                     return
                 }
+            } else if CodeRunnerService.isMetadataOrLinkLocalHost(remoteIP) {
+                markBlocked()
+                task.cancel()
+                return
             }
+            verifiedPeerCount += 1
+        }
+        if !skipDNSValidationForTests && verifiedPeerCount == 0 {
+            markBlocked()
+            task.cancel()
         }
     }
 

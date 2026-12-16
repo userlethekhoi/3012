@@ -358,7 +358,7 @@ struct AIChatHistoryDrawer: View {
                                     .lineLimit(2)
                             }
 
-                            let msgCount = session.messages.filter { $0.role != .system }.count
+                            let msgCount = aiService.liveMessages(for: session).filter { $0.role != .system }.count
                             let dateLabel = AIChatSessionDateFormatter.string(for: session.updatedAt, isVietnamese: isVietnamese)
                             Text(
                                 msgCount > 0
@@ -463,21 +463,22 @@ struct AIChatHistoryDrawer: View {
                 onOpenMemoryManager()
             }
 
+            let canExportActive = aiService.canExportActiveSession
             drawerFooterButton(
                 title: isVietnamese ? "Xuất đoạn chat (.md)" : "Export Current Chat",
                 icon: "square.and.arrow.up",
                 iconTint: theme.textSecondary
             ) {
                 StudioKeyboardDismiss.dismiss()
-                if let activeID = aiService.activeSessionID {
+                if canExportActive, let activeID = aiService.activeSessionID {
                     onDismiss()
                     onExportSessionMarkdown(activeID)
                 } else {
                     onDismiss()
                 }
             }
-            .disabled(aiService.activeSessionID == nil)
-            .opacity(aiService.activeSessionID == nil ? 0.45 : 1.0)
+            .disabled(!canExportActive)
+            .opacity(canExportActive ? 1.0 : 0.45)
 
             drawerFooterButton(
                 title: isVietnamese ? "Token & Hạn mức (Giờ / Tuần)" : "Tokens & Quotas (Hourly / Weekly)",

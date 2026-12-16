@@ -420,7 +420,7 @@ private final class AIProviderRedirectGuardDelegate: NSObject, URLSessionTaskDel
 
     func waitForMetricsIfNeeded(
         for task: URLSessionTask,
-        timeoutNanoseconds: UInt64 = 500_000_000
+        timeoutNanoseconds: UInt64 = 2_000_000_000
     ) async -> Bool {
         let key = TaskKey(task)
         if hasFinishedMetrics(for: key) { return true }
@@ -4354,24 +4354,13 @@ public enum AIProviderClient {
                 if let qKey = Self.currentQuotaAccountKey {
                     AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
                 }
-                CloudAccountService.ingestHTTPResponseHeaders(http.allHeaderFields, requestURL: request.url)
-                if http.statusCode == 401,
-                   let reqURL = request.url,
-                   let authHeader = request.value(forHTTPHeaderField: "Authorization"),
-                   authHeader.hasPrefix("Bearer 3012_sess_") {
-                    let configured = UserDefaults.standard.string(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
-                    if CloudAccountCore.isMatchingCloudGatewayURL(reqURL, configuredBaseURL: configured) {
-                        Task { @MainActor in
-                            CloudAccountService.shared.markSessionUnauthorized()
-                        }
-                    }
-                }
+                ingestCloudGatewayResponseIfNeeded(http: http, request: request, checkUnauthorized: true)
                 throw AIProviderError.http(http.statusCode, extractErrorMessage(body))
             }
             if let qKey = Self.currentQuotaAccountKey {
                 AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
             }
-            CloudAccountService.ingestHTTPResponseHeaders(http.allHeaderFields, requestURL: request.url)
+            ingestCloudGatewayResponseIfNeeded(http: http, request: request, checkUnauthorized: false)
         }
 
         let maxSSELineBytes = 4 * 1024 * 1024
@@ -4520,6 +4509,30 @@ public enum AIProviderClient {
         return leftover
     }
 
+    private static func ingestCloudGatewayResponseIfNeeded(
+        http: HTTPURLResponse,
+        request: URLRequest,
+        checkUnauthorized: Bool
+    ) {
+        CloudAccountService.ingestHTTPResponseHeaders(http.allHeaderFields, requestURL: request.url)
+        guard checkUnauthorized,
+              http.statusCode == 401,
+              let reqURL = request.url,
+              let authHeader = request.value(forHTTPHeaderField: "Authorization"),
+              authHeader.hasPrefix("Bearer 3012_sess_") else {
+            return
+        }
+        let configured = UserDefaults.standard.string(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
+        guard CloudAccountCore.isMatchingCloudGatewayURL(reqURL, configuredBaseURL: configured) else {
+            return
+        }
+        let failedToken = String(authHeader.dropFirst("Bearer ".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { @MainActor in
+            CloudAccountService.shared.markSessionUnauthorized(ifMatchingToken: failedToken)
+        }
+    }
+
     private static func readBoundedResponseData(
         from targetSession: URLSession,
         for request: URLRequest,
@@ -4551,6 +4564,7 @@ public enum AIProviderClient {
                 if let qKey = Self.currentQuotaAccountKey {
                     AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
                 }
+                ingestCloudGatewayResponseIfNeeded(http: http, request: request, checkUnauthorized: true)
                 throw AIProviderError.http(http.statusCode, extractErrorMessage(data))
             }
             if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
@@ -4572,8 +4586,11 @@ public enum AIProviderClient {
         if !metricsVerified || redirectGuardDelegate.didConnectToBlockedPeerIP(for: task) {
             throw AIProviderError.unavailable("Blocked connection to disallowed or unverified peer IP address.")
         }
-        if let http = response as? HTTPURLResponse, let qKey = Self.currentQuotaAccountKey {
-            AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
+        if let http = response as? HTTPURLResponse {
+            if let qKey = Self.currentQuotaAccountKey {
+                AIQuotaTrackerService.ingestHTTPResponseHeaders(http.allHeaderFields, accountKey: qKey)
+            }
+            ingestCloudGatewayResponseIfNeeded(http: http, request: request, checkUnauthorized: false)
         }
         return (data, response)
     }

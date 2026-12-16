@@ -876,6 +876,7 @@ public final class OnDeviceAgentService: ObservableObject {
 
         aiService.activateProject(canonicalRoot)
         aiService.ensureActiveSessionMatchesBoundary(for: resolvedInitialProfile)
+        _ = aiService.ensureActiveSessionForUserMessage(for: resolvedInitialProfile, firstUserText: userText)
         aiService.appendMessage(AIChatMessage(
             role: .user,
             text: userText,

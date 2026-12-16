@@ -832,11 +832,39 @@ public final class AIAgentService: ObservableObject {
         return Self.canonicalizeProjectPath(wsPath) == Self.canonicalizeProjectPath(currentProjectPath)
     }
 
-    public var projectSessions: [AIChatSession] {
-        sessions.filter {
-            sessionMatchesCurrentProject($0)
-                && isSessionCompatibleWithActiveBoundary($0)
+    public func liveMessages(for session: AIChatSession) -> [AIChatMessage] {
+        (session.id == activeSessionID) ? messages : session.messages
+    }
+
+    public func isSessionHistoryEligible(_ session: AIChatSession) -> Bool {
+        let live = liveMessages(for: session)
+        return ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: live.map(\.role.rawValue))
+    }
+
+    public var hasActiveUserMessages: Bool {
+        ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: messages.map(\.role.rawValue))
+    }
+
+    public var canExportActiveSession: Bool {
+        guard let activeID = activeSessionID,
+              hasActiveUserMessages,
+              sessions.contains(where: { $0.id == activeID }) else {
+            return false
         }
+        return true
+    }
+
+    public var projectSessions: [AIChatSession] {
+        sessions
+            .filter {
+                sessionMatchesCurrentProject($0)
+                    && isSessionCompatibleWithActiveBoundary($0)
+                    && isSessionHistoryEligible($0)
+            }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                return lhs.updatedAt > rhs.updatedAt
+            }
     }
     private var sessionCheckpointTask: Task<Void, Never>?
     private let sessionIOQueue = DispatchQueue(label: "com.dev.app3012.ai-history", qos: .utility)
@@ -1021,11 +1049,73 @@ public final class AIAgentService: ObservableObject {
         return true
     }
 
-    private func stampActiveIsolation(onto session: inout AIChatSession) {
-        let current = activeIsolationState
-        session.isBusinessIsolated = current.isBusiness
-        session.isolationBoundaryID = current.boundaryID
-        session.hasExplicitIsolation = true
+    private func enterDraftState() {
+        activeSessionID = nil
+        setMessagesWithoutSync([])
+    }
+
+    private func pruneEmptySessionsInMemory() -> Bool {
+        let beforeCount = sessions.count
+        var removedIDs: [UUID] = []
+        sessions.removeAll { session in
+            let eligible = isSessionHistoryEligible(session)
+            if !eligible {
+                removedIDs.append(session.id)
+            }
+            return !eligible
+        }
+        for id in removedIDs {
+            clearDraft(for: id)
+            if activeSessionID == id {
+                activeSessionID = nil
+            }
+        }
+        return sessions.count != beforeCount
+    }
+
+    @discardableResult
+    public func ensureActiveSessionForUserMessage(
+        for profile: AIProviderProfile? = nil,
+        firstUserText: String? = nil
+    ) -> UUID {
+        let effectiveProfile = profile ?? activeProfile
+        let isBiz = effectiveProfile.map { isProfileBusinessIsolated($0) } ?? false
+        let boundaryID = effectiveProfile.flatMap { isolationBoundaryID(for: $0, isBusiness: isBiz) }
+        let canonicalWorkspace: String? = currentProjectPath.flatMap { raw in
+            let c = Self.canonicalizeProjectPath(raw)
+            return c.isEmpty ? nil : c
+        }
+
+        if let activeID = activeSessionID,
+           let idx = sessions.firstIndex(where: { $0.id == activeID }) {
+            let session = sessions[idx]
+            let matches = (session.isBusinessIsolated == isBiz)
+                && (session.isolationBoundaryID == boundaryID)
+                && (!isBiz || session.hasExplicitIsolation)
+            if matches {
+                if let canonicalWorkspace, session.workspacePath == nil {
+                    sessions[idx].workspacePath = canonicalWorkspace
+                }
+                return activeID
+            }
+            flushHistoryToDisk()
+            setMessagesWithoutSync([])
+        }
+
+        let title = ChatSessionHistoryCore.defaultTitle(
+            fromUserTexts: firstUserText.map { [$0] } ?? [],
+            fallback: "Phiên mới"
+        )
+        var fresh = AIChatSession(
+            title: title,
+            messages: [],
+            isolationBoundaryID: boundaryID,
+            isBusinessIsolated: isBiz
+        )
+        fresh.workspacePath = canonicalWorkspace
+        sessions.insert(fresh, at: 0)
+        activeSessionID = fresh.id
+        return fresh.id
     }
 
     public func ensureActiveSessionMatchesBoundary(for profile: AIProviderProfile? = nil) {
@@ -1039,29 +1129,27 @@ public final class AIAgentService: ObservableObject {
                 && (session.isolationBoundaryID == boundaryID)
                 && (!isBiz || session.hasExplicitIsolation)
             if matches {
+                if !isSessionHistoryEligible(session) {
+                    clearDraft(for: activeID)
+                    sessions.remove(at: idx)
+                    enterDraftState()
+                    persistSessions()
+                }
                 return
             }
-            if messages.isEmpty && session.messages.isEmpty {
-                sessions[idx].isBusinessIsolated = isBiz
-                sessions[idx].isolationBoundaryID = boundaryID
-                sessions[idx].hasExplicitIsolation = true
+            flushHistoryToDisk()
+            let didPrune = pruneEmptySessionsInMemory()
+            enterDraftState()
+            if didPrune {
                 persistSessions()
-                return
             }
+            return
         }
-        flushHistoryToDisk()
-        var fresh = AIChatSession(
-            title: "Phiên mới",
-            messages: [],
-            isolationBoundaryID: boundaryID,
-            isBusinessIsolated: isBiz
-        )
-        fresh.workspacePath = currentProjectPath
-        sessions.insert(fresh, at: 0)
-        sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
-        activeSessionID = fresh.id
-        setMessagesWithoutSync(fresh.messages)
-        persistSessions()
+        if activeSessionID != nil {
+            enterDraftState()
+        } else if !messages.isEmpty && !hasActiveUserMessages {
+            setMessagesWithoutSync([])
+        }
     }
 
     private static let maxDecodedAttachmentBytesTotal = 16 * 1024 * 1024
@@ -1074,14 +1162,14 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func loadSessions() {
+        var shouldPersistCleaned = false
         isLoadingSession = true
-        defer { isLoadingSession = false }
         if let data = try? Data(contentsOf: sessionsFileURL),
            let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
            !decoded.isEmpty {
             var remainingAttachmentBudget = Self.maxDecodedAttachmentBytesTotal
             let businessProfiles = profiles.filter { isProfileBusinessIsolated($0) }
-            sessions = decoded.map { session in
+            let migrated: [AIChatSession] = decoded.map { session in
                 var restored = session
                 if restored.isolationBoundaryID != nil {
                     restored.isBusinessIsolated = true
@@ -1127,23 +1215,34 @@ public final class AIAgentService: ObservableObject {
                 }
                 return restored
             }
-            if let compatible = sessions.first(where: { isSessionCompatibleWithActiveBoundary($0) }) {
+            // Purge pre-existing empty / 0-user-message sessions (including legacy workspacePath == nil ghosts).
+            let cleaned = migrated.filter {
+                ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: $0.messages.map(\.role.rawValue))
+            }
+            shouldPersistCleaned = (cleaned.count != decoded.count)
+            sessions = cleaned
+            if let compatible = sessions
+                .filter({ isSessionCompatibleWithActiveBoundary($0) })
+                .sorted(by: { lhs, rhs in
+                    if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                    return lhs.updatedAt > rhs.updatedAt
+                })
+                .first {
                 activeSessionID = compatible.id
                 messages = compatible.messages
             } else {
-                var fresh = AIChatSession(title: "Phiên mới", messages: [])
-                stampActiveIsolation(onto: &fresh)
-                sessions.insert(fresh, at: 0)
-                activeSessionID = fresh.id
-                messages = fresh.messages
+                activeSessionID = nil
+                messages = []
             }
-            return
+        } else {
+            sessions = []
+            activeSessionID = nil
+            messages = []
         }
-        var initial = AIChatSession(title: "Phiên mới", messages: [])
-        stampActiveIsolation(onto: &initial)
-        sessions = [initial]
-        activeSessionID = initial.id
-        messages = initial.messages
+        isLoadingSession = false
+        if shouldPersistCleaned {
+            persistSessions()
+        }
     }
 
     private func scheduleSessionSync() {
@@ -1170,41 +1269,100 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func syncMessagesToActiveSession() {
-        guard !isLoadingSession, !sessions.isEmpty else { return }
-        if let activeSessionID, let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
-            sessions[idx].messages = messages
-            sessions[idx].updatedAt = Date()
-            if sessions[idx].title == "Phiên mới",
-               let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
-                sessions[idx].title = String(firstUser.text.prefix(34))
+        guard !isLoadingSession else { return }
+        if !hasActiveUserMessages {
+            if let activeID = activeSessionID {
+                clearDraft(for: activeID)
+                let hadEntry = sessions.contains(where: { $0.id == activeID })
+                sessions.removeAll { $0.id == activeID }
+                activeSessionID = nil
+                if hadEntry {
+                    persistSessions()
+                }
             }
-            persistSessions()
+            return
         }
+
+        if activeSessionID == nil || !sessions.contains(where: { $0.id == activeSessionID }) {
+            let firstUserText = messages.first(where: { $0.role == .user && !$0.text.isEmpty })?.text
+            _ = ensureActiveSessionForUserMessage(firstUserText: firstUserText)
+        }
+
+        guard let activeSessionID,
+              let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) else {
+            return
+        }
+
+        let prevFingerprints = sessions[idx].messages.map {
+            ChatMessageFingerprint(id: $0.id, roleRaw: $0.role.rawValue, text: $0.text)
+        }
+        let nextFingerprints = messages.map {
+            ChatMessageFingerprint(id: $0.id, roleRaw: $0.role.rawValue, text: $0.text)
+        }
+        let didMateriallyChange = ChatSessionHistoryCore.didMessagesChange(
+            previous: prevFingerprints,
+            current: nextFingerprints
+        )
+        let didPayloadChange = (sessions[idx].messages != messages)
+
+        var didTitleChange = false
+        if sessions[idx].title == "Phiên mới" || sessions[idx].title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let userTexts = messages.filter { $0.role == .user }.map(\.text)
+            let derivedTitle = ChatSessionHistoryCore.defaultTitle(fromUserTexts: userTexts, fallback: "Phiên mới")
+            if derivedTitle != sessions[idx].title {
+                sessions[idx].title = derivedTitle
+                didTitleChange = true
+            }
+        }
+
+        guard didMateriallyChange || didPayloadChange || didTitleChange else {
+            return
+        }
+
+        sessions[idx].messages = messages
+        if didMateriallyChange {
+            sessions[idx].updatedAt = Date()
+        }
+        persistSessions()
     }
 
-    private static func pruneSessions(_ raw: [AIChatSession], keepingActiveID: UUID?) -> [AIChatSession] {
-        let sorted = raw.sorted { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-            return lhs.updatedAt > rhs.updatedAt
+    private static func pruneSessions(
+        _ raw: [AIChatSession],
+        keepingActiveID: UUID?,
+        activeMessages: [AIChatMessage]
+    ) -> [AIChatSession] {
+        let entries = raw.map { session in
+            ChatSessionHistoryEntry(
+                id: session.id,
+                workspacePath: session.workspacePath,
+                isPinned: session.isPinned,
+                updatedAt: session.updatedAt,
+                messageRoles: session.messages.map(\.role.rawValue)
+            )
         }
-        var perProjectCounts: [String: Int] = [:]
-        var kept: [AIChatSession] = []
-        for session in sorted {
-            let bucket = session.workspacePath.map { Self.canonicalizeProjectPath($0) } ?? "__global__"
-            let count = perProjectCounts[bucket, default: 0]
-            let isActive = (session.id == keepingActiveID)
-            if isActive || session.isPinned || (count < 15 && kept.count < 60) {
-                kept.append(session)
-                perProjectCounts[bucket] = count + 1
-            }
-        }
-        return kept
+        let keptIDs = ChatSessionHistoryCore.pruneForPersistence(
+            entries,
+            activeSessionID: keepingActiveID,
+            activeRoles: activeMessages.map(\.role.rawValue),
+            maxPerProject: 15,
+            maxTotal: 60,
+            canonicalizePath: Self.canonicalizeProjectPath
+        )
+        let byID = Dictionary(raw.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return keptIDs.compactMap { byID[$0] }
     }
 
     private func persistSessions() {
         guard !isLoadingSession else { return }
-        let snapshot = Self.pruneSessions(sessions, keepingActiveID: activeSessionID)
-        if snapshot.count != sessions.count {
+        let snapshot = Self.pruneSessions(sessions, keepingActiveID: activeSessionID, activeMessages: messages)
+        if snapshot.map(\.id) != sessions.map(\.id) {
+            let keptSet = Set(snapshot.map(\.id))
+            for removed in sessions where !keptSet.contains(removed.id) {
+                clearDraft(for: removed.id)
+                if activeSessionID == removed.id {
+                    activeSessionID = nil
+                }
+            }
             sessions = snapshot
         }
         let fileURL = sessionsFileURL
@@ -1235,13 +1393,13 @@ public final class AIAgentService: ObservableObject {
         clearPromptQueue()
         flushHistoryToDisk()
         currentProjectPath = canonical
-        var didNormalizePath = false
+        var didMutateSessions = pruneEmptySessionsInMemory()
         for idx in sessions.indices {
             if let wsPath = sessions[idx].workspacePath,
                Self.canonicalizeProjectPath(wsPath) == canonical,
                sessions[idx].workspacePath != canonical {
                 sessions[idx].workspacePath = canonical
-                didNormalizePath = true
+                didMutateSessions = true
             }
         }
         if let session = sessions
@@ -1249,33 +1407,37 @@ public final class AIAgentService: ObservableObject {
                 guard let wsPath = session.workspacePath else { return false }
                 return Self.canonicalizeProjectPath(wsPath) == canonical
                     && isSessionCompatibleWithActiveBoundary(session)
+                    && ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: session.messages.map(\.role.rawValue))
             })
             .sorted(by: { $0.updatedAt > $1.updatedAt })
             .first {
-            if didNormalizePath {
+            if didMutateSessions {
                 persistSessions()
             }
             activeSessionID = session.id
             setMessagesWithoutSync(session.messages)
         } else {
-            if didNormalizePath {
+            enterDraftState()
+            if didMutateSessions {
                 persistSessions()
             }
-            createNewSession()
         }
     }
 
     public func createNewSession() {
         stopGenerating()
         flushHistoryToDisk()
-        var fresh = AIChatSession(title: "Phiên mới", messages: [])
-        fresh.workspacePath = currentProjectPath
-        stampActiveIsolation(onto: &fresh)
-        sessions.insert(fresh, at: 0)
-        sessions = Self.pruneSessions(sessions, keepingActiveID: fresh.id)
-        activeSessionID = fresh.id
-        setMessagesWithoutSync(fresh.messages)
-        persistSessions()
+        let didPrune = pruneEmptySessionsInMemory()
+        if activeSessionID == nil && messages.isEmpty {
+            if didPrune {
+                persistSessions()
+            }
+            return
+        }
+        enterDraftState()
+        if didPrune {
+            persistSessions()
+        }
     }
 
     public func clearProjectSessions() {
@@ -1293,7 +1455,8 @@ public final class AIAgentService: ObservableObject {
             sessionMatchesCurrentProject($0)
                 && isSessionCompatibleWithActiveBoundary($0)
         }
-        createNewSession()
+        enterDraftState()
+        persistSessions()
     }
 
     // MARK: - Per-Session Composer Draft Preservation
@@ -1349,10 +1512,14 @@ public final class AIAgentService: ObservableObject {
                 let matchesProject = session.workspacePath.map {
                     Self.canonicalizeProjectPath($0) == canonicalTarget
                 } ?? true
-                return matchesProject && isSessionCompatibleWithActiveBoundary(session)
+                return matchesProject
+                    && isSessionCompatibleWithActiveBoundary(session)
+                    && isSessionHistoryEligible(session)
             }
         } else {
-            scoped = sessions.filter { isSessionCompatibleWithActiveBoundary($0) }
+            scoped = sessions.filter {
+                isSessionCompatibleWithActiveBoundary($0) && isSessionHistoryEligible($0)
+            }
         }
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched: [AIChatSession]
@@ -1364,7 +1531,7 @@ public final class AIAgentService: ObservableObject {
                     || AIChatHistorySearchCore.makeExcerpt(text: session.title, query: trimmedQuery) != nil {
                     return true
                 }
-                let sessionMessages = (session.id == activeSessionID) ? messages : session.messages
+                let sessionMessages = liveMessages(for: session)
                 return sessionMessages.contains { msg in
                     msg.role != .system && (
                         msg.text.localizedCaseInsensitiveContains(trimmedQuery)
@@ -1382,7 +1549,7 @@ public final class AIAgentService: ObservableObject {
     public func searchExcerpt(for session: AIChatSession, query: String) -> String? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let sourceMessages = (session.id == activeSessionID) ? messages : session.messages
+        let sourceMessages = liveMessages(for: session)
         for msg in sourceMessages.reversed() where msg.role != .system {
             if let excerpt = AIChatHistorySearchCore.makeExcerpt(text: msg.text, query: trimmed) {
                 return excerpt
@@ -1392,8 +1559,9 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func exportSessionMarkdown(sessionID: UUID) -> (filename: String, markdown: String)? {
-        guard let session = sessions.first(where: { $0.id == sessionID }) else { return nil }
-        let sourceMessages = (session.id == activeSessionID) ? messages : session.messages
+        guard let session = sessions.first(where: { $0.id == sessionID }),
+              isSessionHistoryEligible(session) else { return nil }
+        let sourceMessages = liveMessages(for: session)
         let exportMessages: [AIChatExportMessage] = sourceMessages
             .filter { $0.role != .system }
             .map { msg in
@@ -1423,8 +1591,17 @@ public final class AIAgentService: ObservableObject {
         }
         let originalText = messages[idx].text
         let kept = Array(messages.prefix(idx))
-        setMessagesWithoutSync(kept)
-        syncMessagesToActiveSession()
+        if ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: kept.map(\.role.rawValue)) {
+            setMessagesWithoutSync(kept)
+            syncMessagesToActiveSession()
+        } else {
+            if let activeID = activeSessionID {
+                clearDraft(for: activeID)
+                sessions.removeAll { $0.id == activeID }
+            }
+            enterDraftState()
+            persistSessions()
+        }
         streamRevision &+= 1
         return originalText
     }
@@ -1528,18 +1705,30 @@ public final class AIAgentService: ObservableObject {
         guard activeSessionID != id else { return }
         guard let preIndex = sessions.firstIndex(where: { $0.id == id }),
               sessionMatchesCurrentProject(sessions[preIndex]),
-              isSessionCompatibleWithActiveBoundary(sessions[preIndex]) else { return }
+              isSessionCompatibleWithActiveBoundary(sessions[preIndex]),
+              isSessionHistoryEligible(sessions[preIndex]) else { return }
         stopGenerating()
         flushHistoryToDisk()
+        let didPrune = pruneEmptySessionsInMemory()
         guard let index = sessions.firstIndex(where: { $0.id == id }),
               sessionMatchesCurrentProject(sessions[index]),
-              isSessionCompatibleWithActiveBoundary(sessions[index]) else { return }
-        let boundPathChanged = (sessions[index].workspacePath != currentProjectPath)
-        sessions[index].workspacePath = currentProjectPath
+              isSessionCompatibleWithActiveBoundary(sessions[index]),
+              isSessionHistoryEligible(sessions[index]) else {
+            if didPrune { persistSessions() }
+            return
+        }
+        var boundPathChanged = false
+        if let currentProjectPath, !currentProjectPath.isEmpty {
+            let canonical = Self.canonicalizeProjectPath(currentProjectPath)
+            if sessions[index].workspacePath != canonical {
+                sessions[index].workspacePath = canonical
+                boundPathChanged = true
+            }
+        }
         let target = sessions[index]
         activeSessionID = id
         setMessagesWithoutSync(target.messages)
-        if boundPathChanged {
+        if boundPathChanged || didPrune {
             persistSessions()
         }
     }
@@ -1551,22 +1740,22 @@ public final class AIAgentService: ObservableObject {
         }
         clearDraft(for: id)
         sessions.removeAll { $0.id == id }
-        if sessions.isEmpty {
-            createNewSession()
-            return
-        } else if deletingActive {
+        if deletingActive {
             if let target = sessions
                 .filter({
                     sessionMatchesCurrentProject($0)
                         && isSessionCompatibleWithActiveBoundary($0)
+                        && ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: $0.messages.map(\.role.rawValue))
                 })
-                .sorted(by: { $0.updatedAt > $1.updatedAt })
+                .sorted(by: { lhs, rhs in
+                    if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                    return lhs.updatedAt > rhs.updatedAt
+                })
                 .first {
                 activeSessionID = target.id
                 setMessagesWithoutSync(target.messages)
             } else {
-                createNewSession()
-                return
+                enterDraftState()
             }
         }
         persistSessions()
@@ -1604,17 +1793,29 @@ public final class AIAgentService: ObservableObject {
             sessionCheckpointTask = nil
             guard let msgIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
             let kept = Array(messages.prefix(msgIdx + 1))
-            setMessagesWithoutSync(kept)
-            if let currentIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                sessions[currentIdx].messages = kept
-                sessions[currentIdx].updatedAt = Date()
+            if ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: kept.map(\.role.rawValue)) {
+                setMessagesWithoutSync(kept)
+                if let currentIdx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                    sessions[currentIdx].messages = kept
+                    sessions[currentIdx].updatedAt = Date()
+                }
+            } else {
+                clearDraft(for: sessionID)
+                sessions.removeAll { $0.id == sessionID }
+                enterDraftState()
             }
             persistSessions()
             streamRevision &+= 1
         } else {
             guard let msgIdx = sessions[idx].messages.firstIndex(where: { $0.id == messageID }) else { return }
-            sessions[idx].messages = Array(sessions[idx].messages.prefix(msgIdx + 1))
-            sessions[idx].updatedAt = Date()
+            let kept = Array(sessions[idx].messages.prefix(msgIdx + 1))
+            if ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: kept.map(\.role.rawValue)) {
+                sessions[idx].messages = kept
+                sessions[idx].updatedAt = Date()
+            } else {
+                clearDraft(for: sessionID)
+                sessions.remove(at: idx)
+            }
             persistSessions()
         }
     }
@@ -1640,6 +1841,9 @@ public final class AIAgentService: ObservableObject {
         flushHistoryToDisk()
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return nil }
         let branchedMessages = Array(messages.prefix(idx + 1))
+        guard ChatSessionHistoryCore.hasAtLeastOneUserMessage(roles: branchedMessages.map(\.role.rawValue)) else {
+            return nil
+        }
         let sourceSession = sessions.first(where: { $0.id == activeSessionID })
         let baseTitle = sourceSession?.title ?? "Phiên mới"
         let forkTitle = baseTitle.hasPrefix("Branch:") ? baseTitle : "Branch: \(String(baseTitle.prefix(26)))"
@@ -1657,9 +1861,12 @@ public final class AIAgentService: ObservableObject {
             isBusinessIsolated: inheritedIsolation.isBusiness,
             hasExplicitIsolation: sourceSession?.hasExplicitIsolation ?? true
         )
-        forked.workspacePath = currentProjectPath
+        forked.workspacePath = currentProjectPath.flatMap {
+            let c = Self.canonicalizeProjectPath($0)
+            return c.isEmpty ? nil : c
+        }
         sessions.insert(forked, at: 0)
-        sessions = Self.pruneSessions(sessions, keepingActiveID: forked.id)
+        sessions = Self.pruneSessions(sessions, keepingActiveID: forked.id, activeMessages: forked.messages)
         activeSessionID = forked.id
         setMessagesWithoutSync(forked.messages)
         persistSessions()
@@ -1951,6 +2158,9 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func appendMessage(_ message: AIChatMessage) {
+        if message.role == .user {
+            _ = ensureActiveSessionForUserMessage(firstUserText: message.text)
+        }
         messages.append(message)
         streamRevision &+= 1
     }
@@ -2029,10 +2239,20 @@ public final class AIAgentService: ObservableObject {
     public func apiKey(for profile: AIProviderProfile) -> String {
         let stored = KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
         if !stored.isEmpty { return stored }
+        guard profile.format != .customPost else { return "" }
         if profile.presetID == CloudAccountCore.cloudPresetID {
+            guard CloudAccountCore.isMatchingCloudGatewayBaseURL(
+                profile.baseURL,
+                configuredBaseURL: cloudBootstrapBaseURL
+            ) else {
+                return ""
+            }
             return CloudAccountService.shared.sessionToken
         }
         if profile.presetID == "github_models" {
+            guard CloudAccountCore.isAllowedGitHubModelsBaseURL(profile.baseURL) else {
+                return ""
+            }
             return GitHubAccountService.shared.activeToken
         }
         return ""
@@ -2088,6 +2308,18 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func effectiveQuotaUsedFraction(for profile: AIProviderProfile) -> Double {
+        if profile.presetID == CloudAccountCore.cloudPresetID,
+           profile.format != .customPost,
+           CloudAccountCore.isMatchingCloudGatewayBaseURL(
+               profile.baseURL,
+               configuredBaseURL: cloudBootstrapBaseURL
+           ),
+           let q = CloudAccountService.shared.quota {
+            return max(
+                max(q.dayRequestUsedFraction, q.dayTokenUsedFraction),
+                max(q.monthRequestUsedFraction, q.monthTokenUsedFraction)
+            )
+        }
         let status = AIQuotaTrackerService.shared.status(for: profile, localAccounts: localAuth.accounts)
         if status.policy.isUnlimitedLocal {
             return 0.0
@@ -2160,13 +2392,29 @@ public final class AIAgentService: ObservableObject {
     private func resolveOutboundAuth(for profile: AIProviderProfile) async throws -> (apiKey: String, extraHeaders: [String: String]) {
         if profile.presetID == CloudAccountCore.cloudPresetID {
             let directKey = apiKey(for: profile)
+            let matchesGateway = (profile.format != .customPost)
+                && CloudAccountCore.isMatchingCloudGatewayBaseURL(
+                    profile.baseURL,
+                    configuredBaseURL: cloudBootstrapBaseURL
+                )
             guard !directKey.isEmpty else {
+                let manualKey = (KeychainVault.loadString(forKey: profile.keychainAccount) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if manualKey.isEmpty && !matchesGateway {
+                    throw AIProviderError.unavailable(L10n.tr(
+                        "Cấu hình 3012 Cloud này đang dùng Custom POST hoặc Base URL không khớp máy chủ 3012 Cloud hiện tại. Không tự động gửi token phiên.",
+                        "This 3012 Cloud profile uses Custom POST or a Base URL that does not match the configured 3012 Cloud server. Refusing to auto-send your session token."
+                    ))
+                }
                 throw AIProviderError.unavailable(L10n.tr(
                     "Vui lòng đăng nhập tài khoản 3012 Cloud trong Cài đặt để dùng 3012 Cloud AI.",
                     "Please sign in to your 3012 Cloud account in Settings to use 3012 Cloud AI."
                 ))
             }
-            return (directKey, ["X-3012-Device-ID": CloudAccountService.shared.deviceID])
+            let headers: [String: String] = matchesGateway
+                ? ["X-3012-Device-ID": CloudAccountService.shared.deviceID]
+                : [:]
+            return (directKey, headers)
         }
         if profile.format == .chatgptLocalOAuth || profile.format == .githubCopilot {
             let resolved = try await localAuth.validAccessToken(for: profile)
@@ -2528,10 +2776,12 @@ public final class AIAgentService: ObservableObject {
             if needsFreshThread {
                 clearPromptQueue()
                 flushHistoryToDisk()
-                createNewSession()
             }
 
             setActiveProfile(value.id)
+            if needsFreshThread {
+                createNewSession()
+            }
             ensureActiveSessionMatchesBoundary(for: value)
             _ = await refreshModels(for: value.id, announceChanges: false)
 
@@ -2988,9 +3238,20 @@ public final class AIAgentService: ObservableObject {
                 let manualKey = KeychainVault.loadString(forKey: copy.keychainAccount) ?? ""
                 if manualKey.isEmpty {
                     copy.name = "3012 Cloud AI"
+                    copy.baseURL = gatewayBaseURL
                     copy.cachedModels = []
+                    copy.fixedModelID = ""
                     copy.lastModelRefresh = nil
                     updateProfile(copy)
+                    if activeProfileID == copy.id {
+                        if let readyFallback = profiles.first(where: {
+                            $0.id != copy.id && isProfileReadyForRequest($0) && !isProfileBusinessIsolated($0)
+                        }) ?? profiles.first(where: { $0.id != copy.id && isProfileReadyForRequest($0) }) {
+                            setActiveProfile(readyFallback.id)
+                        } else {
+                            _ = ensureBuiltInFreeAIProfile(activate: true)
+                        }
+                    }
                 }
             }
             return
@@ -3055,6 +3316,7 @@ public final class AIAgentService: ObservableObject {
     @discardableResult
     public func refreshCloudBootstrap(force: Bool = false) async -> Bool {
         guard !isCheckingCloudBootstrap else { return false }
+        let requestedBaseURL = cloudBootstrapBaseURL
         let defaults = UserDefaults.standard
         if !force {
             let lastFetched = defaults.double(forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
@@ -3067,7 +3329,7 @@ public final class AIAgentService: ObservableObject {
 
         let (ver, build) = currentAppVersionAndBuild()
         guard let url = CloudBootstrapCore.bootstrapURL(
-            baseURL: cloudBootstrapBaseURL,
+            baseURL: requestedBaseURL,
             currentVersion: ver,
             currentBuild: build,
             distribution: CloudBootstrapCore.defaultDistribution
@@ -3089,6 +3351,7 @@ public final class AIAgentService: ObservableObject {
         let hostIsPublic = await Task.detached(priority: .userInitiated) {
             FreeLLMDirectoryRedirectBlocker.resolveAndValidatePublicHost(host)
         }.value
+        guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
         guard hostIsPublic else {
             if force {
                 cloudBootstrapStatusMessage = L10n.tr(
@@ -3126,11 +3389,13 @@ public final class AIAgentService: ObservableObject {
         let maxBytes = 2 * 1024 * 1024
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: redirectBlocker)
+            guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
             guard let http = response as? HTTPURLResponse else { return false }
 
             if http.statusCode == 304 {
                 for try await _ in bytes { break }
                 let metricsDone = await redirectBlocker.waitForMetricsIfNeeded()
+                guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
                 guard metricsDone, redirectBlocker.unsafeRemoteIP == nil else { return false }
                 defaults.set(Date().timeIntervalSince1970, forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
                 if let cached = cachedCloudBootstrapSnapshot {
@@ -3158,7 +3423,7 @@ public final class AIAgentService: ObservableObject {
             }
 
             guard (200...299).contains(http.statusCode) else {
-                if force {
+                if force, self.cloudBootstrapBaseURL == requestedBaseURL {
                     cloudBootstrapStatusMessage = L10n.tr(
                         "3012 Cloud tạm chưa phản hồi (HTTP \(http.statusCode)). Đang dùng nguồn dự phòng.",
                         "3012 Cloud unavailable (HTTP \(http.statusCode)). Using fallback catalog."
@@ -3181,12 +3446,13 @@ public final class AIAgentService: ObservableObject {
             }
 
             let metricsDone = await redirectBlocker.waitForMetricsIfNeeded()
+            guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
             guard metricsDone, redirectBlocker.unsafeRemoteIP == nil else {
                 return false
             }
 
             guard let snapshot = CloudBootstrapCore.parseBootstrapJSON(data) else {
-                if force {
+                if force, self.cloudBootstrapBaseURL == requestedBaseURL {
                     cloudBootstrapStatusMessage = L10n.tr(
                         "Phản hồi 3012 Cloud không đúng định dạng.",
                         "Unexpected 3012 Cloud payload format."
@@ -3195,6 +3461,7 @@ public final class AIAgentService: ObservableObject {
                 return false
             }
 
+            guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
             if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
                 defaults.set(etag, forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey)
             }
@@ -3224,7 +3491,7 @@ public final class AIAgentService: ObservableObject {
             }
             return !snapshot.providers.isEmpty
         } catch {
-            if force {
+            if force, self.cloudBootstrapBaseURL == requestedBaseURL {
                 cloudBootstrapStatusMessage = L10n.tr(
                     "Chưa kết nối được 3012 Cloud (đang dùng danh mục dự phòng cục bộ).",
                     "3012 Cloud unreachable right now (using fallback catalog)."
@@ -3426,6 +3693,9 @@ public final class AIAgentService: ObservableObject {
     @discardableResult
     public func addProfile(preset: AIProviderPreset) -> UUID {
         var profile = AIProviderProfile(preset: preset)
+        if preset.id == CloudAccountCore.cloudPresetID {
+            profile.baseURL = CloudAccountCore.aiGatewayBaseURL(baseURL: cloudBootstrapBaseURL)
+        }
         let sameCount = profiles.filter { $0.presetID == preset.id }.count
         if sameCount > 0 { profile.name = "\(preset.name) \(sameCount + 1)" }
         profiles.append(profile)
@@ -3627,7 +3897,8 @@ public final class AIAgentService: ObservableObject {
             lastRefreshMessage[profileID] = "Đã tải \(models.count) model (\(chatCount) model chat). Đang dùng: \(resolved.isEmpty ? "chưa chọn" : resolved)"
 
             if announceChanges, latest.selectionMode != .fixed, !previousModel.isEmpty,
-               previousModel != resolved, !resolved.isEmpty, profileID == activeProfile?.id {
+               previousModel != resolved, !resolved.isEmpty, profileID == activeProfile?.id,
+               hasActiveUserMessages {
                 messages.append(AIChatMessage(
                     role: .system,
                     text: "\(latest.name) có model mới hơn: \(resolved) — đã tự động chuyển từ \(previousModel)."
@@ -3664,7 +3935,12 @@ public final class AIAgentService: ObservableObject {
 
     public func clearConversation() {
         stopGenerating()
-        messages = []
+        if let activeID = activeSessionID {
+            clearDraft(for: activeID)
+            sessions.removeAll { $0.id == activeID }
+        }
+        enterDraftState()
+        persistSessions()
     }
 
     public func stopGenerating() {
@@ -3777,6 +4053,7 @@ public final class AIAgentService: ObservableObject {
         let selectedProfile = resolvedProfileForIntent(routeIntent) ?? activeProfile
         ensureActiveSessionMatchesBoundary(for: selectedProfile)
         let userText = cleanPrompt.isEmpty ? "Hãy phân tích hình ảnh đính kèm và đề xuất chỉnh sửa." : cleanPrompt
+        _ = ensureActiveSessionForUserMessage(for: selectedProfile, firstUserText: userText)
         messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages, modeRaw: activeChatMode.rawValue))
 
         guard let profile = selectedProfile else {
@@ -4110,7 +4387,9 @@ public final class AIAgentService: ObservableObject {
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
         activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
         ensureActiveSessionMatchesBoundary(for: hydratedActive)
-        messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
+        let cliUserText = "[\(cliName) CLI @ \(displayDir)] \(promptText)"
+        _ = ensureActiveSessionForUserMessage(for: hydratedActive, firstUserText: cliUserText)
+        messages.append(AIChatMessage(role: .user, text: cliUserText))
 
         let cliSavedMemoryBlock = AIMemoryService.shared.memoryPromptContext(workspaceRoot: workspace.rootURL)
         let cliRawRuleDocs = WorkspaceRulesLoader.load(from: workspace.rootURL, maxTotalChars: 3000)

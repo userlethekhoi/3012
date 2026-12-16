@@ -1412,12 +1412,28 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
-        if !isCaseOnlyRename && (Self.lstatFileType(atPath: dest.path) != nil || FileManager.default.fileExists(atPath: dest.path)) {
+        var destStat = Darwin.stat()
+        let destLstatOK = (Darwin.lstat(dest.path, &destStat) == 0)
+        let destExists = destLstatOK || FileManager.default.fileExists(atPath: dest.path)
+        if !isCaseOnlyRename && destExists {
             reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
             return false
         }
-        if isCaseOnlyRename && Self.isSymbolicLinkViaLstat(dest.path) {
-            return false
+        var isSameInodeCaseOnlyRename = false
+        if isCaseOnlyRename && destExists {
+            guard destLstatOK else {
+                reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
+                return false
+            }
+            let destType = UInt32(destStat.st_mode) & UInt32(S_IFMT)
+            if destType == UInt32(S_IFLNK) {
+                return false
+            }
+            if destStat.st_dev != srcStat.st_dev || destStat.st_ino != srcStat.st_ino {
+                reportSaveError(TextFileTransaction.Failure.conflict, at: dest)
+                return false
+            }
+            isSameInodeCaseOnlyRename = true
         }
         let oldCanon = srcCanon
         let oldPrefix = oldCanon == "/" ? "/" : (oldCanon + "/")
@@ -1427,7 +1443,7 @@ public final class WorkspaceManager: ObservableObject {
         let oldClosedTabCanons = recentlyClosedTabs.map { Self.canonicalPath($0.fileURL) }
 
         do {
-            if isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+            if isSameInodeCaseOnlyRename {
                 // Case-insensitive APFS requires a two-step move for case-only renames (e.g. test.c -> Test.c)
                 let tempURL = url.deletingLastPathComponent()
                     .appendingPathComponent(".3012_rename_\(UUID().uuidString)_\(trimmed)")
