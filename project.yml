@@ -29,6 +29,10 @@ packages:
   SwiftCrypto:
     url: https://github.com/apple/swift-crypto.git
     from: 3.12.3
+  SwiftASN1:
+    url: https://github.com/apple/swift-asn1.git
+    minVersion: 1.3.0
+    maxVersion: 1.7.99
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation
     from: 0.9.20
