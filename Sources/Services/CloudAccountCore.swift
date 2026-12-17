@@ -557,7 +557,7 @@ public enum CloudAccountCore {
               let host = url.host?.lowercased() else {
             return false
         }
-        return host == "build.kaydus.xyz"
+        return host == "build.kaydus.xyz" && (url.port ?? 443) == 443 && url.user == nil && url.password == nil
     }
 
     // MARK: - OAuth Callback Validation

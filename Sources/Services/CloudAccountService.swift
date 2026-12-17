@@ -198,6 +198,13 @@ public final class CloudAccountService: ObservableObject {
         }
     }
 
+    // A subscription or wallet purchase may have completed in the browser.
+    func refreshOnResume() async {
+        guard hasRestoredOnLaunch, !isAuthenticating, !isSigningOut, !isLoading,
+              !sessionToken.isEmpty, Date().timeIntervalSince(lastSyncedAt ?? .distantPast) > 10 else { return }
+        _ = await refreshAccountAndQuota(silent: true)
+    }
+
     public func handleBaseURLChanged() {
         cachedBuildToken = nil
         let rawToken = rawStoredSessionToken()
@@ -609,6 +616,11 @@ public final class CloudAccountService: ObservableObject {
                 }
                 return false
             }
+            if user?.planID != freshUser.planID || user?.priorityBuild != freshUser.priorityBuild {
+                cachedBuildToken = nil
+                gatewayModels = []
+                quota = nil
+            }
             user = freshUser
             sessionExpiredNotice = false
 
@@ -618,10 +630,16 @@ public final class CloudAccountService: ObservableObject {
                   CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
                 return false
             }
+            if quotaRes?.statusCode == 401 {
+                markSessionUnauthorized(ifMatchingToken: token)
+                return false
+            }
+            var quotaSynced = false
             if let quotaRes,
                (200...299).contains(quotaRes.statusCode),
                let freshQuota = CloudAccountCore.parseQuotaJSON(quotaRes.data) {
                 quota = freshQuota
+                quotaSynced = true
             }
 
             let modelsRes = try? await performCloudRequest(url: modelsURL, method: "GET", bearerToken: token, jsonBody: nil)
@@ -630,14 +648,28 @@ public final class CloudAccountService: ObservableObject {
                   CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
                 return false
             }
+            if modelsRes?.statusCode == 401 {
+                markSessionUnauthorized(ifMatchingToken: token)
+                return false
+            }
+            var modelsSynced = false
             if let modelsRes,
-               (200...299).contains(modelsRes.statusCode) {
+               (200...299).contains(modelsRes.statusCode),
+               let payload = try? JSONSerialization.jsonObject(with: modelsRes.data) as? [String: Any],
+               payload["data"] is [[String: Any]] {
                 gatewayModels = CloudAccountCore.parseGatewayModelsJSON(modelsRes.data)
+                modelsSynced = true
             }
 
-            lastSyncedAt = Date()
             saveCachedProfileAndQuota()
             onAccountSynced?(gatewayModels, user, aiGatewayBaseURL)
+            guard quotaSynced && modelsSynced else {
+                if !silent {
+                    errorMessage = L10n.tr("Chưa đồng bộ đủ hạn mức và danh sách AI. Hãy thử lại.", "Quota or model sync incomplete. Please retry.")
+                }
+                return false
+            }
+            lastSyncedAt = Date()
             if !silent {
                 statusMessage = L10n.tr(
                     "Đã đồng bộ gói \(freshUser.planName) • \(gatewayModels.count) model khả dụng.",
@@ -768,6 +800,8 @@ public final class CloudAccountService: ObservableObject {
         }
         if let quota, let data = try? JSONEncoder().encode(quota) {
             defaults.set(data, forKey: CloudAccountCore.cachedQuotaDefaultsKey)
+        } else if quota == nil {
+            defaults.removeObject(forKey: CloudAccountCore.cachedQuotaDefaultsKey)
         }
     }
 

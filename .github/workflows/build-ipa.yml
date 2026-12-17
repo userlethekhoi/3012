@@ -61,10 +61,9 @@ jobs:
 
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
-    needs: runtime-linux
     runs-on: macos-15-intel
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout Repository
@@ -126,10 +125,13 @@ jobs:
       - name: Install XcodeGen
         timeout-minutes: 6
         run: |
-          if ! command -v xcodegen &> /dev/null; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
-          fi
-          xcodegen --version
+          curl --fail --retry 3 -sSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          cd "$RUNNER_TEMP"
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  xcodegen.zip" | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          chmod +x xcodegen/bin/xcodegen
+          ./xcodegen/bin/xcodegen --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Test Detached VPS Agent and CommonJS Loader
         run: |
@@ -339,19 +341,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  release:
+    needs: [runtime-linux, build-ipa]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: 3012-Unsigned-IPA
+      - uses: actions/download-artifact@v4
+        with:
+          name: 3012-VSCode-Sync-VSIX
       - name: Publish 3012-Unsigned.ipa to GitHub Releases
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           APP_VERSION=$(grep 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          BUNDLE_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Payload/3012.app/Info.plist)
+          BUNDLE_BUILD=$(python3 -c 'import plistlib,zipfile; print(plistlib.loads(zipfile.ZipFile("3012-Unsigned.ipa").read("Payload/3012.app/Info.plist"))["CFBundleVersion"])')
           [[ "$BUNDLE_BUILD" =~ ^[1-9][0-9]*$ ]] || exit 1
           TAG_NAME="v${APP_VERSION}-b${{ github.run_number }}"
           SHORT_SHA=$(git rev-parse --short HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s | sed 's/|/\\|/g')
           IPA_SIZE=$(du -h 3012-Unsigned.ipa | cut -f1 | tr -d ' ')
-          shasum -a 256 3012-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
+          sha256sum 3012-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
           SHA256_VAL=$(grep '3012-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
 
           cat <<EOF > RELEASE_NOTES.md
@@ -384,5 +399,5 @@ jobs:
               --repo "${{ github.repository }}" \
               --title "3012 v${APP_VERSION} (Build #${{ github.run_number }})" \
               --notes-file RELEASE_NOTES.md \
-              --latest
+              --target "$GITHUB_SHA" --latest
           fi

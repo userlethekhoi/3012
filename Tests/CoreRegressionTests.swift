@@ -8760,6 +8760,7 @@ enum CoreRegressionTests {
         precondition(!CloudAccountCore.isMatchingCloudGatewayURL(wrongPathGateway, configuredBaseURL: nil))
         precondition(!CloudAccountCore.isMatchingCloudGatewayURL(foreignGateway, configuredBaseURL: nil))
         precondition(CloudAccountCore.isOfficialProBuildHost(URL(string: "https://build.kaydus.xyz/v1/builds/cas")!))
+        precondition(!CloudAccountCore.isOfficialProBuildHost(URL(string: "https://build.kaydus.xyz:9090/v1/builds")!))
         precondition(!CloudAccountCore.isOfficialProBuildHost(URL(string: "http://build.kaydus.xyz/v1/builds/cas")!))
         precondition(!CloudAccountCore.isOfficialProBuildHost(URL(string: "https://evil.example.com/v1/builds/cas")!))
 

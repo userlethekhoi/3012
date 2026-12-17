@@ -1136,6 +1136,9 @@ public struct MainIDEWorkspaceView: View {
                 switch newPhase {
                 case .active:
                     pcSyncService.autoConnectIfConfigured()
+                    if !vaultService.isLocked {
+                        Task { @MainActor in await CloudAccountService.shared.refreshOnResume() }
+                    }
                 case .inactive, .background:
                     workspace.flushEditorSession()
                     aiService.flushHistoryToDisk()
