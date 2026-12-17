@@ -34,7 +34,7 @@ from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -352,6 +352,7 @@ class Job:
         project_slug: str = "project",
     ):
         self.id = job_id
+        self.priority = False
         self.device = device
         self.ip = ip
         self.scheme = scheme
@@ -2755,6 +2756,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "id": job.id,
             "state": job.state,
+            "priorityBuild": job.priority,
             "position": QUEUE.position(job) if job.state == "queued" else 0,
             "log": text,
             "logOffset": next_offset,

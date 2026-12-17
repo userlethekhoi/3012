@@ -104,6 +104,7 @@ private struct TheosBuildJobResponse: Decodable {
     let id: String
     let state: String
     let position: Int?
+    let priorityBuild: Bool?
     let log: String?
     let logOffset: Int?
     let logTruncated: Bool?
@@ -2099,6 +2100,9 @@ public final class TheosBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         do {
+            if initialJob.priorityBuild == true {
+                appendLog("[3012] Máy chủ đã xác nhận ưu tiên BuildServer Pro.\n", runner: runner)
+            }
             var job = initialJob
             guard Self.isValidJobID(job.id) else {
                 appendLog("\n[3012] Máy chủ trả về mã phiên build (job.id) không hợp lệ.\n", runner: runner)
