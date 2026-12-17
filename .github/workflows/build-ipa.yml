@@ -61,7 +61,7 @@ jobs:
 
   build-ipa:
     name: Build Unsigned iOS IPA (3012)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     permissions:
       contents: read
 
@@ -230,9 +230,9 @@ jobs:
           path: |
             ~/Library/Caches/org.swift.swiftpm
             build/SourcePackages
-          key: ${{ runner.os }}-spm-ios15-${{ hashFiles('project.yml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-spm-ios15-${{ hashFiles('project.yml') }}
           restore-keys: |
-            ${{ runner.os }}-spm-ios15-
+            ${{ runner.os }}-${{ runner.arch }}-spm-ios15-
 
       - name: Resolve Swift Package Dependencies
         run: xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012 -clonedSourcePackagesDirPath build/SourcePackages
@@ -244,7 +244,7 @@ jobs:
           path: |
             ~/Library/Caches/org.swift.swiftpm
             build/SourcePackages
-          key: ${{ runner.os }}-spm-ios15-${{ hashFiles('project.yml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-spm-ios15-${{ hashFiles('project.yml') }}
 
       - name: Build Release App (Unsigned)
         run: |
