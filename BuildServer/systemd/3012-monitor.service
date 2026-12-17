@@ -1,0 +1,17 @@
+[Unit]
+Description=Check 3012 build queue and host resources
+After=3012-build.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+Environment=BUILD_PORT=8787
+ExecStart=/usr/bin/python3 -B /opt/3012-build/src/BuildServer/server/check_health.py ${BUILD_PORT}
+TimeoutStartSec=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost

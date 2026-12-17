@@ -320,7 +320,11 @@ BUILD_PORT=$(grep -E '^BUILD_PORT=' "$ENV_FILE" | tail -n 1 | cut -d= -f2 | tr -
 BUILD_PORT="${BUILD_PORT:-8787}"
 
 install -m 644 "$INSTALL_DIR/src/BuildServer/systemd/3012-build.service" "/etc/systemd/system/$SERVICE.service"
+install -m 644 "$INSTALL_DIR/src/BuildServer/systemd/3012-monitor.timer" /etc/systemd/system/3012-monitor.timer
+sed "s/^Environment=BUILD_PORT=.*/Environment=BUILD_PORT=$BUILD_PORT/" \
+    "$INSTALL_DIR/src/BuildServer/systemd/3012-monitor.service" > /etc/systemd/system/3012-monitor.service
 systemctl daemon-reload
+systemctl enable -q --now 3012-monitor.timer
 systemctl enable -q "$SERVICE"
 systemctl restart "$SERVICE"
 
