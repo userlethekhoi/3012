@@ -2443,10 +2443,9 @@ public enum AgentLoopContextGovernor {
         if (forceCompact || usage.ratio >= 0.85) && working.count > 5 {
             // Find safe split index near `working.count - 4` that never strands a `toolResults` user turn without its preceding assistant `toolCalls`
             var splitIdx = max(1, working.count - 4)
-            while splitIdx > 1 && working[splitIdx].role == "user" && !working[splitIdx].toolResults.isEmpty {
-                splitIdx -= 1
-            }
-            while splitIdx > 1 && working[splitIdx].role == "assistant" {
+            // The summary is a user turn, so an assistant call is a valid first
+            // retained turn. Only move the boundary when it lands on a result.
+            while splitIdx > 1 && !working[splitIdx].toolResults.isEmpty {
                 splitIdx -= 1
             }
             if splitIdx >= 2 && splitIdx < working.count {

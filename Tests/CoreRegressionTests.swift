@@ -9284,6 +9284,15 @@ enum CoreRegressionTests {
                          "Every tool_result turn must immediately follow an assistant tool_calls turn")
         }
 
+        let shifted = AgentLoopContextGovernor.evaluateAndOptimize(
+            systemPrompt: "sys", turns: longTurns + [AgentStructuredProtocolTurn(role: "user", text: "continue")],
+            modelID: "custom", explicitWindowTokens: 2000, forceCompact: true
+        )
+        precondition(shifted.didCompactHistory)
+        for idx in shifted.turns.indices where !shifted.turns[idx].toolResults.isEmpty {
+            precondition(idx > 0 && shifted.turns[idx-1].toolCalls.map(\.id) == shifted.turns[idx].toolResults.map(\.callID))
+        }
+
         // 6. Retry Policy, Doom-Loop Detector, File Version Tracker, Run Checkpoint
         precondition(AgentRetryPolicy.isRetryable(statusCode: 429, errorMessage: "rate limit"))
         precondition(AgentRetryPolicy.isRetryable(statusCode: 529, errorMessage: "overloaded"))
