@@ -3,6 +3,8 @@
 Run with: python -m unittest discover -s BuildServer/tests -v
 """
 
+import base64
+import hmac
 import hashlib
 import importlib.util
 import io
@@ -59,6 +61,28 @@ class ResourceLimitTests(unittest.TestCase):
         )
         self.assertIsNone(error)
         return job
+
+    def test_cloud_priority_is_signed_bounded_and_fair(self):
+        secret = "local-fixture-only-" * 2
+        def encode(raw):
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+        def token(**changes):
+            claims = dict(purpose="build_token", aud="3012-build-server", sub="user",
+                          priority_build=True, iat=100, exp=1000)
+            claims.update(changes)
+            data = encode(b'{"alg":"HS256","typ":"JWT"}') + "." + encode(json.dumps(claims).encode())
+            return data + "." + encode(hmac.digest(secret.encode(), data.encode(), "sha256"))
+        with mock.patch.dict(os.environ, BUILD_SERVER_JWT_SECRET=secret), mock.patch.object(
+                server.time, "time", return_value=101), mock.patch.dict(server.CFG, min_free_ram_mb=0):
+            for invalid in [token() + "x", token(exp=101), token(aud="other"), token(iat=150),
+                            token(exp=1001), token(priority_build=1), token(purpose="login"), "a.b.c"]:
+                self.assertFalse(server.verified_priority(invalid))
+            normal = self.submit(pro_token="invalid")
+            pros = [self.submit(f"pro-{i}", pro_token=token()) for i in range(4)]
+            self.assertEqual(self.queue.position(normal), 4)
+            for job in pros[:3] + [normal, pros[3]]:
+                self.assertIs(self.queue.next_job(), job)
+                self.queue.done(job)
 
     def test_first_job_stays_queued_through_prolonged_low_memory(self):
         job = self.submit()

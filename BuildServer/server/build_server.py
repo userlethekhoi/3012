@@ -16,6 +16,7 @@ the Internet exclusively through a Cloudflare Tunnel.
 
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -311,6 +312,33 @@ def _manifest_blob_hashes(manifest) -> set:
     return blobs
 
 
+def verified_priority(token, now=None):
+    """Only the Cloud build issuer can grant priority. Invalid claims retain standard service."""
+    secret = os.environ.get("BUILD_SERVER_JWT_SECRET", "").strip()
+    if len(secret) < 16 or not token or len(token) > 4096:
+        return False
+    try:
+        header, payload, signature = token.split(".")
+        expected = hmac.new(secret.encode(), f"{header}.{payload}".encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(base64.urlsafe_b64encode(expected).rstrip(b"="), signature.encode("ascii")):
+            return False
+        def unpack(segment):
+            return json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+        if unpack(header) != {"alg": "HS256", "typ": "JWT"}:
+            return False
+        claims = unpack(payload)
+        if not isinstance(claims, dict):
+            return False
+        issued, expires = claims.get("iat"), claims.get("exp")
+        current = time.time() if now is None else now
+        return (claims.get("aud") == "3012-build-server" and claims.get("purpose") == "build_token"
+                and claims.get("priority_build") is True and isinstance(claims.get("sub"), str)
+                and bool(claims["sub"].strip()) and type(issued) is int and type(expires) is int
+                and issued <= current + 30 and current < expires and 0 < expires - issued <= 900)
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
 class Job:
     def __init__(
         self,
@@ -393,6 +421,7 @@ class BuildQueue:
     def __init__(self):
         self.jobs = {}
         self.pending = deque()
+        self.priority_streak = 0
         self.running = set()
         self.active_ws_keys = set()
         self.ws_locks = {}
@@ -507,7 +536,9 @@ class BuildQueue:
         manifest=None,
         clean_build: bool = False,
         project_slug: str = "project",
+        pro_token=None,
     ):
+        priority = verified_priority(pro_token)
         job_blobs = _manifest_blob_hashes(manifest)
         if job_blobs:
             CAS_STORE.pin(job_blobs)
@@ -543,6 +574,7 @@ class BuildQueue:
                         clean_build=clean_build,
                         project_slug=project_slug,
                     )
+                    job.priority = priority
                     job._pinned_blobs = job_blobs
                     self.jobs[job.id] = job
                     self.pending.append(job)
@@ -555,12 +587,22 @@ class BuildQueue:
             CAS_STORE.unpin(old_blobs)
         return job, None
 
+    def _order(self):
+        # FIFO per tier. Reserve every fourth available slot for standard builds.
+        standard = deque(j for j in self.pending if not j.priority)
+        priority = deque(j for j in self.pending if j.priority)
+        streak = self.priority_streak
+        while standard or priority:
+            if priority and (not standard or streak < 3):
+                yield priority.popleft()
+                streak += 1
+            else:
+                yield standard.popleft()
+                streak = 0
+
     def position(self, job: Job) -> int:
         with self.cond:
-            try:
-                return list(self.pending).index(job) + 1
-            except ValueError:
-                return 0
+            return next((i for i, item in enumerate(self._order(), 1) if item is job), 0)
 
     def next_job(self) -> Job:
         with self.cond:
@@ -577,16 +619,10 @@ class BuildQueue:
             running_devices = {
                 self.jobs[jid].device for jid in self.running if jid in self.jobs
             }
-            chosen_idx = 0
-            for idx, candidate in enumerate(self.pending):
-                if candidate.device not in running_devices:
-                    chosen_idx = idx
-                    break
-            if chosen_idx == 0:
-                job = self.pending.popleft()
-            else:
-                job = self.pending[chosen_idx]
-                del self.pending[chosen_idx]
+            ordered = list(self._order())
+            job = next((j for j in ordered if j.device not in running_devices), ordered[0])
+            self.pending.remove(job)
+            self.priority_streak = min(3, self.priority_streak + 1) if job.priority else 0
             self.running.add(job.id)
             if job.manifest is not None:
                 self.active_ws_keys.add(job.workspace_key)
@@ -3286,6 +3322,7 @@ class Handler(BaseHTTPRequestHandler):
                 manifest=manifest_obj,
                 clean_build=clean_build,
                 project_slug=project_slug,
+                pro_token=self.headers.get("X-3012-Pro-Token"),
             )
             if err:
                 code, message = err
@@ -3363,7 +3400,8 @@ class Handler(BaseHTTPRequestHandler):
             remove_queue_file(job_id)
             return self.error(400, "bad_zip", "Dữ liệu tải lên không phải file .zip hợp lệ.")
 
-        job, err = QUEUE.submit(job_id, device, self.client_ip(), scheme, qpath)
+        job, err = QUEUE.submit(job_id, device, self.client_ip(), scheme, qpath,
+                                pro_token=self.headers.get("X-3012-Pro-Token"))
         if err:
             remove_queue_file(job_id)
             code, message = err

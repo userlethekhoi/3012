@@ -910,3 +910,55 @@ public enum CloudAccountCore {
         return out
     }
 }
+
+struct CloudHubLink: Equatable, Sendable {
+    let owner: String
+    let slug: String
+    var path: String { "\(owner)/\(slug)" }
+
+    init?(owner: String, slug: String) {
+        guard owner.range(of: #"^[a-zA-Z0-9_-]{1,64}\z"#, options: .regularExpression) != nil,
+              slug.range(of: #"^[a-z0-9][a-z0-9-]{1,48}\z"#, options: .regularExpression) != nil else { return nil }
+        self.owner = owner
+        self.slug = slug
+    }
+
+    init?(url: URL) {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "app3012", parts.host == "hub",
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              parts.query == nil, parts.fragment == nil else { return nil }
+        let path = parts.percentEncodedPath.components(separatedBy: "/")
+        guard path.count == 4, path[0].isEmpty, path[1] == "project" else { return nil }
+        self.init(owner: path[2], slug: path[3])
+    }
+}
+
+struct CloudHubFile: Codable, Sendable {
+    let path: String
+    let content: String
+
+    static func safe(_ path: String) -> Bool {
+        let segments = path.components(separatedBy: "/")
+        return path.utf16.count <= 240 && segments.count <= 10 &&
+            path.rangeOfCharacter(from: .controlCharacters) == nil &&
+            !path.contains("\\") && !path.contains(":") &&
+            segments.allSatisfy {
+                !$0.isEmpty && !$0.hasPrefix(".") && !$0.hasSuffix(".") &&
+                $0 == $0.trimmingCharacters(in: .whitespaces) &&
+                !["node_modules", "build", "deriveddata", "vendor"].contains($0.lowercased())
+            }
+    }
+
+    static func validate(_ files: [Self]) throws {
+        var paths = Set<String>()
+        var total = 0
+        guard (1...60).contains(files.count) else { throw CocoaError(.fileReadTooLarge) }
+        for file in files {
+            total += file.content.utf8.count
+            guard safe(file.path), paths.insert(file.path.lowercased()).inserted,
+                  file.content.utf16.count <= 600000, !file.content.contains("\0"),
+                  total <= 700 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+        }
+    }
+}

@@ -1847,7 +1847,7 @@ public final class TheosBuildService: ObservableObject {
             if CloudAccountCore.isOfficialProBuildHost(effectiveBase),
                let proToken = await CloudAccountService.shared.validBuildServerProToken() {
                 casSubmitHeaders["X-3012-Pro-Token"] = proToken
-                appendLog("[3012] Đã kích hoạt hàng đợi BuildServer Pro ưu tiên.\n", runner: runner)
+                appendLog("[3012] Đã yêu cầu ưu tiên BuildServer Pro.\n", runner: runner)
             }
 
             var submitResult = try await performTheosRequest(
@@ -2048,7 +2048,7 @@ public final class TheosBuildService: ObservableObject {
             if CloudAccountCore.isOfficialProBuildHost(primaryBase),
                let proToken = await CloudAccountService.shared.validBuildServerProToken() {
                 legacyHeaders["X-3012-Pro-Token"] = proToken
-                appendLog("[3012] Đã kích hoạt hàng đợi BuildServer Pro ưu tiên.\n", runner: runner)
+                appendLog("[3012] Đã yêu cầu ưu tiên BuildServer Pro.\n", runner: runner)
             }
             let uploadResult = try await performTheosRequest(
                 primaryBaseURL: primaryBase,

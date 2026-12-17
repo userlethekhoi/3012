@@ -897,3 +897,29 @@ public final class CloudAccountService: ObservableObject {
         return CloudHTTPResponse(statusCode: http.statusCode, data: data)
     }
 }
+
+extension CloudAccountService {
+    func hubRequest<T: Decodable>(_ type: T.Type, project: CloudHubLink? = nil,
+                                  mine: Bool = false, upload: [String: Any]? = nil) async throws -> T {
+        let origin = currentBaseURL
+        let token = sessionToken
+        let generation = sessionGeneration
+        let suffix = project.map { "/\($0.path)/download" } ?? ""
+        guard let url = CloudAccountCore.endpointURL(baseURL: origin, path: "/v1/hub/projects" + suffix,
+                queryItems: mine ? [URLQueryItem(name: "mine", value: "1")] : []),
+              !(mine || upload != nil) || isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let response = try await performCloudRequest(url: url, method: upload == nil ? "GET" : "POST",
+            bearerToken: isSignedIn ? token : nil, jsonBody: upload)
+        try Task.checkCancellation()
+        guard sessionGeneration == generation, token == sessionToken, origin == currentBaseURL else {
+            throw CancellationError()
+        }
+        guard (200...299).contains(response.statusCode) else {
+            let info = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any]
+            throw NSError(domain: "3012 Hub", code: response.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: info?["error"] as? String ?? "Hub HTTP \(response.statusCode)"
+            ])
+        }
+        return try JSONDecoder().decode(type, from: response.data)
+    }
+}

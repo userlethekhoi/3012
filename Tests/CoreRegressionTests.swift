@@ -55,6 +55,16 @@ enum CoreRegressionTests {
         testV915CloudBootstrapRegressions()
         testV916CloudAccountAndQuotaRegressions()
         testV917ChatHistoryAndCloudHardeningRegressions()
+        precondition(CloudHubLink(url: URL(string: "app3012://hub/project/alice/web-1")!)?.path == "alice/web-1")
+        for raw in ["app3012://hub/project/alice/%2e%2e", "app3012://hub/project/a/bb?token=x", "app3012://evil/project/a/bb"] {
+            precondition(CloudHubLink(url: URL(string: raw)!) == nil)
+        }
+        for path in ["../bad", "/absolute", "a//b", "a/.env", "a\\b", "a/.git/config", "a/../b"] {
+            precondition(!CloudHubFile.safe(path))
+        }
+        precondition(CloudHubFile.safe("web/index.html"))
+        let dupes = ["a.js", "A.js"].map { CloudHubFile(path: $0, content: "x") }
+        precondition((try? CloudHubFile.validate(dupes)) == nil)
         testV917AIAgentSuperchargeRegressions()
         #if os(Linux)
         try testLinuxRunner()

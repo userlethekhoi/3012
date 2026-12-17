@@ -11,6 +11,7 @@ public struct SettingsAndThemesSheet: View {
     @ObservedObject var aiService: AIAgentService
     @ObservedObject private var watchdog = PerformanceWatchdogService.shared
     @ObservedObject private var cloudAccount = CloudAccountService.shared
+    var onOpenCloudHub: () -> Void = {}
     var onOpenDaemonManager: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
@@ -31,6 +32,7 @@ public struct SettingsAndThemesSheet: View {
         runner: CodeRunnerService,
         daemonService: LocalDaemonService,
         aiService: AIAgentService,
+        onOpenCloudHub: @escaping () -> Void = {},
         onOpenDaemonManager: @escaping () -> Void = {}
     ) {
         self.preferences = preferences
@@ -38,6 +40,7 @@ public struct SettingsAndThemesSheet: View {
         self.runner = runner
         self.daemonService = daemonService
         self.aiService = aiService
+        self.onOpenCloudHub = onOpenCloudHub
         self.onOpenDaemonManager = onOpenDaemonManager
     }
 
@@ -786,6 +789,9 @@ public struct SettingsAndThemesSheet: View {
     @ViewBuilder
     private var cloudAccountSection: some View {
         Section {
+            Button(action: onOpenCloudHub) {
+                Label("3012 Hub", systemImage: "square.and.arrow.up.on.square")
+            }
             if cloudAccount.isSignedIn, let user = cloudAccount.user {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 10) {
@@ -1015,6 +1021,9 @@ public struct SettingsAndThemesSheet: View {
                             }
                         }
                         .padding(.top, 2)
+                    } else if !cloudAccount.authProviders.emailOTP {
+                        Text(preferences.tr("Đăng nhập bằng email đang tạm ngừng.", "Email sign-in is temporarily unavailable."))
+                            .font(.caption).foregroundColor(.secondary)
                     } else {
                         HStack(spacing: 8) {
                             TextField(

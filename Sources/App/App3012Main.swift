@@ -75,6 +75,7 @@ private enum ActiveRootSheet: Identifiable, Equatable {
     case aiArena
     case skillHub
     case pcSync
+    case cloudHub(CloudHubLink?)
     case liveShare
     case powerTools
     case openFolderHub
@@ -104,6 +105,7 @@ private enum ActiveRootSheet: Identifiable, Equatable {
         case .serverKiosk: return "serverKiosk"
         case .aiArena: return "aiArena"
         case .skillHub: return "skillHub"
+        case .cloudHub(let link): return "hub-" + (link?.path ?? "browse")
         case .pcSync: return "pcSync"
         case .liveShare: return "liveShare"
         case .powerTools: return "powerTools"
@@ -1299,6 +1301,10 @@ public struct MainIDEWorkspaceView: View {
                     presentRootSheet(.github(initialTab: 0))
                     return
                 }
+                if let link = CloudHubLink(url: url) {
+                    presentRootSheet(.cloudHub(link))
+                    return
+                }
                 if url.scheme?.lowercased() == "3012sync" {
                     if let proposal = PendingSyncPairingProposal.parse(from: url) {
                         pendingSyncPairingProposal = proposal
@@ -1483,6 +1489,7 @@ public struct MainIDEWorkspaceView: View {
                 runner: runner,
                 daemonService: daemonService,
                 aiService: aiService,
+                onOpenCloudHub: { presentRootSheet(.cloudHub(nil)) },
                 onOpenDaemonManager: {
                     presentRootSheet(.daemonManager)
                 }
@@ -1774,6 +1781,8 @@ public struct MainIDEWorkspaceView: View {
                 workspace: workspace,
                 preferences: preferences
             )
+        case .cloudHub(let link):
+            CloudHubSheet(workspace: workspace, link: link)
         case .pcSync:
             PCSyncCompanionSheet(
                 pcSync: pcSyncService,

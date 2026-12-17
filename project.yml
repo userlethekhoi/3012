@@ -142,6 +142,7 @@ targets:
             CFBundleURLName: com.dev.app3012.pcsync
             CFBundleURLSchemes:
               - 3012sync
+              - app3012
           - CFBundleTypeRole: Editor
             CFBundleURLName: com.dev.app3012.oauth
             CFBundleURLSchemes:

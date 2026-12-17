@@ -77,13 +77,6 @@ jobs:
           sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           xcodebuild -version
 
-      - name: Install XcodeGen
-        run: |
-          if ! command -v xcodegen &> /dev/null; then
-            brew install xcodegen
-          fi
-          xcodegen --version
-
       - name: Run Swift Core Regression Tests
         run: |
           mkdir -p build
@@ -129,6 +122,14 @@ jobs:
             -lsqlite3 \
             -o build/core-regression-tests
           build/core-regression-tests
+
+      - name: Install XcodeGen
+        timeout-minutes: 6
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Test Detached VPS Agent and CommonJS Loader
         run: |
@@ -344,6 +345,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           APP_VERSION=$(grep 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          BUNDLE_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Payload/3012.app/Info.plist)
+          [[ "$BUNDLE_BUILD" =~ ^[1-9][0-9]*$ ]] || exit 1
           TAG_NAME="v${APP_VERSION}-b${{ github.run_number }}"
           SHORT_SHA=$(git rev-parse --short HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s | sed 's/|/\\|/g')
@@ -353,6 +356,8 @@ jobs:
 
           cat <<EOF > RELEASE_NOTES.md
           ## 3012 Mobile IDE — v${APP_VERSION} (Build #${{ github.run_number }})
+
+          CFBundleVersion: ${BUNDLE_BUILD}
 
           Direct unsigned iOS/iPadOS application package ready for external certificate signing (\`.p12\` / \`.mobileprovision\` via Feather, ESign, AltStore, SideStore, Sideloadly, or TrollStore).
 
@@ -370,10 +375,12 @@ jobs:
           - **[Download 3012-vscode-sync.vsix](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-vscode-sync.vsix)** *(VS Code 2-Way E2EE Sync Extension)*
           EOF
 
+          jq -n --arg tag "$TAG_NAME" --arg sha256 "$SHA256_VAL" --argjson build "$BUNDLE_BUILD" \
+            '{tag: $tag, sha256: $sha256, build: $build, published_at: (now | todateiso8601)}' > 3012-release.json
           if gh release view "${TAG_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+            gh release upload "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt 3012-release.json --clobber --repo "${{ github.repository }}"
           else
-            gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
+            gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt 3012-release.json \
               --repo "${{ github.repository }}" \
               --title "3012 v${APP_VERSION} (Build #${{ github.run_number }})" \
               --notes-file RELEASE_NOTES.md \
