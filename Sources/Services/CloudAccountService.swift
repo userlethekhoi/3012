@@ -30,6 +30,7 @@ public final class CloudAccountService: ObservableObject {
     @Published public private(set) var user: CloudUserProfile? = nil
     @Published public private(set) var quota: CloudQuotaSnapshot? = nil
     @Published public private(set) var gatewayModels: [CloudGatewayModel] = []
+    @Published private(set) var passwordEnabled = false
     @Published public private(set) var authProviders: CloudAuthProvidersInfo = CloudAuthProvidersInfo()
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var isAuthenticating: Bool = false
@@ -252,6 +253,9 @@ public final class CloudAccountService: ObservableObject {
            (200...299).contains(result.statusCode),
            let info = CloudAccountCore.parseAuthProvidersJSON(result.data) {
             authProviders = info
+            let flags = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any]
+            passwordEnabled = (flags?["password"] as? Bool == true) &&
+                CloudAccountCore.isSameCloudOrigin(requestedOrigin, CloudBootstrapCore.defaultBaseURL)
         }
     }
 
@@ -513,12 +517,23 @@ public final class CloudAccountService: ObservableObject {
             errorMessage = L10n.tr("Mã OTP phải gồm đúng 6 chữ số.", "OTP code must be 6 digits.")
             return false
         }
-        let requestedOrigin = currentBaseURL
-        guard let url = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: "/v1/auth/otp/verify") else {
-            errorMessage = L10n.tr("URL máy chủ 3012 Cloud không hợp lệ.", "Invalid 3012 Cloud endpoint URL.")
-            return false
-        }
+        return await authenticateCredentials(path: "/v1/auth/otp/verify", fields: ["email": email, "code": code])
+    }
 
+    func signInWithPassword(identifier: String, password: String) async -> Bool {
+        guard passwordEnabled, !isAuthenticating, !isSigningOut,
+              CloudAccountCore.isSameCloudOrigin(currentBaseURL, CloudBootstrapCore.defaultBaseURL) else { return false }
+        return await authenticateCredentials(path: "/v1/auth/password/login", fields: [
+            "identifier": identifier.trimmingCharacters(in: .whitespacesAndNewlines), "password": password
+        ])
+    }
+
+    private func authenticateCredentials(path: String, fields: [String: String]) async -> Bool {
+        let requestedOrigin = currentBaseURL
+        let generation = sessionGeneration
+        guard let url = CloudAccountCore.endpointURL(baseURL: requestedOrigin, path: path) else { return false }
+        var body = fields
+        body["client_type"] = "ios"
         isAuthenticating = true
         errorMessage = nil
         statusMessage = nil
@@ -530,19 +545,16 @@ public final class CloudAccountService: ObservableObject {
                 url: url,
                 method: "POST",
                 bearerToken: nil,
-                jsonBody: [
-                    "email": email,
-                    "code": code,
-                    "client_type": "ios"
-                ]
+                jsonBody: body
             )
+            guard generation == sessionGeneration else { return false }
             guard CloudAccountCore.isSameCloudOrigin(requestedOrigin, currentBaseURL) else {
                 return false
             }
             guard (200...299).contains(result.statusCode),
                   let session = CloudAccountCore.parseSessionResponseJSON(result.data) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
-                    ?? L10n.tr("Xác thực OTP thất bại (HTTP \(result.statusCode)).", "OTP verification failed (HTTP \(result.statusCode)).")
+                    ?? L10n.tr("Đăng nhập thất bại (HTTP \(result.statusCode)).", "Sign-in failed (HTTP \(result.statusCode)).")
                 return false
             }
             otpPendingEmail = nil

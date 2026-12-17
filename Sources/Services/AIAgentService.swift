@@ -4937,7 +4937,7 @@ public final class AIAgentService: ObservableObject {
                     case .usage(let inTok, let outTok):
                         if inTok > 0 { reportedInputTokens = inTok }
                         if outTok > 0 { reportedOutputTokens = outTok }
-                    case .toolCall:
+                    case .toolCall, .reasoningSignature:
                         break
                     }
                     let now = CFAbsoluteTimeGetCurrent()
@@ -5100,7 +5100,7 @@ public final class AIAgentService: ObservableObject {
                             case .usage(let inTok, let outTok):
                                 if inTok > 0 { fbInputTokens = inTok }
                                 if outTok > 0 { fbOutputTokens = outTok }
-                            case .toolCall:
+                            case .toolCall, .reasoningSignature:
                                 break
                             }
                             let now = CFAbsoluteTimeGetCurrent()

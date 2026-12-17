@@ -1472,7 +1472,7 @@ public struct MainIDEWorkspaceView: View {
         case .symbolOutline, .languagePicker, .timeline, .codeSnap, .inlineAIEdit,
              .mergeConflict, .theosBuilder, .xtoolBuilder, .serverKiosk:
             editorAndBuildSheetContent(for: sheet, palette: palette)
-        case .aiArena, .skillHub, .pcSync, .liveShare, .github,
+        case .aiArena, .skillHub, .pcSync, .cloudHub, .liveShare, .github,
              .sshQuick, .projectAgentTools, .aiConfig, .v7Studio:
             aiGitAndSyncSheetContent(for: sheet)
         }

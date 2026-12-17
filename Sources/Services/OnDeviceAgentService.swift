@@ -734,7 +734,7 @@ public final class OnDeviceAgentService: ObservableObject {
         return sourceTier + otherTier
     }
 
-    private static func readIndexableContent(
+    private nonisolated static func readIndexableContent(
         url: URL,
         rel: String,
         openTabBuffer: String?
@@ -744,7 +744,7 @@ public final class OnDeviceAgentService: ObservableObject {
                 return live
             }
             if live.utf8.count <= 512 * 1024 {
-                let outline = AgentToolkitV3Core.extractFileOutline(path: rel, content: live)
+                let outline = AgentToolkitV3Core.extractFileOutline(content: live, fileExtension: url.pathExtension)
                 if !outline.isEmpty {
                     return outline.prefix(120).map { "line \($0.startLine): \($0.signature)" }.joined(separator: "\n")
                 }
@@ -756,7 +756,7 @@ public final class OnDeviceAgentService: ObservableObject {
         }
         // Large 96–512 KiB source file: index compact symbol outline so BM25 & find_symbol still discover it!
         if let large = TextFileTransaction.readSnapshot(at: url, maxBytes: 512 * 1024) {
-            let outline = AgentToolkitV3Core.extractFileOutline(path: rel, content: large)
+            let outline = AgentToolkitV3Core.extractFileOutline(content: large, fileExtension: url.pathExtension)
             if !outline.isEmpty {
                 return outline.prefix(120).map { "line \($0.startLine): \($0.signature)" }.joined(separator: "\n")
             }

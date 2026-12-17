@@ -976,6 +976,9 @@ public struct SettingsAndThemesSheet: View {
                         }
                     }
 
+                    if cloudAccount.passwordEnabled {
+                        CloudPasswordLogin(cloud: cloudAccount)
+                    }
                     if let pendingEmail = cloudAccount.otpPendingEmail {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(preferences.tr("Nhập mã OTP 6 số gửi tới \(pendingEmail)", "Enter the 6-digit OTP sent to \(pendingEmail)"))
@@ -1022,8 +1025,10 @@ public struct SettingsAndThemesSheet: View {
                         }
                         .padding(.top, 2)
                     } else if !cloudAccount.authProviders.emailOTP {
+                        if !cloudAccount.passwordEnabled {
                         Text(preferences.tr("Đăng nhập bằng email đang tạm ngừng.", "Email sign-in is temporarily unavailable."))
                             .font(.caption).foregroundColor(.secondary)
+                        }
                     } else {
                         HStack(spacing: 8) {
                             TextField(
@@ -1370,5 +1375,34 @@ private struct SettingsBackgroundAIToggleRow: View {
                 }
             }
         }
+    }
+}
+
+private struct CloudPasswordLogin: View {
+    @ObservedObject var cloud: CloudAccountService
+    @State private var identifier = ""
+    @State private var password = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(L10n.tr("Email hoặc tên người dùng", "Email or username"), text: $identifier)
+                .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField(L10n.tr("Mật khẩu", "Password"), text: $password)
+                .textContentType(.password)
+            Button(L10n.tr("Đăng nhập", "Sign in")) {
+                let value = password
+                password = ""
+                Task { @MainActor in
+                    _ = await cloud.signInWithPassword(identifier: identifier, password: value)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(identifier.isEmpty || password.isEmpty || cloud.isAuthenticating)
+            HStack {
+                Link(L10n.tr("Tạo tài khoản", "Register"), destination: URL(string: "https://3012.kaydus.xyz/login/?mode=register")!)
+                Spacer()
+                Link(L10n.tr("Quên mật khẩu", "Forgot password"), destination: URL(string: "https://3012.kaydus.xyz/login/?mode=reset")!)
+            }.font(.caption).buttonStyle(.borderless)
+        }.textFieldStyle(.roundedBorder)
     }
 }
