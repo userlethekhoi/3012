@@ -9333,7 +9333,7 @@ enum CoreRegressionTests {
             return "Hello, \\(clean)!"
         }
         """
-        let badHunk = SearchReplaceHunk(
+        let badHunk = AgentFilePatchEngine.SearchReplaceHunk(
             search: "func greet(name: String) -> String {\n    let clean = name.lowercased()\n    return \"Bye, \\(clean)!\"\n}",
             replace: "func greet(name: String) -> String { return name }"
         )
