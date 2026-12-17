@@ -520,6 +520,40 @@ public final class CloudAccountService: ObservableObject {
         return await authenticateCredentials(path: "/v1/auth/otp/verify", fields: ["email": email, "code": code])
     }
 
+    func updatePasswordAccount(email: String, registering: Bool, code: String? = nil,
+                               username: String = "", password: String = "") async throws {
+        let origin = currentBaseURL
+        let generation = sessionGeneration
+        let path = code == nil ? "/v1/auth/password/request" : "/v1/auth/password/confirm"
+        guard passwordEnabled, !isAuthenticating, !isSigningOut,
+              CloudAccountCore.isSameCloudOrigin(origin, CloudBootstrapCore.defaultBaseURL),
+              let url = CloudAccountCore.endpointURL(baseURL: origin, path: path) else {
+            throw URLError(.cannotConnectToHost)
+        }
+        var fields = ["email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+                      "purpose": registering ? "register" : "reset"]
+        if let code {
+            fields["code"] = code
+            fields["password"] = password
+            if registering { fields["username"] = username }
+        }
+        isAuthenticating = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isAuthenticating = false }
+        let result = try await performCloudRequest(url: url, method: "POST", bearerToken: nil, jsonBody: fields)
+        guard sessionGeneration == generation, CloudAccountCore.isSameCloudOrigin(origin, currentBaseURL)
+        else { throw CancellationError() }
+        guard (200...299).contains(result.statusCode),
+              let reply = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any],
+              reply["ok"] as? Bool == true else {
+            throw NSError(domain: "3012 Cloud", code: result.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: CloudAccountCore.parseErrorMessage(result.data)
+                    ?? L10n.tr("Không thể xác minh tài khoản.", "Could not verify account.")
+            ])
+        }
+    }
+
     func signInWithPassword(identifier: String, password: String) async -> Bool {
         guard passwordEnabled, !isAuthenticating, !isSigningOut,
               CloudAccountCore.isSameCloudOrigin(currentBaseURL, CloudBootstrapCore.defaultBaseURL) else { return false }

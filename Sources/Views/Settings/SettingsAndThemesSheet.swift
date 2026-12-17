@@ -54,7 +54,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.1"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -214,8 +214,8 @@ public struct SettingsAndThemesSheet: View {
 
                 // MARK: - 1d. 3012 Cloud Remote Catalog & App Updates
                 Section {
-                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.0"
-                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "59"
+                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.1"
+                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "60"
                     let sourceText = aiService.cloudBootstrapSourceLabel.isEmpty
                         ? preferences.tr("Dự phòng cục bộ", "Built-in Fallback")
                         : aiService.cloudBootstrapSourceLabel
@@ -795,9 +795,7 @@ public struct SettingsAndThemesSheet: View {
             if cloudAccount.isSignedIn, let user = cloudAccount.user {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 10) {
-                        Image(systemName: "person.crop.circle.fill.badge.checkmark")
-                            .font(.system(size: 26))
-                            .foregroundColor(Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255))
+                        CloudProfileAvatar(address: user.avatarURL)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(user.displayName)
@@ -1381,6 +1379,8 @@ private struct SettingsBackgroundAIToggleRow: View {
 private struct CloudPasswordLogin: View {
     @ObservedObject var cloud: CloudAccountService
     @State private var identifier = ""
+    @State private var accountFlow: PasswordFlow?
+    @State private var notice = ""
     @State private var password = ""
 
     var body: some View {
@@ -1390,6 +1390,7 @@ private struct CloudPasswordLogin: View {
             SecureField(L10n.tr("Mật khẩu", "Password"), text: $password)
                 .textContentType(.password)
             Button(L10n.tr("Đăng nhập", "Sign in")) {
+                notice = ""
                 let value = password
                 password = ""
                 Task { @MainActor in
@@ -1399,10 +1400,147 @@ private struct CloudPasswordLogin: View {
             .buttonStyle(.borderedProminent)
             .disabled(identifier.isEmpty || password.isEmpty || cloud.isAuthenticating)
             HStack {
-                Link(L10n.tr("Tạo tài khoản", "Register"), destination: URL(string: "https://3012.kaydus.xyz/login/?mode=register")!)
+                Button(L10n.tr("Tạo tài khoản", "Register")) { accountFlow = .register }
                 Spacer()
-                Link(L10n.tr("Quên mật khẩu", "Forgot password"), destination: URL(string: "https://3012.kaydus.xyz/login/?mode=reset")!)
-            }.font(.caption).buttonStyle(.borderless)
+                Button(L10n.tr("Quên mật khẩu", "Forgot password")) { accountFlow = .reset }
+            }.font(.caption).buttonStyle(.borderless).disabled(cloud.isAuthenticating)
+            if !notice.isEmpty { Text(notice).font(.caption) }
         }.textFieldStyle(.roundedBorder)
+        .sheet(item: $accountFlow) { flow in
+            CloudPasswordForm(cloud: cloud, flow: flow) { email in
+                password = ""
+                identifier = email
+                notice = L10n.tr("Đã xác minh. Hãy đăng nhập bằng mật khẩu mới.", "Verified. Sign in with your new password.")
+                accountFlow = nil
+            }
+        }
+    }
+}
+
+
+private struct CloudProfileAvatar: View {
+    let address: String
+    var body: some View {
+        AsyncImage(url: address.isEmpty ? nil : URL(string: address)) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle.fill.badge.checkmark")
+                    .font(.system(size: 26)).foregroundColor(.green)
+            }
+        }.frame(width: 34, height: 34).clipShape(Circle())
+    }
+}
+
+private enum PasswordFlow: String, Identifiable {
+    case register, reset
+    var id: String { rawValue }
+}
+
+private struct CloudPasswordForm: View {
+    @ObservedObject var cloud: CloudAccountService
+    let flow: PasswordFlow
+    let complete: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var email = ""
+    @State private var code = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var repeated = ""
+    @State private var sent = false
+    @State private var error = ""
+    @State private var cooldown = 0
+    private var registering: Bool { flow == .register }
+    private var title: String {
+        registering ? L10n.tr("Tạo tài khoản", "Register") : L10n.tr("Đặt lại mật khẩu", "Reset password")
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    TextField("Email", text: $email).keyboardType(.emailAddress).textContentType(.emailAddress)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(sent)
+                    if sent {
+                        Text(L10n.tr("Mã trong email có hiệu lực 10 phút. Kiểm tra cả thư rác.", "Your email code expires in 10 minutes. Check spam too.")).font(.caption)
+                        TextField(L10n.tr("Mã 8 số", "8-digit code"), text: $code)
+                            .keyboardType(.numberPad).textContentType(.oneTimeCode)
+                        Button(cooldown > 0 ? L10n.tr("Gửi lại sau", "Resend in") + " \(cooldown)s" : L10n.tr("Gửi lại mã", "Resend code")) {
+                            submit(confirm: false)
+                        }.disabled(cooldown > 0)
+                        Button(L10n.tr("Đổi email", "Change email")) {
+                            sent = false
+                            code = ""
+                            password = ""
+                            repeated = ""
+                            error = ""
+                        }
+                    }
+                }
+                if sent {
+                    Section {
+                        if registering {
+                            TextField(L10n.tr("Tên người dùng", "Username"), text: $username)
+                                .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Text(L10n.tr("3–29 ký tự gồm chữ Latin, số, - hoặc _. Bắt đầu bằng chữ hoặc số.", "3–29 Latin letters, digits, - or _. Start with a letter or digit.")).font(.caption)
+                        }
+                        SecureField(L10n.tr("Mật khẩu mới", "New password"), text: $password).textContentType(.newPassword)
+                        SecureField(L10n.tr("Nhập lại mật khẩu", "Repeat password"), text: $repeated).textContentType(.newPassword)
+                        Text(L10n.tr("Mật khẩu từ 15 đến 128 ký tự.", "Use 15 to 128 characters.")).font(.caption)
+                    }
+                }
+                Section {
+                    if !error.isEmpty { Text(error).foregroundColor(.red) }
+                    if cloud.isAuthenticating { ProgressView() }
+                    Button(sent ? title : L10n.tr("Gửi mã qua email", "Email a code")) { submit(confirm: sent) }
+                        .disabled(!email.contains("@") || (sent && (code.count != 8 || (registering && username.isEmpty))))
+                }
+                if let url = URL(string: "https://3012.kaydus.xyz/login/?mode=" + flow.rawValue) {
+                    Link(L10n.tr("Tiếp tục trên web", "Continue on web"), destination: url)
+                }
+            }
+            .disabled(cloud.isAuthenticating)
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.tr("Hủy", "Cancel")) { dismiss() }.disabled(cloud.isAuthenticating)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .interactiveDismissDisabled(cloud.isAuthenticating)
+        .task(id: cooldown) {
+            guard cooldown > 0 else { return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if !Task.isCancelled { cooldown -= 1 }
+        }
+    }
+
+    private func submit(confirm: Bool) {
+        guard !cloud.isAuthenticating else { return }
+        if confirm && password != repeated {
+            error = L10n.tr("Mật khẩu không khớp.", "Passwords do not match.")
+            return
+        }
+        if confirm && (password.unicodeScalars.count < 15 || password.utf16.count > 128) {
+            error = L10n.tr("Kiểm tra độ dài mật khẩu.", "Check the password length.")
+            return
+        }
+        error = ""
+        Task { @MainActor in
+            do {
+                try await cloud.updatePasswordAccount(email: email, registering: registering,
+                    code: confirm ? code : nil, username: username, password: password)
+                code = ""
+                if confirm {
+                    password = ""
+                    repeated = ""
+                    complete(email)
+                } else {
+                    sent = true
+                    cooldown = 60
+                }
+            } catch { self.error = error.localizedDescription }
+        }
     }
 }
