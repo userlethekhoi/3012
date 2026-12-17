@@ -2396,7 +2396,7 @@ public enum AgentLoopContextGovernor {
         )
 
         // Stage 1: Prune bulky earlier tool results at >= 65%
-        if (forceCompact || usage.usageRatio >= 0.65) && working.count > 4 {
+        if (forceCompact || usage.ratio >= 0.65) && working.count > 4 {
             let protectedStart = max(0, working.count - 4)
             for idx in 0..<protectedStart where !working[idx].toolResults.isEmpty {
                 var modified = false
@@ -2440,7 +2440,7 @@ public enum AgentLoopContextGovernor {
         }
 
         // Stage 2: Compact older turns at >= 85% or when forced by HTTP context-length error
-        if (forceCompact || usage.usageRatio >= 0.85) && working.count > 5 {
+        if (forceCompact || usage.ratio >= 0.85) && working.count > 5 {
             // Find safe split index near `working.count - 4` that never strands a `toolResults` user turn without its preceding assistant `toolCalls`
             var splitIdx = max(1, working.count - 4)
             while splitIdx > 1 && working[splitIdx].role == "user" && !working[splitIdx].toolResults.isEmpty {

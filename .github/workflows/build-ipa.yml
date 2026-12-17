@@ -79,7 +79,7 @@ jobs:
       - name: Run Swift Core Regression Tests
         run: |
           mkdir -p build
-          swiftc -swift-version 5 -warnings-as-errors \
+          swiftc -swift-version 5 -warnings-as-errors -whole-module-optimization -Onone \
             Sources/Services/TextFileTransaction.swift \
             Sources/Services/BoundedLineDiff.swift \
             Sources/Services/ProjectAgentCore.swift \
