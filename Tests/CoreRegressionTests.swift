@@ -63,6 +63,12 @@ enum CoreRegressionTests {
             precondition(!CloudHubFile.safe(path))
         }
         precondition(CloudHubFile.safe("web/index.html"))
+        for path in [".3012/skills/ios-security-audit.md", ".3012rules", "AGENTS.md"] {
+            precondition(CloudHubFile.safe(path) && CloudHubFile(path: path, content: "").affectsAgent)
+        }
+        for path in [".3012/skills/../a.md", ".3012/skills/.hidden.md", ".3012/sync-backups/a", "auth.json", "ios/private.p12"] {
+            precondition(!CloudHubFile.safe(path))
+        }
         let dupes = ["a.js", "A.js"].map { CloudHubFile(path: $0, content: "x") }
         precondition((try? CloudHubFile.validate(dupes)) == nil)
         testV917AIAgentSuperchargeRegressions()

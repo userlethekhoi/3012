@@ -95,6 +95,7 @@ struct CloudHubSheet: View {
     @State private var message = ""
     @State private var busy = false
     @State private var confirm = false
+    @State private var pending: HubDownload?
     @State private var root: URL?
     @State private var operation: Task<Void, Never>?
 
@@ -137,7 +138,10 @@ struct CloudHubSheet: View {
             }
             .onAppear { reload() }
             .onChange(of: tab) { _ in reload() }
-            .onChange(of: cloud.user?.id) { _ in reload() }
+            .onChange(of: cloud.user?.id) { _ in pending = nil; reload() }
+            .sheet(isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
+                if let bundle = pending { review(bundle) }
+            }
             .onDisappear { operation?.cancel() }
             .confirmationDialog("\(visibility) · \(selected.count) files · \(cloud.currentBaseURL)", isPresented: $confirm, titleVisibility: .visible) {
                 Button(L10n.tr("Đăng bản đã lưu", "Publish saved files")) { publish() }
@@ -207,13 +211,13 @@ struct CloudHubSheet: View {
         Button {
             run {
                 let bundle = try await cloud.hubRequest(HubDownload.self, project: item)
-                guard bundle.slug == item.slug, bundle.owner == item.owner, !workspace.isApplyingAgentCheckpoint,
-                      workspace.saveAllTabs() else { throw CocoaError(.fileWriteUnknown) }
-                let dest = try HubDisk.importCopy(bundle, into: workspace.documentsDirectory)
-                workspace.refreshAvailableWorkspaces()
-                workspace.switchWorkspaceFolder(to: dest)
-                if workspace.lastFolderOpenSucceeded { dismiss() }
-                else { message = dest.lastPathComponent }
+                guard bundle.slug == item.slug, bundle.owner == item.owner else { throw CocoaError(.fileReadCorruptFile) }
+                try CloudHubFile.validate(bundle.files)
+                if bundle.files.contains(where: \.affectsAgent) {
+                    pending = bundle
+                } else {
+                    try openCopy(bundle)
+                }
             }
         } label: {
             VStack(alignment: .leading) {
@@ -221,6 +225,39 @@ struct CloudHubSheet: View {
                 Text(item.path + " · " + L10n.tr("Mở bản sao mới", "Open a new copy")).font(.caption).foregroundColor(.secondary)
             }
         }
+    }
+
+    private func openCopy(_ bundle: HubDownload) throws {
+        guard !workspace.isApplyingAgentCheckpoint, workspace.saveAllTabs() else { throw CocoaError(.fileWriteUnknown) }
+        let dest = try HubDisk.importCopy(bundle, into: workspace.documentsDirectory)
+        workspace.refreshAvailableWorkspaces()
+        workspace.switchWorkspaceFolder(to: dest)
+        if workspace.lastFolderOpenSucceeded { dismiss() }
+        else { message = dest.lastPathComponent }
+    }
+
+    private func review(_ bundle: HubDownload) -> some View {
+        NavigationView {
+            List {
+                Text(L10n.tr("Các tệp dưới đây có thể thay đổi cách AI làm việc trong dự án. Chỉ nhập nếu bạn tin tưởng nội dung.",
+                             "These files may change AI behavior in this project. Import only if you trust them."))
+                ForEach(bundle.files.filter(\.affectsAgent), id: \.path) { file in
+                    Section(file.path) {
+                        Text(verbatim: file.content).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                    }
+                }
+                Button(L10n.tr("Nhập dự án cùng quy tắc AI", "Import project with AI rules")) {
+                    pending = nil
+                    run { try openCopy(bundle) }
+                }
+            }
+            .navigationTitle(L10n.tr("Xem quy tắc AI", "Review AI rules"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.tr("Hủy", "Cancel")) { pending = nil }
+                }
+            }
+        }.navigationViewStyle(.stack)
     }
 
     private func publish() {

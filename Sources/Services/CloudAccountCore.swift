@@ -940,14 +940,24 @@ struct CloudHubFile: Codable, Sendable {
 
     static func safe(_ path: String) -> Bool {
         let segments = path.components(separatedBy: "/")
+        let appMetadata = AgentContextSecretGuard.isAllowedUserDot3012Path(
+            rawSegments: path.split(separator: "/", omittingEmptySubsequences: false)
+        )
+        let permittedHidden = [".gitignore", ".editorconfig", ".3012rules"].contains(path) || appMetadata
+        guard !AgentContextSecretGuard.isSensitivePath(path) else { return false }
         return path.utf16.count <= 240 && segments.count <= 10 &&
             path.rangeOfCharacter(from: .controlCharacters) == nil &&
             !path.contains("\\") && !path.contains(":") &&
             segments.allSatisfy {
-                !$0.isEmpty && !$0.hasPrefix(".") && !$0.hasSuffix(".") &&
+                !$0.isEmpty && (!$0.hasPrefix(".") || permittedHidden) && !$0.hasSuffix(".") &&
                 $0 == $0.trimmingCharacters(in: .whitespaces) &&
                 !["node_modules", "build", "deriveddata", "vendor"].contains($0.lowercased())
             }
+    }
+
+    var affectsAgent: Bool {
+        path == ".3012rules" || path.hasPrefix(".3012/skills/") ||
+            ["agents.md", "claude.md", "gemini.md"].contains((path as NSString).lastPathComponent.lowercased())
     }
 
     static func validate(_ files: [Self]) throws {
