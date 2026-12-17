@@ -90,6 +90,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
     case gitLog = "git_log"
     case gitLogAndBranch = "git_log_and_branch"
     case updateAgentTodo = "update_agent_todo"
+    case delegateExplore = "delegate_explore"
 
     // Write / Mutate
     case patchFile = "patch_file"
@@ -101,6 +102,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
     case deleteFile = "delete_file"
     case undoLastCheckpoint = "undo_last_checkpoint"
     case resolveMergeConflict = "resolve_merge_conflict"
+    case saveProjectMemory = "save_project_memory"
 
     // Run / Verify / Web
     case runLocalJS = "run_local_js"
@@ -122,10 +124,11 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .listFiles, .readFile, .readMultipleFiles, .searchCode, .grepRegex,
              .semanticSearch, .findSymbol, .getFileOutline,
              .getDiagnostics, .getConsoleLogs, .inspectLivePreview, .inspectBuildErrors,
-             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo:
+             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo, .delegateExplore:
             return true
         case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
              .writeFile, .renameMoveFile, .deleteFile, .undoLastCheckpoint, .resolveMergeConflict,
+             .saveProjectMemory,
              .runLocalJS, .runLocalSQL, .runSSHCommand, .runTests, .runProjectTests,
              .triggerTheosBuild, .gitCommit, .webFetchDocs, .webSearch, .runHTTPRequest, .mcpTool:
             return false
@@ -179,6 +182,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .gitLog: return "clock.arrow.circlepath"
         case .gitLogAndBranch: return "arrow.triangle.branch"
         case .updateAgentTodo: return "checklist"
+        case .delegateExplore: return "sparkles.rectangle.stack"
         case .patchFile: return "square.and.pencil"
         case .applyUnifiedDiff: return "doc.badge.plus"
         case .multiEdit: return "doc.on.doc"
@@ -188,6 +192,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .deleteFile: return "trash"
         case .undoLastCheckpoint: return "arrow.uturn.backward"
         case .resolveMergeConflict: return "arrow.triangle.merge"
+        case .saveProjectMemory: return "brain.head.profile"
         case .runLocalJS: return "play.circle"
         case .runLocalSQL: return "cylinder.split.1x2"
         case .runSSHCommand: return "terminal"
@@ -225,6 +230,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .gitLog: return isVietnamese ? "Lịch sử Git" : "Git Log"
         case .gitLogAndBranch: return isVietnamese ? "Nhánh & lịch sử Git" : "Git Log & Branch"
         case .updateAgentTodo: return isVietnamese ? "Cập nhật checklist" : "Update Agent Todo"
+        case .delegateExplore: return isVietnamese ? "Phân tích nhanh (Sub-Agent)" : "Delegate Explore"
         case .patchFile: return isVietnamese ? "Vá file (Patch)" : "Patch File"
         case .applyUnifiedDiff: return isVietnamese ? "Áp dụng Unified Diff" : "Apply Unified Diff"
         case .multiEdit: return isVietnamese ? "Sửa nhiều file" : "Multi-File Edit"
@@ -234,6 +240,7 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .deleteFile: return isVietnamese ? "Xóa file" : "Delete File"
         case .undoLastCheckpoint: return isVietnamese ? "Hoàn tác Checkpoint" : "Undo Last Checkpoint"
         case .resolveMergeConflict: return isVietnamese ? "Giải quyết Merge Conflict" : "Resolve Merge Conflict"
+        case .saveProjectMemory: return isVietnamese ? "Lưu trí nhớ dự án" : "Save Project Memory"
         case .runLocalJS: return isVietnamese ? "Chạy JS cục bộ" : "Run Local JS"
         case .runLocalSQL: return isVietnamese ? "Chạy SQLite cục bộ" : "Run Local SQL"
         case .runSSHCommand: return isVietnamese ? "Chạy lệnh SSH VPS" : "Run SSH Command"
@@ -274,8 +281,10 @@ public enum AgentToolKind: String, Codable, CaseIterable, Identifiable, Hashable
         case .listFiles, .readFile, .readMultipleFiles, .searchCode, .grepRegex,
              .semanticSearch, .findSymbol, .getFileOutline,
              .getDiagnostics, .getConsoleLogs, .inspectLivePreview, .inspectBuildErrors,
-             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo:
+             .gitStatus, .gitDiff, .gitLog, .gitLogAndBranch, .updateAgentTodo, .delegateExplore:
             return "Read-only workspace inspection"
+        case .saveProjectMemory:
+            return "Save a non-secret workspace convention or finding to project memory"
         }
     }
 }
@@ -353,6 +362,16 @@ public struct AgentToolInvocation: Identifiable, Codable, Equatable, Sendable {
         }
         if tool == .inspectBuildErrors {
             return "Build Diagnostics"
+        }
+        if tool == .delegateExplore {
+            let q = (arguments["question"] ?? arguments["query"] ?? rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return q.isEmpty ? "Explore codebase" : String(q.prefix(70))
+        }
+        if tool == .saveProjectMemory {
+            let note = (arguments["note"] ?? arguments["content"] ?? rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return note.isEmpty ? "Save project memory" : String(note.prefix(70))
         }
         if tool == .gitLogAndBranch {
             return "git branch & log"
@@ -922,6 +941,33 @@ public enum OnDeviceAgentPolicyEvaluator {
             }
         }
 
+        if invocation.tool == .delegateExplore {
+            let question = (invocation.arguments["question"] ?? invocation.arguments["query"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if question.isEmpty {
+                return .deny(reason: "delegate_explore requires a non-empty 'question' argument.")
+            }
+            if let rawFocus = invocation.arguments["focus_files"], !rawFocus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                for spec in parsePathList(from: rawFocus) {
+                    let parsedPath = splitPathAndLineRange(spec).path
+                    if let error = validateWorkspacePath(parsedPath) {
+                        return .deny(reason: error)
+                    }
+                }
+            }
+        }
+
+        if invocation.tool == .saveProjectMemory {
+            let note = (invocation.arguments["note"] ?? invocation.arguments["content"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if note.isEmpty {
+                return .deny(reason: "save_project_memory requires a non-empty 'note' argument.")
+            }
+            if AIWebSearchCore.containsSecretLikeToken(note) {
+                return .deny(reason: "Project memory note appears to contain a secret or credential and was blocked.")
+            }
+        }
+
         if invocation.tool == .batchReplaceInProject {
             let search = (invocation.arguments["search"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if search.isEmpty {
@@ -943,6 +989,33 @@ public enum OnDeviceAgentPolicyEvaluator {
         if invocation.tool.isReadOnly {
             return .allow
         }
+        if invocation.tool == .delegateExplore {
+            let question = (invocation.arguments["question"] ?? invocation.arguments["query"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if question.isEmpty {
+                return .deny(reason: "delegate_explore requires a non-empty 'question' argument.")
+            }
+            if let rawFocus = invocation.arguments["focus_files"], !rawFocus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                for spec in parsePathList(from: rawFocus) {
+                    let parsedPath = splitPathAndLineRange(spec).path
+                    if let error = validateWorkspacePath(parsedPath) {
+                        return .deny(reason: error)
+                    }
+                }
+            }
+        }
+
+        if invocation.tool == .saveProjectMemory {
+            let note = (invocation.arguments["note"] ?? invocation.arguments["content"] ?? invocation.rawBody)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if note.isEmpty {
+                return .deny(reason: "save_project_memory requires a non-empty 'note' argument.")
+            }
+            if AIWebSearchCore.containsSecretLikeToken(note) {
+                return .deny(reason: "Project memory note appears to contain a secret or credential and was blocked.")
+            }
+        }
+
         if invocation.tool == .batchReplaceInProject {
             let dryRun = (invocation.arguments["dry_run"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if dryRun == "true" || dryRun == "1" {
@@ -987,7 +1060,7 @@ public enum OnDeviceAgentPolicyEvaluator {
         case .workspaceSafeAuto:
             switch invocation.tool {
             case .patchFile, .applyUnifiedDiff, .multiEdit, .batchReplaceInProject,
-                 .writeFile, .undoLastCheckpoint, .resolveMergeConflict:
+                 .writeFile, .undoLastCheckpoint, .resolveMergeConflict, .saveProjectMemory:
                 return .allow
             case .deleteFile:
                 return .requireApproval(reason: "Deleting files always requires approval at Level 2.")

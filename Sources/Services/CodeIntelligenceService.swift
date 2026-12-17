@@ -1447,15 +1447,27 @@ public final class CodeIntelligenceService: ObservableObject {
 
         if language == .javascript && code.utf8.count <= 512 * 1024 {
             let trimmedLines = lines.map { $0.trimmingCharacters(in: .whitespaces) }
-            let usesESModuleOrTopLevelAwait = trimmedLines.contains {
-                $0.hasPrefix("import ") || $0.hasPrefix("export ") || $0.contains("await ")
+            let usesESModuleSyntax = trimmedLines.contains { line in
+                line.hasPrefix("import ")
+                    || line.hasPrefix("import{")
+                    || line.hasPrefix("import*")
+                    || line.hasPrefix("import\"")
+                    || line.hasPrefix("import'")
+                    || line.hasPrefix("export ")
+                    || line.hasPrefix("export{")
+                    || line.hasPrefix("export*")
             }
-            if !usesESModuleOrTopLevelAwait, let ctx = JSContext() {
+            if !usesESModuleSyntax, let ctx = JSContext() {
                 var jsSyntaxDiag: EditorDiagnostic?
+                let hasShebang = lines.first?.hasPrefix("#!") == true
+                let sanitizedLines: [String] = hasShebang ? ([""] + Array(lines.dropFirst())) : lines
+                let sanitizedCode = sanitizedLines.joined(separator: "\n")
+                let usesAwait = sanitizedCode.contains("await ") || sanitizedCode.contains("await(")
                 ctx.exceptionHandler = { _, exc in
                     guard let exc else { return }
                     let msg = exc.toString() ?? "JavaScript Syntax Error"
-                    let rawLine = Int(exc.forProperty("line")?.toInt32() ?? 2) - 1
+                    let lineOffset = usesAwait ? 2 : 1
+                    let rawLine = Int(exc.forProperty("line")?.toInt32() ?? Int32(lineOffset + 1)) - lineOffset
                     let clampedLine = min(max(1, rawLine), max(1, lines.count))
                     jsSyntaxDiag = EditorDiagnostic(
                         line: clampedLine,
@@ -1464,11 +1476,15 @@ public final class CodeIntelligenceService: ObservableObject {
                         range: lineNSRange(clampedLine)
                     )
                 }
-                let escaped = code
+                let escaped = sanitizedCode
                     .replacingOccurrences(of: "\\", with: "\\\\")
                     .replacingOccurrences(of: "`", with: "\\`")
                     .replacingOccurrences(of: "${", with: "\\${")
-                _ = ctx.evaluateScript("new Function(`\\n\(escaped)\\n`);")
+                if usesAwait {
+                    _ = ctx.evaluateScript("new Function(`return async function(){\\n\(escaped)\\n}`);")
+                } else {
+                    _ = ctx.evaluateScript("new Function(`\\n\(escaped)\\n`);")
+                }
                 if let diag = jsSyntaxDiag {
                     issues.append(diag)
                 }

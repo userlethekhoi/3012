@@ -283,7 +283,8 @@ public enum AgentFilePatchEngine {
             let searchLines = search.components(separatedBy: "\n")
             let trimmedSearch = searchLines.map { $0.trimmingCharacters(in: .whitespaces) }
             guard searchLines.count <= curLines.count else {
-                return .failed("Hunk #\(index + 1) SEARCH block not found in file.")
+                let hint = closestMatchDiagnostic(curLines: curLines, searchLines: searchLines) ?? ""
+                return .failed("Hunk #\(index + 1) SEARCH block not found in file.\(hint)")
             }
 
             var matchStarts: [Int] = []
@@ -338,7 +339,8 @@ public enum AgentFilePatchEngine {
             } else if fuzzyStarts.count > 1 {
                 return .failed("Hunk #\(index + 1) matched \(fuzzyStarts.count) locations (fuzzy); add more context lines.")
             } else {
-                return .failed("Hunk #\(index + 1) SEARCH block not found in file.")
+                let hint = closestMatchDiagnostic(curLines: curLines, searchLines: searchLines) ?? ""
+                return .failed("Hunk #\(index + 1) SEARCH block not found in file.\(hint)")
             }
         }
 
@@ -663,5 +665,80 @@ public enum AgentFilePatchEngine {
             }
         }
         return matchedStarts
+    }
+
+    private static func tokenSet(for line: String) -> Set<String> {
+        let lower = line.lowercased()
+        var tokens: Set<String> = []
+        var current = ""
+        for scalar in lower.unicodeScalars {
+            let isWord = (scalar.value >= 97 && scalar.value <= 122)
+                || (scalar.value >= 48 && scalar.value <= 57)
+                || scalar == "_"
+            if isWord {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                tokens.insert(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            tokens.insert(current)
+        }
+        return tokens
+    }
+
+    private static func closestMatchDiagnostic(curLines: [String], searchLines: [String]) -> String? {
+        guard !curLines.isEmpty, !searchLines.isEmpty else { return nil }
+        let normSearch = searchLines.map(normalizeLineForFuzzy).filter { !$0.isEmpty }
+        guard !normSearch.isEmpty else { return nil }
+
+        // Keep diagnostic search fast on huge files
+        let scanCount = min(curLines.count, 4000)
+        let windowSize = min(max(1, searchLines.count), scanCount)
+        let searchTokenBag = normSearch.reduce(into: Set<String>()) { $0.formUnion(tokenSet(for: $1)) }
+        guard !searchTokenBag.isEmpty else { return nil }
+
+        let normCur = (0..<scanCount).map { normalizeLineForFuzzy(curLines[$0]) }
+        let curTokens = normCur.map(tokenSet(for:))
+
+        var bestStart = 0
+        var bestScore = 0.0
+        let maxStart = max(0, scanCount - windowSize)
+        for start in 0...maxStart {
+            var windowTokens: Set<String> = []
+            var exactNormHits = 0
+            for offset in 0..<windowSize {
+                windowTokens.formUnion(curTokens[start + offset])
+                if offset < normSearch.count && normCur[start + offset] == normSearch[offset] {
+                    exactNormHits += 1
+                }
+            }
+            let intersectionCount = searchTokenBag.intersection(windowTokens).count
+            let unionCount = max(1, searchTokenBag.union(windowTokens).count)
+            let jaccard = Double(intersectionCount) / Double(unionCount)
+            let lineBonus = Double(exactNormHits) / Double(max(1, normSearch.count))
+            let combined = (jaccard * 0.65) + (lineBonus * 0.35)
+            if combined > bestScore {
+                bestScore = combined
+                bestStart = start
+            }
+        }
+
+        guard bestScore >= 0.32 else { return nil }
+        let pct = min(99, max(32, Int((bestScore * 100.0).rounded())))
+        let previewCount = min(windowSize, 12)
+        let endLine = min(curLines.count, bestStart + previewCount)
+        var snippetLines: [String] = []
+        var totalChars = 0
+        for idx in bestStart..<endLine {
+            let formatted = "\(idx + 1): \(curLines[idx])"
+            if totalChars + formatted.count > 900 && !snippetLines.isEmpty { break }
+            snippetLines.append(formatted)
+            totalChars += formatted.count + 1
+        }
+        guard !snippetLines.isEmpty else { return nil }
+        let rangeEnd = bestStart + windowSize
+        return "\nClosest match at lines \(bestStart + 1)-\(rangeEnd) (~\(pct)% similar):\n" + snippetLines.joined(separator: "\n")
     }
 }

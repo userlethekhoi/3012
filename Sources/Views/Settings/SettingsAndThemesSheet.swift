@@ -51,7 +51,7 @@ public struct SettingsAndThemesSheet: View {
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
                                 Brand3012WordmarkView(height: 19, inkColor: .primary)
-                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.16.0"))
+                                Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.0"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -211,8 +211,8 @@ public struct SettingsAndThemesSheet: View {
 
                 // MARK: - 1d. 3012 Cloud Remote Catalog & App Updates
                 Section {
-                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.16.0"
-                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "58"
+                    let currentVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.0"
+                    let currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "59"
                     let sourceText = aiService.cloudBootstrapSourceLabel.isEmpty
                         ? preferences.tr("Dự phòng cục bộ", "Built-in Fallback")
                         : aiService.cloudBootstrapSourceLabel

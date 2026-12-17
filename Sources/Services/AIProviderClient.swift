@@ -57,11 +57,24 @@ public struct AIChatTurn: Sendable {
     public let role: Role
     public let text: String
     public let attachments: [AIAttachmentImage]
+    public let toolCalls: [AgentNativeToolCall]
+    public let toolResults: [AgentToolResultPayload]
+    public let reasoningBlocks: [AgentReasoningBlock]
 
-    public init(role: Role, text: String, attachments: [AIAttachmentImage] = []) {
+    public init(
+        role: Role,
+        text: String,
+        attachments: [AIAttachmentImage] = [],
+        toolCalls: [AgentNativeToolCall] = [],
+        toolResults: [AgentToolResultPayload] = [],
+        reasoningBlocks: [AgentReasoningBlock] = []
+    ) {
         self.role = role
         self.text = text
         self.attachments = attachments
+        self.toolCalls = toolCalls
+        self.toolResults = toolResults
+        self.reasoningBlocks = reasoningBlocks
     }
 }
 
@@ -1691,6 +1704,7 @@ public enum AIProviderClient {
         allowToolFallbackRetry: Bool = true,
         allowStreamOptions: Bool = true,
         allowReasoningEffort: Bool = true,
+        allowParallelToolCalls: Bool = true,
         reasoningEffort: AIReasoningEffort = .balanced,
         emit: (AgentStreamChunk) -> Void,
         emitText: (String) -> Void
@@ -1713,12 +1727,17 @@ public enum AIProviderClient {
         if attachReasoningEffort {
             payload["reasoning_effort"] = reasoningEffort.openAIValue
         }
+        var attachedParallelToolCalls = false
         if attachTools {
             var allTools = AgentToolSchemaBuilder.openAIChatTools(for: tools)
             allTools.append(contentsOf: openAIChatMCPTools(for: mcpTools))
             if !allTools.isEmpty {
                 payload["tools"] = allTools
                 payload["tool_choice"] = "auto"
+                if allowParallelToolCalls {
+                    payload["parallel_tool_calls"] = true
+                    attachedParallelToolCalls = true
+                }
             }
         }
         let includeStreamOptions = allowStreamOptions && supportsOpenAIStreamOptionsUsage(base: base)
@@ -1871,6 +1890,35 @@ public enum AIProviderClient {
         } catch let err as AIProviderError {
             if !produced, case .http(let code, let detail) = err {
                 let low = detail.lowercased()
+                let isParallelToolCallsError = attachedParallelToolCalls
+                    && (code == 400 || code == 422)
+                    && (low.contains("parallel_tool_calls")
+                        || low.contains("extra_forbidden")
+                        || low.contains("unrecognized")
+                        || low.contains("unknown field")
+                        || low.contains("unknown parameter"))
+                if isParallelToolCallsError {
+                    try await streamOpenAICompatibleEvents(
+                        base: base,
+                        key: key,
+                        model: model,
+                        system: system,
+                        history: history,
+                        temperature: temperature,
+                        maxTokens: maxTokens,
+                        tools: tools,
+                        mcpTools: mcpTools,
+                        extraHeaders: extraHeaders,
+                        allowToolFallbackRetry: allowToolFallbackRetry,
+                        allowStreamOptions: allowStreamOptions,
+                        allowReasoningEffort: allowReasoningEffort,
+                        allowParallelToolCalls: false,
+                        reasoningEffort: reasoningEffort,
+                        emit: emit,
+                        emitText: emitText
+                    )
+                    return
+                }
                 let isReasoningEffortError = attachReasoningEffort
                     && (code == 400 || code == 422)
                     && (low.contains("reasoning_effort")
@@ -1894,6 +1942,7 @@ public enum AIProviderClient {
                         allowToolFallbackRetry: allowToolFallbackRetry,
                         allowStreamOptions: allowStreamOptions,
                         allowReasoningEffort: false,
+                        allowParallelToolCalls: allowParallelToolCalls,
                         reasoningEffort: reasoningEffort,
                         emit: emit,
                         emitText: emitText
@@ -1924,6 +1973,7 @@ public enum AIProviderClient {
                         allowToolFallbackRetry: allowToolFallbackRetry,
                         allowStreamOptions: false,
                         allowReasoningEffort: allowReasoningEffort,
+                        allowParallelToolCalls: allowParallelToolCalls,
                         reasoningEffort: reasoningEffort,
                         emit: emit,
                         emitText: emitText
@@ -1947,6 +1997,7 @@ public enum AIProviderClient {
                         allowToolFallbackRetry: false,
                         allowStreamOptions: false,
                         allowReasoningEffort: allowReasoningEffort,
+                        allowParallelToolCalls: false,
                         reasoningEffort: reasoningEffort,
                         emit: emit,
                         emitText: emitText
@@ -2307,7 +2358,7 @@ public enum AIProviderClient {
         emitText: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
-        let formattedMessages = buildAnthropicMessages(history: history)
+        let formattedMessages = buildAnthropicMessages(history: history, enablePromptCaching: enablePromptCaching)
         let lowerModel = model.lowercased()
         let isLegacyClaude3 = lowerModel.contains("claude-3-")
             && !lowerModel.contains("3-5")
@@ -2324,6 +2375,9 @@ public enum AIProviderClient {
             "stream": true
         ]
         var betaFlags: [String] = []
+        if enablePromptCaching {
+            betaFlags.append("prompt-caching-2024-07-31")
+        }
         if !trimmedSystem.isEmpty {
             if enablePromptCaching {
                 payload["system"] = [
@@ -2333,7 +2387,6 @@ public enum AIProviderClient {
                         "cache_control": ["type": "ephemeral"]
                     ]
                 ]
-                betaFlags.append("prompt-caching-2024-07-31")
             } else {
                 payload["system"] = system
             }
@@ -2342,7 +2395,10 @@ public enum AIProviderClient {
             var allTools = AgentToolSchemaBuilder.anthropicTools(for: tools)
             allTools.append(contentsOf: anthropicMCPTools(for: mcpTools))
             if !allTools.isEmpty {
-                payload["tools"] = allTools
+                payload["tools"] = AgentStructuredMessageSerializer.applyAnthropicToolCacheBreakpoint(
+                    allTools,
+                    enabled: enablePromptCaching
+                )
             }
         }
         let thinkingAttached = applyAnthropicReasoning(
@@ -2422,6 +2478,9 @@ public enum AIProviderClient {
                     } else if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
                         produced = true
                         emit(.thinking(thinking))
+                    } else if deltaType == "signature_delta", let sig = delta["signature"] as? String, !sig.isEmpty {
+                        produced = true
+                        emit(.reasoningSignature(sig))
                     } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
                         if var entry = toolBlocks[idx], !partial.isEmpty {
                             if entry.hasInitialInputOnly {
@@ -2607,9 +2666,14 @@ public enum AIProviderClient {
                   let parts = content["parts"] as? [[String: Any]] else { return false }
             var emitted = false
             for part in parts {
+                let thoughtSig = (part["thoughtSignature"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if (part["thought"] as? Bool) == true {
                     if let thoughtText = part["text"] as? String, !thoughtText.isEmpty {
                         emit(.thinking(thoughtText))
+                        emitted = true
+                    }
+                    if let thoughtSig, !thoughtSig.isEmpty {
+                        emit(.reasoningSignature(thoughtSig))
                         emitted = true
                     }
                     continue
@@ -2621,7 +2685,14 @@ public enum AIProviderClient {
                 if let fc = part["functionCall"] as? [String: Any],
                    let name = fc["name"] as? String, !name.isEmpty {
                     let argsJSON = fc["args"].map { jsonSerializedString($0, fallback: "{}") } ?? "{}"
-                    emit(.toolCall(AgentNativeToolCall(id: UUID().uuidString, name: name, argumentsJSON: argsJSON)))
+                    let nativeID = (fc["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedID = (nativeID?.isEmpty == false) ? nativeID! : UUID().uuidString
+                    emit(.toolCall(AgentNativeToolCall(
+                        id: resolvedID,
+                        name: name,
+                        argumentsJSON: argsJSON,
+                        thoughtSignature: (thoughtSig?.isEmpty == false) ? thoughtSig : nil
+                    )))
                     emitted = true
                 }
             }
@@ -2808,89 +2879,52 @@ public enum AIProviderClient {
         }
     }
 
+    private static func toStructuredProtocolTurns(_ history: [AIChatTurn]) -> [AgentStructuredProtocolTurn] {
+        history.map { turn in
+            let validImages: [AgentStructuredImagePayload] = turn.role == .user
+                ? turn.attachments.filter { !$0.jpegData.isEmpty }.map { img in
+                    AgentStructuredImagePayload(
+                        mimeType: detectImageMIMEType(img.jpegData),
+                        base64Data: img.base64JPEG
+                    )
+                }
+                : []
+            return AgentStructuredProtocolTurn(
+                role: turn.role.rawValue,
+                text: turn.text,
+                images: validImages,
+                toolCalls: turn.toolCalls,
+                toolResults: turn.toolResults,
+                reasoningBlocks: turn.reasoningBlocks
+            )
+        }
+    }
+
     private static func buildOpenAIMessages(system: String, history: [AIChatTurn], includeSystem: Bool) -> [[String: Any]] {
-        var messages: [[String: Any]] = []
-        if includeSystem && !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            messages.append(["role": "system", "content": system])
-        }
-        for turn in history {
-            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
-            if validImages.isEmpty {
-                messages.append(["role": turn.role.rawValue, "content": turn.text])
-            } else {
-                var parts: [[String: Any]] = []
-                if !turn.text.isEmpty {
-                    parts.append(["type": "text", "text": turn.text])
-                }
-                for img in validImages {
-                    let mime = detectImageMIMEType(img.jpegData)
-                    parts.append([
-                        "type": "image_url",
-                        "image_url": ["url": "data:\(mime);base64,\(img.base64JPEG)"]
-                    ])
-                }
-                messages.append(["role": turn.role.rawValue, "content": parts])
-            }
-        }
-        return messages
+        AgentStructuredMessageSerializer.buildOpenAIChatMessages(
+            system: system,
+            turns: toStructuredProtocolTurns(history),
+            includeSystem: includeSystem
+        )
     }
 
     private static func buildResponsesInput(history: [AIChatTurn]) -> [[String: Any]] {
-        history.map { turn in
-            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
-            if validImages.isEmpty {
-                return ["role": turn.role.rawValue, "content": turn.text]
-            }
-            var parts: [[String: Any]] = []
-            if !turn.text.isEmpty {
-                parts.append(["type": "input_text", "text": turn.text])
-            }
-            for img in validImages {
-                let mime = detectImageMIMEType(img.jpegData)
-                parts.append([
-                    "type": "input_image",
-                    "image_url": "data:\(mime);base64,\(img.base64JPEG)"
-                ])
-            }
-            return ["role": "user", "content": parts]
-        }
+        AgentStructuredMessageSerializer.buildOpenAIResponsesInput(
+            turns: toStructuredProtocolTurns(history)
+        )
     }
 
-    private static func buildAnthropicMessages(history: [AIChatTurn]) -> [[String: Any]] {
-        history.map { turn in
-            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
-            if validImages.isEmpty {
-                let safeText = turn.text.isEmpty ? " " : turn.text
-                return ["role": turn.role.rawValue, "content": safeText]
-            }
-            var blocks: [[String: Any]] = validImages.map { img in
-                [
-                    "type": "image",
-                    "source": [
-                        "type": "base64",
-                        "media_type": detectImageMIMEType(img.jpegData),
-                        "data": img.base64JPEG
-                    ]
-                ]
-            }
-            if !turn.text.isEmpty {
-                blocks.append(["type": "text", "text": turn.text])
-            }
-            return ["role": turn.role.rawValue, "content": blocks]
-        }
+    private static func buildAnthropicMessages(history: [AIChatTurn], enablePromptCaching: Bool = false) -> [[String: Any]] {
+        AgentStructuredMessageSerializer.buildAnthropicMessages(
+            turns: toStructuredProtocolTurns(history),
+            enablePromptCaching: enablePromptCaching
+        )
     }
 
     private static func buildGeminiContents(history: [AIChatTurn]) -> [[String: Any]] {
-        history.map { turn in
-            let validImages = turn.role == .user ? turn.attachments.filter { !$0.jpegData.isEmpty } : []
-            var parts: [[String: Any]] = validImages.map { img in
-                ["inlineData": ["mimeType": detectImageMIMEType(img.jpegData), "data": img.base64JPEG]]
-            }
-            if !turn.text.isEmpty || parts.isEmpty {
-                parts.append(["text": turn.text])
-            }
-            return ["role": turn.role == .user ? "user" : "model", "parts": parts]
-        }
+        AgentStructuredMessageSerializer.buildGeminiContents(
+            turns: toStructuredProtocolTurns(history)
+        )
     }
 
     private static func isReasoningModel(_ model: String) -> Bool {

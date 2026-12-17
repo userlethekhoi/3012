@@ -2924,6 +2924,67 @@ public struct AIAgentSidePanel: View {
 
     @ViewBuilder
     private func statusBannersSection(theme: StudioAIChatTheme) -> some View {
+        if onDeviceAgent.canContinueFromCheckpoint, let checkpoint = onDeviceAgent.lastRunCheckpoint {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(theme.accent)
+                Text(preferences.tr(
+                    "Đã dừng sau \(checkpoint.turnsCompleted) lượt (\(checkpoint.toolCallsCompleted) công cụ).",
+                    "Paused at \(checkpoint.turnsCompleted) turns (\(checkpoint.toolCallsCompleted) tools)."
+                ))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    let diagSummary = buildDiagnosticsSummary()
+                    let lastOut = runner.consoleOutput
+                    onDeviceAgent.continueFromLastCheckpoint(
+                        extraTurns: 8,
+                        aiService: aiService,
+                        workspace: workspace,
+                        runner: runner,
+                        projectAgent: projectAgent,
+                        sshService: sshService,
+                        gitService: gitService,
+                        intelligence: intelligence,
+                        theosService: theosService,
+                        lastConsoleOutput: lastOut,
+                        diagnosticsSummary: diagSummary
+                    )
+                } label: {
+                    Text(preferences.tr("Tiếp tục (+8)", "Continue (+8)"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(theme.accent)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    onDeviceAgent.dismissRunCheckpoint()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(theme.accent.opacity(theme.isDark ? 0.14 : 0.09))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(theme.accent.opacity(0.28), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+        }
+
         if let statusNotice {
             HStack(spacing: 7) {
                 Image(systemName: "info.circle.fill")

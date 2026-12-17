@@ -946,7 +946,7 @@ struct AIChatComposerView: View {
             }
 
             Section(isVietnamese ? "Giới hạn lượt tự động" : "Max Autonomous Turns") {
-                ForEach([4, 8, 12, 16], id: \.self) { limit in
+                ForEach([4, 8, 12, 16, 24, 32], id: \.self) { limit in
                     Button {
                         onChangeMaxSteps(limit)
                     } label: {

@@ -1913,7 +1913,7 @@ public enum CrossDeviceSyncCore {
             case "3012.tabWidth":
                 return (1...16).contains(parsed)
             case "3012.onDeviceAgent.maxSteps":
-                return (2...16).contains(parsed)
+                return (2...32).contains(parsed)
             default:
                 return true
             }

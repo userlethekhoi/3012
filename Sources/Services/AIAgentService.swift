@@ -1874,6 +1874,18 @@ public final class AIAgentService: ObservableObject {
         return forked.id
     }
 
+    public func resolvedContextWindow(for profile: AIProviderProfile? = nil) -> Int {
+        let target = profile ?? activeProfile
+        let resolvedModel = target?.resolvedModelID ?? modelName
+        if let target,
+           let matched = target.cachedModels.first(where: { $0.id.caseInsensitiveCompare(resolvedModel) == .orderedSame }),
+           let ctx = matched.contextWindow,
+           ctx > 0 {
+            return ctx
+        }
+        return AgentContextCompactor.contextWindowTokens(for: resolvedModel)
+    }
+
     public func currentContextUsage(systemPromptChars: Int = 4000) -> AgentContextUsage {
         let turns: [(role: String, text: String)] = messages
             .filter { $0.role != .system && !$0.isStreaming }
@@ -1882,7 +1894,8 @@ public final class AIAgentService: ObservableObject {
         return AgentContextCompactor.measure(
             systemPrompt: sysSample,
             turns: turns,
-            modelID: activeProfile?.resolvedModelID ?? modelName
+            modelID: activeProfile?.resolvedModelID ?? modelName,
+            explicitWindowTokens: resolvedContextWindow()
         )
     }
 
@@ -4183,7 +4196,7 @@ public final class AIAgentService: ObservableObject {
         return false
     }
 
-    private func resolveActiveSkills(in prompt: String) -> String {
+    public func resolveActiveSkills(in prompt: String) -> String {
         let lower = prompt.lowercased()
         let ns = lower as NSString
         let matched = allSkills.filter { skill in
@@ -4196,7 +4209,7 @@ public final class AIAgentService: ObservableObject {
         return matched.map { "Skill \($0.slashCommand) (\($0.title)): \($0.instruction)" }.joined(separator: "\n")
     }
 
-    private func resolveMentionedFiles(
+    public func resolveMentionedFiles(
         in prompt: String,
         activeFilePath: String?,
         existingFileReader: (String) -> String?
@@ -5404,6 +5417,17 @@ public final class AIAgentService: ObservableObject {
             var text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if idx < conversational.count - 1 {
                 text = Self.compactFileEditBlocks(in: text)
+            }
+            if msg.role == .assistant && !msg.toolSteps.isEmpty {
+                let toolAudit = msg.toolSteps.prefix(6).map { step -> String in
+                    let cleanSummary = step.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return cleanSummary.isEmpty ? step.toolName : "\(step.toolName)(\(String(cleanSummary.prefix(40))))"
+                }.joined(separator: ", ")
+                let extra = msg.toolSteps.count > 6 ? " +\(msg.toolSteps.count - 6)" : ""
+                let auditLine = "[Tools used: \(toolAudit)\(extra)]"
+                if !text.contains("[Tools used:") {
+                    text = text.isEmpty ? auditLine : text + "\n" + auditLine
+                }
             }
             guard !text.isEmpty || !msg.attachedImages.isEmpty else { continue }
             let role: AIChatTurn.Role = msg.role == .user ? .user : .assistant

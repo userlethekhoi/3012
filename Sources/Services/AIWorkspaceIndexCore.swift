@@ -142,6 +142,167 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func makeIndexedDocument(path: String, content: String) -> IndexedDocument? {
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return nil }
+        guard !AgentContextSecretGuard.isSensitivePath(cleanPath) else { return nil }
+        guard !content.contains("\0") else { return nil }
+
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        let symbols = extractSymbols(from: lines, filePath: cleanPath)
+
+        var tokens = tokenizeForBM25(cleanPath)
+        tokens.append(contentsOf: tokenizeForBM25(normalized))
+        for sym in symbols {
+            tokens.append(contentsOf: tokenizeForBM25(sym.name))
+        }
+
+        var tf: [String: Int] = [:]
+        for token in tokens {
+            tf[token, default: 0] += 1
+        }
+
+        let docLen = max(1, tokens.count)
+        let symbolNamesLower = Set(symbols.map { $0.name.lowercased() })
+        return IndexedDocument(
+            filePath: cleanPath,
+            lines: lines,
+            termFrequencies: tf,
+            docLength: docLen,
+            symbols: symbols,
+            symbolNamesLower: symbolNamesLower
+        )
+    }
+
+    /// Incrementally inserts or replaces a single workspace document without rebuilding all other documents' tokenization.
+    public func upsertDocument(path: String, content: String) {
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return }
+        guard let newDoc = Self.makeIndexedDocument(path: cleanPath, content: content) else {
+            removeDocument(path: cleanPath)
+            return
+        }
+
+        lock.lock()
+        var updatedDocs = self.documents
+        var updatedDF = self.documentFrequency
+        if let existingIdx = updatedDocs.firstIndex(where: { $0.filePath == cleanPath }) {
+            let oldDoc = updatedDocs[existingIdx]
+            for term in oldDoc.termFrequencies.keys {
+                if let count = updatedDF[term] {
+                    if count <= 1 {
+                        updatedDF.removeValue(forKey: term)
+                    } else {
+                        updatedDF[term] = count - 1
+                    }
+                }
+            }
+            updatedDocs[existingIdx] = newDoc
+        } else {
+            updatedDocs.append(newDoc)
+        }
+        for term in newDoc.termFrequencies.keys {
+            updatedDF[term, default: 0] += 1
+        }
+        let totalLength = updatedDocs.reduce(0) { $0 + $1.docLength }
+        let avgLen = updatedDocs.isEmpty ? 1.0 : Double(totalLength) / Double(updatedDocs.count)
+        let allSyms = updatedDocs.flatMap(\.symbols)
+        let rebuiltGraph = Self.buildCallGraph(documents: updatedDocs, allSymbols: allSyms)
+
+        self.documents = updatedDocs
+        self.documentFrequency = updatedDF
+        self.averageDocLength = avgLen
+        self.allSymbolsStorage = allSyms
+        self.callGraphStorage = rebuiltGraph
+        lock.unlock()
+    }
+
+    /// Incrementally removes a deleted or sensitive file from the semantic index.
+    public func removeDocument(path: String) {
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return }
+
+        lock.lock()
+        guard let existingIdx = self.documents.firstIndex(where: { $0.filePath == cleanPath }) else {
+            lock.unlock()
+            return
+        }
+        let oldDoc = self.documents.remove(at: existingIdx)
+        for term in oldDoc.termFrequencies.keys {
+            if let count = self.documentFrequency[term] {
+                if count <= 1 {
+                    self.documentFrequency.removeValue(forKey: term)
+                } else {
+                    self.documentFrequency[term] = count - 1
+                }
+            }
+        }
+        let totalLength = self.documents.reduce(0) { $0 + $1.docLength }
+        self.averageDocLength = self.documents.isEmpty ? 1.0 : Double(totalLength) / Double(self.documents.count)
+        let allSyms = self.documents.flatMap(\.symbols)
+        self.allSymbolsStorage = allSyms
+        self.callGraphStorage = Self.buildCallGraph(documents: self.documents, allSymbols: allSyms)
+        lock.unlock()
+    }
+
+    /// Generates a compact, ranked Repo Map (`path: kind Name, ...`) prioritizing focus files and high-fan-in source modules.
+    public func generateRepoMap(maxChars: Int = 3200, focusPaths: Set<String> = []) -> String {
+        guard maxChars > 80 else { return "" }
+        lock.lock()
+        let docs = self.documents
+        let graph = self.callGraphStorage
+        lock.unlock()
+
+        guard !docs.isEmpty else { return "" }
+        let noiseExts: Set<String> = ["lock", "min.js", "map", "svg", "txt", "log", "csv"]
+        var ranked: [(path: String, score: Double, summary: String)] = []
+        ranked.reserveCapacity(docs.count)
+
+        for doc in docs {
+            let lowerPath = doc.filePath.lowercased()
+            if noiseExts.contains(where: { lowerPath.hasSuffix(".\($0)") }) { continue }
+            var fanIn = 0
+            for sym in doc.symbols {
+                fanIn += graph[sym.name]?.count ?? 0
+            }
+            let focusBoost = focusPaths.contains(doc.filePath) ? 50.0 : 0.0
+            let symbolBoost = Double(min(doc.symbols.count, 16)) * 1.4
+            let fanInBoost = Double(min(fanIn, 40)) * 2.0
+            let score = focusBoost + symbolBoost + fanInBoost + (doc.symbols.isEmpty ? 0.1 : 1.0)
+
+            let topSymbols = doc.symbols.prefix(8).map { "\($0.kind) \($0.name)" }
+            let line: String
+            if topSymbols.isEmpty {
+                line = "\(doc.filePath) (\(doc.lines.count)L)"
+            } else {
+                let extra = doc.symbols.count > 8 ? ", +\(doc.symbols.count - 8)" : ""
+                line = "\(doc.filePath): \(topSymbols.joined(separator: ", "))\(extra)"
+            }
+            ranked.append((doc.filePath, score, line))
+        }
+
+        ranked.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.path < rhs.path
+        }
+
+        var linesOut: [String] = []
+        var usedChars = 0
+        for item in ranked {
+            let cost = item.summary.count + 1
+            if usedChars + cost > maxChars {
+                if linesOut.isEmpty {
+                    linesOut.append(String(item.summary.prefix(maxChars)))
+                }
+                break
+            }
+            linesOut.append(item.summary)
+            usedChars += cost
+        }
+        return linesOut.joined(separator: "\n")
+    }
+
     public func query(_ text: String, topK: Int = 6) -> [SemanticSearchHit] {
         let queryTerms = Array(Set(Self.tokenizeForBM25(text))).sorted()
         guard !queryTerms.isEmpty else { return [] }
@@ -413,14 +574,40 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                 symbolsByLine[sym.lineNumber] = sym
             }
             var currentEnclosingCallable: String?
+            var enclosingBraceBaseDepth: Int?
+            var enclosingHasOpenedBrace = false
+            var enclosingIndent: Int?
+            var braceDepth = 0
             let usesHashComments = isHashCommentPath(doc.filePath)
+            let isIndentScoped = doc.filePath.lowercased().hasSuffix(".py")
             var inBlockComment = false
 
             for (zeroIdx, rawLine) in doc.lines.enumerated() {
                 let lineNumber = zeroIdx + 1
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                let leadingSpaces = rawLine.prefix(while: { $0 == " " || $0 == "\t" })
+                    .reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+
+                if isIndentScoped,
+                   let baseIndent = enclosingIndent,
+                   !trimmed.isEmpty,
+                   !trimmed.hasPrefix("#"),
+                   leadingSpaces <= baseIndent,
+                   symbolsByLine[lineNumber] == nil {
+                    currentEnclosingCallable = nil
+                    enclosingIndent = nil
+                }
+
+                var enteredCallableOnThisLine = false
                 if let decl = symbolsByLine[lineNumber], callableKinds.contains(decl.kind) {
                     currentEnclosingCallable = decl.name
+                    enteredCallableOnThisLine = true
+                    if isIndentScoped {
+                        enclosingIndent = leadingSpaces
+                    } else {
+                        enclosingBraceBaseDepth = braceDepth
+                        enclosingHasOpenedBrace = false
+                    }
                 }
                 if !inBlockComment {
                     if trimmed.isEmpty
@@ -436,9 +623,11 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                     usesHashComments: usesHashComments,
                     inBlockComment: &inBlockComment
                 )
-                guard !codePart.trimmingCharacters(in: .whitespaces).isEmpty else {
+                let trimmedCode = codePart.trimmingCharacters(in: .whitespaces)
+                if trimmedCode.isEmpty {
                     continue
                 }
+
                 let nsCode = codePart as NSString
                 let matches = identRx.matches(in: codePart, options: [], range: NSRange(location: 0, length: nsCode.length))
 
@@ -456,6 +645,31 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
                         callerLabel = doc.filePath
                     }
                     graph[token, default: []].insert(callerLabel)
+                }
+
+                if !isIndentScoped {
+                    var lineOpens = 0
+                    for ch in codePart {
+                        if ch == "{" {
+                            braceDepth += 1
+                            lineOpens += 1
+                        } else if ch == "}" {
+                            braceDepth = max(0, braceDepth - 1)
+                        }
+                    }
+                    if let baseDepth = enclosingBraceBaseDepth {
+                        if lineOpens > 0 {
+                            enclosingHasOpenedBrace = true
+                        }
+                        if enclosingHasOpenedBrace && braceDepth <= baseDepth {
+                            currentEnclosingCallable = nil
+                            enclosingBraceBaseDepth = nil
+                            enclosingHasOpenedBrace = false
+                        } else if !enclosingHasOpenedBrace && !enteredCallableOnThisLine && trimmedCode.hasSuffix(";") {
+                            currentEnclosingCallable = nil
+                            enclosingBraceBaseDepth = nil
+                        }
+                    }
                 }
             }
         }

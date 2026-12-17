@@ -1495,7 +1495,8 @@ public enum AgentToolkitV3Core {
             )
         }
 
-        let maxFuzzyRadius = 25
+        let maxFuzzyRadius = 40
+        let wideFuzzyRadius = 200
         var lineOffset = 0
         var matchedCount = 0
         var failedCount = 0
@@ -1571,45 +1572,77 @@ public enum AgentToolkitV3Core {
             if matchesExact(at: expectedIndex) {
                 alignedStart = expectedIndex
             } else {
-                // 2. Bounded exact fuzzy search within ±25 lines (closest distance first)
-                for delta in 1...maxFuzzyRadius {
-                    let earlier = expectedIndex - delta
-                    if earlier >= 0 && matchesExact(at: earlier) {
-                        alignedStart = earlier
-                        break
-                    }
-                    let later = expectedIndex + delta
-                    if later <= maxStart && matchesExact(at: later) {
-                        alignedStart = later
-                        break
+                // 2. Staged exact fuzzy search: ±40 first, then ±200 (closest distance first)
+                for radius in [maxFuzzyRadius, wideFuzzyRadius] where alignedStart == nil {
+                    let prevStart = (radius == maxFuzzyRadius) ? 1 : (maxFuzzyRadius + 1)
+                    if prevStart <= radius {
+                        for delta in prevStart...radius {
+                            let earlier = expectedIndex - delta
+                            if earlier >= 0 && matchesExact(at: earlier) {
+                                alignedStart = earlier
+                                break
+                            }
+                            let later = expectedIndex + delta
+                            if later <= maxStart && matchesExact(at: later) {
+                                alignedStart = later
+                                break
+                            }
+                        }
                     }
                 }
             }
 
-            // 3. Whitespace-trimmed fallback within ±25 lines ONLY if unique
-            if alignedStart == nil {
-                let searchLow = max(0, expectedIndex - maxFuzzyRadius)
-                let searchHigh = min(maxStart, expectedIndex + maxFuzzyRadius)
-                var trimmedCandidates: [Int] = []
-                if searchLow <= searchHigh {
-                    for candidate in searchLow...searchHigh {
-                        if matchesTrimmed(at: candidate) {
-                            trimmedCandidates.append(candidate)
-                        }
+            // 2b. Full-file exact fallback ONLY if strictly unique (handles severely drifted hunk headers)
+            if alignedStart == nil && workingLines.count <= 8000 {
+                var fullExactCandidates: [Int] = []
+                for candidate in 0...maxStart {
+                    if matchesExact(at: candidate) {
+                        fullExactCandidates.append(candidate)
+                        if fullExactCandidates.count > 1 { break }
                     }
                 }
-                if trimmedCandidates.count == 1 {
-                    alignedStart = trimmedCandidates[0]
-                } else if trimmedCandidates.count > 1 {
+                if fullExactCandidates.count == 1 {
+                    alignedStart = fullExactCandidates[0]
+                }
+            }
+
+            // 3. Whitespace-trimmed fallback within ±40, then ±200 ONLY if unique
+            if alignedStart == nil {
+                var ambiguousRadius: Int? = nil
+                var ambiguousCount = 0
+                for radius in [maxFuzzyRadius, wideFuzzyRadius] where alignedStart == nil {
+                    let searchLow = max(0, expectedIndex - radius)
+                    let searchHigh = min(maxStart, expectedIndex + radius)
+                    var trimmedCandidates: [Int] = []
+                    if searchLow <= searchHigh {
+                        for candidate in searchLow...searchHigh {
+                            if matchesTrimmed(at: candidate) {
+                                trimmedCandidates.append(candidate)
+                            }
+                        }
+                    }
+                    if trimmedCandidates.count == 1 {
+                        alignedStart = trimmedCandidates[0]
+                    } else if trimmedCandidates.count > 1 {
+                        ambiguousRadius = radius
+                        ambiguousCount = trimmedCandidates.count
+                        break
+                    }
+                }
+                if let ambRadius = ambiguousRadius {
                     failedCount += 1
-                    errors.append("Hunk #\(hunkNumber) (\(hunk.header)) had \(trimmedCandidates.count) ambiguous whitespace-trimmed matches within ±\(maxFuzzyRadius) lines.")
+                    errors.append("Hunk #\(hunkNumber) (\(hunk.header)) had \(ambiguousCount) ambiguous whitespace-trimmed matches within ±\(ambRadius) lines.")
                     continue
                 }
             }
 
             guard let start = alignedStart else {
                 failedCount += 1
-                errors.append("Hunk #\(hunkNumber) (\(hunk.header)) failed to align within ±\(maxFuzzyRadius) lines of expected line \(expectedIndex + 1).")
+                let previewStart = max(0, min(workingLines.count - 1, expectedIndex - 2))
+                let previewEnd = min(workingLines.count, previewStart + min(8, max(3, oldLen + 2)))
+                let aroundLines = (previewStart..<previewEnd).map { "\($0 + 1): \(workingLines[$0])" }.joined(separator: "\n")
+                let snippetSuffix = aroundLines.isEmpty ? "" : "\nActual lines around line \(expectedIndex + 1):\n\(aroundLines)"
+                errors.append("Hunk #\(hunkNumber) (\(hunk.header)) failed to align around expected line \(expectedIndex + 1).\(snippetSuffix)")
                 continue
             }
 
@@ -2077,9 +2110,15 @@ public enum AgentToolkitV3Core {
         isTheosProject: Bool,
         hasSQLFiles: Bool,
         liveServerRunning: Bool,
-        hasMergeConflicts: Bool
+        hasMergeConflicts: Bool,
+        compactDeduplicated: Bool = false
     ) -> [String] {
         let mode = modeRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let legacyDuplicateNames: Set<String> = [
+            "grep_regex",
+            "git_log_and_branch",
+            "run_project_tests"
+        ]
 
         switch mode {
         case "ask":
@@ -2097,13 +2136,18 @@ public enum AgentToolkitV3Core {
                 "find_symbol",
                 "git_status",
                 "git_diff",
+                "git_log",
                 "git_log_and_branch",
                 "get_diagnostics",
                 "inspect_build_errors",
-                "update_agent_todo"
+                "update_agent_todo",
+                "delegate_explore"
             ]
             if liveServerRunning {
                 allowedPlanTools.insert("inspect_live_preview")
+            }
+            if compactDeduplicated {
+                allowedPlanTools.subtract(legacyDuplicateNames)
             }
             return allToolNames.filter { allowedPlanTools.contains($0) }
 
@@ -2123,6 +2167,9 @@ public enum AgentToolkitV3Core {
             }
             if !hasMergeConflicts {
                 omittedTools.insert("resolve_merge_conflict")
+            }
+            if compactDeduplicated {
+                omittedTools.formUnion(legacyDuplicateNames)
             }
             return allToolNames.filter { !omittedTools.contains($0) }
 
