@@ -6,6 +6,7 @@ import UIKit
 // MARK: - Unified Git Pro & Collaboration Studio Sheet (#16–#20)
 
 public struct GitProStudioSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var projectAgent: ProjectAgentService

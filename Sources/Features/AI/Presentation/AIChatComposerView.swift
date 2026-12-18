@@ -5,6 +5,7 @@ import UIKit
 /// Self-contained Studio AI floating composer pill owning all typing, voice dictation,
 /// image attachment, and `/` / `@` autocomplete state so keystrokes never trigger timeline redraws.
 struct AIChatComposerView: View {
+    @Environment(\.appInteractions) var appInteractions
     private static let maxPendingImages = 4
 
     let activeChatMode: AgentChatMode
@@ -322,7 +323,7 @@ struct AIChatComposerView: View {
                                         height: 26,
                                         horizontalPadding: 8
                                     ) {
-                                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                        appInteractions.lightHaptic()
                                         onToggleAutonomousFixLoop()
                                     }
                                     .accessibilityLabel(isVietnamese ? "Tắt vòng lặp tự sửa" : "Disable Autonomous Fix Loop")
@@ -339,7 +340,7 @@ struct AIChatComposerView: View {
                                     borderColor: theme.accent.opacity(0.30),
                                     accessibilityLabel: isVietnamese ? "Tắt tự đọc phản hồi" : "Disable Auto-Speak Replies"
                                 ) {
-                                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                    appInteractions.lightHaptic()
                                     onToggleHandsFreeAutoSpeak()
                                 }
                             }
@@ -349,7 +350,7 @@ struct AIChatComposerView: View {
 
                     if isPromptFocused {
                         Button {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             dismissKeyboard()
                         } label: {
                             Image(systemName: "keyboard.chevron.compact.down")
@@ -380,7 +381,7 @@ struct AIChatComposerView: View {
                         }
 
                         Button {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             voiceDictation.stop()
                             onStopGeneration()
                         } label: {
@@ -549,7 +550,7 @@ struct AIChatComposerView: View {
                     .frame(width: 52, height: 52)
                     .overlay(
                         Button {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             dismissKeyboard()
                             onAnnotateImage(img)
                         } label: {
@@ -657,7 +658,7 @@ struct AIChatComposerView: View {
                     }
                     let originSession = trackedSessionID ?? sessionID
                     let originGeneration = sessionGeneration
-                    NativeDocumentPickerPresenter.shared.presentPhotoLibraryPicker(maxCount: remaining) { images in
+                    appInteractions.documents().presentPhotoLibraryPicker(maxCount: remaining) { images in
                         guard sessionGeneration == originGeneration,
                               (trackedSessionID ?? sessionID) == originSession else {
                             return
@@ -700,7 +701,7 @@ struct AIChatComposerView: View {
                     }
                     let originSession = trackedSessionID ?? sessionID
                     let originGeneration = sessionGeneration
-                    NativeDocumentPickerPresenter.shared.presentCameraPicker { image in
+                    appInteractions.documents().presentCameraPicker { image in
                         guard sessionGeneration == originGeneration,
                               (trackedSessionID ?? sessionID) == originSession else {
                             return
@@ -789,7 +790,7 @@ struct AIChatComposerView: View {
             Section(isVietnamese ? "Tự động & Giọng nói" : "Automation & Voice") {
                 Button {
                     dismissKeyboard()
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onToggleAutonomousFixLoop()
                 } label: {
                     let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
@@ -802,7 +803,7 @@ struct AIChatComposerView: View {
 
                 Button {
                     dismissKeyboard()
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onToggleHandsFreeAutoSpeak()
                 } label: {
                     let label = isVietnamese ? "Tự đọc phản hồi (TTS)" : "Auto-Speak Replies (TTS)"
@@ -847,7 +848,7 @@ struct AIChatComposerView: View {
             ForEach(AgentChatMode.allCases) { mode in
                 Button {
                     dismissKeyboard()
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onChangeMode(mode)
                 } label: {
                     let title = "\(AIChatBrandingHelper.modeShortPillTitle(mode)) — \(mode.detail(isVietnamese: isVietnamese))"
@@ -893,7 +894,7 @@ struct AIChatComposerView: View {
                 ForEach(AIReasoningEffort.allCases) { effort in
                     Button {
                         dismissKeyboard()
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onChangeReasoningEffort(effort)
                     } label: {
                         let label = effort.localizedLabel(isVietnamese: isVietnamese)
@@ -933,7 +934,7 @@ struct AIChatComposerView: View {
                 ForEach(AgentPermissionLevel.allCases) { level in
                     Button {
                         dismissKeyboard()
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onChangePermission(level)
                     } label: {
                         if permissionLevel == level {
@@ -973,7 +974,7 @@ struct AIChatComposerView: View {
                 }
 
                 Button {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onToggleAutonomousFixLoop()
                 } label: {
                     let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
@@ -1017,7 +1018,7 @@ struct AIChatComposerView: View {
 
     private var voiceDictationButton: some View {
         Button {
-            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            appInteractions.lightHaptic()
             if voiceDictation.isRecording {
                 voiceDictation.stop()
             } else {
@@ -1255,7 +1256,7 @@ struct AIChatComposerView: View {
 
     private func pasteClipboardImage() {
         if let clipImg = UIPasteboard.general.image {
-            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            appInteractions.lightHaptic()
             attachUIImage(clipImg)
             hasClipboardImage = false
         } else {
@@ -1274,7 +1275,7 @@ struct AIChatComposerView: View {
             return
         }
         guard canSend, !isSubmittingPrompt else { return }
-        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        appInteractions.lightHaptic()
         sessionGeneration &+= 1
         let targetSession = trackedSessionID ?? sessionID
         let textToSend = promptInput
@@ -1298,7 +1299,7 @@ struct AIChatComposerView: View {
                 : "Queued prompts are text-only — remove attached images to queue now, or wait for the current turn to finish to send with images."
             return
         }
-        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        appInteractions.lightHaptic()
         let targetSession = trackedSessionID ?? sessionID
         promptInput = ""
         attachmentNotice = nil

@@ -22,9 +22,11 @@ final class SecretScanViewModel: ObservableObject {
         }
     }
 
-    func scan(workspace: WorkspaceManager, completion: @escaping @MainActor (WorkspaceSecretScanOutcome) -> Void) {
-        let capturedRoot = workspace.rootURL
-        let capturedRootCanon = WorkspaceManager.canonicalPath(capturedRoot)
+    func scan(
+        operation: @escaping @Sendable () -> WorkspaceSecretScanOutcome,
+        isCurrent: @escaping @MainActor () -> Bool,
+        completion: @escaping @MainActor (WorkspaceSecretScanOutcome) -> Void
+    ) {
         secretScanTask?.cancel()
         secretScanRunID &+= 1
         let runID = secretScanRunID
@@ -32,7 +34,7 @@ final class SecretScanViewModel: ObservableObject {
 
         secretScanTask = Task { [weak self] in
             let detached = Task.detached(priority: .userInitiated) {
-                SecurityVaultScannerHelper.scanWorkspace(root: capturedRoot, rootCanon: capturedRootCanon)
+                operation()
             }
             let outcome = await withTaskCancellationHandler {
                 await detached.value
@@ -42,7 +44,7 @@ final class SecretScanViewModel: ObservableObject {
 
             guard let self, !Task.isCancelled,
                   secretScanRunID == runID,
-                  WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon else {
+                  isCurrent() else {
                 return
             }
 

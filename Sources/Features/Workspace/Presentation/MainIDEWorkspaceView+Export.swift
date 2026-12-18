@@ -23,7 +23,7 @@ extension MainIDEWorkspaceView {
             )
             guard !vaultService.isLocked, workspace.rootURL == root else { return }
             if let zipURL {
-                NativeDocumentPickerPresenter.shared.presentShareSheet(for: zipURL)
+                appInteractions.documents().presentShareSheet(for: zipURL)
             } else if !timelineService.archiveStatusMessage.isEmpty {
                 workspace.statusBannerMessage = timelineService.archiveStatusMessage
             }
@@ -36,7 +36,7 @@ extension MainIDEWorkspaceView {
             presentRootSheet(.openFolderHub)
             return
         }
-        NativeDocumentPickerPresenter.shared.presentResourcePicker(
+        appInteractions.documents().presentResourcePicker(
             mode: mode,
             initialDelay: delay
         ) { resources in

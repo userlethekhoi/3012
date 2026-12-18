@@ -265,7 +265,7 @@ extension LeftExplorerDrawer {
                             Task {
                                 defer { isRunningGitAction = false }
                                 if let boundRemote = sshService.remoteDirectoryBound(to: root) {
-                                    guard sshService.isConnected, !BiometricVaultService.shared.isLocked else { return }
+                                    guard sshService.isConnected, !appInteractions.isLocked() else { return }
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["pull", "--rebase"],
                                         in: boundRemote,
@@ -321,7 +321,7 @@ extension LeftExplorerDrawer {
                                         workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                     }
                                     guard sshService.isConnected,
-                                          !BiometricVaultService.shared.isLocked,
+                                          !appInteractions.isLocked(),
                                           workspace.rootURL == root else { return }
                                     let res = await sshService.executeGitCommandOnVPS(
                                         ["push"],

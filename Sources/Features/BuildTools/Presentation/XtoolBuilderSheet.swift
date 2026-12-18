@@ -73,6 +73,7 @@ private final class XtoolTemporaryPickedFileTracker: ObservableObject, @unchecke
 }
 
 public struct XtoolBuilderSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var xtoolService: XtoolBuildService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var sshService: SSHWorkspaceService
@@ -305,7 +306,7 @@ public struct XtoolBuilderSheet: View {
                     .foregroundColor(.secondary)
 
                     Button {
-                        NativeDocumentPickerPresenter.shared.presentCustomFilePicker(allowedExtensions: ["ipa", "zip"]) { url in
+                        appInteractions.documents().presentCustomFilePicker(allowedExtensions: ["ipa", "zip"]) { url in
                             let previous = pickedIPAURL
                             tempFileTracker.track(url)
                             pickedIPAURL = url
@@ -325,7 +326,7 @@ public struct XtoolBuilderSheet: View {
                     }
 
                     Button {
-                        NativeDocumentPickerPresenter.shared.presentCustomFilePicker(allowedExtensions: ["dylib"]) { url in
+                        appInteractions.documents().presentCustomFilePicker(allowedExtensions: ["dylib"]) { url in
                             let previous = pickedDylibURL
                             tempFileTracker.track(url)
                             pickedDylibURL = url

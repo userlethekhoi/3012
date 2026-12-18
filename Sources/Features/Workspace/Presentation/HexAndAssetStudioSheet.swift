@@ -7,6 +7,7 @@ import WebKit
 // MARK: - #14 Hex Dump & Image / SVG Asset Studio Sheet
 
 public struct HexAndAssetStudioSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
@@ -639,7 +640,7 @@ public struct HexAndAssetStudioSheet: View {
     }
 
     private func exportRasterImage(image: UIImage, asJPEG: Bool) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !selectedRelativePath.isEmpty, !isExportingAsset else { return }
         guard !workspace.isApplyingAgentCheckpoint else {
             errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
@@ -680,7 +681,7 @@ public struct HexAndAssetStudioSheet: View {
                     : img.pngData()
             }.value
 
-            guard !Task.isCancelled, !BiometricVaultService.shared.isLocked else { return }
+            guard !Task.isCancelled, !appInteractions.isLocked() else { return }
             guard !workspace.isApplyingAgentCheckpoint else {
                 errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
                 return
@@ -728,10 +729,10 @@ public struct HexAndAssetStudioSheet: View {
     }
 
     private func rasterizeSVGToPNG() {
-        guard !BiometricVaultService.shared.isLocked,
+        guard !appInteractions.isLocked(),
               !isExportingAsset,
               !workspace.isApplyingAgentCheckpoint else {
-            if !BiometricVaultService.shared.isLocked && workspace.isApplyingAgentCheckpoint {
+            if !appInteractions.isLocked() && workspace.isApplyingAgentCheckpoint {
                 errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
             }
             return
@@ -749,7 +750,7 @@ public struct HexAndAssetStudioSheet: View {
         isExportingAsset = true
         svgSnapshotBox.capturePNG { image in
             defer { isExportingAsset = false }
-            guard !BiometricVaultService.shared.isLocked else { return }
+            guard !appInteractions.isLocked() else { return }
             guard !workspace.isApplyingAgentCheckpoint else {
                 errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lại sau.", "A checkpoint operation is running; please wait.")
                 return

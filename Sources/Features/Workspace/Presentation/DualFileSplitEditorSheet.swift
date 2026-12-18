@@ -7,6 +7,7 @@ import WebKit
 // MARK: - #12 Dual-File Split Editor Sheet
 
 public struct DualFileSplitEditorSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
@@ -474,7 +475,7 @@ public struct DualFileSplitEditorSheet: View {
 
     @discardableResult
     private func savePane(isA: Bool) -> Bool {
-        guard !BiometricVaultService.shared.isLocked else { return false }
+        guard !appInteractions.isLocked() else { return false }
         let state = isA ? paneA : paneB
         guard !state.relativePath.isEmpty, state.loadError == nil else { return false }
         guard !workspace.isApplyingAgentCheckpoint else {

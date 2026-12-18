@@ -51,7 +51,7 @@ extension LeftExplorerDrawer {
                                 guard !vaultService.isLocked, !sshService.isConnecting else { return }
                                 Task {
                                     await sshService.disconnect()
-                                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                                    appInteractions.keepTunnelAlive(false)
                                 }
                             }
                             .font(.system(size: 10.5, weight: .bold))
@@ -178,9 +178,9 @@ extension LeftExplorerDrawer {
                                     .foregroundColor(palette.isDark ? .cyan : .blue)
                                 Spacer()
                                 Button("Safari") {
-                                    guard sshService.isConnected, !BiometricVaultService.shared.isLocked else { return }
+                                    guard sshService.isConnected, !appInteractions.isLocked() else { return }
                                     if preferences.keepServerInBackground {
-                                        AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(true)
+                                        appInteractions.keepTunnelAlive(true)
                                     }
                                     if let u = URL(string: "http://localhost:\(t.localPort)") {
                                         UIApplication.shared.open(u)
@@ -194,7 +194,7 @@ extension LeftExplorerDrawer {
                                     guard !vaultService.isLocked else { return }
                                     sshService.stopLocalPortForward(localPort: t.localPort)
                                     if sshService.activeTunnels.isEmpty || !sshService.isConnected {
-                                        AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                                        appInteractions.keepTunnelAlive(false)
                                     }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundColor(.red)

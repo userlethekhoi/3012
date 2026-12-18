@@ -104,6 +104,7 @@ public struct SymbolOutlineSheet: View {
 
 // MARK: - 2. Local File Version Timeline Sheet (Offline Snapshot History & 1-Tap Restore)
 public struct FileTimelineSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     public let fileURL: URL
     public let currentContent: String
     @ObservedObject public var timelineService: FileTimelineAndArchiveService
@@ -139,7 +140,7 @@ public struct FileTimelineSheet: View {
                         .foregroundColor(.secondary)
                     Spacer()
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         timelineService.recordSnapshot(for: fileURL, content: currentContent, label: "Manual Checkpoint")
                     } label: {
                         Label("Tạo mốc ngay", systemImage: "plus.circle.fill")
@@ -191,7 +192,7 @@ public struct FileTimelineSheet: View {
                             HStack {
                                 Spacer()
                                 IDEPillButton(prominence: .prominent, tint: .blue) {
-                                    guard !BiometricVaultService.shared.isLocked else { return }
+                                    guard !appInteractions.isLocked() else { return }
                                     onRestoreContent(snap.content)
                                     dismiss()
                                 } label: {

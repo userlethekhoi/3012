@@ -6,6 +6,7 @@ import UIKit
 // MARK: - Studio AI Mobile Workspace Side Panel
 
 public struct AIAgentSidePanel: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var aiService: AIAgentService
     let onDeviceAgent: OnDeviceAgentService
     @ObservedObject var workspace: WorkspaceManager

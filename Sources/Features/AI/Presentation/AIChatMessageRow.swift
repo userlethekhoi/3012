@@ -311,6 +311,7 @@ struct AIImageLightboxSheet: View {
 // MARK: - Styled Code Block View (24pt Canvas, Run, Apply, Insert & Copy Micro-Pills)
 
 private struct AIChatCodeBlockView: View {
+    @Environment(\.appInteractions) var appInteractions
     let language: String
     let code: String
     let theme: StudioAIChatTheme
@@ -357,7 +358,7 @@ private struct AIChatCodeBlockView: View {
                     height: 24,
                     horizontalPadding: 7
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onOpenCodeCanvas(language, code)
                 }
                 .accessibilityLabel(isVietnamese ? "Mở Code Canvas" : "Open Code Canvas")
@@ -372,7 +373,7 @@ private struct AIChatCodeBlockView: View {
                     height: 24,
                     horizontalPadding: 8
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onRunCodeSnippet(language, code)
                 }
                 .accessibilityLabel(isVietnamese ? "Chạy đoạn mã" : "Run Code Snippet")
@@ -387,7 +388,7 @@ private struct AIChatCodeBlockView: View {
                     height: 24,
                     horizontalPadding: 8
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onSmartApplyCode(language, code)
                 }
                 .accessibilityLabel(isVietnamese ? "Áp dụng vào file đang mở" : "Smart Apply to File")
@@ -404,7 +405,7 @@ private struct AIChatCodeBlockView: View {
                     height: 24,
                     horizontalPadding: 8
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onInsertCodeInEditor(code)
                     didInsert = true
                     Task { @MainActor in
@@ -424,7 +425,7 @@ private struct AIChatCodeBlockView: View {
                 height: 24,
                 horizontalPadding: 8
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 UIPasteboard.general.string = code
                 didCopy = true
                 Task { @MainActor in
@@ -489,6 +490,7 @@ private struct AIChatCodeBlockView: View {
 // MARK: - Decoupled TTS Read-Aloud Leaf Button (Observes AISpeechService Only)
 
 private struct StudioMessageSpeakButton: View {
+    @Environment(\.appInteractions) var appInteractions
     let messageID: UUID
     let text: String
     let theme: StudioAIChatTheme
@@ -518,7 +520,7 @@ private struct StudioMessageSpeakButton: View {
                 ? (isVietnamese ? "Dừng đọc phản hồi" : "Stop Reading Aloud")
                 : (isVietnamese ? "Đọc phản hồi thành tiếng" : "Read Response Aloud")
         ) {
-            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            appInteractions.lightHaptic()
             speech.toggle(messageID: messageID, text: text, isVietnamese: isVietnamese)
         }
     }
@@ -913,6 +915,7 @@ struct StreamAutoScrollTriggerView: View {
 // MARK: - Completed Message Row (User Bubble / Full-Width Editorial Assistant Prose / System Note)
 
 struct AIChatMessageRow: View {
+    @Environment(\.appInteractions) var appInteractions
     let message: AIChatMessage
     let palette: IDEColorPalette
     let isVietnamese: Bool
@@ -1246,7 +1249,7 @@ struct AIChatMessageRow: View {
                             height: 26,
                             horizontalPadding: 10
                         ) {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             onRetryErrorMessage()
                         }
                     }
@@ -1260,7 +1263,7 @@ struct AIChatMessageRow: View {
                             height: 26,
                             horizontalPadding: 10
                         ) {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             onOpenModelSwitcherForError()
                         }
                     }
@@ -1289,7 +1292,7 @@ struct AIChatMessageRow: View {
                                 height: 26,
                                 isDisabled: isApplyingEdits
                             ) {
-                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                appInteractions.lightHaptic()
                                 let pending = message.proposedEdits.filter { $0.state == .pending }
                                 onAcceptEdits(pending)
                             }
@@ -1650,7 +1653,7 @@ struct AIChatMessageRow: View {
                     horizontalPadding: 12,
                     isDisabled: isBusy
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     onExecutePlan(plan)
                 }
                 Spacer(minLength: 0)
@@ -1699,7 +1702,7 @@ struct AIChatMessageRow: View {
                                 horizontalPadding: 8,
                                 isDisabled: isApplyingEdits
                             ) {
-                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                appInteractions.lightHaptic()
                                 onUndoEdit(edit)
                             }
                         }
@@ -1754,7 +1757,7 @@ struct AIChatMessageRow: View {
                             theme: theme,
                             height: 26
                         ) {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             onAcceptEdits([edit])
                         }
 
@@ -1835,18 +1838,18 @@ struct AIChatMessageRow: View {
 
     @MainActor
     private func openCitationURL(_ rawURL: String) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard AgentToolkitV3Core.isAllowedAgentHTTPURL(trimmed, allowedLiveServerPort: nil),
               let url = URL(string: trimmed) else {
             return
         }
-        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        appInteractions.lightHaptic()
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 
     private func copyMessageText() {
-        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        appInteractions.lightHaptic()
         UIPasteboard.general.string = message.text
         didCopyMessage = true
         Task { @MainActor in

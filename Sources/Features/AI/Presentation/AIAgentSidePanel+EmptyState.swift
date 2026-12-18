@@ -198,7 +198,7 @@ extension AIAgentSidePanel {
                         ForEach(chips) { chip in
                             let loading = (chip.id == "preview-ui" && isCapturingEmptyStatePreview)
                             Button {
-                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                appInteractions.lightHaptic()
                                 chip.action()
                             } label: {
                                 HStack(spacing: 6) {

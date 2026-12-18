@@ -4,6 +4,7 @@ import SwiftUI
 /// Live token, Context Window, and Hourly / Session / Weekly quota dashboard
 /// isolated per AI provider profile and ChatGPT Personal vs Business workspace.
 public struct AIQuotaUsageSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject private var aiService: AIAgentService
     @ObservedObject private var localAuth: LocalAIAuthService
     @ObservedObject private var codexAccount: CodexAccountService
@@ -84,7 +85,7 @@ public struct AIQuotaUsageSheet: View {
                 isPresented: $showClearLedgerAlert
             ) {
                 Button(tr("Xoá thống kê", "Clear Stats"), role: .destructive) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     quotaTracker.clearLedger()
                 }
                 Button(tr("Huỷ", "Cancel"), role: .cancel) {}

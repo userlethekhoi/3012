@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 public struct LeftExplorerDrawer: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject var liveServer: LiveServerService
@@ -121,7 +122,7 @@ public struct LeftExplorerDrawer: View {
     private func presentLocalPicker(_ mode: WorkspaceDocumentPickerMode) {
         guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
         onCloseDrawer()
-        NativeDocumentPickerPresenter.shared.presentResourcePicker(
+        appInteractions.documents().presentResourcePicker(
             mode: mode,
             initialDelay: 0.28,
             onPickResources: { resources in
@@ -619,26 +620,26 @@ public struct LeftExplorerDrawer: View {
         }
         .onChange(of: sshService.activeTunnels) { tunnels in
             let enable = sshService.isConnected
-                && !BiometricVaultService.shared.isLocked
+                && !appInteractions.isLocked()
                 && preferences.keepServerInBackground
                 && !tunnels.isEmpty
-            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(enable)
+            appInteractions.keepTunnelAlive(enable)
         }
         .onChange(of: sshService.isConnected) { connected in
-            if !connected || BiometricVaultService.shared.isLocked {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+            if !connected || appInteractions.isLocked() {
+                appInteractions.keepTunnelAlive(false)
             }
         }
         .onChange(of: preferences.keepServerInBackground) { keepAlive in
             let enable = keepAlive
                 && sshService.isConnected
-                && !BiometricVaultService.shared.isLocked
+                && !appInteractions.isLocked()
                 && !sshService.activeTunnels.isEmpty
-            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(enable)
+            appInteractions.keepTunnelAlive(enable)
         }
         .onChange(of: vaultService.isLocked) { locked in
             if locked {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                appInteractions.keepTunnelAlive(false)
                 showAddVPSSheet = false
             }
         }

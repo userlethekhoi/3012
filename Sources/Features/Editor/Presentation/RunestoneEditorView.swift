@@ -1,3 +1,4 @@
+import WorkspaceKit
 import SwiftUI
 import UIKit
 import Runestone
@@ -517,7 +518,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                         textView.replace(NSRange(location: safeLoc, length: safeLen), withText: comp.replacement)
                         if let cursorOffset = comp.cursorOffset {
                             let updatedLen = (textView.text as NSString).length
-                            let targetCursor = min(max(0, safeLoc + cursorOffset), updatedLen)
+                            let targetCursor = EditorTextRange.offset(safeLoc, by: cursorOffset, limit: updatedLen)
                             textView.selectedRange = NSRange(location: targetCursor, length: 0)
                         }
                         context.coordinator.ghostView?.isHidden = true
@@ -704,7 +705,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
         if textView.highlightedRanges != highlightedRanges {
             let docLen = (textView.text as NSString).length
             let clamped = highlightedRanges.compactMap { hr -> HighlightedRange? in
-                guard hr.range.location >= 0, hr.range.location + hr.range.length <= docLen, hr.range.length > 0 else {
+                guard EditorTextRange.contains(hr.range, in: docLen), hr.range.length > 0 else {
                     return nil
                 }
                 return hr
@@ -1168,7 +1169,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                                 textView.replace(NSRange(location: safeLoc, length: safeLen), withText: pendingComp.replacement)
                                 let updatedLen = (textView.text as NSString).length
                                 if let cursorOffset = pendingComp.cursorOffset {
-                                    let targetCursor = min(max(0, safeLoc + cursorOffset), updatedLen)
+                                    let targetCursor = EditorTextRange.offset(safeLoc, by: cursorOffset, limit: updatedLen)
                                     textView.selectedRange = NSRange(location: targetCursor, length: 0)
                                 }
                                 docLen = updatedLen
@@ -1219,7 +1220,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
 
                     self.isInternalEdit = false
                     textView.highlightedRanges = self.parent.highlightedRanges.filter {
-                        $0.range.location >= 0 && $0.range.location + $0.range.length <= docLen && $0.range.length > 0
+                        EditorTextRange.contains($0.range, in: docLen) && $0.range.length > 0
                     }
                     MainActor.assumeIsolated {
                         self.updateGhostOverlay(in: textView)
@@ -1247,7 +1248,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
             if text == "\n", parent.preferences.autoIndentOnReturn {
                 let ns = textView.text as NSString
                 let safeLoc = min(max(0, range.location), ns.length)
-                let safeEnd = min(max(safeLoc, range.location + range.length), ns.length)
+                let safeEnd = max(safeLoc, EditorTextRange.offset(range.location, by: range.length, limit: ns.length))
 
                 let lineRange = ns.lineRange(for: NSRange(location: safeLoc, length: 0))
                 let lineBeforeCursor = ns.substring(with: NSRange(location: lineRange.location, length: safeLoc - lineRange.location))

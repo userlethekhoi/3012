@@ -64,8 +64,8 @@ extension MainIDEWorkspaceView {
                 cloudBootstrapLaunchTask = nil
             }
             .onAppear {
-                PerformanceWatchdogService.shared.start()
-                PerformanceWatchdogService.shared.setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
+                appInteractions.monitor().start()
+                appInteractions.monitor().setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
                 aiService.codexAccount.attach(sshService)
                 aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
                 if !hasTriggeredCloudBootstrapLaunch {
@@ -73,7 +73,7 @@ extension MainIDEWorkspaceView {
                     cloudBootstrapLaunchTask?.cancel()
                     cloudBootstrapLaunchTask = Task { @MainActor () -> Void in
                         await aiService.refreshFreeLLMDirectory(force: false)
-                        await CloudAccountService.shared.restoreSessionOnLaunch()
+                        await appInteractions.session().restoreSessionOnLaunch()
                     }
                 }
                 scheduleProjectAgentActivation(for: workspace.rootURL)
@@ -180,12 +180,12 @@ extension MainIDEWorkspaceView {
                 consumePendingNotificationOpenAIChatIfReady()
             }
             .onChange(of: scenePhase) { newPhase in
-                PerformanceWatchdogService.shared.handleScenePhaseChange(newPhase)
+                appInteractions.monitor().handleScenePhaseChange(newPhase)
                 switch newPhase {
                 case .active:
                     pcSyncService.autoConnectIfConfigured()
                     if !vaultService.isLocked {
-                        Task { @MainActor in await CloudAccountService.shared.refreshOnResume() }
+                        Task { @MainActor in await appInteractions.session().refreshOnResume() }
                     }
                 case .inactive, .background:
                     workspace.flushEditorSession()
@@ -202,7 +202,7 @@ extension MainIDEWorkspaceView {
             }
             .onChange(of: workspace.saveErrorMessage) { message in
                 guard !vaultService.isLocked, let message else { return }
-                NativeDocumentPickerPresenter.shared.presentSaveFailure(message) {
+                appInteractions.documents().presentSaveFailure(message) {
                     if workspace.saveAllTabs() { workspace.saveErrorMessage = nil }
                 }
             }

@@ -30,6 +30,7 @@ private enum AIChatSessionDateFormatter {
 /// Studio AI slide-over chat history drawer with slim 32pt search, pinned & recent sections,
 /// swipe/context actions (Pin, Inline Rename, Delete), and quick footer tools including Quota & Tokens.
 struct AIChatHistoryDrawer: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var aiService: AIAgentService
     let projectPath: String?
     let palette: IDEColorPalette
@@ -133,7 +134,7 @@ struct AIChatHistoryDrawer: View {
                 fill: theme.surface,
                 accessibilityLabel: isVietnamese ? "Chat mới" : "New Chat"
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 StudioKeyboardDismiss.dismiss()
                 renamingSessionID = nil
                 onCreateNewSession()

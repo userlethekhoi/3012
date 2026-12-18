@@ -19,7 +19,7 @@ extension MainIDEWorkspaceView {
                         onDeviceAgent.stop()
                     }
                     aiService.stopGenerating()
-                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                    appInteractions.keepTunnelAlive(false)
                     stickyScopeRunID &+= 1
                     stickyScopeUpdateTask?.cancel()
                     stickyScopeUpdateTask = nil
@@ -51,17 +51,17 @@ extension MainIDEWorkspaceView {
                 if !enabled { workspace.cancelPendingAutoSaves() }
             }
             .onChange(of: sshService.activeTunnels) { tunnels in
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
+                appInteractions.keepTunnelAlive(
                     !vaultService.isLocked && preferences.keepServerInBackground && sshService.isConnected && !tunnels.isEmpty
                 )
             }
             .onChange(of: sshService.isConnected) { connected in
                 if !connected || vaultService.isLocked {
-                    AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                    appInteractions.keepTunnelAlive(false)
                 }
             }
             .onChange(of: preferences.keepServerInBackground) { enabled in
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(
+                appInteractions.keepTunnelAlive(
                     !vaultService.isLocked && enabled && sshService.isConnected && !sshService.activeTunnels.isEmpty
                 )
             }
@@ -83,7 +83,7 @@ extension MainIDEWorkspaceView {
                 }
             }
             .onChange(of: showRightAIPanel) { isOpen in
-                PerformanceWatchdogService.shared.setActiveScreenTag(isOpen ? "ai_chat" : "editor")
+                appInteractions.monitor().setActiveScreenTag(isOpen ? "ai_chat" : "editor")
                 if !isOpen {
                     isAIChatFullScreenOnPad = false
                     scheduleStickyScopeUpdate(immediate: true)

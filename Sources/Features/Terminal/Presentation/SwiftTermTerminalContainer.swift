@@ -5,6 +5,7 @@ import SwiftTerm
 import ZIPFoundation
 
 public struct SwiftTermTerminalContainer: UIViewRepresentable {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var sshService: SSHWorkspaceService
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var daemonService: LocalDaemonService

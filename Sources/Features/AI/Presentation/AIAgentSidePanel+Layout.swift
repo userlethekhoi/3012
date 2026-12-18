@@ -167,7 +167,7 @@ extension AIAgentSidePanel {
             followUpAlertTask?.cancel()
             followUpAlertTask = nil
             pendingFollowUpAlert = nil
-            AISpeechService.shared.stop()
+            appInteractions.speech().stop()
         }
         .task {
             await aiService.refreshStaleModelsIfNeeded()
@@ -248,9 +248,9 @@ extension AIAgentSidePanel {
         .sheet(item: $activeSheet, onDismiss: {
             guard let action = pendingPostSheetAction else { return }
             pendingPostSheetAction = nil
-            guard !BiometricVaultService.shared.isLocked else { return }
+            guard !appInteractions.isLocked() else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 action()
             }
         }) { sheet in

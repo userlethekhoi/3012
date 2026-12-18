@@ -4,6 +4,13 @@ import WorkspaceKit
 
 @MainActor
 final class EditorMetricsViewModel: ObservableObject {
+    struct Input: Sendable {
+        let id: URL
+        let content: String
+        let cursor: Int
+        let readOnly: Bool
+    }
+
     typealias Metrics = (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool)
     @Published private(set) var value: Metrics = (1, 1, 1, false)
     private var editorMetricsUpdateTask: Task<Void, Never>?
@@ -30,22 +37,20 @@ final class EditorMetricsViewModel: ObservableObject {
     }
 
     func update(
-        workspace: WorkspaceManager,
-        vaultService: BiometricVaultService,
+        input: Input?,
         immediate: Bool,
-        textOverride: String? = nil,
-        cursorOverride: Int? = nil
+        isCurrent: @escaping @MainActor (URL) -> Bool
     ) {
         cancel()
         let runID = editorMetricsRunID
-        guard !vaultService.isLocked, let active = workspace.activeTab else {
+        guard let input else {
             publish((1, 1, 1, false))
             return
         }
-        let tabID = active.id
-        let content = textOverride ?? active.content
-        let cursorLocation = cursorOverride ?? active.selectedRangeLocation
-        let isReadOnlyLarge = active.isReadOnlyLargeFile
+        let tabID = input.id
+        let content = input.content
+        let cursorLocation = input.cursor
+        let isReadOnlyLarge = input.readOnly
 
         if immediate && content.utf8.count <= 64 * 1024 {
             let computed = Self.computeActiveTabMetrics(
@@ -66,7 +71,7 @@ final class EditorMetricsViewModel: ObservableObject {
             }
             if !immediate {
                 try? await Task.sleep(nanoseconds: 75_000_000)
-                guard !Task.isCancelled, editorMetricsRunID == runID, !vaultService.isLocked else { return }
+                guard !Task.isCancelled, editorMetricsRunID == runID, isCurrent(tabID) else { return }
             }
             let worker = Task.detached(priority: .utility) { () -> (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool) in
                 Self.computeActiveTabMetrics(
@@ -82,8 +87,7 @@ final class EditorMetricsViewModel: ObservableObject {
             }
             guard !Task.isCancelled,
                   editorMetricsRunID == runID,
-                  !vaultService.isLocked,
-                  workspace.activeTabID == tabID else { return }
+                  isCurrent(tabID) else { return }
             publish(computed)
         }
     }

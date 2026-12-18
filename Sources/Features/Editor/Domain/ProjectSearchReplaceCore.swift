@@ -98,6 +98,7 @@ public enum ProjectSearchReplaceCore {
 
         var results: [ProjectSearchMatch] = []
         for entry in files {
+            if Task.isCancelled { return [] }
             let cleanPath = normalizeRelativePath(entry.path)
             guard !cleanPath.isEmpty,
                   !AgentContextSecretGuard.isSensitivePath(cleanPath),
@@ -111,6 +112,7 @@ public enum ProjectSearchReplaceCore {
             let lines = normalizedContent.components(separatedBy: "\n")
 
             for (idx, line) in lines.enumerated() {
+                if idx % 256 == 0 && Task.isCancelled { return [] }
                 let nsLine = line as NSString
                 let count = regex.numberOfMatches(
                     in: line,
@@ -153,6 +155,7 @@ public enum ProjectSearchReplaceCore {
 
         var previews: [ProjectReplacePreview] = []
         for entry in files {
+            if Task.isCancelled { return [] }
             let cleanPath = normalizeRelativePath(entry.path)
             guard !cleanPath.isEmpty,
                   !AgentContextSecretGuard.isSensitivePath(cleanPath),

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import UIKit
 
 public struct SettingsAndThemesSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var runner: CodeRunnerService
@@ -279,7 +280,7 @@ public struct SettingsAndThemesSheet: View {
                             }
                             if let url = update.primaryActionURL {
                                 Button {
-                                    guard !BiometricVaultService.shared.isLocked else { return }
+                                    guard !appInteractions.isLocked() else { return }
                                     UIApplication.shared.open(url)
                                 } label: {
                                     Label(
@@ -380,7 +381,7 @@ public struct SettingsAndThemesSheet: View {
                     )
 
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         UIApplication.shared.open(IDEAuthorInfo.telegramURL)
                     } label: {
                         Label(
@@ -411,7 +412,7 @@ public struct SettingsAndThemesSheet: View {
                     }
 
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         UIApplication.shared.open(IDEAuthorInfo.githubRepoURL)
                     } label: {
                         Label(
@@ -540,7 +541,7 @@ public struct SettingsAndThemesSheet: View {
                     }
 
                     Button {
-                        NativeDocumentPickerPresenter.shared.presentPicker(mode: .themeJSON) { pickedURL in
+                        appInteractions.documents().presentPicker(mode: .themeJSON) { pickedURL in
                             defer { try? FileManager.default.removeItem(at: pickedURL) }
                             let maxThemeBytes = 5 * 1024 * 1024
                             if let fileSize = (try? pickedURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
@@ -646,7 +647,7 @@ public struct SettingsAndThemesSheet: View {
                         .onChange(of: preferences.keepServerInBackground) { enabled in
                             liveServer.updateBackgroundKeepAlive(enabled: enabled)
                             if !enabled {
-                                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                                appInteractions.keepTunnelAlive(false)
                             }
                         }
 
@@ -911,7 +912,7 @@ public struct SettingsAndThemesSheet: View {
                 if CloudBootstrapCore.defaultDistribution != "appstore",
                    let portalURL = CloudAccountCore.webPortalURL(path: "/dashboard") {
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         UIApplication.shared.open(portalURL)
                     } label: {
                         Label(

@@ -6,6 +6,7 @@ import UIKit
 // MARK: - Unified Editor Pro Tools Sheet (#8–#15)
 
 public struct EditorProToolsSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var projectAgent: ProjectAgentService
@@ -235,6 +236,7 @@ public struct EditorProToolsSheet: View {
                     refreshInlineThumbnails()
                 }
             }
+            .onDisappear { projectSearch.cancel() }
             .onChange(of: workspace.rootURL) { _ in
                 projectSearch.resetWorkspace()
                 bookmarks = []

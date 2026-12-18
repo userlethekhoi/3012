@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct OpenFolderHubSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject private var githubAuth = GitHubAccountService.shared
@@ -66,7 +67,7 @@ public struct OpenFolderHubSheet: View {
                     ForEach(workspace.availableWorkspaces, id: \.path) { folderURL in
                         let isActive = WorkspaceManager.canonicalPath(folderURL) == WorkspaceManager.canonicalPath(workspace.rootURL)
                         Button {
-                            guard !BiometricVaultService.shared.isLocked else { return }
+                            guard !appInteractions.isLocked() else { return }
                             workspace.switchWorkspaceFolder(to: folderURL, hasSecurityScope: false)
                             dismiss()
                         } label: {
@@ -110,7 +111,7 @@ public struct OpenFolderHubSheet: View {
                 if onOpenGitHubRepos != nil {
                     Section {
                         Button {
-                            guard !BiometricVaultService.shared.isLocked else { return }
+                            guard !appInteractions.isLocked() else { return }
                             onOpenGitHubRepos?()
                         } label: {
                             HStack(spacing: 12) {
@@ -226,7 +227,7 @@ public struct OpenFolderHubSheet: View {
                 placeholder: L10n.tr("Ví dụ: MyWebApp", "e.g. MyWebApp"),
                 confirmTitle: L10n.tr("Tạo & Mở", "Create & Open")
             ) {
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 let name = newFolderNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty {
                     workspace.createNewProjectWorkspace(named: name)
@@ -246,11 +247,11 @@ public struct OpenFolderHubSheet: View {
     }
 
     private func startFolderFilesImport() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let targetName = importFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         dismiss()
-        NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folderFilesCopy, initialDelay: 0.32) { resources in
-            guard !BiometricVaultService.shared.isLocked else {
+        appInteractions.documents().presentResourcePicker(mode: .folderFilesCopy, initialDelay: 0.32) { resources in
+            guard !appInteractions.isLocked() else {
                 releaseLockedResources(resources)
                 return
             }
@@ -259,10 +260,10 @@ public struct OpenFolderHubSheet: View {
     }
 
     private func startZipImport() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         dismiss()
-        NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .zip, initialDelay: 0.32) { resources in
-            guard !BiometricVaultService.shared.isLocked else {
+        appInteractions.documents().presentResourcePicker(mode: .zip, initialDelay: 0.32) { resources in
+            guard !appInteractions.isLocked() else {
                 releaseLockedResources(resources)
                 return
             }
@@ -273,11 +274,11 @@ public struct OpenFolderHubSheet: View {
     }
 
     private func startExternalSystemFolderPicker() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let reopen = onRequestReopenHub
         dismiss()
-        NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folder, initialDelay: 0.32) { resources in
-            guard !BiometricVaultService.shared.isLocked else {
+        appInteractions.documents().presentResourcePicker(mode: .folder, initialDelay: 0.32) { resources in
+            guard !appInteractions.isLocked() else {
                 releaseLockedResources(resources)
                 return
             }

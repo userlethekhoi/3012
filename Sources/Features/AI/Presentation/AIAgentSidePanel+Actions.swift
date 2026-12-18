@@ -33,7 +33,7 @@ extension AIAgentSidePanel {
         if onDeviceAgent.isRunning || aiService.isThinking || aiService.streamState.isStreaming {
             suppressNextQueueDrain = true
         }
-        AISpeechService.shared.stop()
+        appInteractions.speech().stop()
         if onDeviceAgent.isRunning {
             onDeviceAgent.stop()
         }
@@ -77,7 +77,7 @@ extension AIAgentSidePanel {
         let currentlyBusy = isBusy
         defer { wasBusyForAutoSpeak = currentlyBusy }
         guard wasBusyForAutoSpeak && !currentlyBusy else { return }
-        guard AISpeechService.shared.handsFreeAutoSpeak else { return }
+        guard appInteractions.speech().handsFreeAutoSpeak else { return }
         guard let latestAssistant = aiService.messages.last,
               latestAssistant.role == .assistant,
               !latestAssistant.isStreaming,
@@ -87,7 +87,7 @@ extension AIAgentSidePanel {
         let trimmed = latestAssistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         lastAutoSpokenMessageID = latestAssistant.id
-        AISpeechService.shared.speak(
+        appInteractions.speech().speak(
             messageID: latestAssistant.id,
             text: trimmed,
             isVietnamese: isVN
@@ -171,7 +171,7 @@ extension AIAgentSidePanel {
     }
 
     func rollbackLastAgentRun() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !isBusy, !isRollingBackLastRun, !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
             return
         }
@@ -187,13 +187,13 @@ extension AIAgentSidePanel {
         Task {
             defer { isRollingBackLastRun = false }
             await projectAgent.activate(originRoot)
-            guard !BiometricVaultService.shared.isLocked,
+            guard !appInteractions.isLocked(),
                   WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
                 return
             }
             var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
-                if BiometricVaultService.shared.isLocked
+                if appInteractions.isLocked()
                     || WorkspaceManager.canonicalPath(workspace.rootURL) != originCanon {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
@@ -210,7 +210,7 @@ extension AIAgentSidePanel {
                 if postState == .restored {
                     restoredIDs.append(cpID)
                 }
-                if BiometricVaultService.shared.isLocked
+                if appInteractions.isLocked()
                     || WorkspaceManager.canonicalPath(workspace.rootURL) != originCanon {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
@@ -241,7 +241,7 @@ extension AIAgentSidePanel {
             if !restoredIDs.isEmpty {
                 reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
             }
-            guard !BiometricVaultService.shared.isLocked,
+            guard !appInteractions.isLocked(),
                   WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
                 return
             }
@@ -324,7 +324,7 @@ extension AIAgentSidePanel {
         }
 
         guard !trimmed.isEmpty || !images.isEmpty else { return }
-        AISpeechService.shared.stop()
+        appInteractions.speech().stop()
         isSubmittingPrompt = true
         autoFollowBottom = true
         forceScrollToBottomNonce &+= 1

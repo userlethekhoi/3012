@@ -30,7 +30,7 @@ extension EditorProToolsSheet {
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                        .onSubmit { runProjectSearch() }
+                        .onSubmit { updateProjectSearch(preview: false) }
 
                     TextField(preferences.tr("Chuỗi thay thế (tùy chọn)...", "Replacement text (optional)..."), text: $projectSearch.replaceQuery)
                         .textFieldStyle(.roundedBorder)
@@ -71,25 +71,28 @@ extension EditorProToolsSheet {
 
                     HStack(spacing: 8) {
                         IDEPillButton(prominence: .prominent, tint: .accentColor) {
-                            runProjectSearch()
+                            updateProjectSearch(preview: false)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "magnifyingglass")
                                 Text(preferences.tr("Tìm kiếm", "Search"))
                             }
                         }
-                        .disabled(projectSearch.searchQuery.isEmpty)
+                        .disabled(projectSearch.searchQuery.isEmpty || isApplyingReplace)
 
                         IDEPillButton(prominence: .secondary, tint: .orange) {
-                            runProjectReplacePreview()
+                            updateProjectSearch(preview: true)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.left.arrow.right")
                                 Text(preferences.tr("Xem trước Diff", "Preview Replace"))
                             }
                         }
-                        .disabled(projectSearch.searchQuery.isEmpty)
+                        .disabled(projectSearch.searchQuery.isEmpty || isApplyingReplace)
 
+                        if projectSearch.isSearching {
+                            ProgressView().accessibilityLabel(preferences.tr("Đang tìm kiếm", "Searching"))
+                        }
                         Spacer()
                     }
                 }

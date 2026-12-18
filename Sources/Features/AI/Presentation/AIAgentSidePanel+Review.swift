@@ -154,7 +154,7 @@ extension AIAgentSidePanel {
     // MARK: - 10. Smart Apply, Code Snippet Runner & Markdown Export
 
     func handleSmartApplyCode(language: String, code: String) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -276,7 +276,7 @@ extension AIAgentSidePanel {
     }
 
     func handleRunCodeSnippet(language: String, code: String) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !isRunningCodeSnippet else {
@@ -298,7 +298,7 @@ extension AIAgentSidePanel {
                 }.value
                 let cleanOut = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 let previewLine = cleanOut.components(separatedBy: .newlines).first ?? cleanOut
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 statusNotice = "SQLite: \(String(previewLine.prefix(120)))"
                 activeAlert = .notice(
                     title: result.failed
@@ -359,7 +359,7 @@ extension AIAgentSidePanel {
                 ? preferences.tr("(Không có đầu ra)", "(No output)")
                 : cleanOut
             let firstLine = displayOutput.components(separatedBy: .newlines).first ?? displayOutput
-            guard !BiometricVaultService.shared.isLocked else { return }
+            guard !appInteractions.isLocked() else { return }
             statusNotice = "\(resolvedLang.shortBadgeName) (\(result.durationMs)ms): \(String(firstLine.prefix(110)))"
             activeAlert = .notice(
                 title: "\(resolvedLang.shortBadgeName) · \(result.backend) (\(result.durationMs)ms)",

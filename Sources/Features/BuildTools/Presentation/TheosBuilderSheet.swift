@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 public struct TheosBuilderSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var theosService: TheosBuildService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var sshService: SSHWorkspaceService
@@ -470,9 +471,9 @@ public struct TheosBuilderSheet: View {
             .onDisappear {
                 guard let action = pendingDismissAction else { return }
                 pendingDismissAction = nil
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    guard !BiometricVaultService.shared.isLocked else { return }
+                    guard !appInteractions.isLocked() else { return }
                     action()
                 }
             }

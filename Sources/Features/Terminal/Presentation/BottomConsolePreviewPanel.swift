@@ -229,6 +229,7 @@ private enum WebDevToolsTab: String, CaseIterable, Identifiable {
 }
 
 public struct BottomConsolePreviewPanel: View {
+    @Environment(\.appInteractions) var appInteractions
     @Binding var selectedTab: BottomPanelTab
     @Binding var detent: BottomPanelDetent
     @ObservedObject var runner: CodeRunnerService
@@ -677,7 +678,7 @@ public struct BottomConsolePreviewPanel: View {
                 selectedPreviewPort = nil
             }
             if tunnels.isEmpty {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                appInteractions.keepTunnelAlive(false)
             }
             syncLivePreviewTelemetry()
         }
@@ -733,16 +734,16 @@ public struct BottomConsolePreviewPanel: View {
     }
 
     private func openCurrentPreviewInSafari() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         if let tunnelPort = selectedPreviewPort {
             let tunnelActive = sshService.isConnected && sshService.activeTunnels.contains(where: { $0.localPort == tunnelPort })
             guard tunnelActive else {
-                AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(false)
+                appInteractions.keepTunnelAlive(false)
                 selectedPreviewPort = nil
                 return
             }
             guard let url = URL(string: "http://127.0.0.1:\(tunnelPort)") else { return }
-            AudioKeepAliveCoordinator.shared.setSSHTunnelKeepAlive(preferences.keepServerInBackground)
+            appInteractions.keepTunnelAlive(preferences.keepServerInBackground)
             UIApplication.shared.open(url)
             return
         }

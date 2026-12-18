@@ -173,7 +173,7 @@ extension GitProStudioSheet {
                                let host = url.host?.lowercased(),
                                host == "gist.github.com" || host == "github.com" {
                                 Button {
-                                    guard !BiometricVaultService.shared.isLocked else { return }
+                                    guard !appInteractions.isLocked() else { return }
                                     UIApplication.shared.open(url)
                                 } label: {
                                     Image(systemName: "safari")

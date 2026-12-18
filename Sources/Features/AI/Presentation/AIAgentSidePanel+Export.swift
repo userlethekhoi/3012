@@ -101,7 +101,7 @@ extension AIAgentSidePanel {
     }
 
     private func presentMarkdownShareSheet(fileURL: URL, attempt: Int = 0) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
         guard let rootVC = activeScene?.windows.first(where: \.isKeyWindow)?.rootViewController
@@ -115,12 +115,12 @@ extension AIAgentSidePanel {
         if topVC.presentedViewController != nil || topVC.isBeingDismissed || topVC.isBeingPresented {
             guard attempt < 3 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 presentMarkdownShareSheet(fileURL: fileURL, attempt: attempt + 1)
             }
             return
         }
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activityVC.popoverPresentationController {
             popover.sourceView = topVC.view
@@ -412,7 +412,7 @@ extension AIAgentSidePanel {
         checkpointIDs: [UUID],
         originSessionID: UUID?
     ) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard aiService.activeSessionID == originSessionID else { return }
         guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
             statusNotice = preferences.tr(
@@ -426,14 +426,14 @@ extension AIAgentSidePanel {
         let originRoot = workspace.rootURL
         let originCanon = WorkspaceManager.canonicalPath(originRoot)
         Task {
-            guard !BiometricVaultService.shared.isLocked,
+            guard !appInteractions.isLocked(),
                   WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon,
                   aiService.activeSessionID == originSessionID else {
                 return
             }
             var restoredIDs: [UUID] = []
             for cpID in checkpointIDs {
-                guard !BiometricVaultService.shared.isLocked,
+                guard !appInteractions.isLocked(),
                       WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
@@ -446,7 +446,7 @@ extension AIAgentSidePanel {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
                     }
-                    guard !BiometricVaultService.shared.isLocked else { return }
+                    guard !appInteractions.isLocked() else { return }
                     queueOrPresentNoticeAlert(
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: preferences.tr(
@@ -463,7 +463,7 @@ extension AIAgentSidePanel {
                     if !restoredIDs.isEmpty {
                         reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)
                     }
-                    guard !BiometricVaultService.shared.isLocked else { return }
+                    guard !appInteractions.isLocked() else { return }
                     let msg = preferences.tr(
                         "Không thể khôi phục một checkpoint (chưa lưu được tab hoặc dự án đang bận). Đã hủy Time-Travel để giữ nguyên lịch sử.",
                         "Could not restore a checkpoint (unsaved tab or project busy). Time-Travel aborted to preserve chat history."
@@ -479,7 +479,7 @@ extension AIAgentSidePanel {
                 }
                 restoredIDs.append(cpID)
             }
-            guard !BiometricVaultService.shared.isLocked,
+            guard !appInteractions.isLocked(),
                   WorkspaceManager.canonicalPath(workspace.rootURL) == originCanon else {
                 if !restoredIDs.isEmpty {
                     reconcilePendingEditsAfterCheckpointRestore(restoredCheckpointIDs: restoredIDs, root: originRoot)

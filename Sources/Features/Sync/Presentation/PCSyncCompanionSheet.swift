@@ -141,6 +141,7 @@ public struct PendingSyncPairingProposal: Identifiable, Equatable, Sendable {
 }
 
 public struct PCSyncCompanionSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject private var pcSync: PCSyncService
     @ObservedObject private var workspace: WorkspaceManager
     @ObservedObject private var preferences: EditorPreferences
@@ -405,7 +406,7 @@ public struct PCSyncCompanionSheet: View {
 
                 HStack(spacing: 10) {
                     IDEActionButton(prominence: .prominent, tint: .orange, fullWidth: true, compact: true) {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         let rawURL = proposal.rawPairingURL
                         pendingPairingProposal = nil
                         if pcSync.applyPairingString(rawURL) {

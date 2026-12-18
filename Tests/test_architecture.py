@@ -33,6 +33,16 @@ class ArchitectureTests(unittest.TestCase):
         for path in SOURCES.rglob("*.swift"):
             self.assertLessEqual(len(path.read_text(encoding="utf8").splitlines()), 2000, str(path))
 
+    def test_view_models_have_no_concrete_service_dependencies(self):
+        for path in SOURCES.rglob("*ViewModel.swift"):
+            body = path.read_text(encoding="utf8")
+            self.assertNotRegex(body, r"\b(?:WorkspaceManager|\w+Service|\w+Coordinator)\b", str(path))
+
+    def test_view_actions_do_not_call_service_singletons(self):
+        for path in SOURCES.glob("Features/*/Presentation/**/*.swift"):
+            body = path.read_text(encoding="utf8")
+            self.assertNotRegex(body, r"\b\w+(?:Service|Coordinator|Presenter)\.shared\.", str(path))
+
     def test_existing_user_storage(self):
         project = (ROOT / "project.yml").read_text(encoding="utf8")
         self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012\n", project)

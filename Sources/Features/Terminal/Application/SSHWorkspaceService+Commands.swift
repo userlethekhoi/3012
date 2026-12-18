@@ -226,6 +226,14 @@ extension SSHWorkspaceService {
     }
 
     /// Runs `git` on the connected SSH VPS with an ephemeral 0700 `GIT_ASKPASS` script fed via stdin and deleted cleanly via `trap`.
+    /// Resolve credentials only when dispatching, outside the terminal UI.
+    func runTerminalGit(_ arguments: [String]) async -> (exitCode: Int, output: String) {
+        await executeGitCommandOnVPS(
+            arguments, in: currentRemoteDirectory,
+            githubToken: GitHubAccountService.shared.activeToken
+        )
+    }
+
     public func executeGitCommandOnVPS(_ gitArgs: [String], in remoteDir: String, githubToken: String? = nil, timeoutSeconds: Int = 120) async -> (exitCode: Int, output: String) {
         guard let client = sshClient else {
             return (1, "Chưa kết nối SSH tới VPS.")

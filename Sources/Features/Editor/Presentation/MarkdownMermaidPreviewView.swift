@@ -4,6 +4,7 @@ import UIKit
 import WebKit
 
 public struct MarkdownMermaidPreviewView: UIViewRepresentable {
+    @Environment(\.appInteractions) var appInteractions
     public let markdown: String
     public let palette: IDEColorPalette
     public let baseDirectoryURL: URL?
@@ -86,7 +87,9 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator()
+        let coordinator = Coordinator()
+        coordinator.interactions = appInteractions
+        return coordinator
     }
 
     public func makeUIView(context: Context) -> WKWebView {
@@ -133,6 +136,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
 
     @MainActor
     public final class Coordinator: NSObject, WKNavigationDelegate {
+        var interactions = AppInteractions.live
         var lastMarkdown: String? = nil
         var lastPalette: IDEColorPalette? = nil
         var lastBaseURL: URL? = nil
@@ -240,7 +244,7 @@ public struct MarkdownMermaidPreviewView: UIViewRepresentable {
                let url = navigationAction.request.url,
                AgentToolkitV3Core.isAllowedAgentHTTPURL(url.absoluteString, allowedLiveServerPort: nil) {
                 Task { @MainActor in
-                    guard !BiometricVaultService.shared.isLocked else { return }
+                    guard !self.interactions.isLocked() else { return }
                     UIApplication.shared.open(url)
                 }
                 decisionHandler(.cancel, preferences)

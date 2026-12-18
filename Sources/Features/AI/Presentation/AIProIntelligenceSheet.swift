@@ -9,6 +9,7 @@ import UIKit
 /// - Tab 2: Local BM25 Semantic Search, Call Graph (#1), Next-Edit Predictor (#3) & Workspace Rules (#4)
 /// - Tab 3: Token, Cost & Daily Quota Telemetry (#6)
 public struct AIProIntelligenceSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var orchestrator: MultiAgentOrchestratorService
     @ObservedObject var aiService: AIAgentService
@@ -517,7 +518,7 @@ public struct AIProIntelligenceSheet: View {
 
             HStack(spacing: 8) {
                 IDEPillButton(prominence: .secondary, tint: .purple) {
-                    NativeDocumentPickerPresenter.shared.presentPhotoLibraryPicker(maxCount: 1) { images in
+                    appInteractions.documents().presentPhotoLibraryPicker(maxCount: 1) { images in
                         if let first = images.first {
                             selectedDesignImage = first
                         }

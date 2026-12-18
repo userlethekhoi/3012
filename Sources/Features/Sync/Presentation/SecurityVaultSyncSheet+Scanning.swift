@@ -9,7 +9,14 @@ extension SecurityVaultSyncSheet {
     func runWorkspaceSecretScan() {
         errorNotice = nil
         actionNotice = nil
-        scanner.scan(workspace: workspace) { outcome in
+        let root = workspace.rootURL
+        let canonical = WorkspaceManager.canonicalPath(root)
+        scanner.scan(operation: {
+            SecurityVaultScannerHelper.scanWorkspace(root: root, rootCanon: canonical)
+        }, isCurrent: { [weak workspace] in
+            guard let workspace else { return false }
+            return WorkspaceManager.canonicalPath(workspace.rootURL) == canonical
+        }) { outcome in
             if outcome.findings.isEmpty {
                 actionNotice = L10n.tr(
                     "Quét xong \(outcome.scannedFileCount) tệp — không phát hiện secret.",

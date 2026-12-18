@@ -5,6 +5,7 @@ import SwiftUI
 import UIKit
 
 public struct EcosystemMarketplaceSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var aiService: AIAgentService

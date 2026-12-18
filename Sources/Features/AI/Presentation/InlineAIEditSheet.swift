@@ -46,6 +46,7 @@ private struct InlineAIEditWorkspaceAcceptBar: View {
 /// Cursor-style `Cmd+K` Inline AI Edit sheet: shows the exact selected code (or block around cursor),
 /// generates a surgical replacement with live BoundedLineDiff preview, and applies it Undo-safely.
 public struct InlineAIEditSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var aiService: AIAgentService
     @ObservedObject var preferences: EditorPreferences
@@ -206,7 +207,7 @@ public struct InlineAIEditSheet: View {
 
     @MainActor
     private func validateLiveTargetState(requireSnippetMatch: Bool) -> String? {
-        if BiometricVaultService.shared.isLocked {
+        if appInteractions.isLocked() {
             return preferences.tr(
                 "Ứng dụng đang khóa sinh trắc học — mở khóa trước khi gửi hoặc áp dụng bản sửa AI.",
                 "App is locked by Biometric Vault — unlock before sending or applying AI edits."

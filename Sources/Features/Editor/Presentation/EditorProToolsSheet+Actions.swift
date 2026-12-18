@@ -89,36 +89,33 @@ extension EditorProToolsSheet {
         cachedSafeRelativePaths = WorkspaceSearchSource(workspace: workspace).collectAllSafeRelativePaths()
     }
 
-    private func updateProjectSearch(preview: Bool) {
+    func updateProjectSearch(preview: Bool) {
+        guard !isApplyingReplace, !appInteractions.isLocked() else { return }
+        errorNotice = nil
+        actionNotice = nil
         let source = WorkspaceSearchSource(workspace: workspace)
-        projectSearch.update(
-            root: WorkspaceManager.canonicalPath(workspace.rootURL),
-            files: source.collectSafeWorkspaceTextFiles(),
-            preview: preview
-        )
-    }
-
-    func runProjectSearch() {
-        errorNotice = nil
-        updateProjectSearch(preview: false)
-        actionNotice = preferences.tr(
-            "Tìm thấy \(projectSearch.searchMatches.count) dòng khớp.",
-            "Found \(projectSearch.searchMatches.count) matching lines."
-        )
-    }
-
-    func runProjectReplacePreview() {
-        errorNotice = nil
-        updateProjectSearch(preview: true)
-        actionNotice = preferences.tr(
-            "Xem trước thay thế trên \(projectSearch.replacePreviews.count) file.",
-            "Prepared replace preview for \(projectSearch.replacePreviews.count) files."
-        )
+        projectSearch.start(root: source.root, preview: preview, load: {
+            source.collectSafeWorkspaceTextFiles()
+        }, isCurrent: {
+            !appInteractions.isLocked() && WorkspaceManager.canonicalPath(workspace.rootURL) == source.root
+        }) {
+            if preview {
+                actionNotice = preferences.tr(
+                    "Xem trước thay thế trên \(projectSearch.replacePreviews.count) file.",
+                    "Prepared replace preview for \(projectSearch.replacePreviews.count) files."
+                )
+            } else {
+                actionNotice = preferences.tr(
+                    "Tìm thấy \(projectSearch.searchMatches.count) dòng khớp.",
+                    "Found \(projectSearch.searchMatches.count) matching lines."
+                )
+            }
+        }
     }
 
     @MainActor
     func applySelectedReplacementsWithCheckpoint() async {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !isApplyingReplace else { return }
         let currentRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         guard !projectSearch.capturedWorkspaceRoot.isEmpty, currentRootCanon == projectSearch.capturedWorkspaceRoot else {

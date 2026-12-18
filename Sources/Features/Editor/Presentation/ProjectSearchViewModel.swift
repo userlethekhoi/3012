@@ -3,7 +3,7 @@ import Foundation
 
 @MainActor
 final class ProjectSearchViewModel: ObservableObject {
-    struct CachedReplaceDiff {
+    struct CachedReplaceDiff: Sendable {
         let lines: [String]
         let addedCount: Int
         let removedCount: Int
@@ -29,47 +29,111 @@ final class ProjectSearchViewModel: ObservableObject {
     }
 
     func resetWorkspace() {
+        cancel()
         clearResults()
         expandedPreviewPaths.removeAll()
         capturedWorkspaceRoot = ""
     }
 
-    func update(root: String, files: [(path: String, content: String)], preview: Bool) {
-        capturedWorkspaceRoot = root
-        searchMatches = ProjectSearchReplaceCore.search(
-            files: files,
-            query: searchQuery,
-            isRegex: isRegexSearch,
-            caseSensitive: isCaseSensitive,
-            globPattern: globPattern,
-            maxMatches: 400
-        )
-        guard preview else {
-            replacePreviews = []
-            cachedReplaceDiffs = [:]
-            selectedReplacePaths.removeAll()
-            return
+    @Published private(set) var isSearching = false
+    private var pending: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    func cancel() {
+        generation &+= 1
+        pending?.cancel()
+        pending = nil
+        isSearching = false
+    }
+
+    @discardableResult
+    func start(
+        root: String,
+        preview: Bool,
+        load: @escaping @Sendable () -> [(path: String, content: String)],
+        isCurrent: @escaping @MainActor () -> Bool,
+        completion: @escaping @MainActor () -> Void = {}
+    ) -> Task<Void, Never> {
+        cancel()
+        clearResults()
+        let ticket = generation
+        let request = Request(searchQuery: searchQuery, replaceQuery: replaceQuery,
+                              globPattern: globPattern, isRegexSearch: isRegexSearch,
+                              isCaseSensitive: isCaseSensitive, preview: preview)
+        isSearching = true
+        let task = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .userInitiated) {
+                request.evaluate(files: load())
+            }
+            let output = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, generation == ticket else { return }
+            pending = nil
+            isSearching = false
+            guard !Task.isCancelled, let output, isCurrent(),
+                  searchQuery == request.searchQuery, replaceQuery == request.replaceQuery,
+                  globPattern == request.globPattern, isRegexSearch == request.isRegexSearch,
+                  isCaseSensitive == request.isCaseSensitive else { return }
+            capturedWorkspaceRoot = root
+            searchMatches = output.matches
+            replacePreviews = output.previews
+            cachedReplaceDiffs = output.diffs
+            selectedReplacePaths = Set(output.previews.prefix(100).map(\.filePath))
+            completion()
         }
-        let previews = ProjectSearchReplaceCore.previewReplace(
-            files: files,
-            query: searchQuery,
-            replacement: replaceQuery,
-            isRegex: isRegexSearch,
-            caseSensitive: isCaseSensitive,
-            globPattern: globPattern
-        )
-        replacePreviews = previews
-        var diffs: [String: CachedReplaceDiff] = [:]
-        diffs.reserveCapacity(previews.count)
-        for preview in previews {
-            let computed = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent)
-            diffs[preview.filePath] = CachedReplaceDiff(
-                lines: computed.0,
-                addedCount: computed.1,
-                removedCount: computed.2
+        pending = task
+        return task
+    }
+
+    private struct Output: Sendable {
+        let matches: [ProjectSearchMatch]
+        let previews: [ProjectReplacePreview]
+        let diffs: [String: CachedReplaceDiff]
+    }
+
+    private struct Request: Sendable {
+        let searchQuery: String
+        let replaceQuery: String
+        let globPattern: String
+        let isRegexSearch: Bool
+        let isCaseSensitive: Bool
+        let preview: Bool
+
+        func evaluate(files: [(path: String, content: String)]) -> Output? {
+            let matches = ProjectSearchReplaceCore.search(
+                files: files,
+                query: searchQuery,
+                isRegex: isRegexSearch,
+                caseSensitive: isCaseSensitive,
+                globPattern: globPattern,
+                maxMatches: 400
             )
+            guard preview else { return Output(matches: matches, previews: [], diffs: [:]) }
+            if Task.isCancelled { return nil }
+            let previews = ProjectSearchReplaceCore.previewReplace(
+                files: files,
+                query: searchQuery,
+                replacement: replaceQuery,
+                isRegex: isRegexSearch,
+                caseSensitive: isCaseSensitive,
+                globPattern: globPattern
+            )
+            var diffs: [String: CachedReplaceDiff] = [:]
+            diffs.reserveCapacity(previews.count)
+            for preview in previews {
+                if Task.isCancelled { return nil }
+                let computed = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent)
+                diffs[preview.filePath] = CachedReplaceDiff(
+                    lines: computed.0,
+                    addedCount: computed.1,
+                    removedCount: computed.2
+                )
+            }
+            return Output(matches: matches, previews: previews, diffs: diffs)
         }
-        cachedReplaceDiffs = diffs
-        selectedReplacePaths = Set(previews.prefix(100).map(\.filePath))
     }
 }

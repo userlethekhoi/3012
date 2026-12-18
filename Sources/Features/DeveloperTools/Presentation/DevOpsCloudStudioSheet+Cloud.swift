@@ -192,7 +192,7 @@ extension DevOpsCloudStudioSheet {
                    CloudDeployCore.isSafePublicHTTPSURL(urlStr),
                    let previewURL = URL(string: urlStr) {
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         UIApplication.shared.open(previewURL)
                     } label: {
                         Label(L10n.tr("Mở Preview", "Open Preview"), systemImage: "safari")

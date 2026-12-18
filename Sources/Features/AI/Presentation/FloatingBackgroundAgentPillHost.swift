@@ -73,6 +73,7 @@ struct FloatingBackgroundAgentPillHost: View {
 }
 
 private struct FloatingBackgroundAgentPill: View {
+    @Environment(\.appInteractions) var appInteractions
     let needsApproval: Bool
     let statusText: String
     let todoBadgeText: String?
@@ -113,7 +114,7 @@ private struct FloatingBackgroundAgentPill: View {
             }
 
             Button {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 onOpen()
             } label: {
                 Text(isVietnamese ? "Mở" : "Open")
@@ -127,7 +128,7 @@ private struct FloatingBackgroundAgentPill: View {
             .buttonStyle(.plain)
 
             Button {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 onStop()
             } label: {
                 Image(systemName: "stop.fill")

@@ -118,10 +118,7 @@ public enum AIProviderClient {
         }
     }
 
-    private static let placeholderRegex: NSRegularExpression = {
-        // Pattern is a compile-time constant and cannot fail.
-        try! NSRegularExpression(pattern: #"\{\{[a-z_]+\}\}"#)
-    }()
+    private static let placeholderRegex = try? NSRegularExpression(pattern: #"\{\{[a-z_]+\}\}"#)
 
     static let rfc3986Unreserved: CharacterSet = {
         var set = CharacterSet.alphanumerics
@@ -132,6 +129,7 @@ public enum AIProviderClient {
     static func substitutePlaceholders(in template: String, values: [String: String]) -> String {
         let ns = template as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
+        guard let placeholderRegex else { return template }
         let matches = placeholderRegex.matches(in: template, range: fullRange)
         guard !matches.isEmpty else { return template }
 

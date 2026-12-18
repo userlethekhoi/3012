@@ -1,3 +1,4 @@
+import WorkspaceKit
 import Combine
 import Darwin
 import Foundation
@@ -60,10 +61,16 @@ extension MainIDEWorkspaceView {
         textOverride: String? = nil,
         cursorOverride: Int? = nil
     ) {
-        metrics.update(
-            workspace: workspace, vaultService: vaultService, immediate: immediate,
-            textOverride: textOverride, cursorOverride: cursorOverride
-        )
+        let active = vaultService.isLocked ? nil : workspace.activeTab
+        let input = active.map {
+            EditorMetricsViewModel.Input(
+                id: $0.id, content: textOverride ?? $0.content,
+                cursor: cursorOverride ?? $0.selectedRangeLocation, readOnly: $0.isReadOnlyLargeFile
+            )
+        }
+        metrics.update(input: input, immediate: immediate) { [weak workspace, weak vaultService] id in
+            vaultService?.isLocked == false && workspace?.activeTabID == id
+        }
     }
 
     func applyCompletionCandidate(_ item: CompletionCandidate) {
@@ -153,11 +160,11 @@ extension MainIDEWorkspaceView {
     func mergedHighlightedRanges(for tab: OpenTab) -> [HighlightedRange] {
         let docLen = (tab.content as NSString).length
         var ranges = intelligence.makeRunestoneHighlightedRanges(enabled: preferences.enableLiveDiagnostics).filter {
-            $0.range.location >= 0 && $0.range.length > 0 && $0.range.upperBound <= docLen
+            EditorTextRange.contains($0.range, in: docLen) && $0.range.length > 0
         }
         guard showInlineFindBar, !findMatchRanges.isEmpty else { return ranges }
         for (idx, range) in findMatchRanges.enumerated() {
-            guard range.location >= 0, range.length > 0, range.upperBound <= docLen else { continue }
+            guard EditorTextRange.contains(range, in: docLen) && range.length > 0 else { continue }
             let isCurrent = (idx == currentFindMatchIndex)
             let color = isCurrent
                 ? UIColor.systemOrange.withAlphaComponent(0.48)
@@ -261,7 +268,7 @@ extension MainIDEWorkspaceView {
         let targetRange = findMatchRanges[currentFindMatchIndex]
         let nsText = tab.content as NSString
         let docLen = nsText.length
-        guard targetRange.location >= 0, targetRange.upperBound <= docLen else {
+        guard EditorTextRange.contains(targetRange, in: docLen) else {
             recomputeFindMatches(jumpToFirst: false)
             return
         }

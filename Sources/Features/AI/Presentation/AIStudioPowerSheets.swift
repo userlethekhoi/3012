@@ -12,6 +12,7 @@ struct AIAnnotatedImageUpdate: Equatable {
 // MARK: - 1. Image Annotator Sheet (Freehand / Oval / Rectangle)
 
 struct AIImageAnnotatorSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     private enum Tool: String, CaseIterable, Identifiable, Sendable {
         case freehand
         case circle
@@ -319,7 +320,7 @@ struct AIImageAnnotatorSheet: View {
                 ForEach(Tool.allCases) { tool in
                     let isSelected = selectedTool == tool
                     Button {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         commitActiveStrokeIfNeeded()
                         selectedTool = tool
                     } label: {
@@ -348,7 +349,7 @@ struct AIImageAnnotatorSheet: View {
                 ForEach(SwatchColor.allCases) { swatch in
                     let isSelected = selectedColor == swatch
                     Button {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         commitActiveStrokeIfNeeded()
                         selectedColor = swatch
                     } label: {
@@ -383,7 +384,7 @@ struct AIImageAnnotatorSheet: View {
                     isDisabled: strokes.isEmpty || isSaving,
                     accessibilityLabel: isVietnamese ? "Hoàn tác nét cuối" : "Undo Last Stroke"
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     if !strokes.isEmpty {
                         strokes.removeLast()
                     }
@@ -402,7 +403,7 @@ struct AIImageAnnotatorSheet: View {
                     isDisabled: !hasAnyStrokes || isSaving,
                     accessibilityLabel: isVietnamese ? "Xoá tất cả nét vẽ" : "Clear All Strokes"
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     strokes.removeAll()
                     activeStroke = nil
                 }
@@ -426,7 +427,7 @@ struct AIImageAnnotatorSheet: View {
     private func saveAnnotatedImage() {
         guard let baseImage, !isSaving else { return }
         commitActiveStrokeIfNeeded()
-        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+        appInteractions.lightHaptic()
         if strokes.isEmpty {
             onSave(attachment)
             return
@@ -668,6 +669,7 @@ struct AIImageAnnotatorSheet: View {
 // MARK: - 2. Full-Screen Code Canvas Sheet
 
 struct AICodeCanvasSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     let language: String
     let code: String
     let activeFileName: String?
@@ -824,7 +826,7 @@ struct AICodeCanvasSheet: View {
                 height: 24,
                 horizontalPadding: 8
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 wrapLines.toggle()
             }
 
@@ -938,7 +940,7 @@ struct AICodeCanvasSheet: View {
                     height: 30,
                     horizontalPadding: 11
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     UIPasteboard.general.string = code
                     didCopy = true
                     Task { @MainActor in
@@ -958,7 +960,7 @@ struct AICodeCanvasSheet: View {
                         height: 30,
                         horizontalPadding: 11
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onInsertInEditor(code)
                         didInsert = true
                         Task { @MainActor in
@@ -979,7 +981,7 @@ struct AICodeCanvasSheet: View {
                         height: 30,
                         horizontalPadding: 12
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onSmartApply(language, code)
                         didSmartApply = true
                         Task { @MainActor in
@@ -998,7 +1000,7 @@ struct AICodeCanvasSheet: View {
                         height: 30,
                         horizontalPadding: 11
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onRunCode(language, code)
                     }
                 }
@@ -1013,6 +1015,7 @@ struct AICodeCanvasSheet: View {
 // MARK: - 3. Persistent Global & Project AI Memory Manager Sheet
 
 struct AIMemoryManagerSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     let workspaceRoot: URL?
     let palette: IDEColorPalette
     let isVietnamese: Bool
@@ -1172,7 +1175,7 @@ struct AIMemoryManagerSheet: View {
                 height: 28,
                 horizontalPadding: 10
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 StudioKeyboardDismiss.dismiss()
                 if let preflightError = onBeforeRulesSync?() {
                     syncBanner = (true, preflightError)
@@ -1350,7 +1353,7 @@ struct AIMemoryManagerSheet: View {
     ) -> some View {
         let isSelected = selectedScope == scope
         return Button {
-            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            appInteractions.lightHaptic()
             selectedScope = scope
             if scope == .global || workspaceRoot != nil {
                 newMemoryScope = scope
@@ -1454,7 +1457,7 @@ struct AIMemoryManagerSheet: View {
                         ) {
                             editValidationError = localizedMemoryError(error)
                         } else {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             editingItemID = nil
                             editValidationError = nil
                             StudioKeyboardDismiss.dismiss()
@@ -1496,7 +1499,7 @@ struct AIMemoryManagerSheet: View {
                         isOn: Binding(
                             get: { item.isEnabled },
                             set: { _ in
-                                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                                appInteractions.lightHaptic()
                                 memoryService.toggleMemory(id: item.id)
                             }
                         )
@@ -1530,7 +1533,7 @@ struct AIMemoryManagerSheet: View {
                         height: 24,
                         horizontalPadding: 8
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         memoryService.deleteMemory(id: item.id)
                     }
                 }
@@ -1593,7 +1596,7 @@ struct AIMemoryManagerSheet: View {
         ) {
             validationError = localizedMemoryError(error)
         } else {
-            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+            appInteractions.lightHaptic()
             newMemoryText = ""
             validationError = nil
             selectedScope = targetScope

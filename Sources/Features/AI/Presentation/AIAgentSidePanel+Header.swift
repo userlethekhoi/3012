@@ -22,7 +22,7 @@ extension AIAgentSidePanel {
                 accessibilityLabel: preferences.tr("Lịch sử đoạn chat", "Chat History")
             ) {
                 guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 dismissKeyboard()
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
                     showHistoryDrawer.toggle()
@@ -50,7 +50,7 @@ extension AIAgentSidePanel {
                     accessibilityLabel: preferences.tr("Đoạn chat mới", "New Chat")
                 ) {
                     guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     startFreshChat()
                 }
 
@@ -89,7 +89,7 @@ extension AIAgentSidePanel {
                         ? preferences.tr("Thu nhỏ (Agent tiếp tục chạy ngầm)", "Minimize (Agent continues in background)")
                         : preferences.tr("Quay lại trình soạn thảo Code", "Return to Code Editor")
                 ) {
-                    AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                    appInteractions.lightHaptic()
                     dismissKeyboard()
                     onClose()
                 }

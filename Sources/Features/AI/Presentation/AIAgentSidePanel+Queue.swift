@@ -63,7 +63,7 @@ extension AIAgentSidePanel {
                 horizontalPadding: 8,
                 isDisabled: isApplyingEdits
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 applyEditsSafely(edits, messageID: messageID)
             }
 
@@ -341,7 +341,7 @@ extension AIAgentSidePanel {
                 height: 24,
                 horizontalPadding: 8
             ) {
-                AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                appInteractions.lightHaptic()
                 dismissKeyboard()
                 if crossesBoundary {
                     activeAlert = .confirmQuotaFallbackCrossBoundary(rec)

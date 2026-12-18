@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct CommandPaletteSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
     var commands: [(title: String, icon: String, action: () -> Void)]
@@ -68,9 +69,9 @@ public struct CommandPaletteSheet: View {
             .onDisappear {
                 guard let action = pendingDismissAction else { return }
                 pendingDismissAction = nil
-                guard !BiometricVaultService.shared.isLocked else { return }
+                guard !appInteractions.isLocked() else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    guard !BiometricVaultService.shared.isLocked else { return }
+                    guard !appInteractions.isLocked() else { return }
                     action()
                 }
             }

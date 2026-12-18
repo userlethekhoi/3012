@@ -14,11 +14,7 @@ extension SwiftTermTerminalContainer.Coordinator {
     ) async {
         if parent.sshService.isConnected {
             let gitArgs = args.isEmpty ? ["status"] : args
-            let res = await parent.sshService.executeGitCommandOnVPS(
-                gitArgs,
-                in: parent.sshService.currentRemoteDirectory,
-                githubToken: GitHubAccountService.shared.activeToken
-            )
+            let res = await parent.sshService.runTerminalGit(gitArgs)
             let out = res.output.trimmingCharacters(in: .newlines)
             emit(out.isEmpty ? "(exit \(res.exitCode))\n" : out + "\n")
             return

@@ -231,7 +231,7 @@ extension EcosystemMarketplaceSheet {
                    ecosystemIsSafePublicHTTPSURL(urlStr),
                    let url = URL(string: urlStr) {
                     Button {
-                        guard !BiometricVaultService.shared.isLocked else { return }
+                        guard !appInteractions.isLocked() else { return }
                         UIApplication.shared.open(url, options: [:], completionHandler: nil)
                     } label: {
                         HStack(spacing: 3) {

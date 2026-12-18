@@ -6,6 +6,7 @@ import UIKit
 
 /// Interactive VS Code CodeSnap / Ray.so-style Code Preview & Retina PNG Export Studio.
 public struct CodeSnapPreviewSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     enum ExportActionKind {
         case copy
         case savePhotos

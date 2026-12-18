@@ -217,6 +217,7 @@ struct StudioAgentScrollTriggerView: View {
 /// 1-Line Collapsible Live Process Capsule (32pt height collapsed by default; expands to todos or plan steps).
 /// Observes ONLY `onDeviceAgent` so mid-run updates never redraw the chat timeline.
 struct StudioLiveProcessDock: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
     let fallbackPlan: AgentExecutionPlan?
     let theme: StudioAIChatTheme
@@ -293,7 +294,7 @@ struct StudioLiveProcessDock: View {
                 HStack(spacing: 7) {
                     Button {
                         guard isExpandable else { return }
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         withAnimation(.easeInOut(duration: 0.16)) {
                             isExpanded.toggle()
                         }
@@ -338,7 +339,7 @@ struct StudioLiveProcessDock: View {
 
                     if onDeviceAgent.isRunning {
                         Button {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             onStop()
                         } label: {
                             Image(systemName: "stop.fill")
@@ -480,7 +481,7 @@ struct StudioLiveProcessDock: View {
                             height: 26,
                             horizontalPadding: 11
                         ) {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             onExecutePlan(plan)
                         }
                         Spacer(minLength: 0)
@@ -530,6 +531,7 @@ struct StudioLiveProcessDock: View {
 
 /// Slim Floating Approval Dock directly above composer. Observes ONLY `onDeviceAgent`.
 struct StudioApprovalDock: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
     let theme: StudioAIChatTheme
     let isVietnamese: Bool
@@ -613,7 +615,7 @@ struct StudioApprovalDock: View {
                         height: 28,
                         horizontalPadding: 11
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         isPreviewExpanded = false
                         onDeviceAgent.resolvePendingApproval(.approveOnce)
                     }
@@ -626,7 +628,7 @@ struct StudioApprovalDock: View {
                             height: 28,
                             horizontalPadding: 10
                         ) {
-                            AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                            appInteractions.lightHaptic()
                             isPreviewExpanded = false
                             onDeviceAgent.resolvePendingApproval(.allowToolForSession)
                         }
@@ -639,7 +641,7 @@ struct StudioApprovalDock: View {
                         height: 28,
                         horizontalPadding: 10
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         isPreviewExpanded = false
                         onDeviceAgent.resolvePendingApproval(.deny)
                     }
@@ -657,7 +659,7 @@ struct StudioApprovalDock: View {
                         borderColor: theme.destructive.opacity(0.36),
                         accessibilityLabel: isVietnamese ? "Dừng Agent" : "Stop Agent Run"
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         isPreviewExpanded = false
                         onStopRun()
                     }
@@ -680,6 +682,7 @@ struct StudioApprovalDock: View {
 
 /// Slim 30pt Run Summary Micro-Bar shown after Agent edits files. Observes ONLY `onDeviceAgent`.
 struct StudioRunSummaryMicroBar: View {
+    @Environment(\.appInteractions) var appInteractions
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
     let theme: StudioAIChatTheme
     let isVietnamese: Bool
@@ -733,7 +736,7 @@ struct StudioRunSummaryMicroBar: View {
                         isLoading: isRollingBack,
                         isDisabled: isBusy || isApplyingCheckpoint
                     ) {
-                        AgentBackgroundCoordinator.shared.triggerLightHaptic()
+                        appInteractions.lightHaptic()
                         onUndoRun()
                     }
                 }

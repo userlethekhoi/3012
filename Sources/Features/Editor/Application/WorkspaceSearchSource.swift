@@ -1,8 +1,25 @@
 import Foundation
 
-@MainActor
-struct WorkspaceSearchSource {
-    let workspace: WorkspaceManager
+/// Capture open buffers on the main actor. Resolve paths and read disk on a worker.
+struct WorkspaceSearchSource: Sendable {
+    let root: String
+    private let urls: [URL]
+    private let buffers: [(url: URL, text: String)]
+
+    @MainActor
+    init(workspace: WorkspaceManager) {
+        root = WorkspaceManager.canonicalPath(workspace.rootURL)
+        urls = workspace.flattenFiles(in: workspace.fileTree)
+        buffers = workspace.openTabs.compactMap { $0.isReadOnlyLargeFile ? nil : ($0.fileURL, $0.content) }
+    }
+
+    private func relativePath(_ url: URL) -> String? {
+        let target = WorkspaceManager.canonicalPath(url)
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        guard target.hasPrefix(prefix) else { return nil }
+        let path = String(target.dropFirst(prefix.count))
+        return path.isEmpty ? nil : path
+    }
 
     static let binaryExtensions: Set<String> = [
         "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
@@ -17,23 +34,22 @@ struct WorkspaceSearchSource {
         maxBytesPerFile: Int = 512 * 1024
     ) -> [(path: String, content: String)] {
         var openTabMap: [String: String] = [:]
-        for tab in workspace.openTabs where !tab.isReadOnlyLargeFile {
-            guard let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
+        for tab in buffers {
+            guard let rel = relativePath(tab.url),
                   !AgentContextSecretGuard.isSensitivePath(rel) else {
                 continue
             }
-            openTabMap[rel] = tab.content
+            openTabMap[rel] = tab.text
         }
 
-        let urls = workspace.flattenFiles(in: workspace.fileTree)
         var results: [(path: String, content: String)] = []
         var seen: Set<String> = []
 
         for url in urls {
-            guard results.count < maxFiles else { break }
+            guard !Task.isCancelled, results.count < maxFiles else { break }
             let ext = url.pathExtension.lowercased()
             if Self.binaryExtensions.contains(ext) { continue }
-            guard let rel = workspace.relativePathIfInsideRoot(url),
+            guard let rel = relativePath(url),
                   !seen.contains(rel),
                   !AgentContextSecretGuard.isSensitivePath(rel) else {
                 continue
@@ -51,8 +67,8 @@ struct WorkspaceSearchSource {
     func collectAllSafeRelativePaths() -> [String] {
         var paths: [String] = []
         var seen: Set<String> = []
-        for url in workspace.flattenFiles(in: workspace.fileTree) {
-            guard let rel = workspace.relativePathIfInsideRoot(url),
+        for url in urls {
+            guard let rel = relativePath(url),
                   !AgentContextSecretGuard.isSensitivePath(rel) else {
                 continue
             }

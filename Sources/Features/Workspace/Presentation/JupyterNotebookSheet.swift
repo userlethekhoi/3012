@@ -7,6 +7,7 @@ import WebKit
 // MARK: - #13 Jupyter Notebook (.ipynb) Studio Sheet
 
 public struct JupyterNotebookSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var runner: CodeRunnerService
@@ -601,7 +602,7 @@ public struct JupyterNotebookSheet: View {
     }
 
     private func startNotebookRunAll() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !isExecutingNotebook else { return }
         notebookRunTask?.cancel()
         notebookRunTask = Task { @MainActor in
@@ -611,7 +612,7 @@ public struct JupyterNotebookSheet: View {
     }
 
     private func startNotebookCellRun(cellID: String) {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !isExecutingNotebook else { return }
         notebookRunTask?.cancel()
         notebookRunTask = Task { @MainActor in
@@ -622,7 +623,7 @@ public struct JupyterNotebookSheet: View {
 
     @MainActor
     private func runAllCodeCells() async {
-        guard !BiometricVaultService.shared.isLocked, !Task.isCancelled else { return }
+        guard !appInteractions.isLocked(), !Task.isCancelled else { return }
         guard !isExecutingNotebook else { return }
         let capturedRoot = capturedWorkspaceRoot.isEmpty
             ? WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -638,7 +639,7 @@ public struct JupyterNotebookSheet: View {
         let codeCellIDs = document.cells.filter { $0.kind == .code }.map(\.id)
         for cellID in codeCellIDs {
             guard !Task.isCancelled,
-                  !BiometricVaultService.shared.isLocked,
+                  !appInteractions.isLocked(),
                   WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
                   selectedRelativePath == capturedPath else {
                 break
@@ -649,7 +650,7 @@ public struct JupyterNotebookSheet: View {
 
     @MainActor
     private func runCodeCell(cellID: String) async {
-        guard !BiometricVaultService.shared.isLocked, !Task.isCancelled else { return }
+        guard !appInteractions.isLocked(), !Task.isCancelled else { return }
         guard runningCellID == nil else { return }
         let capturedRoot = capturedWorkspaceRoot.isEmpty
             ? WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -689,7 +690,7 @@ public struct JupyterNotebookSheet: View {
         )
 
         guard !Task.isCancelled,
-              !BiometricVaultService.shared.isLocked,
+              !appInteractions.isLocked(),
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot,
               selectedRelativePath == capturedPath,
               let currentIdx = document.cells.firstIndex(where: { $0.id == cell.id }) else {
@@ -703,7 +704,7 @@ public struct JupyterNotebookSheet: View {
     }
 
     private func saveNotebook() {
-        guard !BiometricVaultService.shared.isLocked else { return }
+        guard !appInteractions.isLocked() else { return }
         guard !selectedRelativePath.isEmpty, !isExecutingNotebook else { return }
         guard !workspace.isApplyingAgentCheckpoint else {
             errorBanner = preferences.tr("Đang áp dụng Checkpoint, vui lòng thử lưu lại sau.", "A checkpoint operation is in progress; please wait before saving.")

@@ -131,7 +131,7 @@ extension CodeSnapPreviewSheet {
                 try pngData.write(to: outURL, options: .atomic)
                 exportIsError = false
                 exportNotice = preferences.tr("Đang mở bảng chia sẻ PNG...", "Opening PNG Share Sheet...")
-                NativeDocumentPickerPresenter.shared.presentShareSheet(for: outURL)
+                appInteractions.documents().presentShareSheet(for: outURL)
             } catch {
                 exportIsError = true
                 exportNotice = preferences.tr("Lỗi xuất file: ", "Export error: ") + error.localizedDescription

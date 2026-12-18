@@ -7,6 +7,7 @@ import UIKit
 // MARK: - DevOps & Cloud Studio Sheet
 
 public struct DevOpsCloudStudioSheet: View {
+    @Environment(\.appInteractions) var appInteractions
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var sshService: SSHWorkspaceService

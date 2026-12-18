@@ -37,7 +37,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             return
         }
         Task { @MainActor in
-            guard !BiometricVaultService.shared.isLocked else { return }
+            guard !self.parent.appInteractions.isLocked() else { return }
             UIApplication.shared.open(url)
         }
     }
