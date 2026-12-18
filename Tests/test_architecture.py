@@ -29,6 +29,10 @@ class ArchitectureTests(unittest.TestCase):
         for path in domain + list(ROOT.glob("Modules/WorkspaceKit/Sources/**/*.swift")):
             self.assertNotRegex(path.read_text(encoding="utf8"), r"(?m)^\s*import (SwiftUI|UIKit)\b", str(path))
 
+    def test_swift_file_size(self):
+        for path in SOURCES.rglob("*.swift"):
+            self.assertLessEqual(len(path.read_text(encoding="utf8").splitlines()), 2000, str(path))
+
     def test_existing_user_storage(self):
         project = (ROOT / "project.yml").read_text(encoding="utf8")
         self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012\n", project)
