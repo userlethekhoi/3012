@@ -23,7 +23,7 @@ extension MainIDEWorkspaceView {
             } label: {
                 HStack(spacing: 3) {
                     if !isUltraNarrow {
-                        IDECodeMarkVector(size: isCompactPhone ? 18 : 22)
+                        IDECodeMarkVector(size: isCompactPhone ? 18 : 22, showTileBackground: false)
                     }
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "sidebar.left")

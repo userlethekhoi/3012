@@ -282,7 +282,7 @@ public struct LeftExplorerDrawer: View {
                 Button {
                     onOpenSettings()
                 } label: {
-                    IDECodeMarkVector(size: 26)
+                    IDECodeMarkVector(size: 26, showTileBackground: false)
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 10)
