@@ -6,6 +6,7 @@ import UIKit
 extension AIAgentSidePanel {
     // MARK: - Body
 
+    @ViewBuilder
     public var body: some View {
         let palette = preferences.activePalette
         let theme = StudioAIChatTheme.resolve(for: palette)
