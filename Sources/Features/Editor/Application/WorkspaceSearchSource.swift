@@ -68,6 +68,7 @@ struct WorkspaceSearchSource: Sendable {
         var paths: [String] = []
         var seen: Set<String> = []
         for url in urls {
+            if Task.isCancelled { return [] }
             guard let rel = relativePath(url),
                   !AgentContextSecretGuard.isSensitivePath(rel) else {
                 continue

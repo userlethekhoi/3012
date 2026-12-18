@@ -18,8 +18,8 @@ extension EditorProToolsSheet {
         let activeCursorLine = cachedCurrentLine
         let todoTags = ["ALL", "TODO", "FIXME", "HACK", "BUG", "NOTE"]
         let filteredTodos = selectedTodoTag == "ALL"
-            ? todoItems
-            : todoItems.filter { $0.tag == selectedTodoTag }
+            ? inventory.annotations
+            : inventory.annotations.filter { $0.tag == selectedTodoTag }
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -126,9 +126,9 @@ extension EditorProToolsSheet {
                         Text(preferences.tr("Trình duyệt TODO / FIXME / HACK", "TODO / FIXME / HACK Explorer"))
                             .font(.system(size: 13, weight: .bold))
                         Spacer()
+                        if inventory.scanning { ProgressView() }
                         IDEPillButton(prominence: .secondary, tint: .accentColor) {
-                            refreshTodos()
-                            actionNotice = preferences.tr("Đã quét lại \(todoItems.count) mục TODO/FIXME.", "Rescanned \(todoItems.count) annotations.")
+                            refreshTodos(showNotice: true)
                         } label: {
                             Text(preferences.tr("Quét lại", "Scan"))
                         }
@@ -137,7 +137,7 @@ extension EditorProToolsSheet {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(todoTags, id: \.self) { tag in
-                                let count = tag == "ALL" ? todoItems.count : todoItems.filter { $0.tag == tag }.count
+                                let count = tag == "ALL" ? inventory.annotations.count : inventory.annotations.filter { $0.tag == tag }.count
                                 let active = selectedTodoTag == tag
                                 Button {
                                     selectedTodoTag = tag

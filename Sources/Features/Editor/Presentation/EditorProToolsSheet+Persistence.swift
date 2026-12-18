@@ -41,9 +41,17 @@ extension EditorProToolsSheet {
         saveBookmarksForCurrentWorkspace()
     }
 
-    func refreshTodos() {
-        let files = WorkspaceSearchSource(workspace: workspace).collectSafeWorkspaceTextFiles()
-        todoItems = BookmarkAndTodoCore.scanTodos(in: files, maxItems: 300)
+    func refreshTodos(showNotice: Bool = false) {
+        let source = WorkspaceSearchSource(workspace: workspace)
+        inventory.refreshAnnotations(load: {
+            BookmarkAndTodoCore.scanTodos(in: source.collectSafeWorkspaceTextFiles(), maxItems: 300)
+        }, isCurrent: {
+            !appInteractions.isLocked() && WorkspaceManager.canonicalPath(workspace.rootURL) == source.root
+        }) { count in
+            if showNotice {
+                actionNotice = preferences.tr("Đã quét lại \(count) mục TODO/FIXME.", "Rescanned \(count) annotations.")
+            }
+        }
     }
 
     func todoTagColor(_ tag: String) -> Color {

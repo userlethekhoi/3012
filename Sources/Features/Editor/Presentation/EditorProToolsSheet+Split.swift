@@ -7,7 +7,7 @@ extension EditorProToolsSheet {
     // MARK: - Tab 3: Split Editor & File Viewers (#12, #13, #14)
 
     var splitAndViewersTab: some View {
-        let allSafeFiles = cachedSafeRelativePaths
+        let allSafeFiles = inventory.paths
         let notebookFiles = allSafeFiles.filter { $0.lowercased().hasSuffix(".ipynb") }
         let assetFiles = allSafeFiles.filter { path in
             let ext = (path as NSString).pathExtension.lowercased()

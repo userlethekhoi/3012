@@ -72,7 +72,7 @@ public struct EditorProToolsSheet: View {
     // Tab 1 — Bookmarks & TODOs (#11)
     @State var bookmarks: [CodeBookmark] = []
     @State var newBookmarkLabel: String = ""
-    @State var todoItems: [TodoAnnotationItem] = []
+    @StateObject var inventory = WorkspaceInventoryViewModel()
     @State var selectedTodoTag: String = "ALL"
 
     struct ResolvedInlineImage {
@@ -92,7 +92,6 @@ public struct EditorProToolsSheet: View {
     @State var cachedContentLines: [String] = []
     @State var thumbnailCache: [String: UIImage] = [:]
     @State var resolvedInlineImageCache: [String: ResolvedInlineImage] = [:]
-    @State var cachedSafeRelativePaths: [String] = []
     @State var vimMode: VimMode = .normal
     @State var vimLine: Int = 0
     @State var vimColumn: Int = 0
@@ -236,11 +235,14 @@ public struct EditorProToolsSheet: View {
                     refreshInlineThumbnails()
                 }
             }
-            .onDisappear { projectSearch.cancel() }
+            .onDisappear {
+                projectSearch.cancel()
+                inventory.stop()
+            }
             .onChange(of: workspace.rootURL) { _ in
                 projectSearch.resetWorkspace()
                 bookmarks = []
-                todoItems = []
+                inventory.reset()
                 foldedStartLines.removeAll()
                 thumbnailCache.removeAll()
                 resolvedInlineImageCache.removeAll()

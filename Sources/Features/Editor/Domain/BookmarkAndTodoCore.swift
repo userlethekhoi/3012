@@ -58,6 +58,7 @@ public enum BookmarkAndTodoCore {
         var items: [TodoAnnotationItem] = []
 
         for entry in files {
+            if Task.isCancelled { return [] }
             let cleanPath = entry.path
                 .replacingOccurrences(of: "\\", with: "/")
                 .trimmingCharacters(in: .whitespacesAndNewlines)

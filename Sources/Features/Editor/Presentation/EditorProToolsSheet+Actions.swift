@@ -86,7 +86,10 @@ extension EditorProToolsSheet {
     }
 
     func refreshSafeRelativePaths() {
-        cachedSafeRelativePaths = WorkspaceSearchSource(workspace: workspace).collectAllSafeRelativePaths()
+        let source = WorkspaceSearchSource(workspace: workspace)
+        inventory.refreshPaths(load: { source.collectAllSafeRelativePaths() }, isCurrent: {
+            !appInteractions.isLocked() && WorkspaceManager.canonicalPath(workspace.rootURL) == source.root
+        })
     }
 
     func updateProjectSearch(preview: Bool) {

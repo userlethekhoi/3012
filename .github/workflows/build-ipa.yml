@@ -298,6 +298,11 @@ jobs:
             build/SourcePackages
           key: ${{ runner.os }}-${{ runner.arch }}-spm-ios15-${{ hashFiles('project.yml') }}
 
+      - name: Smoke test fresh launch and relaunch on iPhone Simulator
+        if: github.ref == 'refs/heads/codex/ios-stability'
+        timeout-minutes: 40
+        run: bash Tests/run_ios_smoke.sh
+
       - name: Build Release App (Unsigned)
         run: |
           mkdir -p build
