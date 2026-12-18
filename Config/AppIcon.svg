@@ -1,12 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1E232E"/>
-      <stop offset="100%" stop-color="#0F1218"/>
-    </linearGradient>
-  </defs>
-  <rect width="1024" height="1024" fill="url(#bg)"/>
-  <polyline points="366,356 214,512 366,668" fill="none" stroke="#0A84FF" stroke-width="72" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="558" y1="316" x2="466" y2="708" stroke="#64D2FF" stroke-width="64" stroke-linecap="round"/>
-  <polyline points="658,356 810,512 658,668" fill="none" stroke="#F2F5FA" stroke-width="72" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><rect x="0" y="0" width="1024" height="1024" rx="0" fill="#E44729"/><path fill="#FFF8EA" fill-rule="evenodd" transform="translate(117.76 186.368) scale(7.7824)" d="M1 85 C6 55 24 47 48 46 C28 44 12 34 4 18 Q33 15 59 37 Q46 22 46 3 Q69 13 75 35 C85 35 94 43 98.4 51.2 C101 56 97 59 91 59 H74 L95 80 Q75 81 59 65 Q47 82 22 82 L44 60 C23 62 20 85 1 85Z M78 42.8 a4.2 4.2 0 1 1 0 8.4 a4.2 4.2 0 1 1 0 -8.4Z"/></svg>

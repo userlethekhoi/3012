@@ -7,6 +7,8 @@ options:
   generateEmptyDirectories: true
 
 packages:
+  WorkspaceKit:
+    path: Modules/WorkspaceKit
   Runestone:
     url: https://github.com/simonbs/Runestone
     revision: 00426ba7f8681a90c1ea0b5c03a0e0bec8cba883
@@ -152,6 +154,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     dependencies:
+      - package: WorkspaceKit
       - package: Runestone
         product: Runestone
       - package: TreeSitterLanguages

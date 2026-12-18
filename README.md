@@ -1,6 +1,9 @@
 <div align="center">
   <p>
-    <img src="Resources/Brand/3012-banner.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="Resources/Brand/3012-banner.svg" />
+      <img src="Resources/Brand/3012-banner-light.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    </picture>
   </p>
   <p><strong>Native Code Editor, Remote Development Workstation &amp; Agentic IDE for iOS and iPadOS</strong></p>
 
@@ -137,7 +140,7 @@ Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone
 
 ## Tải xuống & Cài đặt
 
-Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Actions biên dịch tự động trên `macos-15` (Xcode 16+) và xuất bản dưới dạng gói **`3012-Unsigned.ipa`** tại mục **Releases** (đã kèm chữ ký ad-hoc tương thích trực tiếp với **TrollStore trên iOS 15/16+** và các công cụ ký chứng chỉ `.p12`).
+GitHub Actions biên dịch và kiểm thử trên macOS và Linux. Gói **3012-Unsigned.ipa** của mỗi lượt build thành công nằm trong Artifacts. Để phát hành bản đã duyệt, chạy thủ công workflow trên nhánh `main` và bật `publish`. Mặc định tùy chọn này tắt.
 
 - **Tải trực tiếp bản mới nhất:** [**3012-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
 - **Danh sách toàn bộ các bản phát hành & mã băm SHA-256:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
@@ -350,71 +353,20 @@ zip -qry 3012-Unsigned.ipa Payload
 │       ├── 3012-banner.svg             # Banner vector ngang cho tài liệu dự án
 │       ├── 3012-icon.svg               # Biểu tượng thương hiệu vector gốc
 │       └── 3012-icon.png               # Biểu tượng squircle độ phân giải cao
+├── Modules/WorkspaceKit/               # Swift Package độc lập cho luồng lưu và điều hướng
 ├── Sources/
-│   ├── App/
-│   │   └── App3012Main.swift           # Điểm khởi chạy ứng dụng, Tab Strip, Split Bars & điều phối trung tâm
-│   ├── Models/
-│   │   ├── AIProviderModels.swift      # Hồ sơ nhà cung cấp AI, preset online/offline & thuật toán chọn model
-│   │   ├── AppLocalization.swift       # Hệ thống 7 ngôn ngữ giao diện & component tương thích iOS 15+
-│   │   ├── EditorThemeModel.swift      # Hệ thống bảng màu cú pháp, trình nhập Theme VS Code & tùy chọn
-│   │   └── WorkspaceModels.swift       # Định nghĩa 64 ngôn ngữ, ánh xạ Tree-sitter & trạng thái Diff U/A/M/D
-│   ├── Resources/
-│   │   └── Assets.xcassets/            # Trọn bộ AppIcon chuẩn iOS/iPadOS (iPhone/iPad/Marketing)
-│   ├── Services/
-│   │   ├── AIAgentService.swift        # Quản lý hồ sơ AI, CLI agent trong Terminal & luồng áp dụng Diff
-│   │   ├── AIProviderClient.swift      # Khám phá model & streaming SSE (OpenAI, Claude, Gemini, Apple On-Device)
-│   │   ├── AIWorkspaceIndexCore.swift  # Local BM25 Semantic Index, Call Graph, Next-Edit, Rules & Token Telemetry
-│   │   ├── BiometricVaultService.swift # Khóa Face ID / Touch ID / Passcode & lớp phủ Privacy Blur khi chuyển app
-│   │   ├── CodeFormatterService.swift  # Bộ định dạng mã nguồn theo ngôn ngữ (Offline + SSH VPS)
-│   │   ├── CodeIntelligenceService.swift # Smart IntelliSense, Ghost Text, Emmet & Inline Diagnostics
-│   │   ├── CodeRunnerService.swift     # Bộ định tuyến thực thi Zero-Config cho hơn 30 ngôn ngữ
-│   │   ├── DebugAndTestingCore.swift   # Lõi phân tích DAP, Test/LCOV, Structured Log Tail & CP Stress Tester
-│   │   ├── DevOpsAndNetCore.swift      # Lõi Docker, VPS Ops, Multi-DB, Cloud Deploy, SFTP/ProxyJump & Net/Crypto
-│   │   ├── EcosystemMarketplaceCore.swift # Lõi AI Gateway, Cloud Sandbox Broker, Marketplace & Showcase Card
-│   │   ├── EditorProToolsCore.swift    # Lõi Folding, Sticky Scroll, Regex Replace, Notebook (.ipynb), Hex & Vim
-│   │   ├── ExtensionStoreService.swift # Tích hợp Open VSX API & giải nén gói .vsix (ZIPFoundation)
-│   │   ├── FileTimelineAndArchiveService.swift # Lưu 20 mốc lịch sử tệp & nhập/xuất dự án .zip
-│   │   ├── GitHubGistAndCollabService.swift # LAN Live Pair Coding & GitHub Gist Publish/Import
-│   │   ├── GitProCore.swift            # Lõi Swim-Lane Commit Graph, Blame, Stash & .gitignore Generator
-│   │   ├── GitService.swift            # Quản lý phiên bản cục bộ, GitHub REST Clone/Push & Remote Git
-│   │   ├── KeychainVault.swift         # Lưu trữ Keychain + Fallback cho TrollStore & sinh khóa Ed25519
-│   │   ├── LiveServerService.swift     # Máy chủ HTTP + WebSocket (:5500) & Hot-Reload
-│   │   ├── LocalDaemonService.swift    # Bộ chạy ngầm cục bộ, Keep-Alive & Telegram Bot Adapter
-│   │   ├── MultiAgentOrchestratorService.swift # Điều phối Multi-Agent Pipeline, Task Queue & Visual Design Loop
-│   │   ├── OnDeviceAgentService.swift  # On-Device Autonomous AI Agent (10 công cụ + ma trận 4 mức quyền)
-│   │   ├── ProductivityAndWalkthroughCore.swift # Lõi Walkthrough Slides, Pomodoro, Tour 30s & Drop Import Policy
-│   │   ├── SecurityAndSyncCore.swift   # Lõi Secret Scanner, OSV.dev CVE Auditor & Secret-Safe Settings Sync
-│   │   ├── SSHWorkspaceService.swift   # Kết nối Citadel SSH/SFTP, cài đặt Toolchain & Port Forwarding
-│   │   ├── TheosBuildService.swift     # Khởi tạo & biên dịch dự án Theos Tweak / Mod Menu (.deb / .dylib)
-│   │   ├── WorkspaceManager.swift      # Quản lý cây tệp, mở file/thư mục ngoài, đa tab, ghim tab & tìm kiếm
-│   │   └── XtoolBuildService.swift     # xtool Studio, đồng bộ Package.swift/xtool.yml & nhúng .dylib vào .ipa
-│   └── Views/
-│       ├── Components/IDEVectorIcons.swift # Biểu tượng ngôn ngữ file chuẩn VS Code Seti & vector nội bộ
-│       ├── Editor/
-│       │   ├── ProCodingAccessoryBar.swift # Bàn phím phụ 2 hàng, Trackpad, mũi tên lặp & Flick Keys
-│       │   └── RunestoneEditorView.swift   # Cầu nối UIKit TextView 120Hz, Ghost Text & HighlightedRange
-│       ├── Panels/
-│       │   ├── AIAgentSidePanel.swift      # Khung hội thoại Agent streaming realtime & bảng duyệt Diff
-│       │   ├── AIProIntelligenceSheet.swift # Studio AI Pro: Multi-Agent Swarm, Queue, BM25 Index & Token/$
-│       │   ├── AIProviderSettingsSheet.swift # Quản lý nhà cung cấp AI, API Key & danh sách model
-│       │   ├── BottomConsolePreviewPanel.swift # Khung Terminal, Output, Problems & Live Preview DevTools
-│       │   ├── CommandPaletteSheet.swift   # Bảng điều khiển lệnh nhanh & mở tệp tức thì
-│       │   ├── DebugTestOpsSheet.swift     # Studio DAP Debugger, Test Explorer, Live Log Tail & CP Stress
-│       │   ├── DevOpsCloudStudioSheet.swift # Studio Docker, VPS Ops, Multi-DB, Cloud Deploy, SFTP & Net/Crypto
-│       │   ├── EcosystemMarketplaceSheet.swift # Studio AI Gateway, Cloud Linux Broker, Marketplace & Showcase
-│       │   ├── EditorProToolsSheet.swift   # Studio Project Search/Replace, Bookmarks/TODOs, Fold/Colors/Vim
-│       │   ├── FileInspectorsView.swift    # Dual-File Split Editor, Jupyter Notebook (.ipynb) & Hex/Asset Studio
-│       │   ├── GitProStudioSheet.swift     # Studio Git Commit Graph, Blame, Stash/.gitignore, Pair & Gist
-│       │   ├── LocalDaemonManagerSheet.swift # Giao diện quản lý tiến trình JS cục bộ & Bot Telegram trên máy
-│       │   ├── MarkdownMermaidPreviewView.swift # Trình kết xuất Markdown & sơ đồ Mermaid trực tiếp
-│       │   ├── ProductivityAndTourSheet.swift # Studio Walkthrough, Pomodoro, Tour 30s & iPadOS Drop Importer
-│       │   ├── SecurityVaultSyncSheet.swift # Studio Biometric Vault, Secret Scanner, CVE Audit & Settings Sync
-│       │   ├── SwiftTermTerminalContainer.swift # Thiết bị đầu cuối Xterm-256color, SSH PTY & Local Shell
-│       │   ├── SymbolAndTimelineSheets.swift # Danh sách hàm, lịch sử tệp, Theme Studio & chọn ngôn ngữ
-│       │   ├── TheosBuilderSheet.swift     # Giao diện tạo & build dự án Theos (.deb / .dylib)
-│       │   └── XtoolBuilderSheet.swift     # Giao diện xtool Studio & nhúng .dylib vào .ipa trên thiết bị
-│       ├── Settings/SettingsAndThemesSheet.swift # Giao diện cài đặt trình soạn thảo, phông chữ & ngôn ngữ
-│       └── Sidebar/LeftExplorerDrawer.swift # Ngăn kéo 5 phân hệ (Explorer, Search, Git, SSH, Open VSX)
+│   ├── App/                            # Khởi tạo dịch vụ, vòng đời, khóa ứng dụng
+│   ├── DesignSystem/                   # Biểu tượng, bảng màu, bản địa hóa
+│   ├── Features/                       # Workspace, Editor, AI, Git, Sync, BuildTools…
+│   │   ├── Workspace/                  # Domain, Application, Presentation
+│   │   └── AI/                         # Domain, Application, Data, Presentation
+│   ├── Infrastructure/                 # Execution, Networking, Security, Storage
+│   ├── Runtime/                        # Cầu nối C cho JavaScript
+│   └── Resources/                      # Worker, trình nạp JS, Codex Bridge và supervisor
+├── Tests/
+│   ├── Regression/                     # Các nhóm kiểm thử Swift Core
+│   ├── CoreRegressionTests.swift        # Điểm chạy kiểm thử hồi quy
+│   └── test_architecture.py             # Kiểm tra cấu trúc, đường dẫn và quy tắc phát hành
 ├── LICENSE                             # Toàn văn giấy phép mã nguồn mở GNU AGPLv3
 ├── NOTICE                              # Thông báo bản quyền & phụ thuộc mã nguồn mở
 └── project.yml                         # Đặc tả cấu hình dự án XcodeGen & phụ thuộc SPM

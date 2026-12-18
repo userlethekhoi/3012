@@ -1,0 +1,413 @@
+import Darwin
+import Foundation
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+@MainActor
+public enum WorkspaceFileDropImporter {
+    private static let maxBatchTotalBytes: Int = 15 * 1024 * 1024
+
+    public static func importDroppedProviders(
+        _ providers: [NSItemProvider],
+        into workspace: WorkspaceManager,
+        projectAgent: ProjectAgentService,
+        targetSubfolder: String? = nil
+    ) async -> (importedPaths: [String], skippedReasons: [String]) {
+        guard !providers.isEmpty else {
+            return ([], [])
+        }
+        guard !workspace.isApplyingAgentCheckpoint else {
+            return ([], [L10n.tr("Workspace đang áp dụng checkpoint khác.", "Another workspace checkpoint is already in progress.")])
+        }
+
+        let capturedRoot = workspace.rootURL
+        let capturedRootCanon = WorkspaceManager.canonicalPath(capturedRoot)
+
+        var skippedReasons: [String] = []
+        let trimmedSubfolder = targetSubfolder?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSubfolder = (trimmedSubfolder?.isEmpty == false) ? trimmedSubfolder : nil
+
+        if let effectiveSubfolder {
+            guard WorkspaceDropImportPolicy.uniqueRelativePath(
+                fileName: "probe.txt",
+                targetSubfolder: effectiveSubfolder,
+                existingRelativePaths: []
+            ) != nil else {
+                return ([], [L10n.tr(
+                    "Thư mục đích không hợp lệ hoặc nhạy cảm: \(effectiveSubfolder)",
+                    "Invalid or sensitive target subfolder: \(effectiveSubfolder)"
+                )])
+            }
+            let normalizedSub = effectiveSubfolder.hasSuffix("/")
+                ? String(effectiveSubfolder.dropLast())
+                : effectiveSubfolder
+            let subWithoutDotSlash = normalizedSub.hasPrefix("./")
+                ? String(normalizedSub.dropFirst(2))
+                : normalizedSub
+            guard !ProductivityFileSafetyHelper.hasSymlinkInRelativeChain(subWithoutDotSlash, under: capturedRoot) else {
+                return ([], [L10n.tr(
+                    "Từ chối ghi vào thư mục chứa symlink.",
+                    "Refusing to import into a subfolder containing symlinks."
+                )])
+            }
+            let subURL = capturedRoot.appendingPathComponent(subWithoutDotSlash)
+            if FileManager.default.fileExists(atPath: subURL.path)
+                && !ProductivityFileSafetyHelper.isNonSymlinkDirectory(atPath: subURL.path) {
+                return ([], [L10n.tr(
+                    "Đường dẫn đích đã tồn tại như một tệp tin.",
+                    "Target subfolder path already exists as a non-directory file."
+                )])
+            }
+        }
+
+        let cappedProviders: ArraySlice<NSItemProvider>
+        if providers.count > WorkspaceDropImportPolicy.maxBatchDropFiles {
+            skippedReasons.append(L10n.tr(
+                "Chỉ nhập tối đa \(WorkspaceDropImportPolicy.maxBatchDropFiles) tệp mỗi lượt kéo thả.",
+                "Capped batch import to \(WorkspaceDropImportPolicy.maxBatchDropFiles) files per drop."
+            ))
+            cappedProviders = providers.prefix(WorkspaceDropImportPolicy.maxBatchDropFiles)
+        } else {
+            cappedProviders = providers[...]
+        }
+
+        var loadedItems: [(cleanName: String, content: String)] = []
+        var cumulativeUTF8Bytes = 0
+        for provider in cappedProviders {
+            if Task.isCancelled {
+                return ([], skippedReasons)
+            }
+            var readOutcome: DroppedProviderReadOutcome
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                if let droppedURL = await loadDroppedFileURL(from: provider) {
+                    if Task.isCancelled {
+                        return ([], skippedReasons)
+                    }
+                    readOutcome = await Task.detached(priority: .userInitiated) {
+                        WorkspaceFileDropImporter.readDroppedFileSafely(at: droppedURL, suggestedName: nil)
+                    }.value
+                    if case .permissionDenied = readOutcome,
+                       !Task.isCancelled,
+                       provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                        readOutcome = await loadDroppedViaFileRepresentation(from: provider)
+                    }
+                } else if Task.isCancelled {
+                    return ([], skippedReasons)
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                    readOutcome = await loadDroppedViaFileRepresentation(from: provider)
+                } else {
+                    skippedReasons.append(L10n.tr("Bỏ qua mục không phải tệp tin.", "Skipped non-file drop item."))
+                    continue
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
+                readOutcome = await loadDroppedViaFileRepresentation(from: provider)
+            } else {
+                skippedReasons.append(L10n.tr("Bỏ qua mục không phải tệp tin.", "Skipped non-file drop item."))
+                continue
+            }
+
+            if Task.isCancelled {
+                return ([], skippedReasons)
+            }
+
+            switch readOutcome {
+            case .loaded(let cleanName, let content):
+                let fileUTF8Bytes = content.utf8.count
+                if cumulativeUTF8Bytes + fileUTF8Bytes > WorkspaceFileDropImporter.maxBatchTotalBytes {
+                    skippedReasons.append(L10n.tr(
+                        "Bỏ qua \(cleanName): vượt ngân sách tổng 15 MiB cho mỗi lượt kéo thả.",
+                        "Skipped \(cleanName): exceeds 15 MiB cumulative batch drop budget."
+                    ))
+                    continue
+                }
+                cumulativeUTF8Bytes += fileUTF8Bytes
+                loadedItems.append((cleanName: cleanName, content: content))
+            case .permissionDenied(let cleanName):
+                skippedReasons.append("Could not open file for reading: \(cleanName)")
+            case .skipped(let reason):
+                skippedReasons.append(reason)
+            }
+        }
+
+        guard !Task.isCancelled, !loadedItems.isEmpty else {
+            return ([], skippedReasons)
+        }
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+              !workspace.isApplyingAgentCheckpoint else {
+            skippedReasons.append(L10n.tr(
+                "Workspace đã thay đổi trong lúc nhập tệp.",
+                "Workspace changed or became busy during drop import."
+            ))
+            return ([], skippedReasons)
+        }
+
+        if workspace.openTabs.contains(where: { $0.requiresDiskReview && $0.isDirty }) {
+            skippedReasons.append(L10n.tr(
+                "Hãy giải quyết xung đột đĩa ở tab đang mở trước khi nhập tệp.",
+                "Resolve pending disk review in open tabs before importing files."
+            ))
+            return ([], skippedReasons)
+        }
+
+        var existingPaths = await Task.detached(priority: .userInitiated) {
+            ProductivityFileSafetyHelper.collectWorkspaceRelativePaths(root: capturedRoot, rootCanon: capturedRootCanon)
+        }.value
+
+        guard !Task.isCancelled else {
+            return ([], skippedReasons)
+        }
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+              !workspace.isApplyingAgentCheckpoint else {
+            skippedReasons.append(L10n.tr(
+                "Workspace đã thay đổi trong lúc kiểm tra tên tệp.",
+                "Workspace changed while preparing imported file paths."
+            ))
+            return ([], skippedReasons)
+        }
+
+        for tab in workspace.openTabs {
+            if let rel = workspace.relativePathIfInsideRoot(tab.fileURL) {
+                existingPaths.insert(rel)
+            }
+        }
+
+        let blockedTabCanons = Set(
+            workspace.openTabs
+                .filter { $0.isReadOnlyLargeFile || $0.requiresDiskReview }
+                .map { WorkspaceManager.canonicalPath($0.fileURL).lowercased() }
+        )
+
+        var changes: [ProjectFileChange] = []
+        for item in loadedItems {
+            var resolvedRelPath: String? = nil
+            for _ in 0..<8 {
+                guard let candidate = WorkspaceDropImportPolicy.uniqueRelativePath(
+                    fileName: item.cleanName,
+                    targetSubfolder: effectiveSubfolder,
+                    existingRelativePaths: existingPaths
+                ) else {
+                    break
+                }
+                if ProductivityFileSafetyHelper.hasSymlinkInRelativeChain(candidate, under: capturedRoot) {
+                    existingPaths.insert(candidate)
+                    continue
+                }
+                guard let targetURL = try? ProjectFileAccess.target(candidate, root: capturedRoot) else {
+                    existingPaths.insert(candidate)
+                    continue
+                }
+                let targetCanonLower = WorkspaceManager.canonicalPath(targetURL).lowercased()
+                if blockedTabCanons.contains(targetCanonLower)
+                    || FileManager.default.fileExists(atPath: targetURL.path)
+                    || ProductivityFileSafetyHelper.isSymbolicLinkViaLstat(targetURL.path) {
+                    existingPaths.insert(candidate)
+                    continue
+                }
+                resolvedRelPath = candidate
+                existingPaths.insert(candidate)
+                break
+            }
+
+            guard let finalRelPath = resolvedRelPath else {
+                skippedReasons.append(L10n.tr(
+                    "Không thể cấp đường dẫn an toàn cho \(item.cleanName).",
+                    "Could not assign a collision-free safe path for \(item.cleanName)."
+                ))
+                continue
+            }
+            changes.append(ProjectFileChange(path: finalRelPath, before: nil, after: item.content))
+        }
+
+        guard !Task.isCancelled, !changes.isEmpty else {
+            return ([], skippedReasons)
+        }
+
+        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+              !workspace.isApplyingAgentCheckpoint else {
+            skippedReasons.append(L10n.tr(
+                "Workspace đã thay đổi trước khi lưu checkpoint.",
+                "Workspace changed before atomic checkpoint commit."
+            ))
+            return ([], skippedReasons)
+        }
+
+        do {
+            try await projectAgent.applyVPSChanges(
+                changes,
+                label: "Drop Import • \(changes.count) file\(changes.count == 1 ? "" : "s")",
+                workspace: workspace
+            )
+            return (changes.map(\.path), skippedReasons)
+        } catch {
+            skippedReasons.append(error.localizedDescription)
+            return ([], skippedReasons)
+        }
+    }
+
+    private static func loadDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        let box = OneShotContinuationBox<URL?>(fallback: nil)
+        let progressBox = ProgressCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard box.attach(continuation) else { return }
+                if provider.canLoadObject(ofClass: NSURL.self) {
+                    let progress = provider.loadObject(ofClass: NSURL.self) { item, _ in
+                        if let nsurl = item as? NSURL {
+                            let resolved = nsurl as URL
+                            box.resumeOnce(returning: resolved.isFileURL ? resolved : nil)
+                        } else {
+                            box.resumeOnce(returning: nil)
+                        }
+                    }
+                    progressBox.store(progress)
+                } else {
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        var resolved: URL? = nil
+                        if let url = item as? URL {
+                            resolved = url
+                        } else if let nsurl = item as? NSURL {
+                            resolved = nsurl as URL
+                        } else if let data = item as? Data {
+                            if let urlFromData = URL(dataRepresentation: data, relativeTo: nil) {
+                                resolved = urlFromData
+                            } else if let str = String(data: data, encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) {
+                                resolved = URL(string: str)
+                            }
+                        } else if let str = item as? String {
+                            resolved = URL(string: str.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        if let resolved, resolved.isFileURL {
+                            box.resumeOnce(returning: resolved)
+                        } else {
+                            box.resumeOnce(returning: nil)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            progressBox.cancel()
+            box.resumeOnce(returning: nil)
+        }
+    }
+
+    private static func loadDroppedViaFileRepresentation(from provider: NSItemProvider) async -> DroppedProviderReadOutcome {
+        let suggested = provider.suggestedName
+        let box = OneShotContinuationBox<DroppedProviderReadOutcome>(
+            fallback: .skipped("Dropped file provider did not complete.")
+        )
+        let progressBox = ProgressCancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard box.attach(continuation) else { return }
+                let progress = provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, error in
+                    guard let url, error == nil else {
+                        box.resumeOnce(returning: .skipped("Could not load file representation from dropped item."))
+                        return
+                    }
+                    let outcome = WorkspaceFileDropImporter.readDroppedFileSafely(at: url, suggestedName: suggested)
+                    box.resumeOnce(returning: outcome)
+                }
+                progressBox.store(progress)
+            }
+        } onCancel: {
+            progressBox.cancel()
+            box.resumeOnce(returning: .skipped("Cancelled"))
+        }
+    }
+
+    nonisolated private static func readDroppedFileSafely(
+        at droppedURL: URL,
+        suggestedName: String?
+    ) -> DroppedProviderReadOutcome {
+        let scoped = droppedURL.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                droppedURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let rawName: String
+        if let suggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines), !suggested.isEmpty {
+            let suggestedExt = (suggested as NSString).pathExtension
+            let urlExt = droppedURL.pathExtension
+            if suggestedExt.isEmpty && !urlExt.isEmpty {
+                rawName = "\(suggested).\(urlExt)"
+            } else {
+                rawName = suggested
+            }
+        } else {
+            rawName = droppedURL.lastPathComponent
+        }
+
+        let sourceLeaf = droppedURL.lastPathComponent
+        guard sourceLeaf.isEmpty || WorkspaceDropImportPolicy.sanitizedImportFileName(sourceLeaf) != nil else {
+            return .skipped("Blocked unsafe or sensitive filename: \(sourceLeaf)")
+        }
+
+        guard let cleanName = WorkspaceDropImportPolicy.sanitizedImportFileName(rawName) else {
+            return .skipped("Blocked unsafe or sensitive filename: \(rawName)")
+        }
+
+        if ProductivityFileSafetyHelper.hasSymlinkInExternalURLPath(droppedURL) {
+            return .skipped("Rejected symbolic link: \(cleanName)")
+        }
+
+        let fd = Darwin.open(droppedURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            let openErr = errno
+            if openErr == ELOOP {
+                return .skipped("Rejected symbolic link: \(cleanName)")
+            }
+            if openErr == EPERM || openErr == EACCES {
+                return .permissionDenied(cleanName)
+            }
+            return .skipped("Could not open file for reading: \(cleanName)")
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            Darwin.close(fd)
+            return .skipped("Could not inspect dropped file: \(cleanName)")
+        }
+
+        let fileType = UInt32(st.st_mode) & UInt32(S_IFMT)
+        if fileType == UInt32(S_IFDIR) {
+            Darwin.close(fd)
+            return .skipped("Folders cannot be imported via single-file drop: \(cleanName)")
+        }
+        guard fileType == UInt32(S_IFREG) else {
+            Darwin.close(fd)
+            return .skipped("Not a regular file: \(cleanName)")
+        }
+
+        guard st.st_size >= 0 && st.st_size <= Int64(WorkspaceDropImportPolicy.maxDropFileBytes) else {
+            Darwin.close(fd)
+            return .skipped("File exceeds 2 MiB text import cap: \(cleanName)")
+        }
+
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        guard let data = try? (handle.read(upToCount: WorkspaceDropImportPolicy.maxDropFileBytes + 1) ?? Data()) else {
+            return .skipped("Failed reading dropped file: \(cleanName)")
+        }
+
+        if data.count > WorkspaceDropImportPolicy.maxDropFileBytes {
+            return .skipped("File exceeds 2 MiB text import cap: \(cleanName)")
+        }
+
+        if data.contains(0) {
+            return .skipped("Binary file rejected (UTF-8 text only): \(cleanName)")
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else {
+            return .skipped("Non-UTF-8 encoding rejected: \(cleanName)")
+        }
+
+        return .loaded(cleanName: cleanName, content: text)
+    }
+}

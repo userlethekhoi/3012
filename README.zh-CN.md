@@ -1,6 +1,9 @@
 <div align="center">
   <p>
-    <img src="Resources/Brand/3012-banner.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="Resources/Brand/3012-banner.svg" />
+      <img src="Resources/Brand/3012-banner-light.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    </picture>
   </p>
   <p><strong>iOS 与 iPadOS 原生代码编辑器、远程开发工作站及 AI 编程 IDE</strong></p>
 
