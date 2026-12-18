@@ -2,7 +2,7 @@ name: Build 3012 Unsigned IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'codex/ios-stability' ]
     paths-ignore:
       - 'BuildServer/**'
       - '.github/workflows/build-server.yml'
@@ -14,6 +14,11 @@ on:
       - '.github/workflows/build-server.yml'
       - '**.md'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a reviewed main build to GitHub Releases
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,7 +42,7 @@ jobs:
       - name: Test runtime plans and real multi-file programs
         run: |
           mkdir -p build
-          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/RuntimeRunPlan.swift Tests/RuntimePlanTests.swift -o build/runtime-tests
+          swiftc -swift-version 5 -warnings-as-errors Sources/Infrastructure/Storage/TextFileTransaction.swift Sources/Features/AI/Domain/ProjectAgentCore.swift Sources/Infrastructure/Execution/RuntimeRunPlan.swift Tests/RuntimePlanTests.swift -o build/runtime-tests
           build/runtime-tests build/runtime-fixtures.json
           python3 Tests/run_runtime_fixtures.py build/runtime-fixtures.json --require-all
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
@@ -48,7 +53,7 @@ jobs:
           node-version: '24'
       - name: Test editor restart and reviewed sync protocol
         run: |
-          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Sources/Services/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          swiftc -swift-version 5 -warnings-as-errors Sources/Infrastructure/Storage/TextFileTransaction.swift Sources/Features/AI/Domain/ProjectAgentCore.swift Sources/Features/Editor/Domain/EditorContinuityCore.swift Sources/Features/Sync/Data/PCSyncCompanionScript.swift Sources/Infrastructure/Storage/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
           build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
@@ -76,48 +81,53 @@ jobs:
           sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           xcodebuild -version
 
+      - name: Verify architecture and workspace behavior
+        run: |
+          python3 Tests/test_architecture.py
+          swift test --package-path Modules/WorkspaceKit
+
       - name: Run Swift Core Regression Tests
         run: |
           mkdir -p build
           swiftc -swift-version 5 -warnings-as-errors -whole-module-optimization -Onone \
-            Sources/Services/TextFileTransaction.swift \
-            Sources/Services/BoundedLineDiff.swift \
-            Sources/Services/ProjectAgentCore.swift \
-            Sources/Services/CommonJSModuleResolver.swift \
-            Sources/Services/FreeLLMDirectoryCore.swift \
-            Sources/Services/CloudBootstrapCore.swift \
-            Sources/Services/CloudAccountCore.swift \
-            Sources/Models/AIProviderBrand.swift \
-            Sources/Models/AIProviderModels.swift \
-            Sources/Services/EditorDocumentGate.swift \
-            Sources/Services/CodexAccountCore.swift \
-            Sources/Services/AgentPatchCore.swift \
-            Sources/Services/SnapshotTarArchive.swift \
-            Sources/Services/ProjectTestPresets.swift \
-            Sources/Services/CodeSnapCore.swift \
-            Sources/Services/OnDeviceAgentCore.swift \
-            Sources/Services/LocalAIAuthCore.swift \
-            Sources/Services/AgentEngineV2Core.swift \
-            Sources/Services/GitHubPRCore.swift \
-            Sources/Services/SQLiteRunnerCore.swift \
-            Sources/Services/WebhookInspectorCore.swift \
-            Sources/Services/SkillHubCore.swift \
-            Sources/Services/AIWorkspaceIndexCore.swift \
-            Sources/Services/EditorProToolsCore.swift \
-            Sources/Services/GitProCore.swift \
-            Sources/Services/DebugAndTestingCore.swift \
-            Sources/Services/DevOpsAndNetCore.swift \
-            Sources/Services/SecurityAndSyncCore.swift \
-            Sources/Services/ProductivityAndWalkthroughCore.swift \
-            Sources/Services/EcosystemMarketplaceCore.swift \
-            Sources/Services/GitMergeConflictCore.swift \
-            Sources/Services/MCPClientCore.swift \
-            Sources/Services/HTTPCollectionCore.swift \
-            Sources/Services/AIStreamPerformanceCore.swift \
-            Sources/Services/AgentToolkitV3Core.swift \
-            Sources/Services/AIQuotaAndUsageCore.swift \
-            Sources/Services/AIWebSearchAndMemoryCore.swift \
-            Tests/CoreRegressionTests.swift \
+            Sources/Infrastructure/Storage/TextFileTransaction.swift \
+            Sources/Features/Editor/Application/BoundedLineDiff.swift \
+            Sources/Features/AI/Domain/ProjectAgentCore.swift \
+            Sources/Infrastructure/Execution/CommonJSModuleResolver.swift \
+            Sources/Features/AI/Domain/FreeLLMDirectoryCore.swift \
+            Sources/Features/Cloud/Domain/CloudBootstrapCore.swift \
+            Sources/Features/Cloud/Domain/CloudAccountCore.swift \
+            Sources/Features/AI/Domain/AIProviderBrand.swift \
+            Sources/Features/AI/Domain/AIProviderModels.swift \
+            Sources/Features/Editor/Application/EditorDocumentGate.swift \
+            Sources/Features/AI/Domain/CodexAccountCore.swift \
+            Sources/Features/AI/Domain/AgentPatchCore.swift \
+            Sources/Infrastructure/Storage/SnapshotTarArchive.swift \
+            Sources/Features/BuildTools/Application/ProjectTestPresets.swift \
+            Sources/Features/Editor/Domain/CodeSnapCore.swift \
+            Sources/Features/AI/Domain/OnDeviceAgentCore.swift \
+            Sources/Features/AI/Domain/LocalAIAuthCore.swift \
+            Sources/Features/AI/Domain/AgentEngineV2Core.swift \
+            Sources/Features/Git/Domain/GitHubPRCore.swift \
+            Sources/Infrastructure/Execution/SQLiteRunnerCore.swift \
+            Sources/Features/DeveloperTools/Domain/WebhookInspectorCore.swift \
+            Sources/Features/AI/Domain/SkillHubCore.swift \
+            Sources/Features/AI/Domain/AIWorkspaceIndexCore.swift \
+            Sources/Features/Editor/Domain/EditorProToolsCore.swift \
+            Sources/Features/Git/Domain/GitProCore.swift \
+            Sources/Features/BuildTools/Domain/DebugAndTestingCore.swift \
+            Sources/Features/DeveloperTools/Domain/DevOpsAndNetCore.swift \
+            Sources/Features/Sync/Domain/SecurityAndSyncCore.swift \
+            Sources/Features/Settings/Domain/ProductivityAndWalkthroughCore.swift \
+            Sources/Features/Extensions/Domain/EcosystemMarketplaceCore.swift \
+            Sources/Features/Git/Domain/GitMergeConflictCore.swift \
+            Sources/Features/AI/Domain/MCPClientCore.swift \
+            Sources/Features/DeveloperTools/Domain/HTTPCollectionCore.swift \
+            Sources/Features/AI/Domain/AIStreamPerformanceCore.swift \
+            Sources/Features/AI/Domain/AgentToolkitV3Core.swift \
+            Sources/Features/AI/Domain/AIQuotaAndUsageCore.swift \
+            Sources/Features/AI/Domain/AIWebSearchAndMemoryCore.swift \
+            Tests/CoreRegressionTests.swift Tests/Regression/*.swift \
             -lsqlite3 \
             -o build/core-regression-tests
           build/core-regression-tests
@@ -138,9 +148,9 @@ jobs:
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
           node Tests/commonjs_loader.test.cjs
           swiftc -swift-version 5 -warnings-as-errors \
-            Sources/Services/TextFileTransaction.swift \
-            Sources/Services/ProjectAgentCore.swift \
-            Sources/Services/CommonJSModuleResolver.swift \
+            Sources/Infrastructure/Storage/TextFileTransaction.swift \
+            Sources/Features/AI/Domain/ProjectAgentCore.swift \
+            Sources/Infrastructure/Execution/CommonJSModuleResolver.swift \
             Tests/CommonJSRuntimeTests.swift \
             -o build/commonjs-runtime-tests
           build/commonjs-runtime-tests
@@ -150,7 +160,7 @@ jobs:
           node-version: '24'
       - name: Test editor journal and generated PC companion
         run: |
-          swiftc -swift-version 5 -warnings-as-errors Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift Sources/Services/EditorContinuityCore.swift Sources/Services/PCSyncCompanionScript.swift Sources/Services/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
+          swiftc -swift-version 5 -warnings-as-errors Sources/Infrastructure/Storage/TextFileTransaction.swift Sources/Features/AI/Domain/ProjectAgentCore.swift Sources/Features/Editor/Domain/EditorContinuityCore.swift Sources/Features/Sync/Data/PCSyncCompanionScript.swift Sources/Infrastructure/Storage/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
           build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
@@ -343,7 +353,7 @@ jobs:
 
   release:
     needs: [runtime-linux, build-ipa]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write

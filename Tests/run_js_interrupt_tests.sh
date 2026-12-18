@@ -7,7 +7,7 @@ for file in quickjs dtoa libregexp libunicode cutils; do
 done
 cc -O2 -std=gnu11 -I Vendor/QuickJS -c Sources/Runtime/AppJavaScript.c -o build/js-interrupt/AppJavaScript.o
 swiftc -swift-version 5 -warnings-as-errors -import-objc-header Sources/Runtime/AppJavaScript.h \
-  Sources/Services/TextFileTransaction.swift Sources/Services/ProjectAgentCore.swift \
-  Sources/Services/CommonJSModuleResolver.swift Sources/Services/InterruptibleJavaScriptRuntime.swift Sources/Services/JavaScriptFileBridge.swift \
+  Sources/Infrastructure/Storage/TextFileTransaction.swift Sources/Features/AI/Domain/ProjectAgentCore.swift \
+  Sources/Infrastructure/Execution/CommonJSModuleResolver.swift Sources/Infrastructure/Execution/InterruptibleJavaScriptRuntime.swift Sources/Infrastructure/Execution/JavaScriptFileBridge.swift \
   Tests/JavaScriptInterruptTests.swift build/js-interrupt/*.o -o build/js-interrupt/tests
 python3 -c 'import subprocess; subprocess.run(["build/js-interrupt/tests"],check=True,timeout=40)'

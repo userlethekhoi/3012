@@ -1,0 +1,404 @@
+import Foundation
+
+extension CoreRegressionTests {
+    static func testProjectMemory() async throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let first = ProjectAgentRepository(root: base.appendingPathComponent("a"), directory: base.appendingPathComponent("store-a"))
+        let other = ProjectAgentRepository(root: base.appendingPathComponent("b"), directory: base.appendingPathComponent("store-b"))
+        var memory = ProjectMemory()
+        memory.goal = "Finish the editor"
+        memory.plan = "Fix, test, inspect"
+        memory.decisions = "Keep Swift; use SSH"
+        for number in 0..<40 { memory.record("test", "Evidence \(number)") }
+        try await first.saveMemory(memory)
+        let reloaded = ProjectAgentRepository(root: base.appendingPathComponent("a"), directory: base.appendingPathComponent("store-a"))
+        let loaded = try await reloaded.memory()
+        let isolated = try await other.memory()
+        assert(loaded.goal == memory.goal && loaded.decisions == memory.decisions)
+        assert(loaded.events.count == 30 && loaded.events.last?.detail == "Evidence 39")
+        assert(isolated.goal.isEmpty && isolated.events.isEmpty)
+        assert(loaded.context(maxCharacters: 350).count <= 350)
+        assert(loaded.context(maxCharacters: 0).isEmpty)
+        assert(loaded.context().contains("Keep Swift"))
+        _ = try await first.recordEvent("SSH test", "Exit code: 7; actual failure")
+        let withEvidence = try await reloaded.memory()
+        assert(withEvidence.context().contains("Exit code: 7"))
+        var staleDraft = loaded
+        staleDraft.goal = "Updated goal"
+        let updated = try await first.updateNotes(staleDraft)
+        assert(updated.goal == "Updated goal" && updated.context().contains("Exit code: 7"))
+        staleDraft.notes = String(repeating: "x", count: 4001)
+        await expectAsyncFailure { _ = try await first.updateNotes(staleDraft) }
+        let preserved = try await first.memory()
+        assert(preserved.goal == "Updated goal" && preserved.notes.isEmpty)
+        // A corrupt disk record must be surfaced, not silently replaced with empty memory.
+        try Data("broken".utf8).write(to: base.appendingPathComponent("store-a/memory.json"))
+        await expectAsyncFailure { _ = try await first.memory() }
+    }
+
+    static func testCheckpoints() async throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("source")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = ProjectAgentRepository(root: root, directory: base.appendingPathComponent("store"))
+        let a = root.appendingPathComponent("a.swift")
+        let b = root.appendingPathComponent("nested/new.swift")
+        try TextFileTransaction.write("old a", to: a)
+        let changes = [ProjectFileChange(path: "a.swift", before: "old a", after: "new a"),
+                       ProjectFileChange(path: "nested/new.swift", before: nil, after: "new b")]
+        let checkpoint = try await store.apply(changes: changes, label: "AI batch", messageID: UUID(), editIDs: [UUID(), UUID()])
+        let newA = try ProjectFileAccess.text(at: a)
+        assert(newA == "new a")
+        // A later manual edit blocks the whole restore, protecting every file.
+        try TextFileTransaction.write("manual", to: b)
+        await expectAsyncFailure { _ = try await store.restore(checkpoint.id) }
+        let unchangedA = try ProjectFileAccess.text(at: a)
+        assert(unchangedA == "new a")
+        try TextFileTransaction.write("new b", to: b)
+        let restored = try await store.restore(checkpoint.id)
+        let oldA = try ProjectFileAccess.text(at: a)
+        assert(restored.state == .restored && oldA == "old a" && !FileManager.default.fileExists(atPath: b.path))
+        await expectAsyncFailure { _ = try await store.restore(checkpoint.id) }
+        await expectAsyncFailure { _ = try await store.apply(changes: changes + changes, label: "duplicates", messageID: nil, editIDs: []) }
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "../outside", before: nil, after: "x")], label: "bad", messageID: nil, editIDs: [])
+        }
+        let outside = base.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "link/file", before: nil, after: "x")], label: "symlink", messageID: nil, editIDs: [])
+        }
+        // A second-file write failure rolls back the first file and leaves a journal.
+        try TextFileTransaction.write("block", to: root.appendingPathComponent("blocked"))
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [changes[0], ProjectFileChange(path: "blocked/file", before: nil, after: "x")], label: "rollback", messageID: nil, editIDs: [])
+        }
+        let rolledBack = try ProjectFileAccess.text(at: a)
+        let journals = try await store.checkpoints()
+        assert(rolledBack == "old a" && journals.contains(where: { $0.state == .recoveryRequired }))
+        if let pending = journals.first(where: { $0.state == .recoveryRequired }) { _ = try await store.restore(pending.id) }
+        // An oversized new file must be rejected before mutation; otherwise Undo could not read it.
+        await expectAsyncFailure {
+            _ = try await store.apply(changes: [ProjectFileChange(path: "large", before: nil, after: String(repeating: "x", count: 2 * 1024 * 1024 + 1))], label: "large", messageID: nil, editIDs: [])
+        }
+        assert(!FileManager.default.fileExists(atPath: root.appendingPathComponent("large").path))
+    }
+
+    static func testTestSnapshotAndProtocol() throws {
+        let base = try fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("project")
+        let copy = base.appendingPathComponent("copy")
+        assert(AgentTestSnapshot.suggestedCommand(root: root).isEmpty)
+        try TextFileTransaction.write("source", to: root.appendingPathComponent("src/main.py"))
+        try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env"))
+        try TextFileTransaction.write("secret", to: root.appendingPathComponent(".env.production"))
+        try TextFileTransaction.write("key", to: root.appendingPathComponent("private.pem"))
+        try TextFileTransaction.write("cache", to: root.appendingPathComponent("node_modules/module.js"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: base)
+        let files = try AgentTestSnapshot.create(root: root, destination: copy)
+        assert(files == ["src/main.py"], "Unexpected snapshot files: \(files)")
+        let copied = try ProjectFileAccess.text(at: copy.appendingPathComponent("src/main.py"))
+        assert(copied == "source")
+        let parsed = try AgentTestScript.parse("log\n__marker:7\n", marker: "__marker:")
+        assert(parsed.0 == 7 && parsed.1 == "log")
+        expectFailure { _ = try AgentTestScript.parse("No exit code", marker: "__marker:") }
+        let proposal = AgentTestProposal.extract(from: "Try this\n<test_command>python3 -m pytest</test_command>")
+        assert(proposal.command == "python3 -m pytest" && proposal.text == "Try this")
+        assert(AgentTestProposal.extract(from: "No command").command == nil)
+    }
+
+    #if os(Linux)
+    static func testLinuxRunner() throws {
+        func run(_ command: String, seconds: Int = 5) throws -> (Int, String) {
+            let directory = try fixture().appendingPathComponent("space ' quote")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory.deletingLastPathComponent()) }
+            let marker = "__test_" + UUID().uuidString + ":"
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = ["-c", AgentTestScript.command(directory: directory.path, command: command, marker: marker, timeoutSeconds: seconds)]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            assert(process.terminationStatus == 0)
+            return try AgentTestScript.parse(String(decoding: data, as: UTF8.self), marker: marker)
+        }
+        let failed = try run("printf 'actual failure'; exit 7")
+        assert(failed.0 == 7 && failed.1.contains("actual failure"))
+        let noisy = try run("head -c 200000 /dev/zero | tr '\\0' x; exit 3")
+        assert(noisy.0 == 3 && noisy.1.utf8.count == 65536)
+        let timed = try run("sleep 10", seconds: 1)
+        assert(timed.0 == 124)
+    }
+    #endif
+
+    static func testFileConflictsAndWriteFailures() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("source.swift")
+        try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil)
+        try TextFileTransaction.write("original", to: file)
+        try TextFileTransaction.validate(at: file, expected: "original", buffer: nil, savedBuffer: nil)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil) }
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "stale", buffer: nil, savedBuffer: nil) }
+        // A proposal based on a dirty editor is valid while disk still matches its saved baseline.
+        try TextFileTransaction.validate(at: file, expected: "draft", buffer: "draft", savedBuffer: "original")
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "draft", buffer: "new typing", savedBuffer: "original") }
+        try TextFileTransaction.write("external change", to: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "draft", buffer: "draft", savedBuffer: "original") }
+        // Undo must reject newer user edits, including an existing empty file.
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "AI result", buffer: nil, savedBuffer: nil) }
+        try TextFileTransaction.write("", to: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: nil, buffer: nil, savedBuffer: nil) }
+        try TextFileTransaction.validate(at: file, expected: "", buffer: nil, savedBuffer: nil)
+        let blockedParent = directory.appendingPathComponent("not-a-directory")
+        try "keep me".write(to: blockedParent, atomically: true, encoding: .utf8)
+        expectFailure { try TextFileTransaction.write("new", to: blockedParent.appendingPathComponent("file")) }
+        let preserved = try String(contentsOf: blockedParent, encoding: .utf8)
+        assert(preserved == "keep me")
+        try FileManager.default.removeItem(at: file)
+        expectFailure { try TextFileTransaction.validate(at: file, expected: "original", buffer: nil, savedBuffer: nil) }
+    }
+
+    static func testDiff() {
+        func check(_ old: String, _ new: String, added: Int, removed: Int) {
+            let (preview, a, r) = BoundedLineDiff.preview(oldText: old, newText: new)
+            assert(a == added && r == removed, "Wrong counts: \(a)/\(r), expected \(added)/\(removed)")
+            assert(preview.count <= 55)
+            assert(preview.allSatisfy { $0.hasPrefix("+ ") || $0.hasPrefix("- ") })
+        }
+        check("", "", added: 0, removed: 0)
+        check("", "a\nb", added: 2, removed: 0)
+        check("a\nb", "", added: 0, removed: 2)
+        check("a\nb", "b\na", added: 1, removed: 1)
+        check("a\na\nb", "a\nb\nb", added: 1, removed: 1)
+        check("a\r\nb", "a\nb", added: 0, removed: 0)
+        check("🙂\nTiếng Việt", "🙂\n日本語", added: 1, removed: 1)
+        let large = (0..<20_000).map { "line \($0)" }
+        var modified = large
+        modified[10_000] = "changed"
+        check(large.joined(separator: "\n"), modified.joined(separator: "\n"), added: 1, removed: 1)
+        check(Array(repeating: "a", count: 1000).joined(separator: "\n"),
+              Array(repeating: "b", count: 1000).joined(separator: "\n"), added: 1000, removed: 1000)
+        check("a", Array(repeating: "b", count: 10_000).joined(separator: "\n"), added: 10_000, removed: 1)
+        // Compare with the standard library on all short binary sequences.
+        var sequences: [[String]] = [[]]
+        for length in 1...4 {
+            for bits in 0..<(1 << length) {
+                sequences.append((0..<length).map { (bits & (1 << $0)) == 0 ? "a" : "b" })
+            }
+        }
+        for old in sequences {
+            for new in sequences {
+                let difference = new.difference(from: old)
+                var added = 0, removed = 0
+                for change in difference {
+                    switch change {
+                    case .insert: added += 1
+                    case .remove: removed += 1
+                    }
+                }
+                check(old.joined(separator: "\n"), new.joined(separator: "\n"), added: added, removed: removed)
+            }
+        }
+    }
+
+    static func testAgentPatchAndSecretGuard() {
+        // 1. Secret Guard checks
+        precondition(AgentContextSecretGuard.isSensitivePath(".env"))
+        precondition(AgentContextSecretGuard.isSensitivePath("config/.env.production"))
+        precondition(AgentContextSecretGuard.isSensitivePath("certs/signing.p12"))
+        precondition(AgentContextSecretGuard.isSensitivePath("keys/server.key"))
+        precondition(AgentContextSecretGuard.isSensitivePath(".ssh/id_ed25519"))
+        precondition(AgentContextSecretGuard.isSensitivePath("credentials.json"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".env.example"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".env.sample"))
+        precondition(!AgentContextSecretGuard.isSensitivePath(".ssh/id_ed25519.pub"))
+        precondition(!AgentContextSecretGuard.isSensitivePath("Sources/App/Main.swift"))
+
+        // 2. Exact surgical <file_patch> with two hunks
+        let original = "func greet() {\n    print(\"old\")\n}\n\nfunc bye() {\n    print(\"bye\")\n}\n"
+        let reply = """
+        Updating both functions:
+        <file_patch path="Sources/Demo.swift">
+        <<<<<<< SEARCH
+        func greet() {
+            print("old")
+        }
+        =======
+        func greet() {
+            print("hello 3012")
+        }
+        >>>>>>> REPLACE
+        <<<<<<< SEARCH
+            print("bye")
+        =======
+            print("goodbye 3012")
+        >>>>>>> REPLACE
+        </file_patch>
+        """
+        let extracted = AgentFilePatchEngine.extractAndApplyPatches(in: reply) { path in
+            path == "Sources/Demo.swift" ? original : nil
+        }
+        precondition(extracted.failures.isEmpty, "Unexpected patch failures: \(extracted.failures)")
+        precondition(extracted.patches.count == 1)
+        precondition(extracted.patches[0].newContent.contains("hello 3012"))
+        precondition(extracted.patches[0].newContent.contains("goodbye 3012"))
+
+        // 3. Reject ambiguous SEARCH block (matches twice)
+        let dupFile = "let x = 1\nlet x = 1\n"
+        let ambiguousHunks = [AgentFilePatchEngine.SearchReplaceHunk(search: "let x = 1", replace: "let x = 2")]
+        if case .applied = AgentFilePatchEngine.apply(hunks: ambiguousHunks, to: dupFile) {
+            fatalError("Ambiguous patch should have been rejected")
+        }
+
+        // 4. Reject missing SEARCH block
+        let missingHunks = [AgentFilePatchEngine.SearchReplaceHunk(search: "not present", replace: "x")]
+        if case .applied = AgentFilePatchEngine.apply(hunks: missingHunks, to: original) {
+            fatalError("Missing search block should have been rejected")
+        }
+
+        // 5. Preserves CRLF line endings
+        let crlf = "a = 1\r\nb = 2\r\n"
+        let crlfRes = AgentFilePatchEngine.apply(
+            hunks: [AgentFilePatchEngine.SearchReplaceHunk(search: "b = 2", replace: "b = 3")],
+            to: crlf
+        )
+        precondition(crlfRes == .applied("a = 1\r\nb = 3\r\n"))
+
+        // 6. Rejects path traversal in <file_patch>
+        let evil = "<file_patch path=\"../outside.txt\">\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n</file_patch>"
+        let evilRes = AgentFilePatchEngine.extractAndApplyPatches(in: evil) { _ in "a" }
+        precondition(evilRes.patches.isEmpty && evilRes.failures.count == 1)
+    }
+
+    static func testSnapshotTarArchive() throws {
+        let fm = FileManager.default
+        let srcRoot = fm.temporaryDirectory.appendingPathComponent("tar-src-\(UUID().uuidString)")
+        let dstRoot = fm.temporaryDirectory.appendingPathComponent("tar-dst-\(UUID().uuidString)")
+        let tarFile = fm.temporaryDirectory.appendingPathComponent("tar-out-\(UUID().uuidString).tar")
+        try fm.createDirectory(at: srcRoot, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: srcRoot)
+            try? fm.removeItem(at: dstRoot)
+            try? fm.removeItem(at: tarFile)
+        }
+
+        let deepDir = "very/deeply/nested/directory/structure/for/ustar/prefix/testing/segment_one/segment_two/segment_three"
+        let deepRel = "\(deepDir)/payload.txt"
+        precondition(deepRel.utf8.count > 100)
+        try fm.createDirectory(at: srcRoot.appendingPathComponent(deepDir), withIntermediateDirectories: true)
+        try "Xin chào Tiếng Việt 🙂\n".write(to: srcRoot.appendingPathComponent(deepRel), atomically: true, encoding: .utf8)
+
+        let scriptURL = srcRoot.appendingPathComponent("run.sh")
+        try "#!/bin/sh\necho ok\n".write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let tarData = try SnapshotTarArchive.build(root: srcRoot, files: ["run.sh", deepRel])
+        precondition(tarData.count % 512 == 0)
+        try tarData.write(to: tarFile, options: .atomic)
+
+        expectFailure {
+            _ = try SnapshotTarArchive.build(root: srcRoot, files: ["../escape.txt"])
+        }
+
+        // Verify real Python tarfile extraction via SnapshotTarArchive.remoteExtractCommand
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", SnapshotTarArchive.remoteExtractCommand(tarPath: tarFile.path, destDir: dstRoot.path)]
+        try proc.run()
+        proc.waitUntilExit()
+        precondition(proc.terminationStatus == 0, "Python tar extract failed")
+        precondition(!fm.fileExists(atPath: tarFile.path), "Temporary tar file should be deleted after extract")
+
+        let extractedDeep = try String(contentsOf: dstRoot.appendingPathComponent(deepRel), encoding: .utf8)
+        precondition(extractedDeep == "Xin chào Tiếng Việt 🙂\n")
+        let extractedPerms = (try fm.attributesOfItem(atPath: dstRoot.appendingPathComponent("run.sh").path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        precondition(extractedPerms & 0o100 != 0, "Executable bit should be preserved")
+    }
+
+    static func testProjectTestPresets() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("presets-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try #"{"scripts":{"test":"jest","build":"tsc","lint":"eslint ."}}"#.write(
+            to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8
+        )
+        try "FOO := bar\nall:\n\techo all\npackage:\n\techo pkg\n".write(
+            to: root.appendingPathComponent("Makefile"), atomically: true, encoding: .utf8
+        )
+        try "[tool.pytest.ini_options]\n".write(
+            to: root.appendingPathComponent("pyproject.toml"), atomically: true, encoding: .utf8
+        )
+
+        let presets = ProjectTestPresets.detect(in: root)
+        let cmds = presets.map(\.command)
+        precondition(cmds.contains("npm test"))
+        precondition(cmds.contains("npm run build"))
+        precondition(cmds.contains("npm run lint"))
+        precondition(cmds.contains("pytest -q"))
+        precondition(cmds.contains("make package"))
+        precondition(!cmds.contains("make FOO"))
+    }
+
+    static func testCodeSnapCore() {
+        // 1. Auto-dedent preserves relative indentation and ignores blank lines
+        let dedented = CodeSnapCore.dedent(["    func demo() {", "        return 42", "", "    }"])
+        precondition(dedented == ["func demo() {", "    return 42", "", "}"])
+
+        // 2. Selection extraction preserves exact 1-based starting line number and trims trailing empty line
+        let source = "import Foundation\nstruct App {\n    func run() {\n        print(\"hi\")\n    }\n}\n"
+        let needle = "    func run() {\n        print(\"hi\")\n    }\n"
+        let nsRange = (source as NSString).range(of: needle)
+        precondition(nsRange.location != NSNotFound)
+        let selected = CodeSnapCore.extractExcerpt(from: source, selectedRange: nsRange, autoDedent: true)
+        precondition(selected.fromSelection)
+        precondition(selected.startLineNumber == 3 && selected.endLineNumber == 5)
+        precondition(selected.lines == ["func run() {", "    print(\"hi\")", "}"])
+
+        // 3. Custom line-range extraction clamps safely
+        let ranged = CodeSnapCore.extractLines(from: source, fromLine: 0, toLine: 999, autoDedent: false)
+        precondition(!ranged.fromSelection && ranged.startLineNumber == 1 && ranged.endLineNumber == ranged.totalFileLines)
+
+        // 4. Multi-line block comment state carries across lines and closes cleanly
+        let swiftTokens = CodeSnapCore.tokenize("/* block\nstill comment */\n@MainActor func greet(name: String) { print(42) }", languageHint: "Swift")
+        precondition(swiftTokens.count == 3)
+        precondition(swiftTokens[0].first?.kind == .comment)
+        precondition(swiftTokens[1].first?.kind == .comment)
+        precondition(swiftTokens[2].contains(where: { $0.kind == .attribute && $0.text == "@MainActor" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .keyword && $0.text == "func" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .function && $0.text == "greet" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .typeName && $0.text == "String" }))
+        precondition(swiftTokens[2].contains(where: { $0.kind == .number && $0.text == "42" }))
+
+        // 5. Python '#', SQL '--', and TSX/HTML markup tags
+        let pyTokens = CodeSnapCore.tokenize("# python comment\ndef run(): return \"ok\"", languageHint: "Python")
+        precondition(pyTokens[0].first?.kind == .comment)
+        precondition(pyTokens[1].contains(where: { $0.kind == .string && $0.text == "\"ok\"" }))
+
+        let sqlTokens = CodeSnapCore.tokenize("-- note\nSELECT id FROM users", languageHint: "SQL")
+        precondition(sqlTokens[0].first?.kind == .comment)
+        precondition(sqlTokens[1].contains(where: { $0.kind == .keyword && $0.text == "SELECT" }))
+
+        let tsxTokens = CodeSnapCore.tokenize("<Button className=\"ok\">Hi</Button>", languageHint: "TypeScript React (TSX)")
+        precondition(tsxTokens[0].contains(where: { $0.kind == .tag && $0.text == "<Button" }))
+        precondition(tsxTokens[0].contains(where: { $0.kind == .tag && $0.text == "</Button" }))
+
+        // 6. Preset invariants
+        precondition(CodeSnapBackgroundPreset.transparent.isTransparent && CodeSnapBackgroundPreset.transparent.gradientHexes.isEmpty)
+        for preset in CodeSnapBackgroundPreset.allCases where !preset.isTransparent {
+            precondition(preset.gradientHexes.count >= 2)
+        }
+        precondition(CodeSnapAspectRatio.auto.ratioValue == nil)
+        precondition(CodeSnapAspectRatio.square1x1.ratioValue == 1.0)
+    }
+}
