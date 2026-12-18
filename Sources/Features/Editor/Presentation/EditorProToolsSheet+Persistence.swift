@@ -42,7 +42,7 @@ extension EditorProToolsSheet {
     }
 
     func refreshTodos() {
-        let files = collectSafeWorkspaceTextFiles()
+        let files = WorkspaceSearchSource(workspace: workspace).collectSafeWorkspaceTextFiles()
         todoItems = BookmarkAndTodoCore.scanTodos(in: files, maxItems: 300)
     }
 

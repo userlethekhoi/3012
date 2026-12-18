@@ -1,10 +1,53 @@
 import Darwin
-import SwiftUI
-import UIKit
-import SwiftTerm
+import Foundation
 import ZIPFoundation
 
-extension SwiftTermTerminalContainer.Coordinator {
+enum TerminalFileStore {
+    static func isSymbolicLinkPath(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
+    }
+
+    static func isDirectoryPathNoFollow(_ path: String) -> Bool {
+        var st = Darwin.stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
+    }
+
+    static func isSameFilesystemItem(_ lhsPath: String, _ rhsPath: String) -> Bool {
+        var lhsStat = Darwin.stat()
+        var rhsStat = Darwin.stat()
+        guard Darwin.lstat(lhsPath, &lhsStat) == 0,
+              Darwin.lstat(rhsPath, &rhsStat) == 0 else {
+            return false
+        }
+        return lhsStat.st_dev == rhsStat.st_dev && lhsStat.st_ino == rhsStat.st_ino
+    }
+
+    static func normalizeLexicalPath(_ url: URL) -> String {
+        var path = url.standardizedFileURL.path
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
+            path = String(path.dropFirst("/private".count))
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    static func hasSymlinkInChain(relativePath: String, under root: URL) -> Bool {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
+        var current = root
+        for part in parts {
+            current = current.appendingPathComponent(String(part))
+            if isSymbolicLinkPath(current.path) {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Helpers
     private static let maxTerminalFileReadBytes: Int = 2 * 1024 * 1024
 

@@ -230,7 +230,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(first)'\u{001B}[0m\n")
                 return
             }
-            switch Self.readBoundedUTF8File(at: target) {
+            switch TerminalFileStore.readBoundedUTF8File(at: target) {
             case .text(let content):
                 emit(content + (content.hasSuffix("\n") ? "" : "\n"))
             case .tooLarge(let bytes):
@@ -253,7 +253,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(f)'\u{001B}[0m\n")
                 return
             }
-            switch Self.readBoundedUTF8File(at: target) {
+            switch TerminalFileStore.readBoundedUTF8File(at: target) {
             case .text(let content):
                 let lines = content.components(separatedBy: .newlines)
                 let slice = (cmd == "head") ? Array(lines.prefix(lineLimit)) : Array(lines.suffix(lineLimit))
@@ -271,7 +271,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 emit("\u{001B}[31mwc: refusing path outside Workspace '\(first)'\u{001B}[0m\n")
                 return
             }
-            switch Self.readBoundedUTF8File(at: target) {
+            switch TerminalFileStore.readBoundedUTF8File(at: target) {
             case .text(let content):
                 let lines = content.components(separatedBy: .newlines).count
                 let words = content.split(whereSeparator: { $0.isWhitespace }).count
@@ -316,7 +316,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             for f in args where !f.hasPrefix("-") {
                 let target = resolvePath(f, cwd: cwd)
                 guard isWithinWorkspace(target, allowRoot: false),
-                      !Self.isSymbolicLinkPath(target.path) else {
+                      !TerminalFileStore.isSymbolicLinkPath(target.path) else {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace or symlink '\(f)'\u{001B}[0m\n")
                     continue
                 }
@@ -364,17 +364,17 @@ extension SwiftTermTerminalContainer.Coordinator {
                 && initialSameParent
                 && src.lastPathComponent != dst.lastPathComponent
                 && src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
-                && Self.isSameFilesystemItem(src.path, dst.path)
+                && TerminalFileStore.isSameFilesystemItem(src.path, dst.path)
             if !initialCaseOnlyAlias,
-               !Self.isSymbolicLinkPath(dst.path),
-               Self.isDirectoryPathNoFollow(dst.path) {
+               !TerminalFileStore.isSymbolicLinkPath(dst.path),
+               TerminalFileStore.isDirectoryPathNoFollow(dst.path) {
                 dst = dst.appendingPathComponent(src.lastPathComponent)
             }
             guard isWithinWorkspace(src, allowRoot: false),
                   isWithinWorkspace(dst, allowRoot: false),
-                  !Self.isSymbolicLinkPath(src.path),
-                  !Self.isSymbolicLinkPath(dst.path),
-                  !Self.isSymbolicLinkPath(dst.deletingLastPathComponent().path) else {
+                  !TerminalFileStore.isSymbolicLinkPath(src.path),
+                  !TerminalFileStore.isSymbolicLinkPath(dst.path),
+                  !TerminalFileStore.isSymbolicLinkPath(dst.deletingLastPathComponent().path) else {
                 emit("\u{001B}[31m\(cmd): refusing operation outside Workspace or across symbolic links\u{001B}[0m\n")
                 return
             }
@@ -391,7 +391,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 && sameParent
                 && src.lastPathComponent != dst.lastPathComponent
                 && src.lastPathComponent.lowercased() == dst.lastPathComponent.lowercased()
-                && (!dstExists || Self.isSameFilesystemItem(src.path, dst.path))
+                && (!dstExists || TerminalFileStore.isSameFilesystemItem(src.path, dst.path))
             guard isCaseOnlyRename || srcCanon != dstCanon else {
                 emit("\u{001B}[31m\(cmd): source and destination are identical\u{001B}[0m\n")
                 return
@@ -423,7 +423,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 do {
                     try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dst.path) {
-                        guard !Self.isSymbolicLinkPath(dst.path) else {
+                        guard !TerminalFileStore.isSymbolicLinkPath(dst.path) else {
                             emit("\u{001B}[31m\(cmd): refusing to overwrite symbolic link\u{001B}[0m\n")
                             return
                         }
@@ -433,7 +433,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                     parent.workspace.reloadTree()
                     parent.workspace.reloadOpenTabsFromDisk()
                     parent.workspace.reloadTabFromDisk(at: dst)
-                    if hadOpenTabAtSrc && !Self.isDirectoryPathNoFollow(dst.path) {
+                    if hadOpenTabAtSrc && !TerminalFileStore.isDirectoryPathNoFollow(dst.path) {
                         parent.workspace.openFile(at: dst)
                         if !wasActiveMoved,
                            let prevActiveID,
@@ -448,7 +448,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 do {
                     try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: dst.path) {
-                        guard !Self.isSymbolicLinkPath(dst.path) else {
+                        guard !TerminalFileStore.isSymbolicLinkPath(dst.path) else {
                             emit("\u{001B}[31m\(cmd): refusing to overwrite symbolic link\u{001B}[0m\n")
                             return
                         }
@@ -457,7 +457,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                     try fm.copyItem(at: src, to: dst)
                     parent.workspace.reloadTree()
                     parent.workspace.reloadTabFromDisk(at: dst)
-                    if Self.isDirectoryPathNoFollow(dst.path) {
+                    if TerminalFileStore.isDirectoryPathNoFollow(dst.path) {
                         parent.workspace.reloadOpenTabsFromDisk()
                     }
                 } catch {
@@ -474,7 +474,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                     emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(clean[1])'\u{001B}[0m\n")
                     return
                 }
-                switch Self.readBoundedUTF8File(at: fileURL) {
+                switch TerminalFileStore.readBoundedUTF8File(at: fileURL) {
                 case .text(let content):
                     for (idx, line) in content.components(separatedBy: .newlines).enumerated() where line.localizedCaseInsensitiveContains(query) {
                         emit("\(clean[1]):\(idx + 1): \(line)\n")
@@ -533,7 +533,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 return
             }
             let jsContent: String
-            switch Self.readBoundedUTF8File(at: fileURL) {
+            switch TerminalFileStore.readBoundedUTF8File(at: fileURL) {
             case .text(let content):
                 jsContent = content
             case .tooLarge(let bytes):
@@ -573,7 +573,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 return
             }
             let content: String
-            switch Self.readBoundedUTF8File(at: fileURL) {
+            switch TerminalFileStore.readBoundedUTF8File(at: fileURL) {
             case .text(let loaded):
                 content = loaded
             case .tooLarge(let bytes):
@@ -613,7 +613,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             if sub == "init" {
                 let pkgURL = cwd.appendingPathComponent("package.json")
                 guard isWithinWorkspace(pkgURL, allowRoot: false),
-                      !Self.isSymbolicLinkPath(pkgURL.path) else {
+                      !TerminalFileStore.isSymbolicLinkPath(pkgURL.path) else {
                     emit("\u{001B}[31mnpm init: refusing to write outside Workspace or symlink\u{001B}[0m\n")
                     return
                 }
@@ -644,7 +644,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                     return
                 }
                 var targetScript = "app.js"
-                if let data = Self.readBoundedData(at: pkgURL),
+                if let data = TerminalFileStore.readBoundedData(at: pkgURL),
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let scripts = json["scripts"] as? [String: String],
                        let scriptName = (sub == "start") ? "start" : args.dropFirst().first,
@@ -687,14 +687,14 @@ extension SwiftTermTerminalContainer.Coordinator {
             let workspaceRoot = parent.workspace.rootURL
             guard isWithinWorkspace(zipURL, allowRoot: false),
                   isWithinWorkspace(sourceURL, allowRoot: true),
-                  !Self.isSymbolicLinkPath(zipURL.path),
-                  !Self.isSymbolicLinkPath(sourceURL.path) else {
+                  !TerminalFileStore.isSymbolicLinkPath(zipURL.path),
+                  !TerminalFileStore.isSymbolicLinkPath(sourceURL.path) else {
                 emit("\u{001B}[31mzip: refusing path outside Workspace or symbolic link\u{001B}[0m\n")
                 return
             }
             do {
-                let summary = try await Task.detached(priority: .userInitiated) { () throws -> StagedZipSummary in
-                    try SwiftTermTerminalContainer.Coordinator.stageAndZipSafely(
+                let summary = try await Task.detached(priority: .userInitiated) { () throws -> TerminalFileStore.StagedZipSummary in
+                    try TerminalFileStore.stageAndZipSafely(
                         sourceURL: sourceURL,
                         targetZipURL: zipURL,
                         workspaceRoot: workspaceRoot
@@ -720,8 +720,8 @@ extension SwiftTermTerminalContainer.Coordinator {
             let workspaceRoot = parent.workspace.rootURL
             guard isWithinWorkspace(zipURL, allowRoot: false),
                   isWithinWorkspace(destURL, allowRoot: true),
-                  !Self.isSymbolicLinkPath(zipURL.path),
-                  !Self.isSymbolicLinkPath(destURL.path) else {
+                  !TerminalFileStore.isSymbolicLinkPath(zipURL.path),
+                  !TerminalFileStore.isSymbolicLinkPath(destURL.path) else {
                 emit("\u{001B}[31munzip: refusing path outside Workspace or symbolic link\u{001B}[0m\n")
                 return
             }
@@ -833,7 +833,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             guard !urlArg.isEmpty else { emit("usage: \(cmd) <https://...>\n"); return }
             let fullURL = urlArg.contains("://") ? urlArg : "https://\(urlArg)"
             guard let url = URL(string: fullURL),
-                  Self.isAllowedTerminalHTTPURL(fullURL) else {
+                  TerminalHTTPClient.isAllowedTerminalHTTPURL(fullURL) else {
                 emit("\u{001B}[31m\(cmd): blocked or invalid URL '\(urlArg)' (only public https URLs allowed)\u{001B}[0m\n")
                 return
             }
@@ -845,7 +845,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 let destURL = resolvePath(outName, cwd: cwd)
                 let workspaceRoot = parent.workspace.rootURL
                 guard isWithinWorkspace(destURL, allowRoot: false),
-                      !Self.isSymbolicLinkPath(destURL.path) else {
+                      !TerminalFileStore.isSymbolicLinkPath(destURL.path) else {
                     emit("\u{001B}[31m\(cmd): refusing to write outside Workspace or symlink '\(outName)'\u{001B}[0m\n")
                     return
                 }
@@ -853,7 +853,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 do {
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 30
-                    let (data, _) = try await Self.streamBoundedDownload(for: req, maxBytes: 10 * 1024 * 1024)
+                    let (data, _) = try await TerminalHTTPClient.streamBoundedDownload(for: req, maxBytes: 10 * 1024 * 1024)
                     guard !Task.isCancelled,
                           parent.workspace.rootURL.standardizedFileURL == workspaceRoot.standardizedFileURL else {
                         return
@@ -871,7 +871,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 do {
                     var req = URLRequest(url: url)
                     req.timeoutInterval = 30
-                    let (data, resp) = try await Self.streamBoundedDownload(for: req, maxBytes: 1_048_576)
+                    let (data, resp) = try await TerminalHTTPClient.streamBoundedDownload(for: req, maxBytes: 1_048_576)
                     let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
                     let body = String(data: data, encoding: .utf8) ?? "<binary \(data.count) bytes>"
                     emit("HTTP \(code) (\(data.count) bytes)\n\(body.prefix(4000))\n")
@@ -884,7 +884,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             guard let hostArg = args.last(where: { !$0.hasPrefix("-") }) else { emit("usage: ping <host_or_url>\n"); return }
             let targetURLStr = hostArg.contains("://") ? hostArg : "https://\(hostArg)"
             guard let url = URL(string: targetURLStr),
-                  Self.isAllowedTerminalHTTPURL(targetURLStr) else {
+                  TerminalHTTPClient.isAllowedTerminalHTTPURL(targetURLStr) else {
                 emit("\u{001B}[31mping: blocked or invalid target '\(hostArg)' (only public https hosts allowed)\u{001B}[0m\n")
                 return
             }
@@ -895,8 +895,8 @@ extension SwiftTermTerminalContainer.Coordinator {
                 req.httpMethod = "HEAD"
                 let t0 = Date()
                 do {
-                    let (_, resp) = try await Self.streamBoundedDownload(for: req, maxBytes: 4096)
-                    if let finalURL = resp.url?.absoluteString, !Self.isAllowedTerminalHTTPURL(finalURL) {
+                    let (_, resp) = try await TerminalHTTPClient.streamBoundedDownload(for: req, maxBytes: 4096)
+                    if let finalURL = resp.url?.absoluteString, !TerminalHTTPClient.isAllowedTerminalHTTPURL(finalURL) {
                         emit("Blocked redirect (seq=\(seq)): non-public target\n")
                         continue
                     }

@@ -85,118 +85,34 @@ extension EditorProToolsSheet {
         )
     }
 
-    func collectSafeWorkspaceTextFiles(
-        maxFiles: Int = 300,
-        maxBytesPerFile: Int = 512 * 1024
-    ) -> [(path: String, content: String)] {
-        var openTabMap: [String: String] = [:]
-        for tab in workspace.openTabs where !tab.isReadOnlyLargeFile {
-            guard let rel = workspace.relativePathIfInsideRoot(tab.fileURL),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
-                continue
-            }
-            openTabMap[rel] = tab.content
-        }
-
-        let urls = workspace.flattenFiles(in: workspace.fileTree)
-        var results: [(path: String, content: String)] = []
-        var seen: Set<String> = []
-
-        for url in urls {
-            guard results.count < maxFiles else { break }
-            let ext = url.pathExtension.lowercased()
-            if Self.binaryExtensions.contains(ext) { continue }
-            guard let rel = workspace.relativePathIfInsideRoot(url),
-                  !seen.contains(rel),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
-                continue
-            }
-            seen.insert(rel)
-            if let live = openTabMap[rel], live.utf8.count <= maxBytesPerFile {
-                results.append((rel, live))
-            } else if let disk = TextFileTransaction.readSnapshot(at: url, maxBytes: maxBytesPerFile) {
-                results.append((rel, disk))
-            }
-        }
-        return results
-    }
-
     func refreshSafeRelativePaths() {
-        cachedSafeRelativePaths = collectAllSafeRelativePaths()
+        cachedSafeRelativePaths = WorkspaceSearchSource(workspace: workspace).collectAllSafeRelativePaths()
     }
 
-    private func collectAllSafeRelativePaths() -> [String] {
-        var paths: [String] = []
-        var seen: Set<String> = []
-        for url in workspace.flattenFiles(in: workspace.fileTree) {
-            guard let rel = workspace.relativePathIfInsideRoot(url),
-                  !AgentContextSecretGuard.isSensitivePath(rel) else {
-                continue
-            }
-            if seen.insert(rel).inserted {
-                paths.append(rel)
-            }
-        }
-        return paths.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    private func updateProjectSearch(preview: Bool) {
+        let source = WorkspaceSearchSource(workspace: workspace)
+        projectSearch.update(
+            root: WorkspaceManager.canonicalPath(workspace.rootURL),
+            files: source.collectSafeWorkspaceTextFiles(),
+            preview: preview
+        )
     }
 
     func runProjectSearch() {
         errorNotice = nil
-        capturedWorkspaceRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
-        let files = collectSafeWorkspaceTextFiles()
-        searchMatches = ProjectSearchReplaceCore.search(
-            files: files,
-            query: searchQuery,
-            isRegex: isRegexSearch,
-            caseSensitive: isCaseSensitive,
-            globPattern: globPattern,
-            maxMatches: 400
-        )
-        replacePreviews = []
-        cachedReplaceDiffs = [:]
-        selectedReplacePaths.removeAll()
+        updateProjectSearch(preview: false)
         actionNotice = preferences.tr(
-            "Tìm thấy \(searchMatches.count) dòng khớp.",
-            "Found \(searchMatches.count) matching lines."
+            "Tìm thấy \(projectSearch.searchMatches.count) dòng khớp.",
+            "Found \(projectSearch.searchMatches.count) matching lines."
         )
     }
 
     func runProjectReplacePreview() {
         errorNotice = nil
-        capturedWorkspaceRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
-        let files = collectSafeWorkspaceTextFiles()
-        searchMatches = ProjectSearchReplaceCore.search(
-            files: files,
-            query: searchQuery,
-            isRegex: isRegexSearch,
-            caseSensitive: isCaseSensitive,
-            globPattern: globPattern,
-            maxMatches: 400
-        )
-        let previews = ProjectSearchReplaceCore.previewReplace(
-            files: files,
-            query: searchQuery,
-            replacement: replaceQuery,
-            isRegex: isRegexSearch,
-            caseSensitive: isCaseSensitive,
-            globPattern: globPattern
-        )
-        replacePreviews = previews
-        var diffs: [String: CachedReplaceDiff] = [:]
-        diffs.reserveCapacity(previews.count)
-        for preview in previews {
-            let computed = BoundedLineDiff.preview(oldText: preview.originalContent, newText: preview.updatedContent)
-            diffs[preview.filePath] = CachedReplaceDiff(
-                lines: computed.0,
-                addedCount: computed.1,
-                removedCount: computed.2
-            )
-        }
-        cachedReplaceDiffs = diffs
-        selectedReplacePaths = Set(previews.prefix(100).map(\.filePath))
+        updateProjectSearch(preview: true)
         actionNotice = preferences.tr(
-            "Xem trước thay thế trên \(previews.count) file.",
-            "Prepared replace preview for \(previews.count) files."
+            "Xem trước thay thế trên \(projectSearch.replacePreviews.count) file.",
+            "Prepared replace preview for \(projectSearch.replacePreviews.count) files."
         )
     }
 
@@ -205,7 +121,7 @@ extension EditorProToolsSheet {
         guard !BiometricVaultService.shared.isLocked else { return }
         guard !isApplyingReplace else { return }
         let currentRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
-        guard !capturedWorkspaceRoot.isEmpty, currentRootCanon == capturedWorkspaceRoot else {
+        guard !projectSearch.capturedWorkspaceRoot.isEmpty, currentRootCanon == projectSearch.capturedWorkspaceRoot else {
             errorNotice = preferences.tr(
                 "Workspace đã đổi sau khi xem trước. Hãy bấm Xem trước Diff lại.",
                 "Workspace changed after preview. Please run Preview Replace again."
@@ -213,7 +129,7 @@ extension EditorProToolsSheet {
             return
         }
 
-        let selected = replacePreviews.filter { selectedReplacePaths.contains($0.filePath) }
+        let selected = projectSearch.replacePreviews.filter { projectSearch.selectedReplacePaths.contains($0.filePath) }
         guard !selected.isEmpty else { return }
         guard selected.count <= 100 else {
             errorNotice = preferences.tr(
@@ -274,10 +190,7 @@ extension EditorProToolsSheet {
                 workspace: workspace
             )
             let count = verifiedChanges.count
-            replacePreviews = []
-            cachedReplaceDiffs = [:]
-            searchMatches = []
-            selectedReplacePaths.removeAll()
+            projectSearch.clearResults()
             errorNotice = nil
             actionNotice = preferences.tr(
                 "Đã áp dụng thay thế an toàn trên \(count) file kèm Checkpoint khôi phục.",

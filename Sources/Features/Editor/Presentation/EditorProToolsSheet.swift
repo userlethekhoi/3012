@@ -39,14 +39,6 @@ public struct EditorProToolsSheet: View {
         }
     }
 
-    static let binaryExtensions: Set<String> = [
-        "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
-        "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "woff", "woff2", "ttf", "otf",
-        "mp3", "mp4", "mov", "sqlite", "db", "p12", "pfx", "cer", "crt", "der", "p8",
-        "key", "mobileprovision", "provisionprofile", "keystore", "jks", "exe", "dll",
-        "wasm", "bin", "class", "pyc", "dmg", "pkg"
-    ]
-
     static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "svg"
     ]
@@ -55,12 +47,6 @@ public struct EditorProToolsSheet: View {
     @State var actionNotice: String? = nil
     @State var errorNotice: String? = nil
     @State var activeViewerSheet: ActiveViewerSheet? = nil
-
-    struct CachedReplaceDiff {
-        let lines: [String]
-        let addedCount: Int
-        let removedCount: Int
-    }
 
     struct DocumentParseKey: Equatable {
         let tabID: URL?
@@ -79,17 +65,7 @@ public struct EditorProToolsSheet: View {
     }
 
     // Tab 0 — Search & Replace (#10)
-    @State var searchQuery: String = ""
-    @State var replaceQuery: String = ""
-    @State var globPattern: String = ""
-    @State var isRegexSearch: Bool = false
-    @State var isCaseSensitive: Bool = false
-    @State var searchMatches: [ProjectSearchMatch] = []
-    @State var replacePreviews: [ProjectReplacePreview] = []
-    @State var cachedReplaceDiffs: [String: CachedReplaceDiff] = [:]
-    @State var selectedReplacePaths: Set<String> = []
-    @State var expandedPreviewPaths: Set<String> = []
-    @State var capturedWorkspaceRoot: String = ""
+    @StateObject var projectSearch = ProjectSearchViewModel()
     @State var isApplyingReplace: Bool = false
 
     // Tab 1 — Bookmarks & TODOs (#11)
@@ -260,12 +236,7 @@ public struct EditorProToolsSheet: View {
                 }
             }
             .onChange(of: workspace.rootURL) { _ in
-                searchMatches = []
-                replacePreviews = []
-                cachedReplaceDiffs = [:]
-                selectedReplacePaths.removeAll()
-                expandedPreviewPaths.removeAll()
-                capturedWorkspaceRoot = ""
+                projectSearch.resetWorkspace()
                 bookmarks = []
                 todoItems = []
                 foldedStartLines.removeAll()

@@ -24,6 +24,9 @@ enum CoreRegressionTests {
         testSkillHubCore()
         try testAIWorkspaceIndexCore()
         try testEditorProToolsCore()
+        #if canImport(Combine)
+        await MainActor.run { testProjectSearchViewModel() }
+        #endif
         try testGitProCore()
         testDebugAndTestingCore()
         testDevOpsAndNetCore()

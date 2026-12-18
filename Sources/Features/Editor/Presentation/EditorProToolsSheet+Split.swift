@@ -11,7 +11,7 @@ extension EditorProToolsSheet {
         let notebookFiles = allSafeFiles.filter { $0.lowercased().hasSuffix(".ipynb") }
         let assetFiles = allSafeFiles.filter { path in
             let ext = (path as NSString).pathExtension.lowercased()
-            return Self.imageExtensions.contains(ext) || Self.binaryExtensions.contains(ext)
+            return Self.imageExtensions.contains(ext) || WorkspaceSearchSource.binaryExtensions.contains(ext)
         }
 
         return ScrollView {

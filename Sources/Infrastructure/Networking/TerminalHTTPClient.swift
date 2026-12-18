@@ -1,10 +1,7 @@
 import Darwin
-import SwiftUI
-import UIKit
-import SwiftTerm
-import ZIPFoundation
+import Foundation
 
-extension SwiftTermTerminalContainer.Coordinator {
+enum TerminalHTTPClient {
     private enum TerminalHTTPError: LocalizedError, Sendable {
         case blockedURL
         case unsafeRemoteIP
@@ -187,9 +184,9 @@ extension SwiftTermTerminalContainer.Coordinator {
                   let nextScheme = nextURL.scheme?.lowercased(),
                   !(prevScheme == "https" && nextScheme != "https"),
                   nextScheme == "https",
-                  SwiftTermTerminalContainer.Coordinator.isAllowedTerminalHTTPURL(nextURL.absoluteString),
+                  TerminalHTTPClient.isAllowedTerminalHTTPURL(nextURL.absoluteString),
                   let nextHost = nextURL.host,
-                  SwiftTermTerminalContainer.Coordinator.resolveAndValidatePublicHost(nextHost, port: nextURL.port) else {
+                  TerminalHTTPClient.resolveAndValidatePublicHost(nextHost, port: nextURL.port) else {
                 lock.lock()
                 _didViolateSecurity = true
                 buffer.removeAll(keepingCapacity: false)
@@ -227,7 +224,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
             if let finalURL = response.url?.absoluteString,
-               !SwiftTermTerminalContainer.Coordinator.isAllowedTerminalHTTPURL(finalURL) {
+               !TerminalHTTPClient.isAllowedTerminalHTTPURL(finalURL) {
                 lock.lock()
                 _didViolateSecurity = true
                 buffer.removeAll(keepingCapacity: false)
@@ -303,7 +300,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                     allPublicVerified = false
                     continue
                 }
-                if !SwiftTermTerminalContainer.Coordinator.isPublicRemoteIPAddress(rawIP) {
+                if !TerminalHTTPClient.isPublicRemoteIPAddress(rawIP) {
                     sawExplicitNonPublicIP = true
                     allPublicVerified = false
                     break
@@ -354,7 +351,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 buffer.removeAll(keepingCapacity: false)
                 result = .failure(TerminalHTTPError.unsafeRemoteIP)
             } else if let resp = response {
-                if let finalURL = resp.url?.absoluteString, !SwiftTermTerminalContainer.Coordinator.isAllowedTerminalHTTPURL(finalURL) {
+                if let finalURL = resp.url?.absoluteString, !TerminalHTTPClient.isAllowedTerminalHTTPURL(finalURL) {
                     buffer.removeAll(keepingCapacity: false)
                     result = .failure(TerminalHTTPError.blockedURL)
                 } else {
@@ -484,7 +481,7 @@ extension SwiftTermTerminalContainer.Coordinator {
         let hostToResolve = initialHost
         let portToResolve = initialURL.port
         let dnsOK = await Task.detached(priority: .utility) {
-            SwiftTermTerminalContainer.Coordinator.resolveAndValidatePublicHost(hostToResolve, port: portToResolve)
+            TerminalHTTPClient.resolveAndValidatePublicHost(hostToResolve, port: portToResolve)
         }.value
         try Task.checkCancellation()
         guard dnsOK else {

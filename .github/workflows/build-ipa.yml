@@ -168,6 +168,7 @@ jobs:
             Sources/Features/AI/Domain/AgentToolkitV3Core+ToolSelection.swift \
             Sources/Features/AI/Domain/AIQuotaAndUsageCore.swift \
             Sources/Features/AI/Domain/AIWebSearchAndMemoryCore.swift \
+            Sources/Features/Editor/Presentation/ProjectSearchViewModel.swift \
             Tests/CoreRegressionTests.swift Tests/Regression/*.swift \
             -lsqlite3 \
             -o build/core-regression-tests

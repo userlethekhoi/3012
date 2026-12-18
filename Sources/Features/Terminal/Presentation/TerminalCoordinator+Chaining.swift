@@ -53,14 +53,14 @@ extension SwiftTermTerminalContainer.Coordinator {
                 let activeCWD = localCWD ?? parent.workspace.rootURL
                 let destURL = resolvePath(targetName, cwd: activeCWD)
                 guard isWithinWorkspace(destURL, allowRoot: false),
-                      !Self.isSymbolicLinkPath(destURL.path) else {
+                      !TerminalFileStore.isSymbolicLinkPath(destURL.path) else {
                     tv.feed(text: "\u{001B}[31mredirect: refusing to write outside Workspace or symlink '\(targetName)'\u{001B}[0m\r\n")
                     continue
                 }
                 let plainText = TerminalCommandParser.stripANSIEscapes(captured).replacingOccurrences(of: "\r\n", with: "\n")
                 try? FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if appendMode && FileManager.default.fileExists(atPath: destURL.path) {
-                    switch Self.readBoundedUTF8File(at: destURL) {
+                    switch TerminalFileStore.readBoundedUTF8File(at: destURL) {
                     case .text(let existing):
                         try? (existing + plainText).write(to: destURL, atomically: true, encoding: .utf8)
                     case .tooLarge:

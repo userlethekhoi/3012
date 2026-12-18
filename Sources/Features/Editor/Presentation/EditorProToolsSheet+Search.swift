@@ -8,11 +8,11 @@ extension EditorProToolsSheet {
 
     @ViewBuilder
     func searchReplaceTab(palette: IDEColorPalette) -> some View {
-        let groupedMatches = Dictionary(grouping: searchMatches, by: \.filePath)
-        let previewMap = Dictionary(replacePreviews.map { ($0.filePath, $0) }, uniquingKeysWith: { first, _ in first })
+        let groupedMatches = Dictionary(grouping: projectSearch.searchMatches, by: \.filePath)
+        let previewMap = Dictionary(projectSearch.replacePreviews.map { ($0.filePath, $0) }, uniquingKeysWith: { first, _ in first })
         let orderedPaths = Array(Set(groupedMatches.keys).union(previewMap.keys))
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        let selectedPreviews = replacePreviews.filter { selectedReplacePaths.contains($0.filePath) }
+        let selectedPreviews = projectSearch.replacePreviews.filter { projectSearch.selectedReplacePaths.contains($0.filePath) }
         let totalSelectedMatches = selectedPreviews.reduce(0) { $0 + $1.matchCount }
 
         ScrollView {
@@ -25,20 +25,20 @@ extension EditorProToolsSheet {
                             .font(.system(size: 13, weight: .bold))
                     }
 
-                    TextField(preferences.tr("Từ khóa hoặc biểu thức Regex...", "Search query or regex pattern..."), text: $searchQuery)
+                    TextField(preferences.tr("Từ khóa hoặc biểu thức Regex...", "Search query or regex pattern..."), text: $projectSearch.searchQuery)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .onSubmit { runProjectSearch() }
 
-                    TextField(preferences.tr("Chuỗi thay thế (tùy chọn)...", "Replacement text (optional)..."), text: $replaceQuery)
+                    TextField(preferences.tr("Chuỗi thay thế (tùy chọn)...", "Replacement text (optional)..."), text: $projectSearch.replaceQuery)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
 
-                    TextField(preferences.tr("Bộ lọc Glob (vd: *.swift, !Tests/*, !node_modules/*)", "File glob (e.g. *.swift, !Tests/*, !node_modules/*)"), text: $globPattern)
+                    TextField(preferences.tr("Bộ lọc Glob (vd: *.swift, !Tests/*, !node_modules/*)", "File glob (e.g. *.swift, !Tests/*, !node_modules/*)"), text: $projectSearch.globPattern)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
                         .autocorrectionDisabled()
@@ -54,7 +54,7 @@ extension EditorProToolsSheet {
                     }
 
                     HStack(spacing: 12) {
-                        Toggle("Regex", isOn: $isRegexSearch)
+                        Toggle("Regex", isOn: $projectSearch.isRegexSearch)
                             .toggleStyle(.switch)
                             .labelsHidden()
                         Text("Regex")
@@ -62,7 +62,7 @@ extension EditorProToolsSheet {
 
                         Spacer().frame(width: 8)
 
-                        Toggle("Case", isOn: $isCaseSensitive)
+                        Toggle("Case", isOn: $projectSearch.isCaseSensitive)
                             .toggleStyle(.switch)
                             .labelsHidden()
                         Text(preferences.tr("Phân biệt HOA/thường", "Case Sensitive"))
@@ -78,7 +78,7 @@ extension EditorProToolsSheet {
                                 Text(preferences.tr("Tìm kiếm", "Search"))
                             }
                         }
-                        .disabled(searchQuery.isEmpty)
+                        .disabled(projectSearch.searchQuery.isEmpty)
 
                         IDEPillButton(prominence: .secondary, tint: .orange) {
                             runProjectReplacePreview()
@@ -88,7 +88,7 @@ extension EditorProToolsSheet {
                                 Text(preferences.tr("Xem trước Diff", "Preview Replace"))
                             }
                         }
-                        .disabled(searchQuery.isEmpty)
+                        .disabled(projectSearch.searchQuery.isEmpty)
 
                         Spacer()
                     }
@@ -97,22 +97,22 @@ extension EditorProToolsSheet {
                 .background(Color(uiColor: .secondarySystemGroupedBackground))
                 .cornerRadius(12)
 
-                if !replacePreviews.isEmpty {
+                if !projectSearch.replacePreviews.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text(preferences.tr(
-                                "Đã chọn \(selectedPreviews.count)/\(replacePreviews.count) file (\(totalSelectedMatches) vị trí)",
-                                "Selected \(selectedPreviews.count)/\(replacePreviews.count) files (\(totalSelectedMatches) matches)"
+                                "Đã chọn \(selectedPreviews.count)/\(projectSearch.replacePreviews.count) file (\(totalSelectedMatches) vị trí)",
+                                "Selected \(selectedPreviews.count)/\(projectSearch.replacePreviews.count) files (\(totalSelectedMatches) matches)"
                             ))
                             .font(.system(size: 12, weight: .bold))
                             Spacer()
-                            Button(selectedReplacePaths.count == replacePreviews.count
+                            Button(projectSearch.selectedReplacePaths.count == projectSearch.replacePreviews.count
                                    ? preferences.tr("Bỏ chọn hết", "Deselect All")
                                    : preferences.tr("Chọn tất cả", "Select All")) {
-                                if selectedReplacePaths.count == replacePreviews.count {
-                                    selectedReplacePaths.removeAll()
+                                if projectSearch.selectedReplacePaths.count == projectSearch.replacePreviews.count {
+                                    projectSearch.selectedReplacePaths.removeAll()
                                 } else {
-                                    selectedReplacePaths = Set(replacePreviews.map(\.filePath))
+                                    projectSearch.selectedReplacePaths = Set(projectSearch.replacePreviews.map(\.filePath))
                                 }
                             }
                             .font(.system(size: 11, weight: .semibold))
@@ -168,17 +168,17 @@ extension EditorProToolsSheet {
                     ForEach(orderedPaths, id: \.self) { filePath in
                         let fileMatches = groupedMatches[filePath] ?? []
                         let preview = previewMap[filePath]
-                        let isSelected = selectedReplacePaths.contains(filePath)
-                        let isExpanded = expandedPreviewPaths.contains(filePath)
+                        let isSelected = projectSearch.selectedReplacePaths.contains(filePath)
+                        let isExpanded = projectSearch.expandedPreviewPaths.contains(filePath)
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 8) {
                                 if preview != nil {
                                     Button {
                                         if isSelected {
-                                            selectedReplacePaths.remove(filePath)
+                                            projectSearch.selectedReplacePaths.remove(filePath)
                                         } else {
-                                            selectedReplacePaths.insert(filePath)
+                                            projectSearch.selectedReplacePaths.insert(filePath)
                                         }
                                     } label: {
                                         Image(systemName: isSelected ? "checkmark.square.fill" : "square")
@@ -199,7 +199,7 @@ extension EditorProToolsSheet {
 
                                 Spacer()
 
-                                if let cachedDiff = cachedReplaceDiffs[filePath] {
+                                if let cachedDiff = projectSearch.cachedReplaceDiffs[filePath] {
                                     Text("+\(cachedDiff.addedCount)/-\(cachedDiff.removedCount)")
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .foregroundColor(.green)
@@ -218,9 +218,9 @@ extension EditorProToolsSheet {
                             if preview != nil {
                                 Button {
                                     if isExpanded {
-                                        expandedPreviewPaths.remove(filePath)
+                                        projectSearch.expandedPreviewPaths.remove(filePath)
                                     } else {
-                                        expandedPreviewPaths.insert(filePath)
+                                        projectSearch.expandedPreviewPaths.insert(filePath)
                                     }
                                 } label: {
                                     HStack(spacing: 4) {
@@ -233,7 +233,7 @@ extension EditorProToolsSheet {
                                 }
                                 .buttonStyle(.plain)
 
-                                if isExpanded, let cachedDiff = cachedReplaceDiffs[filePath] {
+                                if isExpanded, let cachedDiff = projectSearch.cachedReplaceDiffs[filePath] {
                                     VStack(alignment: .leading, spacing: 2) {
                                         ForEach(Array(cachedDiff.lines.prefix(24).enumerated()), id: \.offset) { _, dLine in
                                             Text(dLine)
@@ -282,9 +282,9 @@ extension EditorProToolsSheet {
     }
 
     private func globChip(label: String, pattern: String) -> some View {
-        let active = globPattern == pattern
+        let active = projectSearch.globPattern == pattern
         return Button {
-            globPattern = pattern
+            projectSearch.globPattern = pattern
         } label: {
             Text(label)
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

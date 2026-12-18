@@ -7,56 +7,11 @@ import ZIPFoundation
 import WorkspaceKit
 
 extension SwiftTermTerminalContainer.Coordinator {
-    static func isSymbolicLinkPath(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFLNK)
-    }
-
-    static func isDirectoryPathNoFollow(_ path: String) -> Bool {
-        var st = Darwin.stat()
-        guard Darwin.lstat(path, &st) == 0 else { return false }
-        return (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFDIR)
-    }
-
-    static func isSameFilesystemItem(_ lhsPath: String, _ rhsPath: String) -> Bool {
-        var lhsStat = Darwin.stat()
-        var rhsStat = Darwin.stat()
-        guard Darwin.lstat(lhsPath, &lhsStat) == 0,
-              Darwin.lstat(rhsPath, &rhsStat) == 0 else {
-            return false
-        }
-        return lhsStat.st_dev == rhsStat.st_dev && lhsStat.st_ino == rhsStat.st_ino
-    }
-
-    private static func normalizeLexicalPath(_ url: URL) -> String {
-        var path = url.standardizedFileURL.path
-        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
-            path = String(path.dropFirst("/private".count))
-        }
-        while path.count > 1 && path.hasSuffix("/") {
-            path.removeLast()
-        }
-        return path
-    }
-
-    private static func hasSymlinkInChain(relativePath: String, under root: URL) -> Bool {
-        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: true)
-        var current = root
-        for part in parts {
-            current = current.appendingPathComponent(String(part))
-            if isSymbolicLinkPath(current.path) {
-                return true
-            }
-        }
-        return false
-    }
-
     @MainActor
     func isWithinWorkspace(_ url: URL, allowRoot: Bool) -> Bool {
         let rootURL = parent.workspace.rootURL
-        let rawRoot = Self.normalizeLexicalPath(rootURL)
-        let rawTarget = Self.normalizeLexicalPath(url)
+        let rawRoot = TerminalFileStore.normalizeLexicalPath(rootURL)
+        let rawTarget = TerminalFileStore.normalizeLexicalPath(url)
         let rawRootPrefix = rawRoot.hasSuffix("/") ? rawRoot : (rawRoot + "/")
 
         let canonRoot = WorkspaceManager.canonicalPath(rootURL)
@@ -82,7 +37,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             return false
         }
 
-        if !relativePart.isEmpty && Self.hasSymlinkInChain(relativePath: relativePart, under: chainBase) {
+        if !relativePart.isEmpty && TerminalFileStore.hasSymlinkInChain(relativePath: relativePart, under: chainBase) {
             return false
         }
 
@@ -121,14 +76,14 @@ extension SwiftTermTerminalContainer.Coordinator {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         )) ?? [])
-            .filter { !Self.isSymbolicLinkPath($0.path) }
+            .filter { !TerminalFileStore.isSymbolicLinkPath($0.path) }
             .sorted(by: { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() })
 
         var out = ""
         for (idx, item) in items.enumerated() {
             let isLast = (idx == items.count - 1)
             let connector = isLast ? "└── " : "├── "
-            let isDir = Self.isDirectoryPathNoFollow(item.path)
+            let isDir = TerminalFileStore.isDirectoryPathNoFollow(item.path)
             out += "\(prefix)\(connector)\(item.lastPathComponent)\(isDir ? "/" : "")\n"
             if isDir {
                 let nextPrefix = prefix + (isLast ? "    " : "│   ")
