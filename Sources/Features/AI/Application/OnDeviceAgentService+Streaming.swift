@@ -107,7 +107,7 @@ extension OnDeviceAgentService {
 
     // MARK: - Single Turn Streaming with Rate-Limit Auto-Fallback
 
-    private struct StreamTurnOutput {
+    struct StreamTurnOutput {
         let text: String
         let thinkingText: String
         let thinkingDurationSec: Double
@@ -126,7 +126,7 @@ extension OnDeviceAgentService {
         }
     }
 
-    private struct StreamTurnFailure: Error {
+    struct StreamTurnFailure: Error {
         let displayError: AIProviderError
         let primaryError: AIProviderError
         let failedBackupIDs: Set<UUID>

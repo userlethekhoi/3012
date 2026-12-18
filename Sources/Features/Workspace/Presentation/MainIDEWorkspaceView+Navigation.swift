@@ -8,86 +8,37 @@ import UserNotifications
 import Runestone
 
 extension MainIDEWorkspaceView {
-    private func scheduleRootSheetDismissWatchdog() {
-        rootSheetDismissGeneration &+= 1
-        let capturedGen = rootSheetDismissGeneration
+    private func scheduleRootSheetDismissWatchdog(_ token: UInt64?) {
+        guard let token else { return }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 550_000_000)
-            guard rootSheetDismissGeneration == capturedGen,
-                  activeRootSheet == nil,
-                  isRootSheetDismissing else {
-                return
-            }
-            presentQueuedRootSheetIfAny()
+            sheets.finish(locked: vaultService.isLocked, watchdog: token)
         }
     }
 
     func presentRootSheet(_ target: ActiveRootSheet) {
-        guard !vaultService.isLocked else { return }
-        if activeRootSheet == target && !isRootSheetDismissing {
-            return
-        }
-        if activeRootSheet != nil {
-            if !isRootSheetCurrentlyPresented {
-                pendingRootSheet = nil
-                isRootSheetDismissing = false
-                rootSheetDismissGeneration &+= 1
-                activeRootSheet = target
-            } else {
-                pendingRootSheet = target
-                isRootSheetDismissing = true
-                activeRootSheet = nil
-                scheduleRootSheetDismissWatchdog()
-            }
-        } else if isRootSheetDismissing {
-            pendingRootSheet = target
-            scheduleRootSheetDismissWatchdog()
-        } else {
-            pendingRootSheet = nil
-            activeRootSheet = target
-        }
+        let token = sheets.present(target, locked: vaultService.isLocked)
+        scheduleRootSheetDismissWatchdog(token)
     }
 
-    private func presentQueuedRootSheetIfAny() {
-        rootSheetDismissGeneration &+= 1
-        isRootSheetDismissing = false
-        if activeRootSheet == nil {
-            isRootSheetCurrentlyPresented = false
-        }
-        guard !vaultService.isLocked, activeRootSheet == nil, let next = pendingRootSheet else {
-            pendingRootSheet = nil
-            return
-        }
-        pendingRootSheet = nil
-        activeRootSheet = next
+    func presentQueuedRootSheetIfAny() {
+        sheets.finish(locked: vaultService.isLocked)
     }
 
     func dismissRootSheetProgrammatically() {
-        pendingRootSheet = nil
-        if activeRootSheet != nil {
-            if !isRootSheetCurrentlyPresented {
-                isRootSheetDismissing = false
-                rootSheetDismissGeneration &+= 1
-                activeRootSheet = nil
-            } else {
-                isRootSheetDismissing = true
-                activeRootSheet = nil
-                scheduleRootSheetDismissWatchdog()
-            }
-        }
+        let token = sheets.dismiss()
+        scheduleRootSheetDismissWatchdog(token)
     }
 
     func applyRootPresentation<Content: View>(to content: Content, palette: IDEColorPalette) -> some View {
         content
-            .sheet(item: $activeRootSheet, onDismiss: presentQueuedRootSheetIfAny) { sheet in
+            .sheet(item: $sheets.active, onDismiss: presentQueuedRootSheetIfAny) { sheet in
                 rootSheetContent(for: sheet, palette: palette)
                     .onAppear {
-                        isRootSheetCurrentlyPresented = true
+                        sheets.appeared()
                     }
                     .onDisappear {
-                        if activeRootSheet == nil || activeRootSheet == sheet {
-                            isRootSheetCurrentlyPresented = false
-                        }
+                        sheets.disappeared(sheet)
                     }
             }
             .compatibleTextInputAlert(
@@ -111,7 +62,7 @@ extension MainIDEWorkspaceView {
                 text: $goToLineInput,
                 placeholder: preferences.tr("Số dòng (vd: 42)", "Line number (e.g. 42)"),
                 message: workspace.activeTab != nil
-                    ? preferences.tr("File hiện có \(cachedActiveLineCount) dòng.", "File has \(cachedActiveLineCount) lines.")
+                    ? preferences.tr("File hiện có \(metrics.value.lineCount) dòng.", "File has \(metrics.value.lineCount) lines.")
                     : nil,
                 confirmTitle: preferences.tr("Đi tới", "Go"),
                 cancelTitle: preferences.tr("Hủy", "Cancel"),

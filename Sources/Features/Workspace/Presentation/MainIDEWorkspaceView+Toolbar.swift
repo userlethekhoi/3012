@@ -104,10 +104,10 @@ extension MainIDEWorkspaceView {
 
                 // 1.5 Live Cursor Position (Ln, Col) + 1-Tap Go to Line
                 Button {
-                    goToLineInput = "\(cachedCursorLine)"
+                    goToLineInput = "\(metrics.value.cursorLine)"
                     showGoToLineAlert = true
                 } label: {
-                    Text("Ln \(cachedCursorLine), Col \(cachedCursorColumn)")
+                    Text("Ln \(metrics.value.cursorLine), Col \(metrics.value.cursorColumn)")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -336,7 +336,7 @@ extension MainIDEWorkspaceView {
                         Label(preferences.tr("Tìm & Thay thế (Cmd+F)", "Find & Replace (Cmd+F)"), systemImage: "magnifyingglass")
                     }
                     Button {
-                        goToLineInput = "\(cachedCursorLine)"
+                        goToLineInput = "\(metrics.value.cursorLine)"
                         showGoToLineAlert = true
                     } label: {
                         Label(preferences.tr("Đi tới dòng... (Ctrl+G)", "Go to Line... (Ctrl+G)"), systemImage: "arrow.right.to.line")

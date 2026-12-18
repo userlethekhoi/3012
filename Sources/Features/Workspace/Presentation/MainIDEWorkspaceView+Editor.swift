@@ -314,7 +314,7 @@ extension MainIDEWorkspaceView {
     @ViewBuilder
     private func editorWithAutocompleteOverlay(activeTab: OpenTab, palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
-            if !activeTab.isReadOnlyLargeFile && cachedHasMergeConflicts {
+            if !activeTab.isReadOnlyLargeFile && metrics.value.hasConflicts {
                 mergeConflictInlineBanner(activeTab: activeTab, palette: palette)
             }
 
@@ -418,7 +418,7 @@ extension MainIDEWorkspaceView {
                 }
             },
             onTriggerGoToLine: {
-                goToLineInput = "\(cachedCursorLine)"
+                goToLineInput = "\(metrics.value.cursorLine)"
                 showGoToLineAlert = true
             },
             onTriggerFindBar: {

@@ -55,85 +55,15 @@ extension MainIDEWorkspaceView {
         }
     }
 
-    nonisolated private static func computeActiveTabMetrics(
-        content: String,
-        cursorLocation: Int,
-        isReadOnlyLargeFile: Bool
-    ) -> (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool) {
-        var lineCount = 1
-        for byte in content.utf8 where byte == 0x0A {
-            lineCount += 1
-        }
-        let cursor = cursorLineAndColumn(in: content, location: cursorLocation)
-        let hasConflicts = !isReadOnlyLargeFile && GitMergeConflictCore.hasConflictMarkers(content)
-        return (lineCount, cursor.line, cursor.column, hasConflicts)
-    }
-
     func scheduleActiveTabMetricsUpdate(
         immediate: Bool,
         textOverride: String? = nil,
         cursorOverride: Int? = nil
     ) {
-        editorMetricsRunID &+= 1
-        let runID = editorMetricsRunID
-        editorMetricsUpdateTask?.cancel()
-        editorMetricsUpdateTask = nil
-        guard !vaultService.isLocked, let active = workspace.activeTab else {
-            cachedActiveLineCount = 1
-            cachedHasMergeConflicts = false
-            cachedCursorLine = 1
-            cachedCursorColumn = 1
-            return
-        }
-        let tabID = active.id
-        let content = textOverride ?? active.content
-        let cursorLocation = cursorOverride ?? active.selectedRangeLocation
-        let isReadOnlyLarge = active.isReadOnlyLargeFile
-
-        if immediate && content.utf8.count <= 64 * 1024 {
-            let computed = Self.computeActiveTabMetrics(
-                content: content,
-                cursorLocation: cursorLocation,
-                isReadOnlyLargeFile: isReadOnlyLarge
-            )
-            cachedActiveLineCount = computed.lineCount
-            cachedCursorLine = computed.cursorLine
-            cachedCursorColumn = computed.cursorColumn
-            cachedHasMergeConflicts = computed.hasConflicts
-            return
-        }
-
-        editorMetricsUpdateTask = Task { @MainActor () -> Void in
-            defer {
-                if editorMetricsRunID == runID {
-                    editorMetricsUpdateTask = nil
-                }
-            }
-            if !immediate {
-                try? await Task.sleep(nanoseconds: 75_000_000)
-                guard !Task.isCancelled, editorMetricsRunID == runID, !vaultService.isLocked else { return }
-            }
-            let worker = Task.detached(priority: .utility) { () -> (lineCount: Int, cursorLine: Int, cursorColumn: Int, hasConflicts: Bool) in
-                Self.computeActiveTabMetrics(
-                    content: content,
-                    cursorLocation: cursorLocation,
-                    isReadOnlyLargeFile: isReadOnlyLarge
-                )
-            }
-            let computed = await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-            guard !Task.isCancelled,
-                  editorMetricsRunID == runID,
-                  !vaultService.isLocked,
-                  workspace.activeTabID == tabID else { return }
-            cachedActiveLineCount = computed.lineCount
-            cachedCursorLine = computed.cursorLine
-            cachedCursorColumn = computed.cursorColumn
-            cachedHasMergeConflicts = computed.hasConflicts
-        }
+        metrics.update(
+            workspace: workspace, vaultService: vaultService, immediate: immediate,
+            textOverride: textOverride, cursorOverride: cursorOverride
+        )
     }
 
     func applyCompletionCandidate(_ item: CompletionCandidate) {
@@ -218,26 +148,6 @@ extension MainIDEWorkspaceView {
         let nextIndex = (currentIndex + step + tabs.count) % tabs.count
         workspace.activeTabID = tabs[nextIndex].id
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    }
-
-    nonisolated private static func cursorLineAndColumn(in text: String, location: Int) -> (line: Int, column: Int) {
-        let utf16 = text.utf16
-        let clamped = max(0, min(location, utf16.count))
-        var line = 1
-        var col = 1
-        var idx = utf16.startIndex
-        var remaining = clamped
-        while remaining > 0, idx < utf16.endIndex {
-            if utf16[idx] == 10 {
-                line += 1
-                col = 1
-            } else {
-                col += 1
-            }
-            idx = utf16.index(after: idx)
-            remaining -= 1
-        }
-        return (line, col)
     }
 
     func mergedHighlightedRanges(for tab: OpenTab) -> [HighlightedRange] {

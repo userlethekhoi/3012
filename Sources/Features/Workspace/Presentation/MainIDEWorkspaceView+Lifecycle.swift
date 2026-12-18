@@ -46,9 +46,7 @@ extension MainIDEWorkspaceView {
                 stickyScopeRunID &+= 1
                 stickyScopeUpdateTask?.cancel()
                 stickyScopeUpdateTask = nil
-                editorMetricsRunID &+= 1
-                editorMetricsUpdateTask?.cancel()
-                editorMetricsUpdateTask = nil
+                metrics.cancel()
                 workspaceActivationTask?.cancel()
                 workspaceActivationTask = nil
                 gitStatusRefreshTask?.cancel()

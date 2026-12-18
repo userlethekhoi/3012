@@ -25,9 +25,7 @@ extension MainIDEWorkspaceView {
                     stickyScopeUpdateTask = nil
                     stickyScopeText = ""
                     stickyScopeLine = 1
-                    editorMetricsRunID &+= 1
-                    editorMetricsUpdateTask?.cancel()
-                    editorMetricsUpdateTask = nil
+                    metrics.cancel()
                     rootDropRunID &+= 1
                     rootDropImportTask?.cancel()
                     rootDropImportTask = nil

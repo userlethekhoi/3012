@@ -1,3 +1,4 @@
+import WorkspaceKit
 import Combine
 import Darwin
 import Foundation
@@ -40,19 +41,10 @@ public struct MainIDEWorkspaceView: View {
     @State var showBottomPanel: Bool = false
     @State var bottomTab: BottomPanelTab = .terminal
     @State var bottomDetent: BottomPanelDetent = .half
-    @State var activeRootSheet: ActiveRootSheet? = nil
-    @State var pendingRootSheet: ActiveRootSheet? = nil
-    @State var isRootSheetDismissing: Bool = false
-    @State var rootSheetDismissGeneration: UInt64 = 0
-    @State var isRootSheetCurrentlyPresented: Bool = false
+    @State var sheets = SheetQueue<ActiveRootSheet>()
     @State var pendingSyncPairingProposal: PendingSyncPairingProposal? = nil
 
-    @State var cachedActiveLineCount: Int = 1
-    @State var cachedHasMergeConflicts: Bool = false
-    @State var cachedCursorLine: Int = 1
-    @State var cachedCursorColumn: Int = 1
-    @State var editorMetricsUpdateTask: Task<Void, Never>? = nil
-    @State var editorMetricsRunID: UInt64 = 0
+    @StateObject var metrics = EditorMetricsViewModel()
 
     @State var workspaceActivationTask: Task<Void, Never>? = nil
     @State var gitStatusRefreshTask: Task<Void, Never>? = nil

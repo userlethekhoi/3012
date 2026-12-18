@@ -9,7 +9,7 @@ import Runestone
 
 extension MainIDEWorkspaceView {
     func applyMergeConflictResolution(_ resolvedText: String, for tab: OpenTab) {
-        if activeRootSheet == .mergeConflict {
+        if sheets.active == .mergeConflict {
             dismissRootSheetProgrammatically()
         }
         guard !vaultService.isLocked,

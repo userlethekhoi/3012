@@ -148,11 +148,7 @@ extension MainIDEWorkspaceView {
     }
 
     func dismissAllPresentedSheetsForVaultLock() {
-        pendingRootSheet = nil
-        isRootSheetDismissing = false
-        isRootSheetCurrentlyPresented = false
-        rootSheetDismissGeneration &+= 1
-        activeRootSheet = nil
+        sheets.reset()
         pendingSyncPairingProposal = nil
         isAIChatFullScreenOnPad = false
         dismissInlineGhostSuggestion()
