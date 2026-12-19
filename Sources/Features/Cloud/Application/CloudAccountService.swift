@@ -33,11 +33,11 @@ public final class CloudAccountService: ObservableObject {
     @Published private(set) var passwordEnabled = false
     @Published public private(set) var authProviders: CloudAuthProvidersInfo = CloudAuthProvidersInfo()
     @Published public private(set) var isLoading: Bool = false
-    @Published public private(set) var isAuthenticating: Bool = false
+    @Published public internal(set) var isAuthenticating: Bool = false
     @Published public private(set) var isSigningOut: Bool = false
     @Published public private(set) var otpPendingEmail: String? = nil
     @Published public private(set) var statusMessage: String? = nil
-    @Published public private(set) var errorMessage: String? = nil
+    @Published public internal(set) var errorMessage: String? = nil
     @Published public private(set) var lastBillingSource: String? = nil
     @Published public private(set) var lastSyncedAt: Date? = nil
     @Published public private(set) var sessionExpiredNotice: Bool = false
@@ -48,6 +48,9 @@ public final class CloudAccountService: ObservableObject {
     private var activeWebAuthSession: ASWebAuthenticationSession?
     private let presentationAnchor = CloudWebAuthPresentationAnchor()
     private var cachedBuildToken: (token: String, expiresAt: Date)? = nil
+    @Published var workspaceLease: WorkspaceLease?
+    @Published var quotaCurrent = false
+    @Published var accountOffline = false
     private var hasRestoredOnLaunch: Bool = false
     private var sessionGeneration: UInt64 = 0
 
@@ -87,6 +90,7 @@ public final class CloudAccountService: ObservableObject {
         if let origin = storedSessionOrigin() {
             if !CloudAccountCore.isSameCloudOrigin(origin, currentBaseURL) {
                 sessionGeneration &+= 1
+                invalidateLease()
                 KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
                 KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
                 clearCachedProfileAndQuota()
@@ -111,7 +115,7 @@ public final class CloudAccountService: ObservableObject {
     }
 
     public var hasPriorityBuildAccess: Bool {
-        guard isSignedIn else { return false }
+        guard isSignedIn && !accountOffline else { return false }
         return (user?.priorityBuild == true) || (quota?.priorityBuild == true)
     }
 
@@ -173,6 +177,7 @@ public final class CloudAccountService: ObservableObject {
         }
         guard !currentToken.isEmpty || user != nil else { return }
         sessionGeneration &+= 1
+        invalidateLease()
         KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
         KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
         cachedBuildToken = nil
@@ -193,7 +198,6 @@ public final class CloudAccountService: ObservableObject {
     public func restoreSessionOnLaunch() async {
         guard !hasRestoredOnLaunch else { return }
         hasRestoredOnLaunch = true
-        await refreshAuthProviders()
         if !sessionToken.isEmpty {
             _ = await refreshAccountAndQuota(silent: true)
         }
@@ -202,7 +206,7 @@ public final class CloudAccountService: ObservableObject {
     // A subscription or wallet purchase may have completed in the browser.
     func refreshOnResume() async {
         guard hasRestoredOnLaunch, !isAuthenticating, !isSigningOut, !isLoading,
-              !sessionToken.isEmpty, Date().timeIntervalSince(lastSyncedAt ?? .distantPast) > 10 else { return }
+              !sessionToken.isEmpty, Date().timeIntervalSince(lastSyncedAt ?? .distantPast) > 1 else { return }
         _ = await refreshAccountAndQuota(silent: true)
     }
 
@@ -217,6 +221,7 @@ public final class CloudAccountService: ObservableObject {
             } ?? false
             if !originMatches {
                 sessionGeneration &+= 1
+                invalidateLease()
                 KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
                 KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
                 user = nil
@@ -387,7 +392,7 @@ public final class CloudAccountService: ObservableObject {
         }
     }
 
-    private func runWebAuthSession(startURL: URL) async throws -> URL {
+    func runWebAuthSession(startURL: URL) async throws -> URL {
         let gate = CloudWebAuthGate()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
@@ -425,7 +430,8 @@ public final class CloudAccountService: ObservableObject {
         }
     }
 
-    private func exchangePKCECode(code: String, verifier: String, expectedOrigin: String) async -> Bool {
+    func exchangePKCECode(code: String, verifier: String, expectedOrigin: String) async -> Bool {
+        let generation = sessionGeneration
         guard let url = CloudAccountCore.endpointURL(baseURL: expectedOrigin, path: "/v1/auth/pkce/exchange") else {
             errorMessage = L10n.tr("URL máy chủ 3012 Cloud không hợp lệ.", "Invalid 3012 Cloud endpoint URL.")
             return false
@@ -449,6 +455,7 @@ public final class CloudAccountService: ObservableObject {
                     ?? L10n.tr("Đổi mã đăng nhập thất bại (HTTP \(result.statusCode)).", "PKCE exchange failed (HTTP \(result.statusCode)).")
                 return false
             }
+            guard generation == sessionGeneration else { return false }
             applySignedInSession(session, origin: expectedOrigin)
             _ = await refreshAccountAndQuota(silent: true)
             if isSignedIn {
@@ -654,6 +661,9 @@ public final class CloudAccountService: ObservableObject {
                 markSessionUnauthorized(ifMatchingToken: token)
                 return false
             }
+            if meResult.statusCode >= 500 || meResult.statusCode == 429 {
+                restoreOfflineLease(token: token)
+            }
             guard (200...299).contains(meResult.statusCode),
                   let freshUser = CloudAccountCore.parseUserMeJSON(meResult.data) else {
                 if !silent {
@@ -668,6 +678,7 @@ public final class CloudAccountService: ObservableObject {
                 quota = nil
             }
             user = freshUser
+            confirmLease(userID: freshUser.id, token: token)
             sessionExpiredNotice = false
 
             let quotaRes = try? await performCloudRequest(url: quotaURL, method: "GET", bearerToken: token, jsonBody: nil)
@@ -707,6 +718,7 @@ public final class CloudAccountService: ObservableObject {
                 modelsSynced = true
             }
 
+            quotaCurrent = quotaSynced
             saveCachedProfileAndQuota()
             onAccountSynced?(gatewayModels, user, aiGatewayBaseURL)
             guard quotaSynced && modelsSynced else {
@@ -724,6 +736,9 @@ public final class CloudAccountService: ObservableObject {
             }
             return true
         } catch {
+            if sessionGeneration == startGen && sessionToken == token && !Task.isCancelled {
+                restoreOfflineLease(token: token)
+            }
             if !silent, sessionGeneration == startGen {
                 errorMessage = error.localizedDescription
             }
@@ -779,6 +794,7 @@ public final class CloudAccountService: ObservableObject {
         let currentDeviceID = deviceID
 
         sessionGeneration &+= 1
+        invalidateLease()
         KeychainVault.delete(forKey: CloudAccountCore.sessionTokenKeychainKey)
         KeychainVault.delete(forKey: CloudAccountCore.sessionOriginKeychainKey)
         cachedBuildToken = nil
@@ -811,12 +827,17 @@ public final class CloudAccountService: ObservableObject {
 
     private func applySignedInSession(_ session: CloudSessionPayload, origin: String) {
         sessionGeneration &+= 1
+        invalidateLease()
         KeychainVault.saveString(session.token, forKey: CloudAccountCore.sessionTokenKeychainKey)
         KeychainVault.saveString(
             CloudBootstrapCore.normalizedBaseURL(origin),
             forKey: CloudAccountCore.sessionOriginKeychainKey
         )
         cachedBuildToken = nil
+        gatewayModels = []
+        quota = nil
+        lastBillingSource = nil
+        lastSyncedAt = nil
         user = session.user
         sessionExpiredNotice = false
         saveCachedProfileAndQuota()
@@ -857,12 +878,12 @@ public final class CloudAccountService: ObservableObject {
         defaults.removeObject(forKey: CloudAccountCore.cachedQuotaDefaultsKey)
     }
 
-    private struct CloudHTTPResponse: Sendable {
+    struct CloudHTTPResponse: Sendable {
         let statusCode: Int
         let data: Data
     }
 
-    private func performCloudRequest(
+    func performCloudRequest(
         url: URL,
         method: String,
         bearerToken: String?,

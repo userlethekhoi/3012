@@ -384,6 +384,9 @@ public struct LeftExplorerDrawer: View {
 
                 Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
+                CloudAccountRow()
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+
                 // Bottom Status Strip (Open Folder / Import-Export .zip / Go Live)
                 HStack(spacing: 6) {
                     Menu {

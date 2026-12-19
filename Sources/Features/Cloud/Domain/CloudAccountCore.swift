@@ -972,3 +972,34 @@ struct CloudHubFile: Codable, Sendable {
         }
     }
 }
+
+/// Only the in-flight app transaction may unlock the workspace.
+struct CloudBrowserAttempt: Codable {
+    let verifier: String
+    let state: String
+    let created: Date
+
+    func code(from url: URL, now: Date) -> String? {
+        guard (0..<360).contains(now.timeIntervalSince(created)),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
+              parts.path == CloudAccountCore.callbackPath,
+              let items = parts.queryItems, items.count == 2,
+              items.filter({ $0.name == "state" }).map({ $0.value }) == [state],
+              case let .success(code) = CloudAccountCore.parseOAuthCallbackCode(from: url),
+              code.count == 48, code.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) })
+        else { return nil }
+        return code
+    }
+}
+
+struct WorkspaceLease: Codable {
+    let userID: String
+    let fingerprint: String
+    let checkedAt: Date
+
+    func allows(user: String, tokenID: String, now: Date) -> Bool {
+        !user.isEmpty && user == userID && tokenID == fingerprint &&
+            (0..<604800).contains(now.timeIntervalSince(checkedAt))
+    }
+}

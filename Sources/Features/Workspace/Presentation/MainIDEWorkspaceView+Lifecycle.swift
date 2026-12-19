@@ -73,7 +73,6 @@ extension MainIDEWorkspaceView {
                     cloudBootstrapLaunchTask?.cancel()
                     cloudBootstrapLaunchTask = Task { @MainActor () -> Void in
                         await aiService.refreshFreeLLMDirectory(force: false)
-                        await appInteractions.session().restoreSessionOnLaunch()
                     }
                 }
                 scheduleProjectAgentActivation(for: workspace.rootURL)
@@ -184,9 +183,6 @@ extension MainIDEWorkspaceView {
                 switch newPhase {
                 case .active:
                     pcSyncService.autoConnectIfConfigured()
-                    if !vaultService.isLocked {
-                        Task { @MainActor in await appInteractions.session().refreshOnResume() }
-                    }
                 case .inactive, .background:
                     workspace.flushEditorSession()
                     aiService.flushHistoryToDisk()

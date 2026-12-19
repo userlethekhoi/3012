@@ -291,6 +291,23 @@ extension CoreRegressionTests {
     }
 
     static func testV916CloudAccountAndQuotaRegressions() {
+        let clock = Date()
+        let attempt = CloudBrowserAttempt(verifier: "v", state: "match", created: clock)
+        let grant = String(repeating: "a", count: 48)
+        let callbackText = "app3012auth://cloud/callback?code=" + grant + "&state=match"
+        precondition(attempt.code(from: URL(string: callbackText)!, now: clock) == grant)
+        for invalid in [callbackText + "&state=match", callbackText + "x",
+                        callbackText.replacingOccurrences(of: "cloud", with: "other"),
+                        callbackText + "#fragment"] {
+            precondition(attempt.code(from: URL(string: invalid)!, now: clock) == nil)
+        }
+        precondition(attempt.code(from: URL(string: callbackText)!, now: clock.addingTimeInterval(360)) == nil)
+        let lease = WorkspaceLease(userID: "a", fingerprint: "t", checkedAt: clock)
+        precondition(lease.allows(user: "a", tokenID: "t", now: clock))
+        precondition(!lease.allows(user: "b", tokenID: "t", now: clock))
+        precondition(!lease.allows(user: "a", tokenID: "t", now: clock.addingTimeInterval(604800)))
+        precondition(!lease.allows(user: "a", tokenID: "t", now: clock.addingTimeInterval(-1)))
+
         // 1. Preset & Brand wiring
         precondition(AIProviderPreset.preset(id: CloudAccountCore.cloudPresetID) != nil)
         precondition(AIProviderBrand.provider(CloudAccountCore.cloudPresetID) == .cloud3012)

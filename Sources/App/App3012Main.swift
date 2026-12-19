@@ -11,8 +11,7 @@ import Runestone
 struct App3012Main: App {
     @Environment(\.scenePhase) private var appScenePhase
     @StateObject private var preferences = EditorPreferences()
-    @StateObject private var services = AppServices()
-    @StateObject private var onDeviceAgent = OnDeviceAgentService()
+    @StateObject private var coordinator = WorkspaceAccessCoordinator()
 
     init() {
         UNUserNotificationCenter.current().delegate = App3012NotificationDelegate.shared
@@ -21,24 +20,7 @@ struct App3012Main: App {
     var body: some Scene {
         WindowGroup {
             App3012RootVaultContainer {
-                MainIDEWorkspaceView(
-                    preferences: preferences,
-                    workspace: services.workspace,
-                    liveServer: services.liveServer,
-                    runner: services.runner,
-                    aiService: services.aiService,
-                    onDeviceAgent: onDeviceAgent,
-                    projectAgent: services.projectAgent,
-                    gitService: services.gitService,
-                    sshService: services.sshService,
-                    extStore: services.extStore,
-                    intelligence: services.intelligence,
-                    timelineService: services.timelineService,
-                    theosService: services.theosService,
-                    xtoolService: services.xtoolService,
-                    daemonService: services.daemonService,
-                    pcSyncService: services.pcSyncService
-                )
+                AccountGate(preferences: preferences, coordinator: coordinator)
             }
             .preferredColorScheme(preferences.activePalette.isDark ? .dark : .light)
             .environment(\.locale, Locale(identifier: preferences.appLanguage.localeIdentifier))

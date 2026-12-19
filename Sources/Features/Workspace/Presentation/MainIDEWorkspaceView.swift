@@ -9,6 +9,7 @@ import UserNotifications
 import Runestone
 
 public struct MainIDEWorkspaceView: View {
+    @EnvironmentObject var pendingWorkspaceLink: PendingWorkspaceLink
     @Environment(\.appInteractions) var appInteractions
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject var workspace: WorkspaceManager

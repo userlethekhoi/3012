@@ -3,6 +3,7 @@ import Combine
 /// Own the graph once per app. Feature views observe only the objects they display.
 @MainActor
 final class AppServices: ObservableObject {
+    let onDeviceAgent = OnDeviceAgentService()
     let workspace = WorkspaceManager()
     let liveServer = LiveServerService()
     let runner = CodeRunnerService()

@@ -94,7 +94,9 @@ extension MainIDEWorkspaceView {
                     dismissInlineGhostSuggestion()
                 }
             }
-            .onOpenURL { url in
+            .onReceive(pendingWorkspaceLink.$url.compactMap { $0 }.receive(on: DispatchQueue.main)) { url in
+                guard pendingWorkspaceLink.url == url else { return }
+                pendingWorkspaceLink.url = nil
                 guard !vaultService.isLocked else { return }
                 if url.scheme?.lowercased() == LocalOAuthEndpoints.customURLScheme {
                     // OAuth callback handled by ASWebAuthenticationSession / loopback; ignore cleanly.
