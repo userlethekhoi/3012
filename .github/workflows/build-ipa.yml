@@ -54,7 +54,7 @@ jobs:
       - name: Test editor restart and reviewed sync protocol
         run: |
           swiftc -swift-version 5 -warnings-as-errors Sources/Infrastructure/Storage/TextFileTransaction.swift Sources/Features/AI/Domain/ProjectAgentCore.swift Sources/Features/Editor/Domain/EditorContinuityCore.swift Sources/Features/Sync/Data/PCSyncCompanionScript.swift Sources/Infrastructure/Storage/FileProviderSyncIO.swift Tests/FileProviderSyncTests.swift Tests/EditorContinuityTests.swift -o build/editor-continuity-tests
-          build/editor-continuity-tests build/generated-companion.mjs
+          stdbuf -oL build/editor-continuity-tests build/generated-companion.mjs
           node Tests/sync_review.test.cjs build/generated-companion.mjs
           node --check Tools/vscode-3012-sync/extension.js
 

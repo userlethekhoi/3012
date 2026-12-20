@@ -68,7 +68,8 @@ enum TextFileTransaction {
             let attributes: [FileAttributeKey: Any]
             do {
                 attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                (error.code == CocoaError.fileNoSuchFile.rawValue || error.code == CocoaError.fileReadNoSuchFile.rawValue) {
                 return nil
             }
             guard attributes[.type] as? FileAttributeType == .typeRegular,
