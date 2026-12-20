@@ -55,6 +55,73 @@ enum TextFileTransaction {
         }
     }
 
+    /// Never follow a replacement symlink. Compare decoded bytes so canonically
+    /// equivalent Unicode strings cannot silently replace different source bytes.
+    struct Revision: Equatable, Sendable {
+        let device: UInt64
+        let inode: UInt64
+        let size: Int
+        let modified: Date
+        let created: Date?
+
+        static func read(_ url: URL) throws -> Self? {
+            let attributes: [FileAttributeKey: Any]
+            do {
+                attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                return nil
+            }
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber,
+                  let size = attributes[.size] as? NSNumber,
+                  let modified = attributes[.modificationDate] as? Date else { throw Failure.conflict }
+            return Self(device: device.uint64Value, inode: inode.uint64Value, size: size.intValue,
+                        modified: modified, created: attributes[.creationDate] as? Date)
+        }
+    }
+
+    static func checkedRevision(at url: URL, expected: String?, read: (URL) -> String?) throws -> Revision? {
+        let before = try Revision.read(url)
+        if let expected {
+            guard before != nil, let actual = read(url), actual.utf8.elementsEqual(expected.utf8),
+                  try Revision.read(url) == before else { throw Failure.conflict }
+        } else if before != nil { throw Failure.conflict }
+        return before
+    }
+
+    /// Stage outside the project. No partially written source is visible to the
+    /// file tree, live server or sync clients. A superseded save only discards its own temp file.
+    struct PreparedSave: Sendable {
+        let destination: URL
+        let revision: Revision?
+        private let temporary: URL
+
+        init(_ text: String, to url: URL, expected: String?, read: (URL) -> String?) throws {
+            destination = url
+            revision = try checkedRevision(at: url, expected: expected, read: read)
+            temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try Data(text.utf8).write(to: temporary, options: .withoutOverwriting)
+        }
+
+        func discard() { try? FileManager.default.removeItem(at: temporary) }
+
+        func commit() throws {
+            let fm = FileManager.default
+            guard try Revision.read(destination) == revision else { throw Failure.conflict }
+            if revision == nil {
+                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: temporary, to: destination)
+            } else {
+                #if canImport(Darwin)
+                _ = try fm.replaceItemAt(destination, withItemAt: temporary)
+                #else
+                guard rename(temporary.path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+                #endif
+            }
+        }
+    }
+
     static func write(_ content: String, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try content.write(to: url, atomically: true, encoding: .utf8)

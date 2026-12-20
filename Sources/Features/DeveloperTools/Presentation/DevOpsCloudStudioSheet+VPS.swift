@@ -103,7 +103,7 @@ extension DevOpsCloudStudioSheet {
                     // Listening Ports
                     if !snap.listeningPorts.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label(L10n.tr("Cổng đang mở (\(snap.listeningPorts.count))", "Listening Ports (\(snap.listeningPorts.count))"), systemImage: "network")
+                            Label(L10n.tr("Cổng đang mở (\(snap.listeningPorts.count))", "Listening Ports ({0})", values: ["\(snap.listeningPorts.count)"]), systemImage: "network")
                                 .font(.system(size: 13, weight: .bold))
                             ForEach(snap.listeningPorts.prefix(40)) { entry in
                                 HStack(spacing: 8) {
@@ -133,7 +133,7 @@ extension DevOpsCloudStudioSheet {
                     // Systemd & PM2 Services
                     if !snap.services.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label(L10n.tr("Dịch vụ systemd & PM2 (\(snap.services.count))", "systemd & PM2 Services (\(snap.services.count))"), systemImage: "terminal.fill")
+                            Label(L10n.tr("Dịch vụ systemd & PM2 (\(snap.services.count))", "systemd & PM2 Services ({0})", values: ["\(snap.services.count)"]), systemImage: "terminal.fill")
                                 .font(.system(size: 13, weight: .bold))
                             ForEach(snap.services.prefix(50)) { svc in
                                 VStack(alignment: .leading, spacing: 6) {
@@ -160,14 +160,14 @@ extension DevOpsCloudStudioSheet {
                                             .lineLimit(1)
                                     }
                                     HStack(spacing: 8) {
-                                        Button("Status") {
+                                        Button(L10n.tr("Trạng thái", "Status")) {
                                             runVPSServiceAction(manager: svc.manager, serviceName: svc.name, action: .status)
                                         }
                                         .font(.system(size: 11, weight: .semibold))
                                         .buttonStyle(.bordered)
                                         .disabled(!sshService.isConnected || isLoadingVPSOps)
 
-                                        Button("Restart") {
+                                        Button(L10n.tr("Khởi động lại", "Restart")) {
                                             requestConfirmation(.vpsServiceAction(manager: svc.manager, name: svc.name, action: .restart))
                                         }
                                         .font(.system(size: 11, weight: .semibold))
@@ -175,7 +175,7 @@ extension DevOpsCloudStudioSheet {
                                         .tint(.orange)
                                         .disabled(!sshService.isConnected || isLoadingVPSOps)
 
-                                        Button("Stop") {
+                                        Button(L10n.tr("Dừng", "Stop")) {
                                             requestConfirmation(.vpsServiceAction(manager: svc.manager, name: svc.name, action: .stop))
                                         }
                                         .font(.system(size: 11, weight: .semibold))
@@ -267,7 +267,7 @@ extension DevOpsCloudStudioSheet {
                                 Spacer()
                                 Text(cert.isExpired
                                      ? L10n.tr("ĐÃ HẾT HẠN", "EXPIRED")
-                                     : L10n.tr("Còn \(cert.daysRemaining) ngày", "\(cert.daysRemaining)d left"))
+                                     : L10n.tr("Còn \(cert.daysRemaining) ngày", "{0}d left", values: ["\(cert.daysRemaining)"]))
                                     .font(.system(size: 11, weight: .bold))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -275,10 +275,10 @@ extension DevOpsCloudStudioSheet {
                                     .background(badgeColor.opacity(0.16))
                                     .cornerRadius(6)
                             }
-                            Text("Subject: \(cert.subject)")
+                            Text(L10n.tr("Chủ thể: \(cert.subject)", "Subject: {0}", values: ["\(cert.subject)"]))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.secondary)
-                            Text("Expires: \(cert.notAfterText)")
+                            Text(L10n.tr("Hết hạn: \(cert.notAfterText)", "Expires: {0}", values: ["\(cert.notAfterText)"]))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
@@ -366,8 +366,7 @@ extension DevOpsCloudStudioSheet {
                 // display details cleanly in Service Output without dumping multiline status into errorNotice.
                 actionNotice = L10n.tr(
                     "Đã tải trạng thái \(serviceName) (xem Kết quả Dịch vụ bên dưới).",
-                    "Loaded status for \(serviceName) (see Service Output below)."
-                )
+                    "Loaded status for {0} (see Service Output below).", values: ["\(serviceName)"])
             } else if output.contains("[Process exited with code") {
                 errorNotice = output
             } else {
@@ -412,14 +411,12 @@ extension DevOpsCloudStudioSheet {
                 sslCertStatus = parsed
                 actionNotice = L10n.tr(
                     "Chứng chỉ \(host): còn \(parsed.daysRemaining) ngày.",
-                    "Certificate for \(host): \(parsed.daysRemaining) day(s) remaining."
-                )
+                    "Certificate for {0}: {1} day(s) remaining.", values: ["\(host)", "\(parsed.daysRemaining)"])
             } else {
                 sslCertStatus = nil
                 errorNotice = L10n.tr(
                     "Không đọc được chứng chỉ SSL từ \(host):\(port).",
-                    "Could not parse SSL certificate from \(host):\(port)."
-                )
+                    "Could not parse SSL certificate from {0}:{1}.", values: ["\(host)", "\(port)"])
             }
         }
     }

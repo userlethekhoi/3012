@@ -357,6 +357,38 @@ public final class CodebaseSemanticIndex: @unchecked Sendable {
         return Array(hits.prefix(max(1, topK)))
     }
 
+    /// Bounded lexical evidence only. This is not type resolution.
+    public func referenceLocations(for name: String, limit: Int = 12) -> [String] {
+        guard !name.isEmpty, name.utf8.count <= 160, limit > 0,
+              let pattern = try? NSRegularExpression(pattern:
+                #"(?<![\p{L}\p{M}\p{N}_$])"# + NSRegularExpression.escapedPattern(for: name)
+                + #"(?![\p{L}\p{M}\p{N}_$])"#) else { return [] }
+        lock.lock()
+        let snapshot = documents
+        lock.unlock()
+        let cap = min(limit, 24)
+        var results: [String] = []
+        for doc in snapshot.sorted(by: { $0.filePath < $1.filePath }) {
+            if Task.isCancelled { return [] }
+            guard doc.lines.contains(where: { $0.contains(name) }) else { continue }
+            let declarations = Set(doc.symbols.filter { $0.name == name }.map(\.lineNumber))
+            var block = false
+            let hashComments = Self.isHashCommentPath(doc.filePath)
+            var hits = 0
+            for (offset, raw) in doc.lines.enumerated() {
+                if offset % 128 == 0 && Task.isCancelled { return [] }
+                let code = Self.stripCommentsAndStrings(from: raw, usesHashComments: hashComments, inBlockComment: &block)
+                guard !declarations.contains(offset + 1), code.contains(name),
+                      pattern.firstMatch(in: code, range: NSRange(code.startIndex..., in: code)) != nil else { continue }
+                results.append("\(doc.filePath):\(offset + 1)")
+                if results.count == cap { return results }
+                hits += 1
+                if hits == 3 { break }
+            }
+        }
+        return results
+    }
+
     public func callers(of symbolName: String) -> [String] {
         let trimmed = symbolName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }

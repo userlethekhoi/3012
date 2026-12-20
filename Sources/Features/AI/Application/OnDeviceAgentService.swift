@@ -26,7 +26,7 @@ public final class OnDeviceAgentService: ObservableObject {
     }
     @Published public var maxSteps: Int {
         didSet {
-            let clamped = max(2, min(maxSteps, 32))
+            let clamped = max(2, min(maxSteps, 128))
             if clamped != maxSteps { maxSteps = clamped; return }
             UserDefaults.standard.set(clamped, forKey: Self.maxStepsKey)
         }
@@ -39,6 +39,8 @@ public final class OnDeviceAgentService: ObservableObject {
     }
     @Published public internal(set) var isRunning: Bool = false
     @Published public internal(set) var currentTurn: Int = 0
+    @Published public internal(set) var budgetSummary = ""
+    @Published public internal(set) var runBudget = 0
     @Published public internal(set) var steps: [OnDeviceAgentStep] = []
     @Published public internal(set) var sessionAllowedTools: Set<AgentToolKind> = []
     @Published public internal(set) var pendingApproval: OnDeviceAgentPendingApproval? = nil
@@ -109,7 +111,7 @@ public final class OnDeviceAgentService: ObservableObject {
         let rawLevel = defaults.object(forKey: Self.permissionLevelKey) as? Int
         self.permissionLevel = rawLevel.flatMap(AgentPermissionLevel.init(rawValue:)) ?? .askEveryAction
         let savedSteps = defaults.integer(forKey: Self.maxStepsKey)
-        self.maxSteps = savedSteps >= 2 ? min(savedSteps, 32) : 12
+        self.maxSteps = savedSteps >= 2 ? min(savedSteps, 128) : 12
         if defaults.object(forKey: Self.autoVerifyKey) != nil {
             self.autoVerifyAfterEdit = defaults.bool(forKey: Self.autoVerifyKey)
         } else {
@@ -189,7 +191,7 @@ public final class OnDeviceAgentService: ObservableObject {
             lastConsoleOutput: lastConsoleOutput,
             diagnosticsSummary: diagnosticsSummary,
             forceAutonomousFixLoop: checkpoint.forceAutonomousFixLoop,
-            overrideMaxTurns: max(extraTurns, min(32, maxSteps))
+            overrideMaxTurns: min(128, max(2, extraTurns))
         )
     }
 
@@ -258,7 +260,8 @@ public final class OnDeviceAgentService: ObservableObject {
                 return outline.prefix(120).map { "line \($0.startLine): \($0.signature)" }.joined(separator: "\n")
             }
         }
-        return nil
+        // Keep a small searchable preview. Full content is scanned on demand.
+        return try? AgentLineWindow.read(url, nil, 1, 64, 64)
     }
 
     /// Prewarms the BM25 semantic codebase index in a detached low-priority background task
@@ -283,12 +286,9 @@ public final class OnDeviceAgentService: ObservableObject {
         semanticPrewarmTask?.cancel()
         let startEpoch = semanticIndexMutationEpoch
         var openTabBuffers: [String: String] = [:]
-        var skippedOpenTabPaths = Set<String>()
         for tab in workspace.openTabs {
             let canonPath = WorkspaceManager.canonicalPath(tab.fileURL)
-            if tab.isReadOnlyLargeFile {
-                skippedOpenTabPaths.insert(canonPath)
-            } else {
+            if !tab.isReadOnlyLargeFile {
                 openTabBuffers[canonPath] = tab.content
             }
         }
@@ -296,7 +296,6 @@ public final class OnDeviceAgentService: ObservableObject {
         let candidates = Self.prioritizedSemanticCandidates(from: files, workspace: workspace)
 
         let buffersSnapshot = openTabBuffers
-        let skippedSnapshot = skippedOpenTabPaths
         let candidatesSnapshot = candidates
         let rootCanon = WorkspaceManager.canonicalPath(rootURL)
 
@@ -310,7 +309,6 @@ public final class OnDeviceAgentService: ObservableObject {
                     guard entries.count < maxFiles else { break }
                     if OnDeviceAgentService.hasSymlinkInRelativeChain(item.rel, under: rootURL) { continue }
                     let canonPath = WorkspaceManager.canonicalPath(item.url)
-                    if skippedSnapshot.contains(canonPath) { continue }
                     guard let text = OnDeviceAgentService.readIndexableContent(
                         url: item.url,
                         rel: item.rel,

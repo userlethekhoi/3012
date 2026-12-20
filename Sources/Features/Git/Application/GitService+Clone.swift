@@ -9,7 +9,8 @@ extension GitService {
     public func cloneGitHubRepository(
         repoInput: String,
         into parentDocumentsURL: URL,
-        branchOverride: String? = nil
+        branchOverride: String? = nil,
+        progress: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> URL? {
         guard !isBusy else { return nil }
         guard let (owner, repo) = parseGitHubOwnerRepo(repoInput) else {
@@ -22,7 +23,7 @@ extension GitService {
         }
 
         isBusy = true
-        statusBanner = L10n.tr("Đang tải repository \(owner)/\(repo) từ GitHub...", "Cloning \(owner)/\(repo) from GitHub...")
+        statusBanner = L10n.tr("Đang tải repository \(owner)/\(repo) từ GitHub...", "Cloning {0}/{1} from GitHub...", values: ["\(owner)", "\(repo)"])
         defer { isBusy = false }
 
         do {
@@ -37,15 +38,15 @@ extension GitService {
                 statusBanner = L10n.tr("Token GitHub không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại trong GitHub Account.", "GitHub token expired or invalid (HTTP 401).")
                 return nil
             case 403:
-                statusBanner = L10n.tr("Token không đủ quyền truy cập \(owner)/\(repo) (cần scope repo hoặc Contents: Read).", "Insufficient GitHub permissions for \(owner)/\(repo) (HTTP 403).")
+                statusBanner = L10n.tr("Token không đủ quyền truy cập \(owner)/\(repo) (cần scope repo hoặc Contents: Read).", "Insufficient GitHub permissions for {0}/{1} (HTTP 403).", values: ["\(owner)", "\(repo)"])
                 return nil
             case 404:
                 statusBanner = pat.isEmpty
-                    ? L10n.tr("Không tìm thấy \(owner)/\(repo). Nếu là Private Repo, hãy kết nối Tài khoản GitHub trước.", "Repository \(owner)/\(repo) not found (connect GitHub Account if Private).")
-                    : L10n.tr("Không tìm thấy \(owner)/\(repo) hoặc tài khoản chưa được cấp quyền truy cập.", "Repository \(owner)/\(repo) not found or unauthorized.")
+                    ? L10n.tr("Không tìm thấy \(owner)/\(repo). Nếu là Private Repo, hãy kết nối Tài khoản GitHub trước.", "Repository {0}/{1} not found (connect GitHub Account if Private).", values: ["\(owner)", "\(repo)"])
+                    : L10n.tr("Không tìm thấy \(owner)/\(repo) hoặc tài khoản chưa được cấp quyền truy cập.", "Repository {0}/{1} not found or unauthorized.", values: ["\(owner)", "\(repo)"])
                 return nil
             default:
-                statusBanner = L10n.tr("Lỗi đọc thông tin repo: \(githubErrorMessage(from: metaData, statusCode: metaStatus))", "Repo lookup failed: \(githubErrorMessage(from: metaData, statusCode: metaStatus))")
+                statusBanner = L10n.tr("Lỗi đọc thông tin repo: \(githubErrorMessage(from: metaData, statusCode: metaStatus))", "Repo lookup failed: {0}", values: ["\(githubErrorMessage(from: metaData, statusCode: metaStatus))"])
                 return nil
             }
 
@@ -71,8 +72,10 @@ extension GitService {
                 return nil
             }
 
+            try Task.checkCancellation()
+            progress?("↓ \(owner)/\(repo) · \(targetBranch)")
             let zipReq = makeGitHubRequest(url: zipEndpoint, pat: pat)
-            let (tempZipURLOpt, response) = try await performBoundedGitHubDownloadToTempFile(zipReq, maxBytes: 150 * 1024 * 1024)
+            let (tempZipURLOpt, response) = try await performBoundedGitHubDownloadToTempFile(zipReq, maxBytes: 150 * 1024 * 1024, progress: progress)
             defer {
                 if let tempZipURLOpt {
                     try? FileManager.default.removeItem(at: tempZipURLOpt)
@@ -83,13 +86,15 @@ extension GitService {
                   let tempZipURL = tempZipURLOpt else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 404 {
-                    statusBanner = L10n.tr("Repo \(owner)/\(repo) đang trống (chưa có commit trên nhánh '\(targetBranch)').", "Repository branch '\(targetBranch)' is empty or missing (HTTP 404).")
+                    statusBanner = L10n.tr("Repo \(owner)/\(repo) đang trống (chưa có commit trên nhánh '\(targetBranch)').", "Repository branch '{0}' is empty or missing (HTTP 404).", values: ["\(targetBranch)"])
                 } else {
-                    statusBanner = L10n.tr("Tải archive thất bại (HTTP \(code)).", "Failed to download archive (HTTP \(code)).")
+                    statusBanner = L10n.tr("Tải archive thất bại (HTTP \(code)).", "Failed to download archive (HTTP {0}).", values: ["\(code)"])
                 }
                 return nil
             }
 
+            try Task.checkCancellation()
+            progress?(L10n.tr("Đang giải nén…", "Extracting…"))
             let remoteHeadSHA = await fetchRemoteBranchHeadSHA(owner: owner, repo: repo, branch: targetBranch, pat: pat) ?? ""
 
             let fm = FileManager.default
@@ -100,6 +105,8 @@ extension GitService {
                 try SafeZipExtractor.extract(from: tempZipURL, to: extractTemp)
             }.value
 
+            try Task.checkCancellation()
+            progress?(L10n.tr("Đang chuẩn bị dự án…", "Preparing workspace…"))
             let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
                 var st = Darwin.stat()
@@ -158,11 +165,10 @@ extension GitService {
             await refreshStatus(workspaceRoot: destination, sshService: nil)
             statusBanner = L10n.tr(
                 "Đã clone \(owner)/\(repo) (\(targetBranch)) vào \(destination.lastPathComponent).",
-                "Cloned \(owner)/\(repo) (\(targetBranch)) to \(destination.lastPathComponent)."
-            )
+                "Cloned {0}/{1} ({2}) to {3}.", values: ["\(owner)", "\(repo)", "\(targetBranch)", "\(destination.lastPathComponent)"])
             return destination
         } catch {
-            statusBanner = L10n.tr("Lỗi clone GitHub: \(error.localizedDescription)", "GitHub clone error: \(error.localizedDescription)")
+            statusBanner = L10n.tr("Lỗi clone GitHub: \(error.localizedDescription)", "GitHub clone error: {0}", values: ["\(error.localizedDescription)"])
             return nil
         }
     }

@@ -17,28 +17,23 @@ public enum MCPServiceError: LocalizedError, Sendable {
         case .unsafeURL(let raw):
             return L10n.tr(
                 "URL MCP không hợp lệ hoặc bị chặn bởi hàng rào SSRF (chỉ chấp nhận HTTPS công khai): \(raw)",
-                "Invalid or SSRF-blocked MCP URL (public HTTPS required): \(raw)"
-            )
+                "Invalid or SSRF-blocked MCP URL (public HTTPS required): {0}", values: ["\(raw)"])
         case .dnsBlocked(let host):
             return L10n.tr(
                 "Tên miền MCP '\(host)' phân giải về IP nội bộ/không công khai (bị chặn bởi SSRF DNS Guard).",
-                "MCP host '\(host)' resolved to a non-public/private IP (blocked by SSRF DNS Guard)."
-            )
+                "MCP host '{0}' resolved to a non-public/private IP (blocked by SSRF DNS Guard).", values: ["\(host)"])
         case .serverNotFound(let slug):
             return L10n.tr(
                 "Không tìm thấy máy chủ MCP khớp với '\(slug)'.",
-                "No MCP server found matching '\(slug)'."
-            )
+                "No MCP server found matching '{0}'.", values: ["\(slug)"])
         case .serverDisabled(let name):
             return L10n.tr(
                 "Máy chủ MCP '\(name)' đang tắt.",
-                "MCP server '\(name)' is currently disabled."
-            )
+                "MCP server '{0}' is currently disabled.", values: ["\(name)"])
         case .invalidToolName(let name):
             return L10n.tr(
                 "Tên công cụ MCP không hợp lệ: \(name)",
-                "Invalid qualified MCP tool name: \(name)"
-            )
+                "Invalid qualified MCP tool name: {0}", values: ["\(name)"])
         case .invalidRequestPayload:
             return L10n.tr(
                 "Không thể đóng gói yêu cầu JSON-RPC cho công cụ MCP.",
@@ -47,8 +42,7 @@ public enum MCPServiceError: LocalizedError, Sendable {
         case .responseTooLarge(let maxBytes):
             return L10n.tr(
                 "Phản hồi từ máy chủ MCP vượt quá giới hạn \(maxBytes / (1024 * 1024)) MiB.",
-                "MCP server response exceeded the \(maxBytes / (1024 * 1024)) MiB limit."
-            )
+                "MCP server response exceeded the {0} MiB limit.", values: ["\(maxBytes / (1024 * 1024))"])
         case .httpError(let status, let detail):
             return detail.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(detail)"
         }

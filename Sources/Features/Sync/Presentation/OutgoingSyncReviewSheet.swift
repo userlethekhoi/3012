@@ -46,7 +46,7 @@ struct OutgoingSyncReviewSheet: View {
                         Button(L10n.tr("Nhập hàng đợi cũ vào project này…", "Import Legacy Outbox to This Project…")) { activeAlert = .importLegacy }
                     }
                 }
-                Section(L10n.tr("Chờ gửi (\(service.outgoingReviewItems.count))", "Queued to Send (\(service.outgoingReviewItems.count))")) {
+                Section(L10n.tr("Chờ gửi (\(service.outgoingReviewItems.count))", "Queued to Send ({0})", values: ["\(service.outgoingReviewItems.count)"])) {
                     ForEach(service.outgoingReviewItems) { item in
                         Button { selectedID = item.id } label: {
                             VStack(alignment: .leading) {

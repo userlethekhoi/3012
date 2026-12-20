@@ -25,9 +25,6 @@ extension AIAgentSidePanel {
                 theme: theme,
                 isVietnamese: isVN,
                 isBusy: isBusy,
-                onStop: {
-                    stopActiveGeneration()
-                },
                 onExecutePlan: { plan in
                     executeApprovedPlan(plan, sourceMessageID: nil)
                 }
@@ -47,11 +44,7 @@ extension AIAgentSidePanel {
             StudioApprovalDock(
                 onDeviceAgent: onDeviceAgent,
                 theme: theme,
-                isVietnamese: isVN,
-                onStopRun: {
-                    suppressNextQueueDrain = true
-                    onDeviceAgent.resolvePendingApproval(.stopRun)
-                }
+                isVietnamese: isVN
             )
 
             // Slim 30pt Pending Diff Micro-Bar
@@ -138,7 +131,12 @@ extension AIAgentSidePanel {
                     aiService.enqueuePrompt(text, mode: aiService.activeChatMode)
                 },
                 onStopGeneration: {
-                    stopActiveGeneration()
+                    if onDeviceAgent.pendingApproval != nil {
+                        suppressNextQueueDrain = true
+                        onDeviceAgent.resolvePendingApproval(.stopRun)
+                    } else {
+                        stopActiveGeneration()
+                    }
                 }
             )
             .padding(.top, 5)

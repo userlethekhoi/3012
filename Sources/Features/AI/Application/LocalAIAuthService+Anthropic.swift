@@ -108,8 +108,7 @@ extension LocalAIAuthService {
                 let msg = AIProviderClient.extractErrorMessage(data)
                 throw LocalOAuthError.tokenExchangeFailed(L10n.tr(
                     "Anthropic từ chối OAuth cho ứng dụng bên thứ 3 (HTTP \(status)): \(msg). Khuyên dùng Anthropic API Key (có Prompt Caching), GitHub Copilot, hoặc OpenRouter 1-Tap OAuth.",
-                    "Anthropic declined third-party OAuth (HTTP \(status)): \(msg). Use Anthropic API Key (with Prompt Caching), GitHub Copilot, or OpenRouter 1-Tap OAuth instead."
-                ))
+                    "Anthropic declined third-party OAuth (HTTP {0}): {1}. Use Anthropic API Key (with Prompt Caching), GitHub Copilot, or OpenRouter 1-Tap OAuth instead.", values: ["\(status)", "\(msg)"]))
             }
 
             let refreshToken = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

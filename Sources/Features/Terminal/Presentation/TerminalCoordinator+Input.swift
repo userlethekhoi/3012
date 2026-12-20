@@ -8,6 +8,10 @@ extension SwiftTermTerminalContainer.Coordinator {
     // MARK: - Local Interactive Line Discipline
     @MainActor
     func handleLocalShellBytes(_ bytes: [UInt8], in tv: TerminalView) {
+        if unixEngine.isRunningCommand {
+            handleRunningUnixCommandBytes(bytes, in: tv)
+            return
+        }
         for b in bytes {
             if isCollectingEscape {
                 escapeBuffer.append(b)
@@ -68,8 +72,10 @@ extension SwiftTermTerminalContainer.Coordinator {
                 lastWasCR = false
                 utf8Accumulator.removeAll()
                 localLineBuffer = ""
+                interactiveStdinBuffer = ""
                 pendingCommands.removeAll()
                 drainRunID &+= 1
+                unixEngine.interruptRunningCommand()
                 activeCommandTask?.cancel()
                 activeCommandTask = nil
                 isExecutingAsyncCommand = false
@@ -185,8 +191,70 @@ extension SwiftTermTerminalContainer.Coordinator {
     }
 
     @MainActor
+    private func handleRunningUnixCommandBytes(_ bytes: [UInt8], in tv: TerminalView) {
+        for b in bytes {
+            if b == 0x03 { // Ctrl+C -> SIGINT active ios_system command
+                lastWasCR = false
+                utf8Accumulator.removeAll()
+                interactiveStdinBuffer = ""
+                pendingCommands.removeAll()
+                tv.feed(text: "^C\r\n")
+                unixEngine.interruptRunningCommand()
+                continue
+            }
+            if b == 0x04 { // Ctrl+D -> flush buffered line and send EOF
+                lastWasCR = false
+                utf8Accumulator.removeAll()
+                if !interactiveStdinBuffer.isEmpty {
+                    let payload = Array(interactiveStdinBuffer.utf8)
+                    interactiveStdinBuffer = ""
+                    unixEngine.sendStdin(payload)
+                }
+                tv.feed(text: "^D\r\n")
+                unixEngine.sendEOF()
+                continue
+            }
+            if b == 13 || b == 10 { // Enter
+                if b == 10 && lastWasCR {
+                    lastWasCR = false
+                    continue
+                }
+                lastWasCR = (b == 13)
+                utf8Accumulator.removeAll()
+                tv.feed(text: "\r\n")
+                let line = interactiveStdinBuffer + "\n"
+                interactiveStdinBuffer = ""
+                unixEngine.sendStdin(Array(line.utf8))
+            } else if b == 127 || b == 8 { // Backspace
+                lastWasCR = false
+                utf8Accumulator.removeAll()
+                if !interactiveStdinBuffer.isEmpty {
+                    interactiveStdinBuffer.removeLast()
+                    tv.feed(text: "\u{08} \u{08}")
+                }
+            } else if b >= 32 {
+                lastWasCR = false
+                if b < 0x80 && utf8Accumulator.isEmpty {
+                    let ch = String(UnicodeScalar(b))
+                    interactiveStdinBuffer.append(ch)
+                    tv.feed(text: ch)
+                } else {
+                    utf8Accumulator.append(b)
+                    if let decoded = String(bytes: utf8Accumulator, encoding: .utf8) {
+                        utf8Accumulator.removeAll()
+                        interactiveStdinBuffer.append(decoded)
+                        tv.feed(text: decoded)
+                    } else if utf8Accumulator.count >= 4 {
+                        utf8Accumulator.removeAll()
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     private func handleTabCompletion(in tv: TerminalView) {
-        if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+        if let existingCWD = localCWD, !isAllowedLocalPath(existingCWD, allowRoot: true) {
             localCWD = parent.workspace.rootURL
         }
         let cwd = localCWD ?? parent.workspace.rootURL
@@ -194,13 +262,21 @@ extension SwiftTermTerminalContainer.Coordinator {
         let token = parts.last ?? ""
 
         var candidates: [String] = []
-        if parts.count <= 1 {
-            let cmds = ["claude", "opencode", "xtool", "code", "open", "dir", "ls", "cd", "cls", "clear", "pwd", "tree", "type", "cat", "copy", "cp", "move", "mv", "del", "rm", "mkdir", "rmdir", "touch", "findstr", "grep", "git", "gh", "gcc", "g++", "python", "node", "swift", "run", "npm", "zip", "unzip", "wget", "curl", "ping", "ipconfig", "systeminfo", "tasklist", "taskkill", "ps", "kill", "bot", "keepalive", "files", "set", "help"]
-            candidates.append(contentsOf: cmds.filter { token.isEmpty || $0.lowercased().hasPrefix(token.lowercased()) })
+        if token.hasPrefix("@") {
+            let prefix = String(token.dropFirst()).lowercased()
+            for mount in mountedFolderStore.records {
+                if prefix.isEmpty || mount.alias.lowercased().hasPrefix(prefix) {
+                    candidates.append("@\(mount.alias)")
+                }
+            }
+        } else if parts.count <= 1 {
+            candidates.append(contentsOf: LocalUnixShellCore.completionCommands.filter {
+                token.isEmpty || $0.lowercased().hasPrefix(token.lowercased())
+            })
         }
 
         let items: [URL]
-        if isWithinWorkspace(cwd, allowRoot: true) {
+        if !token.hasPrefix("@") && isAllowedLocalPath(cwd, allowRoot: true) {
             items = (try? FileManager.default.contentsOfDirectory(at: cwd, includingPropertiesForKeys: nil, options: [])) ?? []
         } else {
             items = []

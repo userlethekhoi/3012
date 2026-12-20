@@ -41,7 +41,8 @@ extension GitService {
         guard !isBusy else { return false }
         if let workspace {
             guard WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot),
-                  workspace.saveAllTabs() else { return false }
+                  await workspace.saveAllTabsAsync(),
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot) else { return false }
         }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         guard aheadCount == 0 else {
@@ -68,7 +69,7 @@ extension GitService {
         }
 
         isBusy = true
-        statusBanner = L10n.tr("Đang Pull nhánh '\(targetBranch)' từ \(owner)/\(repo)...", "Pulling branch '\(targetBranch)' from \(owner)/\(repo)...")
+        statusBanner = L10n.tr("Đang Pull nhánh '\(targetBranch)' từ \(owner)/\(repo)...", "Pulling branch '{0}' from {1}/{2}...", values: ["\(targetBranch)", "\(owner)", "\(repo)"])
         defer { isBusy = false }
 
         do {
@@ -96,10 +97,9 @@ extension GitService {
                 if code == 401 || code == 403 || code == 404 {
                     statusBanner = L10n.tr(
                         "Pull thất bại (HTTP \(code)): kiểm tra Tài khoản GitHub hoặc quyền truy cập nhánh '\(targetBranch)'.",
-                        "Pull failed (HTTP \(code)): check GitHub Account or branch '\(targetBranch)' access."
-                    )
+                        "Pull failed (HTTP {0}): check GitHub Account or branch '{1}' access.", values: ["\(code)", "\(targetBranch)"])
                 } else {
-                    statusBanner = L10n.tr("Pull thất bại (HTTP \(code)).", "Pull failed (HTTP \(code)).")
+                    statusBanner = L10n.tr("Pull thất bại (HTTP \(code)).", "Pull failed (HTTP {0}).", values: ["\(code)"])
                 }
                 return false
             }
@@ -135,7 +135,8 @@ extension GitService {
             }
             if let workspace {
                 guard WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot),
-                      workspace.saveAllTabs() else {
+                      await workspace.saveAllTabsAsync(),
+                      WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspaceRoot) else {
                     statusBanner = L10n.tr("Project đã đổi hoặc chưa lưu được file; hủy Pull.", "Project changed or files could not be saved; pull cancelled.")
                     return false
                 }
@@ -218,11 +219,10 @@ extension GitService {
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
             statusBanner = L10n.tr(
                 "Đã Pull nhánh '\(targetBranch)' (+\(updatedCount) cập nhật, -\(removedCount) file xóa từ remote).",
-                "Pulled '\(targetBranch)' (\(updatedCount) updated, \(removedCount) deleted upstream)."
-            )
+                "Pulled '{0}' ({1} updated, {2} deleted upstream).", values: ["\(targetBranch)", "\(updatedCount)", "\(removedCount)"])
             return true
         } catch {
-            statusBanner = L10n.tr("Lỗi Git Pull: \(error.localizedDescription)", "Git Pull error: \(error.localizedDescription)")
+            statusBanner = L10n.tr("Lỗi Git Pull: \(error.localizedDescription)", "Git Pull error: {0}", values: ["\(error.localizedDescription)"])
             return false
         }
     }
@@ -268,7 +268,7 @@ extension GitService {
                 if let (data, resp) = try? await performBoundedGitHubRequest(req),
                    let http = resp as? HTTPURLResponse {
                     if !(200...201).contains(http.statusCode) && http.statusCode != 422 {
-                        statusBanner = L10n.tr("Tạo branch trên GitHub thất bại: \(githubErrorMessage(from: data, statusCode: http.statusCode))", "Failed creating remote branch: \(githubErrorMessage(from: data, statusCode: http.statusCode))")
+                        statusBanner = L10n.tr("Tạo branch trên GitHub thất bại: \(githubErrorMessage(from: data, statusCode: http.statusCode))", "Failed creating remote branch: {0}", values: ["\(githubErrorMessage(from: data, statusCode: http.statusCode))"])
                         return false
                     }
                     lastSyncedRemoteCommitSHA = baseSHA
@@ -278,7 +278,7 @@ extension GitService {
 
         currentBranch = clean
         saveLocalRepoMeta(workspaceRoot: workspaceRoot)
-        statusBanner = L10n.tr("Đã chuyển sang nhánh '\(clean)'.", "Switched to branch '\(clean)'.")
+        statusBanner = L10n.tr("Đã chuyển sang nhánh '\(clean)'.", "Switched to branch '{0}'.", values: ["\(clean)"])
         return true
     }
 
@@ -319,13 +319,13 @@ extension GitService {
             guard (200...201).contains(code),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let htmlURL = json["html_url"] as? String else {
-                statusBanner = L10n.tr("Tạo PR thất bại: \(githubErrorMessage(from: data, statusCode: code))", "PR creation failed: \(githubErrorMessage(from: data, statusCode: code))")
+                statusBanner = L10n.tr("Tạo PR thất bại: \(githubErrorMessage(from: data, statusCode: code))", "PR creation failed: {0}", values: ["\(githubErrorMessage(from: data, statusCode: code))"])
                 return nil
             }
             statusBanner = L10n.tr("Đã tạo Pull Request thành công!", "Created Pull Request successfully!")
             return htmlURL
         } catch {
-            statusBanner = L10n.tr("Lỗi tạo PR: \(error.localizedDescription)", "PR error: \(error.localizedDescription)")
+            statusBanner = L10n.tr("Lỗi tạo PR: \(error.localizedDescription)", "PR error: {0}", values: ["\(error.localizedDescription)"])
             return nil
         }
     }
@@ -339,7 +339,7 @@ extension GitService {
     ) async -> Bool {
         guard !isBusy else { return false }
         isBusy = true
-        statusBanner = L10n.tr("Đang tạo Repository '\(name)' trên GitHub...", "Creating repository '\(name)' on GitHub...")
+        statusBanner = L10n.tr("Đang tạo Repository '\(name)' trên GitHub...", "Creating repository '{0}' on GitHub...", values: ["\(name)"])
         do {
             let created = try await GitHubAccountService.shared.createRepository(
                 name: name,
@@ -365,7 +365,7 @@ extension GitService {
             return pushed
         } catch {
             isBusy = false
-            statusBanner = L10n.tr("Publish thất bại: \(error.localizedDescription)", "Publish failed: \(error.localizedDescription)")
+            statusBanner = L10n.tr("Publish thất bại: \(error.localizedDescription)", "Publish failed: {0}", values: ["\(error.localizedDescription)"])
             return false
         }
     }

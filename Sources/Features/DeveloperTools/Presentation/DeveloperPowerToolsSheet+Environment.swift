@@ -14,7 +14,7 @@ extension DeveloperPowerToolsSheet {
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("value", text: $newEnvValue)
+                    TextField(L10n.tr("giá trị", "value"), text: $newEnvValue)
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -52,10 +52,10 @@ extension DeveloperPowerToolsSheet {
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .frame(minWidth: 90, alignment: .leading)
                             if pair.hidden {
-                                SecureField("value", text: bindingForEnvValue(id: pair.id))
+                                SecureField(L10n.tr("giá trị", "value"), text: bindingForEnvValue(id: pair.id))
                                     .font(.system(size: 12, design: .monospaced))
                             } else {
-                                TextField("value", text: bindingForEnvValue(id: pair.id))
+                                TextField(L10n.tr("giá trị", "value"), text: bindingForEnvValue(id: pair.id))
                                     .font(.system(size: 12, design: .monospaced))
                                     .autocorrectionDisabled()
                                     .textInputAutocapitalization(.never)
@@ -413,18 +413,23 @@ extension DeveloperPowerToolsSheet {
         }
 
         let text = outputLines.isEmpty ? "" : outputLines.joined(separator: "\n") + "\n"
-        let saved = workspace.saveUserDotEnvFile(newContent: text)
-        if saved {
-            envHasUnsavedEdits = false
-            envSaveIsError = false
-            envSaveNotice = preferences.tr("Đã lưu .env (\(sanitizedPairs.count) biến).", "Saved .env (\(sanitizedPairs.count) keys).")
-        } else {
-            envHasUnsavedEdits = true
-            envSaveIsError = true
-            envSaveNotice = preferences.tr(
-                "Không thể lưu .env (vượt giới hạn 512 KB, lỗi kiểm tra an toàn hoặc đang áp dụng Checkpoint).",
-                "Failed to save .env (512 KiB limit, workspace safety check, or active Checkpoint)."
-            )
+        let root = workspace.rootURL
+        let keyCount = sanitizedPairs.count
+        workspace.afterBaseline {
+            guard workspace.rootURL == root else { return }
+            let saved = workspace.saveUserDotEnvFile(newContent: text)
+            if saved {
+                envHasUnsavedEdits = false
+                envSaveIsError = false
+                envSaveNotice = preferences.tr("Đã lưu .env (\(keyCount) biến).", "Saved .env ({0} keys).", values: ["\(keyCount)"])
+            } else {
+                envHasUnsavedEdits = true
+                envSaveIsError = true
+                envSaveNotice = preferences.tr(
+                    "Không thể lưu .env (vượt giới hạn 512 KB, lỗi kiểm tra an toàn hoặc đang áp dụng Checkpoint).",
+                    "Failed to save .env (512 KiB limit, workspace safety check, or active Checkpoint)."
+                )
+            }
         }
     }
 }

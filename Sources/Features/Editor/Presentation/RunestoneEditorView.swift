@@ -413,6 +413,7 @@ public struct RunestoneEditorView: UIViewRepresentable {
                 }
             }
         }
+        coordinator.documentLoads.cancelAllOperations()
         _ = coordinator.documentGate.begin("__dismantled__")
         coordinator.loadedFileURL = nil
         coordinator.loadedLanguage = nil
@@ -829,6 +830,14 @@ public struct RunestoneEditorView: UIViewRepresentable {
         var loadedAppearanceSignature: String = ""
         var loadedUIOptionsSignature: String = ""
         var lastKnownText: String = ""
+        // One parser per editor. Superseded queued tabs must not allocate syntax trees.
+        fileprivate let documentLoads: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "3012.editor.documentLoads"
+            queue.qualityOfService = .userInitiated
+            queue.maxConcurrentOperationCount = 1
+            return queue
+        }()
         var documentGate = EditorDocumentGate()
         var isInternalEdit: Bool = false
         var isUpdatingUIView: Bool = false
@@ -1111,7 +1120,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
             let generation = documentGate.begin(fileURL.standardizedFileURL.path)
             textView.isEditable = false
             let tsLanguage = language.treeSitterLanguage
-            DispatchQueue.global(qos: .userInitiated).async {
+            documentLoads.cancelAllOperations()
+            documentLoads.addOperation { [weak self, weak textView] in
                 let state: TextViewState
                 if let tsLanguage {
                     state = TextViewState(text: code, theme: theme, language: tsLanguage)
@@ -1387,6 +1397,8 @@ public struct RunestoneEditorView: UIViewRepresentable {
         public func textViewDidChangeSelection(_ textView: TextView) {
             guard documentGate.acceptsEdits(for: parent.fileURL.standardizedFileURL.path) else { return }
             let selRange = textView.selectedRange
+            guard selRange.location != NSNotFound, selRange.location >= 0,
+                  selRange.length >= 0, selRange.length <= Int.max - selRange.location else { return }
             if isUpdatingUIView {
                 let expectedURL = parent.fileURL
                 DispatchQueue.main.async { [weak self] in

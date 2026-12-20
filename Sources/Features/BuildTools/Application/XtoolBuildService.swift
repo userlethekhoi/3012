@@ -157,8 +157,7 @@ public enum XtoolInjectionError: LocalizedError {
         case .insufficientHeaderPadding(let available, let required):
             return L10n.tr(
                 "Không đủ khoảng trống header Mach-O để chèn LC_LOAD_DYLIB (còn \(available) bytes, cần \(required) bytes).",
-                "Insufficient Mach-O header padding for LC_LOAD_DYLIB (available: \(available) bytes, required: \(required) bytes)."
-            )
+                "Insufficient Mach-O header padding for LC_LOAD_DYLIB (available: {0} bytes, required: {1} bytes).", values: ["\(available)", "\(required)"])
         case .packagingFailed(let msg): return msg
         }
     }

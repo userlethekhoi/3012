@@ -62,9 +62,9 @@ public struct AICustomPostInspectorSheet: View {
             if let err = res.errorMessage, !err.isEmpty {
                 return "Error: \(err)"
             }
-            return isRunning ? "Đang chờ phản hồi..." : "(Empty response)"
+            return isRunning ? L10n.tr("Đang chờ phản hồi...", "Waiting for response…") : L10n.tr("Phản hồi trống", "(Empty response)")
         }
-        return "Bấm nút Play (▶) góc trên bên phải để gửi thử POST request."
+        return L10n.tr("Bấm nút Play (▶) góc trên bên phải để gửi thử POST request.", "Tap Play in the upper right to send a POST request.")
     }
 
     private var displayedLines: [String] {
@@ -173,7 +173,7 @@ public struct AICustomPostInspectorSheet: View {
             Image(systemName: "terminal")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
-            TextField("Prompt gửi thử (vd: Hey)", text: $testPrompt)
+            TextField(L10n.tr("Prompt gửi thử (vd: Hey)", "Test prompt"), text: $testPrompt)
                 .font(.system(size: 12.5, design: .monospaced))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
@@ -199,13 +199,13 @@ public struct AICustomPostInspectorSheet: View {
     private func extractedPreviewCard(_ extracted: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label("Nội dung trích xuất (Assistant Text)", systemImage: "text.alignleft")
+                Label(L10n.tr("Nội dung trích xuất (Assistant Text)", "Extracted response"), systemImage: "text.alignleft")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.green)
                 Spacer()
-                Button("Copy") {
+                Button(L10n.tr("Sao chép", "Copy")) {
                     UIPasteboard.general.string = extracted
-                    copiedNotice = "Đã copy nội dung trích xuất."
+                    copiedNotice = L10n.tr("Đã copy nội dung trích xuất.", "Copied extracted text.")
                 }
                 .font(.system(size: 11, weight: .semibold))
                 .buttonStyle(.plain)
@@ -272,7 +272,7 @@ public struct AICustomPostInspectorSheet: View {
                 HStack(spacing: 14) {
                     Menu {
                         if history.isEmpty {
-                            Text("Chưa có lịch sử")
+                            Text(L10n.tr("Chưa có lịch sử", "No history yet"))
                         } else {
                             ForEach(history) { item in
                                 Button {
@@ -291,7 +291,7 @@ public struct AICustomPostInspectorSheet: View {
 
                     Button {
                         UIPasteboard.general.string = displayedText
-                        copiedNotice = selectedTab == 0 ? "Đã copy Request." : "Đã copy Response."
+                        copiedNotice = selectedTab == 0 ? L10n.tr("Đã copy Request.", "Request copied.") : L10n.tr("Đã copy Response.", "Response copied.")
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 14, weight: .medium))
@@ -316,8 +316,8 @@ public struct AICustomPostInspectorSheet: View {
 
             // Bottom `Request | Response` switcher pill
             HStack(spacing: 4) {
-                switcherPillButton(title: "Request", index: 0)
-                switcherPillButton(title: "Response", index: 1)
+                switcherPillButton(title: L10n.tr("Yêu cầu", "Request"), index: 0)
+                switcherPillButton(title: L10n.tr("Phản hồi", "Response"), index: 1)
             }
             .padding(4)
             .background(Color(uiColor: .secondarySystemBackground))

@@ -108,8 +108,7 @@ extension ProductivityAndTourSheet {
                 persistActivityRecords()
                 actionNotice = L10n.tr(
                     "Hoàn thành 1 Pomodoro (\(pomodoroState.activeLanguage))! Đến giờ \(pomodoroPhaseLocalizedTitle(pomodoroState.phase)).",
-                    "Completed 1 Pomodoro (\(pomodoroState.activeLanguage))! Time for \(pomodoroPhaseLocalizedTitle(pomodoroState.phase))."
-                )
+                    "Completed 1 Pomodoro ({0})! Time for {1}.", values: ["\(pomodoroState.activeLanguage)", "\(pomodoroPhaseLocalizedTitle(pomodoroState.phase))"])
             } else {
                 actionNotice = L10n.tr(
                     "Hết giờ nghỉ — sẵn sàng cho phiên tập trung tiếp theo!",
@@ -141,8 +140,7 @@ extension ProductivityAndTourSheet {
         persistActivityRecords()
         actionNotice = L10n.tr(
             "Đã ghi nhận \(PomodoroAndActivityCore.formatDuration(elapsed)) lập trình \(loggedLanguage).",
-            "Logged \(PomodoroAndActivityCore.formatDuration(elapsed)) of \(loggedLanguage) focus time."
-        )
+            "Logged {0} of {1} focus time.", values: ["\(PomodoroAndActivityCore.formatDuration(elapsed))", "\(loggedLanguage)"])
     }
 
     func resetActivityHistory() {

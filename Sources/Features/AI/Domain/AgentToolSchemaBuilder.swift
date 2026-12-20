@@ -82,7 +82,11 @@ public enum AgentToolSchemaBuilder {
         case .listFiles:
             return (
                 "List relative workspace file paths (excluding secret files).",
-                schema(properties: ["directory": strProp("Optional relative subdirectory to filter (empty for workspace root).")])
+                schema(properties: [
+                    "directory": strProp("Optional relative subdirectory (empty for workspace root)."),
+                    "offset": intProp("Zero-based offset in sorted accessible files. Follow next_offset for further pages."),
+                    "limit": intProp("Files per page, 1 to 200 (default 200).")
+                ])
             )
         case .readFile:
             return (
@@ -154,10 +158,12 @@ public enum AgentToolSchemaBuilder {
             )
         case .findSymbol:
             return (
-                "Find symbol declarations and cross-file callers in the workspace call graph.",
+                "Find declarations, callers and sample file:line references. Use exact spelling for references.",
                 schema(
                     properties: [
-                        "symbol": strProp("Function, class, struct, or identifier name to locate.")
+                        "symbol": strProp("Function, class, struct, or identifier name to locate."),
+                        "include_references": boolProp("Include lexical references (default true)."),
+                        "max_references": intProp("Sample size 1–24, default 12, up to three per file.")
                     ],
                     required: ["symbol"]
                 )

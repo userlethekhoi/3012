@@ -27,6 +27,9 @@ public struct AIAgentSidePanel: View {
     var onInsertCodeInEditor: ((String) -> Void)?
 
     // UI & cached state (NEVER observes streamState, quotaTracker, or mid-run onDeviceAgent updates!)
+    @Environment(\.accessibilityReduceMotion) var reduceAgentMotion
+    @State var showAgentModels = false
+    @State var expandedStarters = false
     @State var showHistoryDrawer: Bool = false
     @State var editDraftText: String? = nil
     @State var editDraftImages: [AIAttachmentImage]? = nil
@@ -42,6 +45,7 @@ public struct AIAgentSidePanel: View {
     @State var newSkillTitle: String = ""
     @State var newSkillInstruction: String = ""
     @State var showContextInspector: Bool = false
+    @State var workspaceCacheTask: Task<Void, Never>?
     @State var cachedWorkspaceTree: String = ""
     @State var cachedRelativeFilePaths: [String] = []
     @State var cachedContextUsage: AgentContextUsage = AgentContextUsage(usedTokens: 0, windowTokens: 128_000)

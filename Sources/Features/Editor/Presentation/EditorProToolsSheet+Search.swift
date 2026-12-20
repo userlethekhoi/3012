@@ -54,15 +54,15 @@ extension EditorProToolsSheet {
                     }
 
                     HStack(spacing: 12) {
-                        Toggle("Regex", isOn: $projectSearch.isRegexSearch)
+                        Toggle(L10n.tr("Biểu thức chính quy", "Regex"), isOn: $projectSearch.isRegexSearch)
                             .toggleStyle(.switch)
                             .labelsHidden()
-                        Text("Regex")
+                        Text(L10n.tr("Biểu thức chính quy", "Regex"))
                             .font(.system(size: 11.5, weight: .semibold))
 
                         Spacer().frame(width: 8)
 
-                        Toggle("Case", isOn: $projectSearch.isCaseSensitive)
+                        Toggle(L10n.tr("Phân biệt hoa thường", "Case"), isOn: $projectSearch.isCaseSensitive)
                             .toggleStyle(.switch)
                             .labelsHidden()
                         Text(preferences.tr("Phân biệt HOA/thường", "Case Sensitive"))
@@ -105,8 +105,7 @@ extension EditorProToolsSheet {
                         HStack {
                             Text(preferences.tr(
                                 "Đã chọn \(selectedPreviews.count)/\(projectSearch.replacePreviews.count) file (\(totalSelectedMatches) vị trí)",
-                                "Selected \(selectedPreviews.count)/\(projectSearch.replacePreviews.count) files (\(totalSelectedMatches) matches)"
-                            ))
+                                "Selected {0}/{1} files ({2} matches)", values: ["\(selectedPreviews.count)", "\(projectSearch.replacePreviews.count)", "\(totalSelectedMatches)"]))
                             .font(.system(size: 12, weight: .bold))
                             Spacer()
                             Button(projectSearch.selectedReplacePaths.count == projectSearch.replacePreviews.count
@@ -142,8 +141,7 @@ extension EditorProToolsSheet {
                             }
                             Text(preferences.tr(
                                 "Áp dụng \(selectedPreviews.count) file kèm Checkpoint",
-                                "Apply Selected with Checkpoint (\(selectedPreviews.count))"
-                            ))
+                                "Apply Selected with Checkpoint ({0})", values: ["\(selectedPreviews.count)"]))
                         }
                         .disabled(selectedPreviews.isEmpty || selectedPreviews.count > 100 || isApplyingReplace)
                     }

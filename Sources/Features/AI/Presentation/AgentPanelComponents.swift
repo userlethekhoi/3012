@@ -129,7 +129,7 @@ struct StudioActiveQuotaPill: View {
                         Circle()
                             .fill(dotColor)
                             .frame(width: 5, height: 5)
-                        Text(q.dailyRequestsLimit > 0 ? "\(q.planName) • \(q.dayRequestsRemaining)" : q.planName)
+                        Text(q.dailyRequestsLimit > 0 ? "\(q.planName) · \(q.dayRequestsRemaining) " + L10n.tr("lượt còn lại", "left", zh: "次剩余", ja: "回残り", ko: "회 남음", ru: "осталось", es: "restantes") : q.planName)
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundColor(peakFrac >= 0.85 ? dotColor : theme.textSecondary)
                             .lineLimit(1)
@@ -223,7 +223,6 @@ struct StudioLiveProcessDock: View {
     let theme: StudioAIChatTheme
     let isVietnamese: Bool
     let isBusy: Bool
-    let onStop: () -> Void
     let onExecutePlan: (AgentExecutionPlan) -> Void
 
     @State private var isExpanded: Bool = false
@@ -252,10 +251,13 @@ struct StudioLiveProcessDock: View {
         if !toolSum.isEmpty { return toolSum }
         if let plan = activePlan, !plan.title.isEmpty { return plan.title }
         if let banner = onDeviceAgent.statusBanner, !banner.isEmpty { return banner }
-        return isVietnamese ? "Đang xử lý…" : "Working…"
+        return L10n.tr("Đang xử lý…", "Working…")
     }
 
     private var counterBadge: String? {
+        if onDeviceAgent.isRunning && !onDeviceAgent.budgetSummary.isEmpty {
+            return onDeviceAgent.budgetSummary
+        }
         let todos = onDeviceAgent.liveTodoItems
         if !todos.isEmpty {
             let done = todos.filter { $0.status == .done }.count
@@ -265,7 +267,7 @@ struct StudioLiveProcessDock: View {
             return "\(plan.completedCount)/\(plan.steps.count)"
         }
         if onDeviceAgent.isRunning && onDeviceAgent.currentTurn > 0 {
-            return "\(onDeviceAgent.currentTurn)/\(onDeviceAgent.maxSteps)"
+            return "\(onDeviceAgent.currentTurn)/\(onDeviceAgent.runBudget)"
         }
         return nil
     }
@@ -288,7 +290,7 @@ struct StudioLiveProcessDock: View {
 
     var body: some View {
         Group {
-            if shouldDisplay {
+            if shouldDisplay && onDeviceAgent.pendingApproval == nil {
                 VStack(alignment: .leading, spacing: 0) {
                 // Collapsed 32pt 1-Line Capsule Row
                 HStack(spacing: 7) {
@@ -318,10 +320,12 @@ struct StudioLiveProcessDock: View {
                                 .lineLimit(1)
 
                             if let counterBadge {
-                                Text("· \(counterBadge)")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                Text(counterBadge)
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundColor(theme.textSecondary)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .layoutPriority(1)
                             }
 
                             if isExpandable {
@@ -337,25 +341,7 @@ struct StudioLiveProcessDock: View {
                     }
                     .buttonStyle(.plain)
 
-                    if onDeviceAgent.isRunning {
-                        Button {
-                            appInteractions.lightHaptic()
-                            onStop()
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(theme.destructive)
-                                .frame(width: 24, height: 24)
-                                .background(theme.destructive.opacity(theme.isDark ? 0.18 : 0.12))
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .stroke(theme.destructive.opacity(0.36), lineWidth: 0.5)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Dừng tiến trình" : "Stop Process")
-                    } else {
+                    if !onDeviceAgent.isRunning {
                         Button {
                             if let plan = activePlan {
                                 dismissedPlanID = plan.id
@@ -371,7 +357,7 @@ struct StudioLiveProcessDock: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Ẩn tiến trình" : "Dismiss Process")
+                        .accessibilityLabel(L10n.tr("Ẩn tiến trình", "Dismiss Process"))
                     }
                 }
                 .padding(.horizontal, 11)
@@ -389,25 +375,6 @@ struct StudioLiveProcessDock: View {
                         .padding(.vertical, 8)
                 }
             }
-            .background(theme.surface)
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: isExpanded ? 14 : 16,
-                    style: .continuous
-                )
-            )
-            .overlay(
-                RoundedRectangle(
-                    cornerRadius: isExpanded ? 14 : 16,
-                    style: .continuous
-                )
-                .stroke(
-                    onDeviceAgent.isRunning
-                        ? theme.accent.opacity(theme.isDark ? 0.36 : 0.28)
-                        : theme.border,
-                    lineWidth: 0.5
-                )
-            )
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .onChange(of: fallbackPlan?.id) { newID in
@@ -474,7 +441,7 @@ struct StudioLiveProcessDock: View {
                 if !plan.isApproved && !isBusy {
                     HStack {
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Thực thi Plan" : "Execute Plan",
+                            title: L10n.tr("Thực thi Plan", "Execute Plan"),
                             icon: "play.fill",
                             tone: .solidAccent,
                             theme: theme,
@@ -535,7 +502,7 @@ struct StudioApprovalDock: View {
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
     let theme: StudioAIChatTheme
     let isVietnamese: Bool
-    let onStopRun: () -> Void
+    @State private var confirmingSession = false
 
     @State private var isPreviewExpanded: Bool = false
 
@@ -543,144 +510,108 @@ struct StudioApprovalDock: View {
         Group {
             if let approval = onDeviceAgent.pendingApproval {
                 let tool = approval.invocation.tool
-            let compactTarget: String = {
-                let trimmedReason = approval.reason.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedReason.isEmpty { return trimmedReason }
-                return approval.previewText
-                    .components(separatedBy: .newlines)
-                    .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
-            }()
-
-            VStack(alignment: .leading, spacing: 7) {
-                // 1-Line Tool Header + Target Summary
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        isPreviewExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: tool.symbol)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(theme.warning)
-
-                        Text(tool.localizedName(isVietnamese: isVietnamese))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(theme.textPrimary)
-                            .fixedSize(horizontal: true, vertical: false)
-
-                        if !compactTarget.isEmpty {
-                            Text("· \(compactTarget)")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(theme.textSecondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if !approval.previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Image(systemName: isPreviewExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(theme.textSecondary)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if isPreviewExpanded, !approval.previewText.isEmpty {
-                    ScrollView {
-                        Text(approval.previewText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(theme.textPrimary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 82)
-                    .padding(7)
-                    .background(theme.codeBody)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(theme.border, lineWidth: 0.5)
-                    )
-                }
-
-                // Single Sleek Row of 28pt Micro-Pills
-                HStack(spacing: 6) {
-                    StudioMicroPillButton(
-                        title: isVietnamese ? "Duyệt" : "Approve",
-                        icon: "checkmark",
-                        tone: .solidAccent,
-                        theme: theme,
-                        height: 28,
-                        horizontalPadding: 11
-                    ) {
-                        appInteractions.lightHaptic()
+                approvalPanel(approval, tool: tool)
+                    .id(approval.id)
+                    .onAppear {
+                        StudioKeyboardDismiss.dismiss()
                         isPreviewExpanded = false
-                        onDeviceAgent.resolvePendingApproval(.approveOnce)
+                        confirmingSession = false
                     }
-
-                    if tool != .deleteFile && tool != .gitCommit {
-                        StudioMicroPillButton(
-                            title: isVietnamese ? "Cả phiên" : "Allow Session",
-                            tone: .neutral,
-                            theme: theme,
-                            height: 28,
-                            horizontalPadding: 10
-                        ) {
-                            appInteractions.lightHaptic()
-                            isPreviewExpanded = false
-                            onDeviceAgent.resolvePendingApproval(.allowToolForSession)
-                        }
-                    }
-
-                    StudioMicroPillButton(
-                        title: isVietnamese ? "Từ chối" : "Deny",
-                        tone: .neutral,
-                        theme: theme,
-                        height: 28,
-                        horizontalPadding: 10
-                    ) {
-                        appInteractions.lightHaptic()
-                        isPreviewExpanded = false
-                        onDeviceAgent.resolvePendingApproval(.deny)
-                    }
-
-                    Spacer(minLength: 2)
-
-                    StudioIconChipButton(
-                        systemImage: "xmark",
-                        theme: theme,
-                        size: 28,
-                        iconSize: 11,
-                        weight: .bold,
-                        tint: theme.destructive,
-                        fill: theme.destructive.opacity(theme.isDark ? 0.16 : 0.11),
-                        borderColor: theme.destructive.opacity(0.36),
-                        accessibilityLabel: isVietnamese ? "Dừng Agent" : "Stop Agent Run"
-                    ) {
-                        appInteractions.lightHaptic()
-                        isPreviewExpanded = false
-                        onStopRun()
-                    }
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .background(theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(theme.warning.opacity(0.42), lineWidth: 0.5)
-            )
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
             }
         }
     }
+
+    private func approvalPanel(_ request: OnDeviceAgentPendingApproval, tool: AgentToolKind) -> some View {
+        let sessionTitle = L10n.tr("Cho phép trong phiên", "Allow for this session", zh: "本次会话允许", ja: "このセッションで許可", ko: "세션 동안 허용", ru: "Разрешить до конца сеанса", es: "Permitir durante la sesión")
+        let risky = request.reason.hasPrefix("High-risk") || request.reason.hasPrefix("Destructive")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(risky
+                 ? L10n.tr("Thao tác rủi ro cao", "High-risk action", zh: "高风险操作", ja: "高リスク操作", ko: "고위험 작업", ru: "Действие с высоким риском", es: "Acción de alto riesgo")
+                 : L10n.tr("Cần bạn cho phép", "Permission required", zh: "需要授权", ja: "許可が必要です", ko: "권한 필요", ru: "Нужно разрешение", es: "Se requiere permiso"))
+                .font(.caption.weight(.semibold)).foregroundColor(risky ? theme.destructive : theme.textSecondary)
+            Button {
+                isPreviewExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: tool.symbol)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(tool.interfaceTitle).font(.headline)
+                        Text(request.invocation.targetSummary)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundColor(theme.textSecondary)
+                            .lineLimit(2).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.caption)
+                }
+                .foregroundColor(theme.textPrimary).multilineTextAlignment(.leading)
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(L10n.tr("Xem trước", "Preview", zh: "预览", ja: "プレビュー", ko: "미리보기", ru: "Просмотр", es: "Vista previa"))
+            .sheet(isPresented: $isPreviewExpanded) {
+                NavigationView {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text(request.invocation.targetSummary).font(.headline)
+                            if !request.previewText.isEmpty {
+                                Text(request.previewText)
+                                    .font(.system(.body, design: .monospaced))
+                                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(theme.codeBody, in: RoundedRectangle(cornerRadius: 12))
+                                    .foregroundColor(theme.textPrimary)
+                            }
+                        }
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
+                    }
+                    .navigationTitle(tool.interfaceTitle).navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L10n.tr("Đóng", "Close")) { isPreviewExpanded = false }
+                        }
+                    }
+                }.navigationViewStyle(.stack)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    guard onDeviceAgent.pendingApproval?.id == request.id else { return }
+                    appInteractions.lightHaptic()
+                    onDeviceAgent.resolvePendingApproval(.approveOnce)
+                } label: {
+                    Text(L10n.tr("Cho phép một lần", "Allow once", zh: "仅允许一次", ja: "今回のみ許可", ko: "한 번 허용", ru: "Разрешить один раз", es: "Permitir una vez"))
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundColor(theme.canvas).background(theme.textPrimary, in: RoundedRectangle(cornerRadius: 12))
+                }
+                Button {
+                    guard onDeviceAgent.pendingApproval?.id == request.id else { return }
+                    appInteractions.lightHaptic()
+                    onDeviceAgent.resolvePendingApproval(.deny)
+                } label: {
+                    Text(L10n.tr("Từ chối", "Deny")).font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 10).frame(minHeight: 44).foregroundColor(theme.textPrimary)
+                }
+                if tool != .deleteFile && tool != .gitCommit {
+                    Button { confirmingSession = true } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44).foregroundColor(theme.textPrimary)
+                    }
+                    .accessibilityLabel(sessionTitle)
+                    .confirmationDialog(sessionTitle + " · " + tool.interfaceTitle, isPresented: $confirmingSession, titleVisibility: .visible) {
+                        Button(sessionTitle) {
+                            guard onDeviceAgent.pendingApproval?.id == request.id else { return }
+                            onDeviceAgent.resolvePendingApproval(.allowToolForSession)
+                        }
+                    }
+                }
+            }.buttonStyle(.plain)
+        }
+        .padding(14).background(theme.surface, in: RoundedRectangle(cornerRadius: 18))
+        .padding(.horizontal, 12).padding(.top, 6)
+    }
 }
 
-/// Slim 30pt Run Summary Micro-Bar shown after Agent edits files. Observes ONLY `onDeviceAgent`.
 struct StudioRunSummaryMicroBar: View {
     @Environment(\.appInteractions) var appInteractions
     @ObservedObject var onDeviceAgent: OnDeviceAgentService
@@ -704,9 +635,7 @@ struct StudioRunSummaryMicroBar: View {
                     .foregroundColor(theme.positive)
 
                 Text(
-                    isVietnamese
-                        ? "Đã sửa \(count) file"
-                        : "Edited \(count) file\(count == 1 ? "" : "s")"
+                    L10n.tr("Tệp đã sửa", "Edited files") + " · \(count)"
                 )
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(theme.textPrimary)
@@ -715,7 +644,7 @@ struct StudioRunSummaryMicroBar: View {
                 Spacer(minLength: 4)
 
                 StudioMicroPillButton(
-                    title: "Diff",
+                    title: L10n.tr("Thay đổi", "Diff"),
                     icon: "text.magnifyingglass",
                     tone: .accent,
                     theme: theme,
@@ -727,7 +656,7 @@ struct StudioRunSummaryMicroBar: View {
 
                 if canRollback {
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Hoàn tác" : "Undo",
+                        title: L10n.tr("Hoàn tác", "Undo"),
                         icon: "arrow.uturn.backward",
                         tone: .warning,
                         theme: theme,
@@ -749,7 +678,7 @@ struct StudioRunSummaryMicroBar: View {
                     weight: .bold,
                     tint: theme.textSecondary,
                     fill: theme.elevatedChip,
-                    accessibilityLabel: isVietnamese ? "Ẩn tóm tắt" : "Dismiss Summary"
+                    accessibilityLabel: L10n.tr("Ẩn tóm tắt", "Dismiss Summary")
                 ) {
                     onDeviceAgent.clearLastRunSummary()
                 }

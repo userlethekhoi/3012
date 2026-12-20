@@ -196,7 +196,7 @@ extension CodeSnapPreviewSheet {
                             config.wordWrap.toggle()
                             fullscreenFitTrigger += 1
                         } label: {
-                            Text("Wrap")
+                            Text(L10n.tr("Ngắt dòng", "Wrap"))
                                 .font(.system(size: 11, weight: .bold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)

@@ -20,13 +20,11 @@ extension SecurityVaultSyncSheet {
             if outcome.findings.isEmpty {
                 actionNotice = L10n.tr(
                     "Quét xong \(outcome.scannedFileCount) tệp — không phát hiện secret.",
-                    "Scanned \(outcome.scannedFileCount) files — no secrets detected."
-                )
+                    "Scanned {0} files — no secrets detected.", values: ["\(outcome.scannedFileCount)"])
             } else {
                 errorNotice = L10n.tr(
                     "Phát hiện \(outcome.findings.count) cảnh báo secret trong \(outcome.scannedFileCount) tệp.",
-                    "Found \(outcome.findings.count) potential secret(s) across \(outcome.scannedFileCount) files."
-                )
+                    "Found {0} potential secret(s) across {1} files.", values: ["\(outcome.findings.count)", "\(outcome.scannedFileCount)"])
             }
         }
     }

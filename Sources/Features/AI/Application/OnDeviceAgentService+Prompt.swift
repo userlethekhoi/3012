@@ -54,7 +54,7 @@ extension OnDeviceAgentService {
         let activeFileLine = activeFile.map { "\nActive Editor File: \($0)." } ?? ""
         var sections: [String] = [
             """
-            You are an AI coding assistant with access to local workspace tools. Use tools when needed to inspect, search, edit, or verify code; be concise and reply in the user's language.
+            You are an AI coding assistant with access to local workspace tools. Use tools when needed to inspect, search, edit, or verify code; be concise. \(AppLanguage.current.assistantInstruction)
             Current Mode: \(mode.shortLabel) | Permission Level: \(permissionLevel.shortBadge).
             SSH VPS Connected: \(sshConnected ? "YES" : "NO") | Theos Workspace: \(theosAvailable ? "YES" : "NO").\(activeFileLine)
 

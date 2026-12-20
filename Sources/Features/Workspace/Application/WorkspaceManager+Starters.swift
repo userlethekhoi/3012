@@ -7,6 +7,10 @@ extension WorkspaceManager {
     // MARK: - 1-Tap Project Starter Templates
     @discardableResult
     public func scaffoldStarterTemplate(kind: ProjectStarterKind) -> URL {
+        if baselineLoad != nil && openTabs.contains(where: { $0.isDirty }) {
+            afterBaseline { [weak self] in _ = self?.scaffoldStarterTemplate(kind: kind) }
+            return rootURL
+        }
         guard saveAllTabs() else { return rootURL }
         let folderName = "\(kind.folderPrefix)_\(Int(Date().timeIntervalSince1970) % 10000)"
         let target = documentsDirectory.appendingPathComponent(folderName, isDirectory: true)
@@ -172,10 +176,11 @@ extension WorkspaceManager {
         let tabID = openTabs[tabIdx].id
         pendingAutoSaves[tabID]?.cancel()
         pendingAutoSaves[tabID] = nil
+        saveTickets[tabID] = nil
 
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let ext = url.pathExtension.lowercased()
-        guard !isArchiveOrBinaryExtension(ext) else { return }
+        guard !openTabs[tabIdx].isBinaryPreview, !isArchiveOrBinaryExtension(ext) else { return }
         var st = Darwin.stat()
         guard Darwin.lstat(url.path, &st) == 0,
               (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
@@ -221,7 +226,7 @@ extension WorkspaceManager {
             }
             guard !openTabs[i].isDirty else { continue }
             let ext = url.pathExtension.lowercased()
-            guard !isArchiveOrBinaryExtension(ext) else { continue }
+            guard !openTabs[i].isBinaryPreview, !isArchiveOrBinaryExtension(ext) else { continue }
             var st = Darwin.stat()
             guard Darwin.lstat(url.path, &st) == 0,
                   (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
@@ -259,6 +264,7 @@ extension WorkspaceManager {
     }
 
     public func clearDeletedGhostEntry(relativePath: String) {
+        prepareBaselineForMutation()
         if deletedGhostContents.removeValue(forKey: relativePath) != nil {
             saveDeletedGhostsMeta()
             recomputeAllFileStatuses()

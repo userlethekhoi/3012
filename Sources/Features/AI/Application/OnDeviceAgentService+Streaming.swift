@@ -150,7 +150,7 @@ extension OnDeviceAgentService {
         let isPrimaryBusiness = primaryProfile.map { aiService.isProfileBusinessIsolated($0) } ?? false
 
         var candidateIDs: [UUID] = [primaryProfileID]
-        if aiService.enableAutoFallback && !isPrimaryBusiness {
+        if budgetSummary.isEmpty && aiService.enableAutoFallback && !isPrimaryBusiness {
             let backups = AIFallbackPolicy.fallbackCandidates(
                 excluding: primaryProfileID,
                 available: aiService.profiles.map { p in
@@ -211,7 +211,7 @@ extension OnDeviceAgentService {
                     continue
                 }
 
-                let maxTransientRetries = (idx == 0) ? 2 : 1
+                let maxTransientRetries = budgetSummary.isEmpty ? ((idx == 0) ? 2 : 1) : 0
                 var transientAttempt = 0
                 while true {
                     if Task.isCancelled || self.activeRunID != runID {
@@ -373,8 +373,7 @@ extension OnDeviceAgentService {
                             )
                             let retryLabel = L10n.tr(
                                 "Tạm quá tải — thử lại lần \(transientAttempt) sau \(String(format: "%.1f", delaySec))s…",
-                                "Temporary limit — retrying (#\(transientAttempt)) in \(String(format: "%.1f", delaySec))s…"
-                            )
+                                "Temporary limit — retrying (#{0}) in {1}s…", values: ["\(transientAttempt)", "\(String(format: "%.1f", delaySec))"])
                             statusBanner = retryLabel
                             liveActivityLabel = retryLabel
                             aiService.streamState.setStatus(retryLabel)

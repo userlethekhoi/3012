@@ -8,9 +8,9 @@ extension DeveloperPowerToolsSheet {
     // MARK: - 2. Mini Postman REST API Tester + .http Collections + Live WebSocket
     var miniPostmanView: some View {
         VStack(spacing: 0) {
-            Picker("API Mode", selection: $apiSubMode) {
-                Text("Request").tag(APISubMode.request)
-                Text(".http Collection").tag(APISubMode.collection)
+            Picker(L10n.tr("Chế độ API", "API Mode"), selection: $apiSubMode) {
+                Text(L10n.tr("Yêu cầu", "Request")).tag(APISubMode.request)
+                Text(L10n.tr("Bộ sưu tập .http", ".http Collection")).tag(APISubMode.collection)
                 Text("WebSocket").tag(APISubMode.webSocket)
             }
             .pickerStyle(.segmented)
@@ -33,7 +33,7 @@ extension DeveloperPowerToolsSheet {
     private var restSingleRequestView: some View {
         Form {
             Section(preferences.tr("Yêu cầu HTTP", "HTTP Request")) {
-                Picker("Method", selection: $httpMethod) {
+                Picker(L10n.tr("Phương thức", "Method"), selection: $httpMethod) {
                     ForEach(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], id: \.self) { m in
                         Text(m).tag(m)
                     }
@@ -46,7 +46,7 @@ extension DeveloperPowerToolsSheet {
                     .textInputAutocapitalization(.never)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Headers (Key: Value per line):")
+                    Text(L10n.tr("Tiêu đề (mỗi dòng một cặp khóa và giá trị):", "Headers (Key: Value per line):"))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     TextEditor(text: $requestHeadersText)
@@ -57,7 +57,7 @@ extension DeveloperPowerToolsSheet {
 
                 if methodAllowsBody {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Body (JSON / Raw):")
+                        Text(L10n.tr("Nội dung (JSON / thô):", "Body (JSON / Raw):"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         TextEditor(text: $requestBodyText)
@@ -116,19 +116,19 @@ extension DeveloperPowerToolsSheet {
                             UIPasteboard.general.string = generateCurlCode()
                             postmanNotice = "Copied cURL command."
                         } label: {
-                            Text("Copy cURL")
+                            Text(L10n.tr("Sao chép cURL", "Copy cURL"))
                         }
                         IDEPillButton(prominence: .secondary, tint: .accentColor) {
                             UIPasteboard.general.string = generateJSFetchCode()
                             postmanNotice = "Copied JavaScript fetch()."
                         } label: {
-                            Text("Copy JS fetch")
+                            Text(L10n.tr("Sao chép JS fetch", "Copy JS fetch"))
                         }
                         IDEPillButton(prominence: .secondary, tint: .accentColor) {
                             UIPasteboard.general.string = generatePythonRequestsCode()
                             postmanNotice = "Copied Python requests code."
                         } label: {
-                            Text("Copy Python")
+                            Text(L10n.tr("Sao chép Python", "Copy Python"))
                         }
                     }
                 }

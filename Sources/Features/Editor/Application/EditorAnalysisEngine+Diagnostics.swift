@@ -106,7 +106,7 @@ extension EditorAnalysisEngine {
                                     issues.append(EditorDiagnostic(
                                         line: unclosed.line,
                                         severity: .warning,
-                                        message: "Thẻ <\(unclosed.name)> chưa được đóng trước </\(rawTag)>.",
+                                        message: L10n.tr("Thẻ <\(unclosed.name)> chưa được đóng trước </\(rawTag)>.", "Tag <{0}> is not closed before </{1}>.", values: ["\(unclosed.name)", "\(rawTag)"]),
                                         range: lineNSRange(unclosed.line)
                                     ))
                                 }
@@ -115,7 +115,7 @@ extension EditorAnalysisEngine {
                                 issues.append(EditorDiagnostic(
                                     line: i + 1,
                                     severity: .error,
-                                    message: "Thẻ đóng </\(rawTag)> dư thừa.",
+                                    message: L10n.tr("Thẻ đóng </\(rawTag)> dư thừa.", "Unexpected closing tag </{0}>.", values: ["\(rawTag)"]),
                                     range: lineNSRange(i + 1)
                                 ))
                             }
@@ -128,7 +128,7 @@ extension EditorAnalysisEngine {
                     issues.append(EditorDiagnostic(
                         line: leftover.line,
                         severity: .warning,
-                        message: "Thẻ <\(leftover.name)> chưa có thẻ đóng </\(leftover.name)>.",
+                        message: L10n.tr("Thẻ <\(leftover.name)> chưa có thẻ đóng </\(leftover.name)>.", "Missing closing tag </{0}>.", values: ["\(leftover.name)"]),
                         range: lineNSRange(leftover.line)
                     ))
                 }
@@ -251,7 +251,7 @@ extension EditorAnalysisEngine {
                                 line: lineNo,
                                 column: cIdx + 1,
                                 severity: .error,
-                                message: "Dấu ngoặc đóng '\(c)' không khớp.",
+                                message: L10n.tr("Dấu ngoặc đóng '\(c)' không khớp.", "Unmatched closing bracket {0}.", values: ["\(c)"]),
                                 range: lineNSRange(lineNo)
                             ))
                         }
@@ -263,7 +263,7 @@ extension EditorAnalysisEngine {
                     issues.append(EditorDiagnostic(
                         line: lineNo,
                         severity: .error,
-                        message: "Chuỗi ký tự mở bằng \(q) chưa được đóng trên dòng \(lineNo).",
+                        message: L10n.tr("Chuỗi ký tự mở bằng \(q) chưa được đóng trên dòng \(lineNo).", "String starting with {0} is not closed on line {1}.", values: ["\(q)", "\(lineNo)"]),
                         range: lineNSRange(lineNo)
                     ))
                 }
@@ -281,7 +281,7 @@ extension EditorAnalysisEngine {
                         issues.append(EditorDiagnostic(
                             line: lineNo,
                             severity: .error,
-                            message: "Thiếu dấu ':' ở cuối câu lệnh khối Python.",
+                            message: L10n.tr("Thiếu dấu ':' ở cuối câu lệnh khối Python.", "Python blocks require a colon at the end of the statement."),
                             range: lineNSRange(lineNo)
                         ))
                     }
@@ -294,7 +294,7 @@ extension EditorAnalysisEngine {
                     line: unclosed.line,
                     column: unclosed.col,
                     severity: .error,
-                    message: "Dấu '\(unclosed.ch)' mở tại dòng \(unclosed.line) chưa có dấu đóng '\(want)'.",
+                    message: L10n.tr("Dấu '\(unclosed.ch)' mở tại dòng \(unclosed.line) chưa có dấu đóng '\(want)'.", "Bracket {0} on line {1} needs a closing {2}.", values: ["\(unclosed.ch)", "\(unclosed.line)", "\(want)"]),
                     range: lineNSRange(unclosed.line)
                 ))
             }
@@ -309,7 +309,7 @@ extension EditorAnalysisEngine {
                         line: lineNum,
                         column: 1,
                         severity: .error,
-                        message: "YAML không cho phép thụt lề bằng phím Tab; hãy dùng dấu cách (Spaces).",
+                        message: L10n.tr("YAML không cho phép thụt lề bằng phím Tab; hãy dùng dấu cách (Spaces).", "Use spaces instead of tabs for YAML indentation."),
                         range: lineNSRange(lineNum)
                     ))
                     if issues.count >= 25 { break }

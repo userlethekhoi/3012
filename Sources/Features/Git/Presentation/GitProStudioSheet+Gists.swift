@@ -21,7 +21,7 @@ extension GitProStudioSheet {
                     Image(systemName: githubAuth.isSignedIn ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundColor(githubAuth.isSignedIn ? .green : .orange)
                     if let acct = githubAuth.activeAccount {
-                        Text(preferences.tr("GitHub: @\(acct.login)", "GitHub: @\(acct.login)"))
+                        Text(preferences.tr("GitHub: @\(acct.login)", "GitHub: @{0}", values: ["\(acct.login)"]))
                             .font(.system(size: 13, weight: .semibold))
                     } else if githubAuth.isSignedIn {
                         Text(preferences.tr("Đã kết nối GitHub Token", "GitHub Token Connected"))
@@ -42,7 +42,7 @@ extension GitProStudioSheet {
                     Label(preferences.tr("Xuất bản lên GitHub Gist", "Publish to GitHub Gist"), systemImage: "square.and.arrow.up")
                         .font(.system(size: 14, weight: .semibold))
 
-                    Picker("Source", selection: $gistSourceMode) {
+                    Picker(L10n.tr("Mã nguồn", "Source"), selection: $gistSourceMode) {
                         Text(preferences.tr("Tệp đang mở", "Active File")).tag(0)
                         Text(preferences.tr("Đoạn mã tùy chỉnh", "Custom Snippet")).tag(1)
                     }
@@ -77,8 +77,7 @@ extension GitProStudioSheet {
                     } else if let tab = activeTab {
                         Text(preferences.tr(
                             "Nguồn: \(activeStrictRelativePath ?? tab.title) • \(tab.content.count) ký tự",
-                            "Source: \(activeStrictRelativePath ?? tab.title) • \(tab.content.count) chars"
-                        ))
+                            "Source: {0} • {1} chars", values: ["\(activeStrictRelativePath ?? tab.title)", "\(tab.content.count)"]))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     } else {
@@ -194,7 +193,7 @@ extension GitProStudioSheet {
                 // My Gists List + Import
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label(preferences.tr("Gist của tôi (\(collabService.myGists.count))", "My Gists (\(collabService.myGists.count))"), systemImage: "doc.text.magnifyingglass")
+                        Label(preferences.tr("Gist của tôi (\(collabService.myGists.count))", "My Gists ({0})", values: ["\(collabService.myGists.count)"]), systemImage: "doc.text.magnifyingglass")
                             .font(.system(size: 14, weight: .semibold))
                         Spacer()
                         Button {
@@ -250,7 +249,7 @@ extension GitProStudioSheet {
                                         UIPasteboard.general.string = gist.htmlURL
                                         actionNotice = preferences.tr("Đã copy link Gist.", "Copied Gist URL.")
                                     } label: {
-                                        Label("Copy URL", systemImage: "doc.on.doc")
+                                        Label(L10n.tr("Sao chép URL", "Copy URL"), systemImage: "doc.on.doc")
                                             .font(.system(size: 11.5, weight: .semibold))
                                     }
                                     .buttonStyle(.bordered)
@@ -381,8 +380,7 @@ extension GitProStudioSheet {
             errorNotice = nil
             actionNotice = preferences.tr(
                 "Đã tạo Gist \(gistFileNameInput) thành công.",
-                "Published Gist \(gistFileNameInput) successfully."
-            )
+                "Published Gist {0} successfully.", values: ["\(gistFileNameInput)"])
         }
     }
 
@@ -415,8 +413,7 @@ extension GitProStudioSheet {
               !AgentContextSecretGuard.isSensitivePath(safeName) else {
             errorNotice = preferences.tr(
                 "Từ chối tên tệp Gist không an toàn hoặc nhạy cảm: \(file.filename)",
-                "Rejected unsafe or sensitive Gist filename: \(file.filename)"
-            )
+                "Rejected unsafe or sensitive Gist filename: {0}", values: ["\(file.filename)"])
             return
         }
 
@@ -431,11 +428,11 @@ extension GitProStudioSheet {
         }
 
         if GitHubGistAndCollabService.isLeafSymbolicLink(targetURL) {
-            errorNotice = preferences.tr("Từ chối ghi đè liên kết tượng trưng (symlink): \(safeName)", "Refused to overwrite symbolic link: \(safeName)")
+            errorNotice = preferences.tr("Từ chối ghi đè liên kết tượng trưng (symlink): \(safeName)", "Refused to overwrite symbolic link: {0}", values: ["\(safeName)"])
             return
         }
         if Self.isDirectoryViaLstat(targetURL.path) {
-            errorNotice = preferences.tr("Từ chối ghi đè vì \(safeName) đang là thư mục.", "Refused to overwrite because \(safeName) is a directory.")
+            errorNotice = preferences.tr("Từ chối ghi đè vì \(safeName) đang là thư mục.", "Refused to overwrite because {0} is a directory.", values: ["\(safeName)"])
             return
         }
         let targetCanon = WorkspaceManager.canonicalPath(targetURL)
@@ -446,7 +443,7 @@ extension GitProStudioSheet {
         let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
         guard !resolvedRel.isEmpty,
               !AgentContextSecretGuard.isSensitivePath(resolvedRel) else {
-            errorNotice = preferences.tr("SecretGuard chặn nhập tệp nhạy cảm: \(safeName)", "SecretGuard blocked importing sensitive file: \(safeName)")
+            errorNotice = preferences.tr("SecretGuard chặn nhập tệp nhạy cảm: \(safeName)", "SecretGuard blocked importing sensitive file: {0}", values: ["\(safeName)"])
             return
         }
 
@@ -457,12 +454,11 @@ extension GitProStudioSheet {
         }) {
             errorNotice = preferences.tr(
                 "Tệp \(conflictingTab.title) đang chỉ đọc hoặc chờ duyệt khôi phục.",
-                "Open tab \(conflictingTab.title) is read-only or requires disk review."
-            )
+                "Open tab {0} is read-only or requires disk review.", values: ["\(conflictingTab.title)"])
             return
         }
 
-        guard workspace.saveAllTabs() else {
+        guard await workspace.saveAllTabsAsync() else {
             errorNotice = preferences.tr(
                 "Không thể lưu các tab đang mở trước khi tạo Checkpoint.",
                 "Could not save open tabs before creating atomic checkpoint."
@@ -508,8 +504,7 @@ extension GitProStudioSheet {
             errorNotice = nil
             actionNotice = preferences.tr(
                 "Đã nhập \(resolvedRel) vào Workspace kèm Checkpoint an toàn.",
-                "Imported \(resolvedRel) into Workspace with an atomic rollback checkpoint."
-            )
+                "Imported {0} into Workspace with an atomic rollback checkpoint.", values: ["\(resolvedRel)"])
         } catch {
             errorNotice = error.localizedDescription
         }

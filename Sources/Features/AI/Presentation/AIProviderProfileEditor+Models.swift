@@ -8,26 +8,26 @@ extension AIProviderProfileEditor {
         Section {
             modelControlsOnly(p, profile: profile)
         } header: {
-            Text("Model")
+            Text(L10n.tr("Model", "Model"))
         } footer: {
-            Text("Mới nhất: 3012 tự tải danh sách model trực tiếp từ nhà cung cấp (mỗi 6 giờ hoặc khi bạn bấm kiểm tra) và luôn dùng model mới nhất — khi nhà cung cấp ra model mới, app tự chuyển sang mà không cần cập nhật app. Cố định: luôn dùng đúng model bạn chọn.")
+            Text(L10n.tr("Mới nhất: 3012 tự tải danh sách model trực tiếp từ nhà cung cấp (mỗi 6 giờ hoặc khi bạn bấm kiểm tra) và luôn dùng model mới nhất — khi nhà cung cấp ra model mới, app tự chuyển sang mà không cần cập nhật app. Cố định: luôn dùng đúng model bạn chọn.", "Latest checks the provider every six hours or on request and automatically switches to the newest model. Fixed keeps your selected model."))
         }
 
         Section {
-            TextField("Tìm model...", text: $modelList.modelSearch)
+            TextField(L10n.tr("Tìm model...", "Search models…"), text: $modelList.modelSearch)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-            TextField("Hoặc nhập tay model ID", text: manualModelBinding(p))
+            TextField(L10n.tr("Hoặc nhập tay model ID", "Or enter a model ID"), text: manualModelBinding(p))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .font(.system(size: 13, design: .monospaced))
 
-            Toggle("Hiện cả model không phải chat", isOn: $modelList.showAllModels)
+            Toggle(L10n.tr("Hiện cả model không phải chat", "Include non-chat models"), isOn: $modelList.showAllModels)
 
             let models = modelList.visibleModels(profile)
             if models.isEmpty {
-                Text(profile.cachedModels.isEmpty ? "Chưa có danh sách — nhập API Key rồi bấm kiểm tra model." : "Không có model nào khớp bộ lọc.")
+                Text(profile.cachedModels.isEmpty ? L10n.tr("Chưa có danh sách — nhập API Key rồi bấm kiểm tra model.", "Enter an API key and check for models.") : L10n.tr("Không có model nào khớp bộ lọc.", "No models match the filter."))
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -54,7 +54,7 @@ extension AIProviderProfileEditor {
                             Image(systemName: "checkmark")
                                 .foregroundColor(.green)
                         } else if profile.selectionMode != .fixed && profile.resolvedModelID == model.id {
-                            Text("Auto")
+                            Text(L10n.tr("Tự động", "Auto"))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundColor(.green)
                         }
@@ -62,32 +62,32 @@ extension AIProviderProfileEditor {
                 }
             }
         } header: {
-            Text("Danh sách model từ nhà cung cấp")
+            Text(L10n.tr("Danh sách model từ nhà cung cấp", "Provider models"))
         } footer: {
-            Text("Sắp xếp từ mới nhất đến cũ nhất. Chạm một model để cố định dùng model đó.")
+            Text(L10n.tr("Sắp xếp từ mới nhất đến cũ nhất. Chạm một model để cố định dùng model đó.", "Newest first. Tap a model to keep using it."))
         }
     }
 
     @ViewBuilder
     func modelControlsOnly(_ p: Binding<AIProviderProfile>, profile: AIProviderProfile) -> some View {
-        Picker("Chế độ", selection: p.selectionMode) {
+        Picker(L10n.tr("Chế độ", "Mode"), selection: p.selectionMode) {
             ForEach(AIModelSelectionMode.allCases) { mode in
                 Text(mode.title).tag(mode)
             }
         }
-        .pickerStyle(.segmented)
+        .pickerStyle(.menu)
 
         HStack {
-            Text("Đang dùng")
+            Text(L10n.tr("Đang dùng", "In use"))
             Spacer()
-            Text(profile.resolvedModelID.isEmpty ? "chưa chọn" : profile.resolvedModelID)
+            Text(profile.resolvedModelID.isEmpty ? L10n.tr("chưa chọn", "Not selected") : profile.resolvedModelID)
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundColor(profile.resolvedModelID.isEmpty ? .orange : .green)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
 
-        TextField("Lọc model (vd: claude, gpt, openai/)", text: p.modelFilter)
+        TextField(L10n.tr("Lọc model (vd: claude, gpt, openai/)", "Filter models (e.g. claude, gpt, openai/)"), text: p.modelFilter)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .font(.system(size: 13, design: .monospaced))
@@ -97,7 +97,7 @@ extension AIProviderProfileEditor {
             Task { await aiService.refreshModels(for: profileID) }
         } label: {
             HStack {
-                Label("Kiểm tra & tải model mới nhất", systemImage: "arrow.clockwise")
+                Label(L10n.tr("Kiểm tra & tải model mới nhất", "Check for new models"), systemImage: "arrow.clockwise")
                 Spacer()
                 if aiService.isRefreshing(profileID) {
                     ProgressView()
@@ -112,7 +112,7 @@ extension AIProviderProfileEditor {
                 .foregroundColor(.secondary)
         }
         if let date = profile.lastModelRefresh {
-            Text("Cập nhật lần cuối: \(date.formatted(date: .abbreviated, time: .shortened))")
+            Text(L10n.tr("Cập nhật lần cuối: \(date.formatted(date: .abbreviated, time: .shortened))", "Last updated: {0}", values: ["\(date.formatted(date: .abbreviated, time: .shortened))"]))
                 .font(.caption2)
                 .foregroundColor(.secondary)
         }
@@ -128,13 +128,13 @@ extension AIProviderProfileEditor {
                         .textInputAutocapitalization(.never)
                         .frame(minHeight: 220)
                 } header: {
-                    Text("Dán lệnh cURL hoặc Raw HTTP POST")
+                    Text(L10n.tr("Dán lệnh cURL hoặc Raw HTTP POST", "Paste cURL or raw HTTP POST"))
                 } footer: {
-                    Text("Hỗ trợ lệnh curl (-X POST, -H, -d, --data-raw) hoặc Raw HTTP captured request (POST /v1/... HTTP/1.1 + Headers + JSON Body).")
+                    Text(L10n.tr("Hỗ trợ lệnh curl (-X POST, -H, -d, --data-raw) hoặc Raw HTTP captured request (POST /v1/... HTTP/1.1 + Headers + JSON Body).", "Supports curl (-X POST, -H, -d, --data-raw) and raw HTTP requests (POST /v1/... HTTP/1.1, headers and JSON body)."))
                 }
 
                 Section {
-                    Toggle("Tự gắn {{model}}, {{messages}}, {{stream}}...", isOn: $curlImportAutoPlaceholders)
+                    Toggle(L10n.tr("Tự gắn {{model}}, {{messages}}, {{stream}}...", "Insert {{model}}, {{messages}}, {{stream}}…"), isOn: $curlImportAutoPlaceholders)
                 }
 
                 if let err = curlImportError {
@@ -151,17 +151,17 @@ extension AIProviderProfileEditor {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "curlybraces")
-                            Text("Phân tích & Áp dụng Request")
+                            Text(L10n.tr("Phân tích & Áp dụng Request", "Analyze and apply request"))
                         }
                     }
                     .disabled(curlImportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .navigationTitle("Import cURL / Raw HTTP")
+            .navigationTitle(L10n.tr("Import cURL / Raw HTTP", "Import cURL or raw HTTP"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Huỷ") {
+                    Button(L10n.tr("Huỷ", "Cancel")) {
                         curlImportText = ""
                         curlImportError = nil
                         activeSheet = nil
@@ -173,7 +173,7 @@ extension AIProviderProfileEditor {
 
     private func applyCurlImport() {
         guard let parsed = AICurlAndRawRequestParser.parse(curlImportText, injectPlaceholders: curlImportAutoPlaceholders) else {
-            curlImportError = "Không đọc được lệnh curl hoặc raw HTTP POST. Kiểm tra lại cú pháp và thử dán lại."
+            curlImportError = L10n.tr("Không đọc được lệnh curl hoặc raw HTTP POST. Kiểm tra lại cú pháp và thử dán lại.", "Invalid curl command or raw HTTP POST. Check the syntax and try again.")
             return
         }
         guard var current = draftProfile ?? aiService.profile(id: profileID) else {
@@ -191,7 +191,7 @@ extension AIProviderProfileEditor {
         commitProfileImmediately(current)
         curlImportText = ""
         curlImportError = nil
-        templateNotice = "Đã import request từ \(parsed.config.endpointURL)"
+        templateNotice = L10n.tr("Đã import request từ \(parsed.config.endpointURL)", "Imported request from {0}", values: ["\(parsed.config.endpointURL)"])
         activeSheet = nil
     }
 

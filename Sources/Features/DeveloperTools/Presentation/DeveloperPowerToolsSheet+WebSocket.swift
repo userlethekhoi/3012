@@ -39,8 +39,7 @@ extension DeveloperPowerToolsSheet {
                             if !resolved.missingKeys.isEmpty {
                                 wsController.statusDetail = preferences.tr(
                                     "Thiếu secret: \(resolved.missingKeys.joined(separator: ", "))",
-                                    "Missing secrets: \(resolved.missingKeys.joined(separator: ", "))"
-                                )
+                                    "Missing secrets: {0}", values: ["\(resolved.missingKeys.joined(separator: ", "))"])
                                 return
                             }
                             wsController.connect(
@@ -82,8 +81,7 @@ extension DeveloperPowerToolsSheet {
                     if !resolved.missingKeys.isEmpty {
                         wsController.statusDetail = preferences.tr(
                             "Thiếu secret: \(resolved.missingKeys.joined(separator: ", "))",
-                            "Missing secrets: \(resolved.missingKeys.joined(separator: ", "))"
-                        )
+                            "Missing secrets: {0}", values: ["\(resolved.missingKeys.joined(separator: ", "))"])
                         return
                     }
                     Task {
@@ -105,8 +103,7 @@ extension DeveloperPowerToolsSheet {
                     Text(
                         preferences.tr(
                             "\(wsController.messages.count) sự kiện",
-                            "\(wsController.messages.count) entries"
-                        )
+                            "{0} entries", values: ["\(wsController.messages.count)"])
                     )
                     .font(.caption.monospaced())
                     .foregroundColor(.secondary)

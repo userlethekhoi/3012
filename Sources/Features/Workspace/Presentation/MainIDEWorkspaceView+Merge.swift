@@ -29,7 +29,8 @@ extension MainIDEWorkspaceView {
            !hasSymlinkInRelativeChain(rel, under: workspace.rootURL),
            isRegularNonSymlinkFilePath(targetURL.path) {
             Task { @MainActor () -> Void in
-                if workspace.saveAllTabs(),
+                if await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                   WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon,
                    let diskBefore = try? ProjectFileAccess.text(at: targetURL) {
                     do {
                         let change = ProjectFileChange(path: rel, before: diskBefore, after: resolvedText)
@@ -187,7 +188,7 @@ extension MainIDEWorkspaceView {
             (preferences.tr("GitHub: Tài khoản, Clone Private Repo & Publish", "GitHub: Account, Clone Private Repo & Publish"), "arrow.triangle.branch", {
                 presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
             }),
-            (preferences.tr("Chia sẻ Link Live Preview (:\(liveServer.port))", "Share Live Preview Link (:\(liveServer.port))"), "dot.radiowaves.left.and.right", {
+            (preferences.tr("Chia sẻ Link Live Preview (:\(liveServer.port))", "Share Live Preview Link (:{0})", values: ["\(liveServer.port)"]), "dot.radiowaves.left.and.right", {
                 guard !vaultService.isLocked else { return }
                 if !liveServer.isRunning {
                     liveServer.start(serving: workspace.rootURL, keepAliveInBackground: preferences.keepServerInBackground)
@@ -201,7 +202,7 @@ extension MainIDEWorkspaceView {
                 presentRootSheet(.powerTools)
             }),
             (preferences.tr("Xuất Dự án ra File .zip", "Export Project Workspace as .zip"), "square.and.arrow.up", { exportWorkspaceAsZipAndShare() }),
-            (preferences.tr("Mở Live Server localhost:\(liveServer.port) trên Safari", "Open Live Server localhost:\(liveServer.port) in Safari"), "safari", {
+            (preferences.tr("Mở Live Server localhost:\(liveServer.port) trên Safari", "Open Live Server localhost:{0} in Safari", values: ["\(liveServer.port)"]), "safari", {
                 if !liveServer.isRunning {
                     liveServer.start(serving: workspace.rootURL, keepAliveInBackground: preferences.keepServerInBackground)
                 } else if preferences.keepServerInBackground {
@@ -225,7 +226,7 @@ extension MainIDEWorkspaceView {
             (preferences.tr("Cấu hình tài khoản AI Local (OAuth / API Key / Workspace)", "Local AI Account Hub (OAuth / API Keys / Workspaces)"), "person.crop.circle.badge.checkmark", {
                 presentRootSheet(.aiConfig)
             }),
-            (preferences.tr("Ngôn ngữ Giao diện & Thông tin Tác giả (\(IDEAuthorInfo.telegramHandle))", "Interface Language & Author Info (\(IDEAuthorInfo.telegramHandle))"), "globe", {
+            (preferences.tr("Ngôn ngữ Giao diện & Thông tin Tác giả (\(IDEAuthorInfo.telegramHandle))", "Interface Language & Author Info ({0})", values: ["\(IDEAuthorInfo.telegramHandle)"]), "globe", {
                 presentRootSheet(.settings)
             }),
             (preferences.tr("Mở Cài đặt, Theme & Font chữ", "Open Themes, Fonts & IDE Settings"), "slider.horizontal.3", {

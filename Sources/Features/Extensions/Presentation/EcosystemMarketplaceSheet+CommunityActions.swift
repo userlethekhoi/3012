@@ -62,7 +62,7 @@ extension EcosystemMarketplaceSheet {
                 guard !Task.isCancelled, marketplaceFetchRunID == runID else { return }
                 if let parsed = CommunityMarketplaceCore.parseRemoteCatalogJSON(data) {
                     remoteCatalogItems = parsed
-                    actionNotice = L10n.tr("Đã xác thực & nạp \(parsed.count) mục từ catalog HTTPS.", "Validated & loaded \(parsed.count) item(s) from HTTPS index.")
+                    actionNotice = L10n.tr("Đã xác thực & nạp \(parsed.count) mục từ catalog HTTPS.", "Validated & loaded {0} item(s) from HTTPS index.", values: ["\(parsed.count)"])
                 } else {
                     errorNotice = L10n.tr("JSON catalog không đúng định dạng hoặc vượt quá 1 MB.", "Invalid catalog JSON schema or exceeds 1 MB cap.")
                 }
@@ -87,8 +87,7 @@ extension EcosystemMarketplaceSheet {
             applyCustomAccentHex(hex)
             actionNotice = L10n.tr(
                 "Đã áp dụng màu nhấn '\(item.name)' (\(hex)) vào 3012 IDE!",
-                "Applied '\(item.name)' accent (\(hex)) to 3012 IDE!"
-            )
+                "Applied '{0}' accent ({1}) to 3012 IDE!", values: ["\(item.name)", "\(hex)"])
 
         case .skill:
             guard let skillRelPath = CommunityMarketplaceCore.safeSkillRelativePath(for: item),
@@ -163,13 +162,11 @@ extension EcosystemMarketplaceSheet {
             )
             actionNotice = L10n.tr(
                 "Đã cài skill \(slashCommand) và lưu tại \(relativePath) qua Checkpoint!",
-                "Installed \(slashCommand) skill and wrote \(relativePath) via atomic Checkpoint!"
-            )
+                "Installed {0} skill and wrote {1} via atomic Checkpoint!", values: ["\(slashCommand)", "\(relativePath)"])
         case .template(let fileCount, let folderName):
             actionNotice = L10n.tr(
                 "Đã tạo \(fileCount) tệp trong \(folderName)/ qua Checkpoint!",
-                "Created \(fileCount) starter file(s) in \(folderName)/ via atomic Checkpoint!"
-            )
+                "Created {0} starter file(s) in {1}/ via atomic Checkpoint!", values: ["\(fileCount)", "\(folderName)"])
         }
     }
 
@@ -199,7 +196,7 @@ extension EcosystemMarketplaceSheet {
             walkURL = walkURL.appendingPathComponent(String(part))
             if FileManager.default.fileExists(atPath: walkURL.path)
                 && !EcosystemWorkspaceHelper.isNonSymlinkDirectory(atPath: walkURL.path) {
-                errorNotice = L10n.tr("\(folderToVerify) có thành phần không phải thư mục.", "\(folderToVerify) has an existing non-directory path component.")
+                errorNotice = L10n.tr("\(folderToVerify) có thành phần không phải thư mục.", "{0} has an existing non-directory path component.", values: ["\(folderToVerify)"])
                 return
             }
         }
@@ -220,15 +217,14 @@ extension EcosystemMarketplaceSheet {
                     forRelativePath: file.relativePath,
                     under: capturedRoot
                   ) else {
-                errorNotice = L10n.tr("Đường dẫn tệp không an toàn: \(file.relativePath)", "Unsafe target file path: \(file.relativePath)")
+                errorNotice = L10n.tr("Đường dẫn tệp không an toàn: \(file.relativePath)", "Unsafe target file path: {0}", values: ["\(file.relativePath)"])
                 return
             }
             let targetURL = capturedRoot.appendingPathComponent(file.relativePath)
             if blockedTabCanons.contains(WorkspaceManager.canonicalPath(targetURL).lowercased()) {
                 errorNotice = L10n.tr(
                     "Tệp \(file.relativePath) đang ở chế độ chỉ đọc hoặc chờ duyệt đĩa.",
-                    "\(file.relativePath) is open in read-only or pending disk review mode."
-                )
+                    "{0} is open in read-only or pending disk review mode.", values: ["\(file.relativePath)"])
                 return
             }
             if !allowOverwrite {
@@ -260,11 +256,6 @@ extension EcosystemMarketplaceSheet {
             return
         }
 
-        guard workspace.saveAllTabs() else {
-            errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi cài đặt.", "Could not save open tabs before installing.")
-            return
-        }
-
         marketplaceInstallTask?.cancel()
         marketplaceInstallRunID &+= 1
         let runID = marketplaceInstallRunID
@@ -276,6 +267,10 @@ extension EcosystemMarketplaceSheet {
                     isInstallingItem = false
                     marketplaceInstallTask = nil
                 }
+            }
+            guard await workspace.saveAllTabsAsync(), workspace.rootURL == capturedRoot else {
+                errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi cài đặt.", "Could not save open tabs before installing.")
+                return
             }
 
             let detached = Task.detached(priority: .userInitiated) { () -> Result<[ProjectFileChange], Error> in

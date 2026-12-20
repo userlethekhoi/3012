@@ -125,15 +125,12 @@ public struct DeveloperPowerToolsSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Developer Tool", selection: $selectedTab) {
-                    Text("CP Judge").tag(ToolTab.cpJudge)
-                    Text("API Test").tag(ToolTab.miniPostman)
-                    Text(".env").tag(ToolTab.envEditor)
-                    Text(preferences.tr("Màu & Clip", "Color & Clip")).tag(ToolTab.colorClipboard)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (ToolTab.cpJudge, "checkmark.circle", L10n.tr("Chấm bài thi đấu", "CP Judge")),
+                    (ToolTab.miniPostman, "network", L10n.tr("Kiểm thử API", "API Test")),
+                    (ToolTab.envEditor, "doc.text", ".env"),
+                    (ToolTab.colorClipboard, "paintpalette", preferences.tr("Màu & Clip", "Color & Clip"))
+                ])
 
                 Divider()
 

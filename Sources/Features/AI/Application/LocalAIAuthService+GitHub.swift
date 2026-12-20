@@ -154,7 +154,7 @@ extension LocalAIAuthService {
                 )
                 upsertAccount(record)
                 activeDeviceChallenge = nil
-                statusMessage = L10n.tr("Đã kết nối GitHub Copilot (\(record.planLabel)).", "Connected GitHub Copilot (\(record.planLabel)).")
+                statusMessage = L10n.tr("Đã kết nối GitHub Copilot (\(record.planLabel)).", "Connected GitHub Copilot ({0}).", values: ["\(record.planLabel)"])
                 onAccountAuthenticated?(record)
                 return
             }
@@ -229,8 +229,7 @@ extension LocalAIAuthService {
             if status == 401 || status == 403 || status == 404 {
                 throw LocalOAuthError.tokenExchangeFailed(L10n.tr(
                     "Tài khoản GitHub này chưa kích hoạt GitHub Copilot Free/Pro/Business (HTTP \(status)): \(msg)",
-                    "This GitHub account does not have GitHub Copilot Free/Pro/Business enabled (HTTP \(status)): \(msg)"
-                ))
+                    "This GitHub account does not have GitHub Copilot Free/Pro/Business enabled (HTTP {0}): {1}", values: ["\(status)", "\(msg)"]))
             }
             throw LocalOAuthError.tokenExchangeFailed("Copilot token (HTTP \(status)): \(msg)")
         }

@@ -61,15 +61,20 @@ extension LeftExplorerDrawer {
                         .cornerRadius(7)
 
                     Button {
-                        let res = workspace.performWorkspaceReplace(
-                            query: workspace.searchQuery,
-                            replacement: workspaceReplaceText,
-                            caseSensitive: searchCaseSensitive
-                        )
-                        workspace.statusBannerMessage = preferences.tr(
-                            "Đã thay thế \(res.replacements) vị trí trong \(res.filesUpdated) file",
-                            "Replaced \(res.replacements) occurrences in \(res.filesUpdated) file(s)"
-                        )
+                        let query = workspace.searchQuery
+                        let replacement = workspaceReplaceText
+                        let sensitive = searchCaseSensitive
+                        let epoch = workspace.projectEpoch
+                        Task { @MainActor in
+                            guard workspace.projectEpoch == epoch else { return }
+                            let res = await workspace.performWorkspaceReplace(
+                                query: query, replacement: replacement, caseSensitive: sensitive
+                            )
+                            guard workspace.projectEpoch == epoch else { return }
+                            workspace.statusBannerMessage = preferences.tr(
+                                "Đã thay thế \(res.replacements) vị trí trong \(res.filesUpdated) file",
+                                "Replaced {0} occurrences in {1} file(s)", values: ["\(res.replacements)", "\(res.filesUpdated)"])
+                        }
                     } label: {
                         Label(preferences.tr("Thay thế toàn dự án", "Replace All in Workspace"), systemImage: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11, weight: .bold))
@@ -79,11 +84,12 @@ extension LeftExplorerDrawer {
                             .foregroundColor(.white)
                             .cornerRadius(6)
                     }
-                    .disabled(workspace.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(workspace.isReplacingFiles || workspace.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.horizontal, 10)
             }
 
+            if workspace.isSearchingFiles || workspace.isReplacingFiles { ProgressView() }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(workspace.searchResults.enumerated()), id: \.offset) { _, hit in

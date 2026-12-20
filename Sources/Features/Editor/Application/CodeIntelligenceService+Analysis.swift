@@ -18,16 +18,21 @@ extension CodeIntelligenceService {
         diagnosticsTask?.cancel()
         analysisGeneration &+= 1
         let gen = analysisGeneration
+        breadcrumbLine = nil
 
         symbolTask = Task { [weak self] () -> Void in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
-            let extracted = await Task.detached(priority: .utility) { () -> [DocumentSymbolItem] in
-                Self.extractSymbols(from: code, language: language)
+            let (extracted, initialLine) = await Task.detached(priority: .utility) {
+                let symbols = Self.extractSymbols(from: code, language: language)
+                let line = symbols.isEmpty ? 1 : code.utf16.prefix(max(0, cursorLocation)).reduce(1) {
+                    $1 == 10 ? $0 + 1 : $0
+                }
+                return (symbols, line)
             }.value
             guard let self, !Task.isCancelled, self.analysisGeneration == gen else { return }
             self.symbols = extracted
-            self.updateActiveBreadcrumb(cursorLocation: cursorLocation, in: code)
+            self.updateActiveBreadcrumb(line: self.breadcrumbLine ?? initialLine)
         }
 
         guard diagnosticsEnabled else {
@@ -76,25 +81,12 @@ extension CodeIntelligenceService {
     }
 
     public func updateActiveBreadcrumb(cursorLocation: Int, in code: String) {
-        guard !symbols.isEmpty else {
-            activeBreadcrumbSymbol = nil
-            return
-        }
-        let safeLoc = max(0, cursorLocation)
-        var currentLine = 1
-        var seen = 0
-        for unit in code.utf16 {
-            if seen >= safeLoc { break }
-            if unit == 0x0A {
-                currentLine += 1
-            }
-            seen += 1
-        }
+        updateActiveBreadcrumb(line: code.utf16.prefix(max(0, cursorLocation)).reduce(1) { $1 == 10 ? $0 + 1 : $0 })
+    }
 
-        var currentSym: String? = nil
-        for sym in symbols where sym.line <= currentLine {
-            currentSym = sym.name
-        }
-        activeBreadcrumbSymbol = currentSym
+    func updateActiveBreadcrumb(line: Int) {
+        breadcrumbLine = line
+        let current = symbols.last(where: { $0.line <= line })?.name
+        if activeBreadcrumbSymbol != current { activeBreadcrumbSymbol = current }
     }
 }

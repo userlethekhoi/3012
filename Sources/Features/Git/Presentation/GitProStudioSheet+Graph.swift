@@ -226,7 +226,7 @@ extension GitProStudioSheet {
                 Spacer()
                 Button {
                     UIPasteboard.general.string = commit.sha
-                    actionNotice = preferences.tr("Đã copy SHA \(commit.shortSHA).", "Copied SHA \(commit.shortSHA).")
+                    actionNotice = preferences.tr("Đã copy SHA \(commit.shortSHA).", "Copied SHA {0}.", values: ["\(commit.shortSHA)"])
                 } label: {
                     Label(preferences.tr("Copy SHA", "Copy SHA"), systemImage: "doc.on.doc")
                         .font(.system(size: 11, weight: .semibold))
@@ -280,7 +280,7 @@ extension GitProStudioSheet {
                         expectedSSHEpoch: sshService.connectionEpoch
                     ))
                 } label: {
-                    Label("Cherry-Pick", systemImage: "arrow.triangle.branch")
+                    Label(L10n.tr("Áp dụng commit", "Cherry-Pick"), systemImage: "arrow.triangle.branch")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
@@ -297,7 +297,7 @@ extension GitProStudioSheet {
                         expectedSSHEpoch: sshService.connectionEpoch
                     ))
                 } label: {
-                    Label("Revert", systemImage: "arrow.uturn.backward")
+                    Label(L10n.tr("Hoàn nguyên", "Revert"), systemImage: "arrow.uturn.backward")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(.bordered)

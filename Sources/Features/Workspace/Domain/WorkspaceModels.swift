@@ -50,7 +50,7 @@ import TreeSitterTypeScriptRunestone
 import TreeSitterXMLRunestone
 import TreeSitterYAMLRunestone
 
-public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
+public enum CodeLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
     // Web & Frontend
     case html = "HTML"
     case css = "CSS"
@@ -747,25 +747,42 @@ public enum WorkspaceFileDiffStatus: String, Codable, Equatable, Hashable, Senda
         case (.some, nil):
             return .deleted
         case let (.some(rawOld), .some(rawNew)):
-            let old = rawOld.replacingOccurrences(of: "\r\n", with: "\n")
-            let new = rawNew.replacingOccurrences(of: "\r\n", with: "\n")
-            if old == new {
-                return .unchanged
-            }
-            let oldNonEmpty = old.components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            let newNonEmpty = new.components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-
-            // Added new code lines (or populated a previously blank file) -> VS Code Green ("A")
-            if newNonEmpty.count > oldNonEmpty.count || (oldNonEmpty.isEmpty && !newNonEmpty.isEmpty) {
+            if rawOld == rawNew { return .unchanged }
+            let old = rawOld.utf8.contains(13) ? rawOld.replacingOccurrences(of: "\r\n", with: "\n") : rawOld
+            let new = rawNew.utf8.contains(13) ? rawNew.replacingOccurrences(of: "\r\n", with: "\n") : rawNew
+            if old == new { return .unchanged }
+            let previous = nonemptyLineCount(old)
+            if nonemptyLineCount(new, stoppingAfter: previous) > previous {
                 return .addedCode
             }
             // In-place code edits / replacements / line removals without adding net new code -> VS Code Amber/Yellow ("M")
             return .modified
         }
+    }
+
+    // Match LF splitting + whitespace trimming without allocating an array per edit.
+    private static func nonemptyLineCount(_ text: String, stoppingAfter limit: Int = .max) -> Int {
+        let whitespace = CharacterSet.whitespaces
+        // Preserve Foundation splitting semantics for mixed legacy line endings.
+        if text.utf8.contains(13) {
+            return text.components(separatedBy: "\n").reduce(0) {
+                $0 + ($1.trimmingCharacters(in: whitespace).isEmpty ? 0 : 1)
+            }
+        }
+        var count = 0
+        var hasText = false
+        for scalar in text.unicodeScalars {
+            if scalar.value == 10 {
+                if hasText {
+                    count += 1
+                    if count > limit { return count }
+                }
+                hasText = false
+            } else if !hasText && scalar.value != 32 && scalar.value != 9 {
+                hasText = scalar.isASCII || !whitespace.contains(scalar)
+            }
+        }
+        return count + (hasText ? 1 : 0)
     }
 
     public static func lineDelta(baselineContent: String?, currentContent: String?) -> (added: Int, removed: Int) {
@@ -794,7 +811,7 @@ public enum WorkspaceFileDiffStatus: String, Codable, Equatable, Hashable, Senda
     }
 }
 
-public struct FileNode: Identifiable, Hashable {
+public struct FileNode: Identifiable, Hashable, Sendable {
     public let id: String
     public let url: URL
     public let name: String
@@ -815,6 +832,8 @@ public struct FileNode: Identifiable, Hashable {
 }
 
 public struct OpenTab: Identifiable, Equatable {
+    // URL alone cannot distinguish a closed tab from a new editor for the same file.
+    let editorSessionID = UUID()
     public let id: URL
     public var fileURL: URL
     public var content: String
@@ -826,6 +845,7 @@ public struct OpenTab: Identifiable, Equatable {
     public var isRecoveredDraft = false
     public var recoveryDiskBaseline: String? = nil
     public var requiresDiskReview = false
+    public var isBinaryPreview = false
     public var isReadOnlyLargeFile = false
 
     public var title: String { fileURL.lastPathComponent }

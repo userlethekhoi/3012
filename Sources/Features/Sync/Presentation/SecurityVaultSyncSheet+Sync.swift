@@ -60,10 +60,10 @@ extension SecurityVaultSyncSheet {
 
                     if !exportedJSON.isEmpty {
                         HStack(spacing: 8) {
-                            Text(L10n.tr("Đã xuất: \(exportedKeyCount) khóa", "Exported: \(exportedKeyCount) keys"))
+                            Text(L10n.tr("Đã xuất: \(exportedKeyCount) khóa", "Exported: {0} keys", values: ["\(exportedKeyCount)"]))
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                 .foregroundColor(.green)
-                            Text(L10n.tr("Đã lọc bỏ: \(exportedScrubbedCount)", "Scrubbed: \(exportedScrubbedCount)"))
+                            Text(L10n.tr("Đã lọc bỏ: \(exportedScrubbedCount)", "Scrubbed: {0}", values: ["\(exportedScrubbedCount)"]))
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                 .foregroundColor(.orange)
                         }
@@ -135,15 +135,14 @@ extension SecurityVaultSyncSheet {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(L10n.tr(
                                 "Gói hợp lệ (schema v\(bundle.schemaVersion) • app \(bundle.appVersion))",
-                                "Valid Bundle (schema v\(bundle.schemaVersion) • app \(bundle.appVersion))"
-                            ))
+                                "Valid Bundle (schema v{0} • app {1})", values: ["\(bundle.schemaVersion)", "\(bundle.appVersion)"]))
                             .font(.system(size: 11.5, weight: .bold))
 
                             HStack(spacing: 8) {
-                                severitySummaryPill(title: "ADD", count: merge.addedKeys.count, color: .green)
-                                severitySummaryPill(title: "UPD", count: merge.updatedKeys.count, color: .orange)
-                                severitySummaryPill(title: "SAME", count: merge.unchangedKeys.count, color: .secondary)
-                                severitySummaryPill(title: "REJ", count: pendingImportRejectedKeys.count, color: .red)
+                                severitySummaryPill(title: L10n.tr("THÊM", "ADD"), count: merge.addedKeys.count, color: .green)
+                                severitySummaryPill(title: L10n.tr("SỬA", "UPD"), count: merge.updatedKeys.count, color: .orange)
+                                severitySummaryPill(title: L10n.tr("GIỮ", "SAME"), count: merge.unchangedKeys.count, color: .secondary)
+                                severitySummaryPill(title: L10n.tr("TỪ CHỐI", "REJ"), count: pendingImportRejectedKeys.count, color: .red)
                             }
 
                             if !merge.addedKeys.isEmpty {

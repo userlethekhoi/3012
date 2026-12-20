@@ -5,8 +5,8 @@ enum EditorContinuityFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalid(let detail): return detail
-        case .limit: return "Vượt ngân sách bản nháp/đồng bộ (8 MiB). Lưu và đóng bớt tab hoặc duyệt bớt thay đổi. / Draft/review budget exceeded."
-        case .stale: return "File hoặc bản nháp đã đổi sau khi xem trước. Cập nhật bản xem trước rồi duyệt lại. / Preview is stale."
+        case .limit: return localizedEditorContinuityCore("Vượt ngân sách bản nháp/đồng bộ (8 MiB). Lưu và đóng bớt tab hoặc duyệt bớt thay đổi.", "Draft or sync limit reached (8 MiB). Save and close tabs or review pending changes.")
+        case .stale: return localizedEditorContinuityCore("File hoặc bản nháp đã đổi sau khi xem trước. Cập nhật bản xem trước rồi duyệt lại.", "The file or draft changed. Refresh the preview before reviewing again.")
         }
     }
 }
@@ -434,4 +434,13 @@ final class EditorContinuityStore: @unchecked Sendable {
             return try JSONDecoder().decode(EditorSyncReview.self, from: data)
         }
     }
+}
+
+// The standalone core test target compiles this file without the app's UI catalog.
+private func localizedEditorContinuityCore(_ vi: String, _ en: String, values: [String] = []) -> String {
+    #if os(iOS)
+    return L10n.tr(vi, en, values: values)
+    #else
+    return vi
+    #endif
 }

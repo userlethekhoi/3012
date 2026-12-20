@@ -36,6 +36,7 @@ struct RuntimeRunPlan {
         case "Perl": return checked(["perl"], "perl -I . -I \(include) \(path)")
         case "PHP": return checked(["php"], "php \(path)")
         case "Lua":
+            if entry.lowercased().hasSuffix(".luau") { return checked(["luau"], "luau \(path)") }
             let paths = (folder.isEmpty ? "" : "./\(folder)/?.lua;./\(folder)/?/init.lua;") + "./?.lua;./?/init.lua;;"
             return checked(["lua"], "LUA_PATH=\(AgentTestScript.quote(paths)) lua \(path)")
         case "Rust": return checked(["rustc"], "if [ -f Cargo.toml ]; then command -v cargo >/dev/null || exit 127; cargo run --quiet; else rustc -O \(path) -o .3012-program && ./.3012-program; fi")

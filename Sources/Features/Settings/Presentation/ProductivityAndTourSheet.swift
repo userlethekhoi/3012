@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 
 public struct ProductivityAndTourSheet: View {
     @Environment(\.dismiss) var dismiss
+    @Environment(\.appInteractions) var dropInteractions
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var projectAgent: ProjectAgentService
 
@@ -31,7 +32,7 @@ public struct ProductivityAndTourSheet: View {
 
     // Tab 0 — AirPlay Code Walkthrough (#36)
     @State var deck: CodeWalkthroughDeck = CodeWalkthroughDeck(
-        title: "Code Walkthrough",
+        title: L10n.tr("Hướng dẫn đọc mã", "Code Walkthrough"),
         subtitle: "",
         slides: []
     )
@@ -111,15 +112,12 @@ public struct ProductivityAndTourSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Productivity Tab", selection: $selectedTab) {
-                    Text(L10n.tr("Walkthrough", "Walkthrough")).tag(StudioTab.walkthrough)
-                    Text(L10n.tr("Pomodoro", "Pomodoro")).tag(StudioTab.pomodoro)
-                    Text(L10n.tr("Tour 30s", "30s Tour")).tag(StudioTab.tour)
-                    Text(L10n.tr("iPad Pro", "iPad Pro")).tag(StudioTab.ipadPro)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (StudioTab.walkthrough, "list.number", L10n.tr("Walkthrough", "Walkthrough")),
+                    (StudioTab.pomodoro, "timer", L10n.tr("Pomodoro", "Pomodoro")),
+                    (StudioTab.tour, "play.rectangle", L10n.tr("Tour 30s", "30s Tour")),
+                    (StudioTab.ipadPro, "ipad", L10n.tr("iPad Pro", "iPad Pro"))
+                ])
 
                 if let notice = actionNotice {
                     bannerRow(text: notice, isError: false) {
@@ -213,7 +211,7 @@ public struct ProductivityAndTourSheet: View {
                 isCreatingSandbox = false
                 isImportingDrop = false
                 slideCodeCache = [:]
-                deck = CodeWalkthroughDeck(title: "\(workspace.workspaceDisplayName) Code Walkthrough", subtitle: "", slides: [])
+                deck = CodeWalkthroughDeck(title: L10n.tr("Hướng dẫn đọc mã \(workspace.workspaceDisplayName)", "{0} Code Walkthrough", values: ["\(workspace.workspaceDisplayName)"]), subtitle: "", slides: [])
                 lastImportedPaths = []
                 lastSkippedReasons = []
                 refreshSandboxAvailability()

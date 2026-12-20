@@ -18,26 +18,26 @@ extension MainIDEWorkspaceView {
                 showQuickNewFileAlert = true
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 14, weight: .bold))
                     .foregroundColor(Color(hex: palette.accent))
-                    .frame(width: 26, height: 26)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .cornerRadius(6)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("Tệp mới", "New file", zh: "新建文件", ja: "新規ファイル", ko: "새 파일", ru: "Новый файл", es: "Archivo nuevo"))
 
             // Quick 1-Tap Open Standalone File(s) from Files.app
             Button {
                 presentWorkspaceDocumentPicker(.singleFile)
             } label: {
                 Image(systemName: "arrow.up.doc")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(Color(hex: palette.foreground))
-                    .frame(width: 26, height: 26)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .cornerRadius(6)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(preferences.tr("Mở tệp", "Open file"))
 
             // 1-Tap Reopen Last Closed Tab Button
             if workspace.canReopenClosedTab {
@@ -47,11 +47,11 @@ extension MainIDEWorkspaceView {
                     Image(systemName: "arrow.uturn.left.circle")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 26, height: 26)
-                        .background(Color(hex: palette.currentLineBackground))
-                        .cornerRadius(6)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(preferences.tr("Mở lại Tab vừa đóng", "Reopen Closed Tab"))
             }
 
             ScrollViewReader { scrollProxy in
@@ -89,11 +89,12 @@ extension MainIDEWorkspaceView {
                                     }
 
                                     Text(tab.title)
-                                        .font(.system(size: 12, weight: isSelected ? .bold : .regular))
+                                        .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
                                         .foregroundColor(tabStatusColor)
                                         .strikethrough(tabDiffStatus.isStrikethrough, color: tabStatusColor)
                                         .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
+                                        .truncationMode(.middle)
+                                        .frame(maxWidth: 180)
 
                                     if let badge = tabDiffStatus.badgeText {
                                         Text(badge)
@@ -111,20 +112,22 @@ extension MainIDEWorkspaceView {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 8.5, weight: .bold))
                                             .foregroundColor(Color(hex: palette.gutterForeground))
-                                            .frame(width: 16, height: 16)
+                                            .frame(width: 38, height: 40)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel(preferences.tr("Đóng Tab này", "Close Tab"))
+                                    .accessibilityValue(tab.title)
                                 }
                                 .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 0)
                             }
                             .background(isSelected ? Color(hex: palette.editorBackground) : Color(hex: palette.sidebarBackground).opacity(0.65))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(isSelected ? Color(hex: palette.accent).opacity(0.45) : (palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
                             .opacity(isSelected ? 1.0 : 0.76)
+                            .background {
+                                if !isRemoteSFTP, let rel = workspace.relativePathIfInsideRoot(tab.fileURL) {
+                                    FolderDropMarker(path:(rel as NSString).deletingLastPathComponent)
+                                }
+                            }
                             .id(tab.id)
                             .onTapGesture {
                                 workspace.activeTabID = tab.id
@@ -177,9 +180,14 @@ extension MainIDEWorkspaceView {
                         }
                     }
                 }
+                .onAppear {
+                    if let current = workspace.activeTabID {
+                        scrollProxy.scrollTo(current, anchor: .center)
+                    }
+                }
                 .onChange(of: workspace.activeTabID) { newID in
                     if let newID {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceWorkspaceMotion ? nil : .easeInOut(duration: 0.18)) {
                             scrollProxy.scrollTo(newID, anchor: .center)
                         }
                     }
@@ -187,7 +195,7 @@ extension MainIDEWorkspaceView {
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: 35)
+        .frame(height: 44)
         .background(Color(hex: palette.headerBackground).opacity(0.92))
         .overlay(alignment: .bottom) {
             Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))

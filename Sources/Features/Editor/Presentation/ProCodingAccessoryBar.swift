@@ -1494,7 +1494,9 @@ public final class ProCodingAccessoryBar: UIInputView {
             if autoPairPrimary, let closing = Self.closingPair(for: primary) {
                 let ns = tv.text as NSString
                 let sel = tv.selectedRange
-                if sel.length > 0 && sel.location >= 0 && sel.location + sel.length <= ns.length {
+                guard sel.location >= 0, sel.location <= ns.length,
+                      sel.length >= 0, sel.length <= ns.length - sel.location else { return }
+                if sel.length > 0 {
                     let selectedText = ns.substring(with: sel)
                     let wrapped = primary + selectedText + closing
                     tv.replace(sel, withText: wrapped)
@@ -1504,7 +1506,7 @@ public final class ProCodingAccessoryBar: UIInputView {
                     tv.insertText(primary + closing)
                     let cur = tv.selectedRange
                     let closeLen = (closing as NSString).length
-                    if cur.location >= closeLen {
+                    if cur.location >= closeLen && cur.location != NSNotFound {
                         tv.selectedRange = NSRange(location: cur.location - closeLen, length: 0)
                     }
                 }

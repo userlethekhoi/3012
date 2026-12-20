@@ -65,7 +65,9 @@ extension CodeIntelligenceService {
     public static func ghostPreviewText(for candidate: CompletionCandidate, in text: String, cursor: Int) -> String? {
         let ns = text as NSString
         guard candidate.replaceRange.location >= 0,
-              candidate.replaceRange.location + candidate.replaceRange.length <= ns.length,
+              candidate.replaceRange.location <= ns.length,
+              candidate.replaceRange.length >= 0,
+              candidate.replaceRange.length <= ns.length - candidate.replaceRange.location,
               cursor == candidate.replaceRange.location + candidate.replaceRange.length else {
             return nil
         }

@@ -50,7 +50,7 @@ struct SyncReviewSheet: View {
                         "Exports to a new folder in SyncRecovery without overwriting the current project."
                     )).font(.caption).foregroundColor(.secondary)
                 }
-                Section(L10n.tr("Thay đổi chờ duyệt (\(workspace.syncReviews.count))", "Pending Changes (\(workspace.syncReviews.count))")) {
+                Section(L10n.tr("Thay đổi chờ duyệt (\(workspace.syncReviews.count))", "Pending Changes ({0})", values: ["\(workspace.syncReviews.count)"])) {
                     ForEach(workspace.syncReviews) { item in
                         Button {
                             selectedID = item.id
@@ -91,7 +91,7 @@ struct SyncReviewSheet: View {
 
     @ViewBuilder
     private func reviewDetails(_ item: EditorSyncReview) -> some View {
-        Section(L10n.tr("Xem trước: \(item.path)", "Preview: \(item.path)")) {
+        Section(L10n.tr("Xem trước: \(item.path)", "Preview: {0}", values: ["\(item.path)"])) {
             if let destination = item.newPath { Text("→ " + destination).font(.caption) }
             if item.operation == .rename {
                 Text(L10n.tr(
@@ -101,8 +101,7 @@ struct SyncReviewSheet: View {
             } else if item.disk.entries.count > 1 {
                 Text(L10n.tr(
                     "Thư mục: \(item.disk.entries.count - 1) mục. Chỉ áp dụng nếu toàn bộ nội dung vẫn khớp bản xem trước.",
-                    "Directory: \(item.disk.entries.count - 1) items. Applies only if all entries still match this preview."
-                ))
+                    "Directory: {0} items. Applies only if all entries still match this preview.", values: ["\(item.disk.entries.count - 1)"]))
                     .font(.footnote)
                 ForEach(Array(item.disk.entries.prefix(80).enumerated()), id: \.offset) { _, entry in
                     Text(entry.path.isEmpty ? "." : entry.path).font(.system(.caption, design: .monospaced))
@@ -115,7 +114,7 @@ struct SyncReviewSheet: View {
                     )).foregroundColor(.orange).font(.footnote)
                 }
                 let preview = BoundedLineDiff.preview(oldText: item.localText ?? "", newText: item.incoming ?? "")
-                Text(L10n.tr("Local → nhận về: +\(preview.1) / −\(preview.2)", "Local → Incoming: +\(preview.1) / −\(preview.2)")).font(.caption)
+                Text(L10n.tr("Local → nhận về: +\(preview.1) / −\(preview.2)", "Local → Incoming: +{0} / −{1}", values: ["\(preview.1)", "\(preview.2)"])).font(.caption)
                 ForEach(Array(preview.0.enumerated()), id: \.offset) { _, line in
                     Text(String(line.prefix(2000))).font(.system(.caption, design: .monospaced))
                         .foregroundColor(line.hasPrefix("+") ? .green : .red).textSelection(.enabled)

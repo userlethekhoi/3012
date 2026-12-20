@@ -334,7 +334,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
             isCopyMode = true
         case .zip:
             picker = UIDocumentPickerViewController(
-                forOpeningContentTypes: [.zip, .archive, .data],
+                forOpeningContentTypes: [.zip],
                 asCopy: true
             )
             picker.allowsMultipleSelection = false

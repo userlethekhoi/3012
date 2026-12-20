@@ -11,7 +11,8 @@ extension MainIDEWorkspaceView {
     // MARK: - Central Editor + Floating Live Autocomplete + Markdown/Mermaid View
     @ViewBuilder
     var continuityStatusBar: some View {
-        let showPendingOutbox = pcSyncService.pendingOutboxCount > 0
+        let showPendingOutbox = pcSyncService.showQueueBanner && pcSyncService.pendingOutboxCount > 0
+            && workspace.editorRecoveryMessage == nil && workspace.syncReviewError == nil
             && (pcSyncService.isConnected || pcSyncService.hasActivePairedPC)
         Group {
             if !workspace.syncReviews.isEmpty || workspace.editorRecoveryMessage != nil || workspace.syncReviewError != nil || showPendingOutbox {
@@ -23,9 +24,9 @@ extension MainIDEWorkspaceView {
                         Label(
                             workspace.syncReviews.isEmpty
                                 ? (showPendingOutbox
-                                    ? preferences.tr("Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))", "Pending Outbox (\(pcSyncService.pendingOutboxCount))")
+                                    ? preferences.tr("Outbox chờ duyệt (\(pcSyncService.pendingOutboxCount))", "Pending Outbox ({0})", values: ["\(pcSyncService.pendingOutboxCount)"])
                                     : preferences.tr("Bản nháp & Đồng bộ", "Drafts & Sync"))
-                                : preferences.tr("Duyệt đồng bộ (\(workspace.syncReviews.count))", "Review Sync (\(workspace.syncReviews.count))"),
+                                : preferences.tr("Duyệt đồng bộ (\(workspace.syncReviews.count))", "Review Sync ({0})", values: ["\(workspace.syncReviews.count)"]),
                             systemImage: "arrow.triangle.2.circlepath"
                         )
                         .font(.system(size: 12, weight: .semibold))
@@ -36,21 +37,14 @@ extension MainIDEWorkspaceView {
                         Button("Files/iCloud") { presentRootSheet(.filesSync) }.font(.system(size: 12, weight: .semibold))
                     }
                     if workspace.syncReviews.isEmpty && showPendingOutbox {
-                        Button {
-                            pcSyncService.clearOutboxAndDismiss()
-                            workspace.editorRecoveryMessage = nil
-                            workspace.syncReviewError = nil
+                        Menu {
+                            Toggle(preferences.tr("Tạm dừng xếp hàng cho dự án này", "Pause queueing for this project"), isOn: $pcSyncService.pauseWorkspaceSync)
+                            Button(preferences.tr("Ẩn thanh chờ đồng bộ", "Hide pending sync banner")) {
+                                pcSyncService.showQueueBanner = false
+                            }
                         } label: {
-                            Text(preferences.tr("Xoá", "Clear"))
-                                .font(.system(size: 11, weight: .semibold))
-                                .padding(.horizontal, 9)
-                                .frame(height: 26)
-                                .background(Color.orange.opacity(0.22))
-                                .foregroundColor(.orange)
-                                .clipShape(Capsule())
+                            Image(systemName: "ellipsis.circle").frame(width: 44, height: 36)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(preferences.tr("Đóng & Xoá Outbox", "Dismiss & Clear Outbox"))
                     } else if workspace.syncReviews.isEmpty && !showPendingOutbox {
                         Button {
                             workspace.editorRecoveryMessage = nil
@@ -76,7 +70,9 @@ extension MainIDEWorkspaceView {
         let showMarkdownOnly = (activeTab.language == .markdown && markdownMode == .preview)
         let markdownBaseDir = activeTab.fileURL.deletingLastPathComponent()
 
-        if showMarkdownOnly {
+        if activeTab.isBinaryPreview {
+            BinaryPageView(url: activeTab.fileURL, palette: palette, workspace: workspace).id(activeTab.editorSessionID)
+        } else if showMarkdownOnly {
             MarkdownMermaidPreviewView(markdown: activeTab.content, palette: palette, baseDirectoryURL: markdownBaseDir)
         } else if showMarkdownSplit {
             GeometryReader { splitGeo in
@@ -214,10 +210,12 @@ extension MainIDEWorkspaceView {
 
     @ViewBuilder
     func rightAISplitSection(totalWidth: CGFloat, palette: IDEColorPalette) -> some View {
-        let maxAIW = max(280, totalWidth * 0.65)
+        // The editor must remain usable next to the 14pt divider, even after docking the sidebar.
+        let limits = WorkspaceSplitLimits(width: totalWidth)
+        let maxAIW = limits.maximum
         let activeAIW = isAIChatFullScreenOnPad
             ? totalWidth
-            : min(max(totalWidth * rightAIPanelRatio, 240), maxAIW)
+            : min(max(totalWidth * rightAIPanelRatio, limits.minimum), maxAIW)
 
         if !isAIChatFullScreenOnPad {
             resizableSplitBar(
@@ -228,7 +226,7 @@ extension MainIDEWorkspaceView {
                         dragStartRightAIWidth = activeAIW
                     }
                     let baseW = dragStartRightAIWidth ?? activeAIW
-                    let clampedW = min(max(baseW - value.translation.width, 240), maxAIW)
+                    let clampedW = min(max(baseW - value.translation.width, limits.minimum), maxAIW)
                     rightAIPanelRatio = clampedW / max(totalWidth, 1)
                 },
                 onDragEnded: {
@@ -284,7 +282,7 @@ extension MainIDEWorkspaceView {
             Rectangle()
                 .fill(Color(hex: palette.headerBackground).opacity(0.90))
             Capsule()
-                .fill(Color(hex: palette.accent).opacity(0.65))
+                .fill(Color(hex: palette.foreground).opacity(0.33))
                 .frame(
                     width: isHorizontal ? 38 : 3.5,
                     height: isHorizontal ? 3.5 : 38
@@ -308,7 +306,9 @@ extension MainIDEWorkspaceView {
                 onDoubleTapReset()
             }
         }
-        .overlay(Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10)))
+        .accessibilityElement()
+        .accessibilityLabel(isHorizontal ? "Console" : "Agent")
+        .accessibilityAction { onDoubleTapReset() }
     }
 
     @ViewBuilder
@@ -324,6 +324,7 @@ extension MainIDEWorkspaceView {
 
             ZStack(alignment: .bottomLeading) {
                 makeRunestoneEditor(activeTab: activeTab)
+                    .id(activeTab.isReadOnlyLargeFile)
 
                 // Floating VS Code Smart IntelliSense & Parameter Signature Widget (hidden when keyboard closes)
                 if isEditorKeyboardActive && preferences.enableCodeCompletion && (!intelligence.completions.isEmpty || intelligence.activeSignatureHint != nil) {
@@ -399,11 +400,11 @@ extension MainIDEWorkspaceView {
                     dismissInlineGhostSuggestion()
                 }
                 let liveText = workspace.activeTab?.content ?? activeTab.content
-                intelligence.updateActiveBreadcrumb(cursorLocation: range.location, in: liveText)
                 if range.length > 0 {
                     intelligence.clearCompletions()
                 } else if let top = intelligence.completions.first,
-                          range.location < top.replaceRange.location || range.location > top.replaceRange.upperBound {
+                          top.replaceRange.location < 0 || range.location < top.replaceRange.location ||
+                          range.location - top.replaceRange.location > top.replaceRange.length {
                     intelligence.clearCompletions()
                 }
                 scheduleStickyScopeUpdate(immediate: false)
@@ -455,7 +456,7 @@ extension MainIDEWorkspaceView {
                 workspace.openTabs[idx].selectedRangeLocation = range.location
                 workspace.openTabs[idx].selectedRangeLength = range.length
                 if preferences.enableAutoSave {
-                    _ = workspace.saveTab(workspace.openTabs[idx].id)
+                    workspace.requestEditorSave(workspace.openTabs[idx])
                 }
             }
         }
@@ -488,7 +489,7 @@ extension MainIDEWorkspaceView {
                     .cornerRadius(6)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(preferences.tr("Giải quyết xung đột Git Merge cho \(activeTab.title)", "Resolve 3-Way Git Merge Conflicts for \(activeTab.title)"))
+            .accessibilityLabel(preferences.tr("Giải quyết xung đột Git Merge cho \(activeTab.title)", "Resolve 3-Way Git Merge Conflicts for {0}", values: ["\(activeTab.title)"]))
         }
         .padding(.horizontal, 10)
         .frame(height: 32)
@@ -609,5 +610,17 @@ extension MainIDEWorkspaceView {
         )
         .cornerRadius(9)
         .shadow(color: .black.opacity(0.32), radius: 8, x: 0, y: 3)
+    }
+}
+
+private struct WorkspaceSplitLimits {
+    let minimum: CGFloat
+    let maximum: CGFloat
+
+    init(width: CGFloat) {
+        let available = max(0, width - 14)
+        let editor = min(320, available / 2)
+        minimum = min(340, available - editor)
+        maximum = max(minimum, min(available - editor, width * 0.65))
     }
 }

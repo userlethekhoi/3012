@@ -88,7 +88,7 @@ extension DevOpsCloudStudioSheet {
                             }
                             requestConfirmation(.dockerComposeDown(composeDir: validatedDir))
                         } label: {
-                            Label("Down", systemImage: "stop.fill")
+                            Label(L10n.tr("Dừng và gỡ", "Down"), systemImage: "stop.fill")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .buttonStyle(.bordered)
@@ -124,7 +124,7 @@ extension DevOpsCloudStudioSheet {
                 if !dockerComposeOutput.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Docker Compose Output")
+                            Text(L10n.tr("Đầu ra Docker Compose", "Docker Compose Output"))
                                 .font(.system(size: 12.5, weight: .bold))
                             Spacer()
                             Button(L10n.tr("Xóa", "Clear")) {
@@ -157,9 +157,9 @@ extension DevOpsCloudStudioSheet {
                                 .foregroundColor(.secondary)
                         }
                         Spacer()
-                        Picker("Tail", selection: $dockerLogTail) {
+                        Picker(L10n.tr("Xem cuối", "Tail"), selection: $dockerLogTail) {
                             ForEach(DevOpsCloudStudioSheet.dockerTailOptions, id: \.self) { count in
-                                Text("\(count) lines").tag(count)
+                                Text(L10n.tr("\(count) dòng", "{0} lines", values: ["\(count)"])).tag(count)
                             }
                         }
                         .pickerStyle(.menu)
@@ -238,7 +238,7 @@ extension DevOpsCloudStudioSheet {
                     Button {
                         runDockerAction(.restart, container: item.name)
                     } label: {
-                        Label("Restart", systemImage: "arrow.clockwise")
+                        Label(L10n.tr("Khởi động lại", "Restart"), systemImage: "arrow.clockwise")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(.bordered)
@@ -247,7 +247,7 @@ extension DevOpsCloudStudioSheet {
                     Button {
                         requestConfirmation(.dockerStop(container: item.name))
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        Label(L10n.tr("Dừng", "Stop"), systemImage: "stop.fill")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(.bordered)
@@ -257,7 +257,7 @@ extension DevOpsCloudStudioSheet {
                     Button {
                         runDockerAction(.start, container: item.name)
                     } label: {
-                        Label("Start", systemImage: "play.fill")
+                        Label(L10n.tr("Bắt đầu", "Start"), systemImage: "play.fill")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -268,7 +268,7 @@ extension DevOpsCloudStudioSheet {
                     dockerLogTarget = item.name
                     runDockerAction(.logs(tail: dockerLogTail), container: item.name)
                 } label: {
-                    Label("Logs", systemImage: "doc.text")
+                    Label(L10n.tr("Nhật ký", "Logs"), systemImage: "doc.text")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
@@ -312,8 +312,7 @@ extension DevOpsCloudStudioSheet {
             } else {
                 actionNotice = L10n.tr(
                     "Tìm thấy \(parsed.count) container Docker.",
-                    "Loaded \(parsed.count) Docker container(s)."
-                )
+                    "Loaded {0} Docker container(s).", values: ["\(parsed.count)"])
             }
         }
     }

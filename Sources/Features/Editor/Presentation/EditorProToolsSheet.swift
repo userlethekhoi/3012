@@ -149,15 +149,12 @@ public struct EditorProToolsSheet: View {
 
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Editor Pro Tab", selection: $selectedTab) {
-                    Text(preferences.tr("Tìm/Thay", "Search")).tag(ProTab.searchReplace)
-                    Text(preferences.tr("Dấu/TODO", "Marks")).tag(ProTab.bookmarksTodos)
-                    Text(preferences.tr("Fold/Vim", "Fold/Vim")).tag(ProTab.foldColorsVim)
-                    Text(preferences.tr("Chia/Xem", "Viewers")).tag(ProTab.splitViewers)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (ProTab.searchReplace, "magnifyingglass", preferences.tr("Tìm/Thay", "Search")),
+                    (ProTab.bookmarksTodos, "bookmark", preferences.tr("Dấu/TODO", "Marks")),
+                    (ProTab.foldColorsVim, "text.alignleft", preferences.tr("Fold/Vim", "Fold/Vim")),
+                    (ProTab.splitViewers, "rectangle.split.2x1", preferences.tr("Chia/Xem", "Viewers"))
+                ])
 
                 if let notice = actionNotice {
                     bannerRow(text: notice, isError: false) {

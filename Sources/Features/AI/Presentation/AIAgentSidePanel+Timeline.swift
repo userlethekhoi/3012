@@ -22,6 +22,7 @@ extension AIAgentSidePanel {
                                 if msg.role == .assistant && msg.isStreaming {
                                     ActiveStreamingAssistantView(
                                         message: msg,
+                                        agentRunning: isAgentRunning,
                                         streamState: aiService.streamState,
                                         palette: palette,
                                         isVietnamese: isVN
@@ -123,9 +124,7 @@ extension AIAgentSidePanel {
                                 }
                                 .padding(.horizontal, 11)
                                 .frame(height: 32)
-                                .background(theme.surface)
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
+
                                 .id("live-busy-indicator")
                             }
 

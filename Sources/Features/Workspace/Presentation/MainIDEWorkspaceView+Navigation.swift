@@ -51,8 +51,9 @@ extension MainIDEWorkspaceView {
                 onConfirm: {
                     let name = quickNewFileName
                     quickNewFileName = ""
-                    if let created = workspace.createFile(named: name) {
-                        workspace.openFile(at: created)
+                    workspace.afterBaseline {
+                        guard !vaultService.isLocked else { return }
+                        if let created = workspace.createFile(named: name) { workspace.openFile(at: created) }
                     }
                 }
             )
@@ -62,7 +63,7 @@ extension MainIDEWorkspaceView {
                 text: $goToLineInput,
                 placeholder: preferences.tr("Số dòng (vd: 42)", "Line number (e.g. 42)"),
                 message: workspace.activeTab != nil
-                    ? preferences.tr("File hiện có \(metrics.value.lineCount) dòng.", "File has \(metrics.value.lineCount) lines.")
+                    ? preferences.tr("File hiện có \(metrics.value.lineCount) dòng.", "File has {0} lines.", values: ["\(metrics.value.lineCount)"])
                     : nil,
                 confirmTitle: preferences.tr("Đi tới", "Go"),
                 cancelTitle: preferences.tr("Hủy", "Cancel"),

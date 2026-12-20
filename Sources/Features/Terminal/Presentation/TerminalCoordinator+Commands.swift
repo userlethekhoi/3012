@@ -14,7 +14,7 @@ extension SwiftTermTerminalContainer.Coordinator {
         in tv: TerminalView,
         emit: @escaping @MainActor (String) -> Void
     ) async {
-        if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+        if let existingCWD = localCWD, !isAllowedLocalPath(existingCWD, allowRoot: true) {
             localCWD = parent.workspace.rootURL
         }
         let cwd = localCWD ?? parent.workspace.rootURL
@@ -24,6 +24,11 @@ extension SwiftTermTerminalContainer.Coordinator {
         guard let firstToken = tokens.first else { return }
 
         let cmd = firstToken.lowercased()
+        if ["touch", "new-item", "rm", "del", "erase", "rmdir", "rd", "remove-item",
+            "cp", "copy", "xcopy", "mv", "move", "ren", "rename"].contains(cmd) {
+            let manager = parent.workspace
+            guard await manager.awaitBaseline(manager.projectEpoch), parent.workspace === manager else { return }
+        }
         let args = Array(tokens.dropFirst())
         let rawArgString: String = {
             guard let range = cleanedRaw.range(of: firstToken) else { return "" }
@@ -33,8 +38,25 @@ extension SwiftTermTerminalContainer.Coordinator {
 
         switch cmd {
         case "help", "/?", "man":
+            let unixStatus = LocalUnixTerminalEngine.isRuntimeAvailable ? "ACTIVE (61 POSIX commands + sh)" : "Fallback"
             emit("""
-            \u{001B}[1;36m3012 Workstation Terminal — Windows + Linux + AI Coding CLI (Full Sandbox R/W)\u{001B}[0m
+            \u{001B}[1;36m3012 Local Unix Terminal v4.0 — Real POSIX ios_system + IDE CLI\u{001B}[0m
+            \u{001B}[32mUnix Engine:\u{001B}[0m \(unixStatus)
+
+            \u{001B}[1;32mReal Unix Shell & Pipelines (ios_system):\u{001B}[0m
+              sh -c '<script>'        Full POSIX shell (pipes |, loops, subshells, 2>&1)
+              ls / cp / mv / rm / mkdir / rmdir / touch / chmod / du / stat / ln / readlink
+              cat / head / tail / wc / grep / egrep / sed / awk / diff / sort / uniq / tr / ed
+              find / xargs / tee / tar / gzip / gunzip / md5 / cksum / curl / pbcopy / pbpaste
+              unix                    List all registered POSIX commands
+              which <cmd>             Check whether a command runs in ios_system or 3012 builtin
+              builtin <cmd>           Force a command through the 3012 built-in handler
+
+            \u{001B}[1;36mMounted External Folders (Files.app / iCloud / USB-C — Security-Scoped):\u{001B}[0m
+              mount [alias]           Pick & mount an external folder (e.g. @Downloads)
+              mounts                  List Workspace and all mounted folders
+              unmount <alias>         Release and unmount a mounted folder
+              cd @<alias>             Jump into a mounted folder (also usable in ls/grep/cp/tar)
 
             \u{001B}[1;35mAI Coding CLI (Full Read/Write Workspace Access):\u{001B}[0m
               claude "<prompt>"       Run Claude Code CLI directly on project files
@@ -45,28 +67,82 @@ extension SwiftTermTerminalContainer.Coordinator {
             \u{001B}[1;32mOpen & Edit Files in 3012 IDE:\u{001B}[0m
               code <file>             Open (or create & open) file in 3012 Code Editor
               open / notepad <file>   Aliases for 'code <file>' (code . refreshes tree)
-              files / realpath        Show iOS Files.app path ("On My iPhone > 3012 > Workspace")
+              files / realpath        Show iOS Files.app path and mounted folder paths
 
-            \u{001B}[1;33mWindows CMD & Linux File Commands:\u{001B}[0m
-              dir / ls [-la]          List directory contents (supports &&, ;, >, >>)
-              cd / chdir <dir>        Change directory (cd ~ resets to Workspace root)
-              tree [dir]              Display ASCII folder tree
-              type / cat <file>       Print file contents (also: head, tail, wc, stat)
-              mkdir / md <dir>        Create folder   | rmdir / rd <dir>  Remove folder
-              touch / copy / cp       Create/copy     | move / mv / ren   Move/rename
-              del / rm [-rf] <path>   Delete item     | cls / clear       Clear terminal
-              findstr / grep <query>  Search in files | where / find <q>  Locate files
-
-            \u{001B}[1;36mCompilers, xtool, Git, Archive, Network & Local JS Daemons:\u{001B}[0m
+            \u{001B}[1;33mCompilers, xtool, Git, Archive, Network & Local JS Daemons:\u{001B}[0m
               gcc / g++ / clang / swift / python / node / run <file>
               xtool [new|sync|inject|build|dev|help]  iOS SwiftPM builder & .dylib injector
               npm [init|start|run]    Manage package.json & run scripts locally
               git [status|init|add|commit|log|diff|branch|clone <url>]
               zip <out.zip> <src>     | unzip <file.zip> [dest]
-              wget / curl [-O] <url>  | ping <host> | ipconfig | systeminfo | set | env
+              wget / ping <host> | ipconfig | systeminfo | env | export | unset | ssh
               bot new [token] | bg <file> | ps / tasklist | logs <pid> | kill / taskkill <pid> | keepalive [on|off]
             \n
             """)
+
+        case "unix":
+            let cmds = unixEngine.registeredCommands()
+            let state = LocalUnixTerminalEngine.isRuntimeAvailable ? "\u{001B}[1;32mACTIVE\u{001B}[0m" : "\u{001B}[33mUNAVAILABLE (non-iOS build)\u{001B}[0m"
+            emit("\u{001B}[1;36m[LOCAL UNIX ENGINE — ios_system v3.0.6]\u{001B}[0m Status: \(state) (\(cmds.count) commands)\n")
+            emit("Frameworks: ios_system, files, shell, text, tar, awk, curl_ios (BSD-3-Clause)\n")
+            emit("Commands:\n  " + cmds.joined(separator: "  ") + "\n")
+            emit("Tip: Pipes (|), globs (*), redirects (>, >>, 2>&1), and sh scripts run natively.\n")
+
+        case "which":
+            guard let target = args.first?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+                emit("usage: which <command>\n")
+                return
+            }
+            let lower = target.lowercased()
+            let inUnix = LocalUnixShellCore.bundledUnixCommands.contains(lower)
+            let inIDE = LocalUnixShellCore.ideBuiltinCommands.contains(lower)
+            if inUnix && !inIDE {
+                emit("\(target): ios_system POSIX binary (/usr/bin/\(lower))\n")
+            } else if inUnix && inIDE {
+                emit("\(target): 3012 synced builtin + ios_system POSIX binary\n")
+            } else if inIDE {
+                emit("\(target): 3012 IDE builtin\n")
+            } else {
+                emit("\u{001B}[31m\(target): not found\u{001B}[0m\n")
+            }
+
+        case "mount":
+            let customAlias = args.first(where: { !$0.hasPrefix("-") })
+            emit("\u{001B}[36m[MOUNT]\u{001B}[0m Opening Files.app folder picker...\n")
+            if let mounted = await mountedFolderStore.presentFolderPickerAndMount(customAlias: customAlias) {
+                syncLocalUnixEnvironment()
+                emit("\u{001B}[1;32m[MOUNTED]\u{001B}[0m @\(mounted.alias) -> \(mounted.lastKnownPath)\n")
+                emit("Use: cd @\(mounted.alias)  |  ls -la @\(mounted.alias)  |  unmount @\(mounted.alias)\n")
+            } else {
+                emit("\u{001B}[33m[MOUNT]\u{001B}[0m Cancelled or could not create security-scoped bookmark.\n")
+            }
+
+        case "mounts":
+            emit("\u{001B}[1;36m[MOUNTED FOLDERS]\u{001B}[0m\n")
+            emit("  ~ (Workspace)  -> \(parent.workspace.rootURL.path)\n")
+            if mountedFolderStore.records.isEmpty {
+                emit("  (no external folders mounted — run 'mount' to attach a Files.app / iCloud / USB folder)\n")
+            } else {
+                for rec in mountedFolderStore.records {
+                    let activePath = mountedFolderStore.resolvedURL(for: rec.id)?.path ?? rec.lastKnownPath
+                    emit("  \u{001B}[1;32m@\(rec.alias)\u{001B}[0m  -> \(activePath)\n")
+                }
+            }
+
+        case "unmount", "umount":
+            guard let target = args.first else {
+                emit("usage: unmount <@alias>\n")
+                return
+            }
+            if let removed = mountedFolderStore.unmount(aliasOrPath: target) {
+                if let existing = localCWD, !isAllowedLocalPath(existing, allowRoot: true) {
+                    localCWD = parent.workspace.rootURL
+                }
+                syncLocalUnixEnvironment()
+                emit("\u{001B}[33m[UNMOUNTED]\u{001B}[0m @\(removed.alias) (\(removed.displayName))\n")
+            } else {
+                emit("\u{001B}[31munmount: no mounted folder matching '\(target)'\u{001B}[0m\n")
+            }
 
         // MARK: AI Coding CLI
         case "claude", "opencode", "ai", "agent":
@@ -91,24 +167,27 @@ extension SwiftTermTerminalContainer.Coordinator {
             let targetName = args.first ?? "."
             if targetName == "." {
                 parent.workspace.reloadTree()
+                guard await parent.workspace.waitForTree() else { return }
                 let count = parent.workspace.flattenFiles(in: parent.workspace.fileTree).count
                 emit("\u{001B}[32m[WORKSPACE]\u{001B}[0m Refreshed Workspace (\(count) files). Path: On My iPhone > 3012 > Workspace\n")
                 return
             }
             let targetURL = resolvePath(targetName, cwd: cwd)
-            guard isWithinWorkspace(targetURL, allowRoot: false) else {
-                emit("\u{001B}[31m\(cmd): refusing path outside Workspace '\(targetName)'\u{001B}[0m\n")
+            guard isAllowedLocalPath(targetURL, allowRoot: false) else {
+                emit("\u{001B}[31m\(cmd): refusing path outside Workspace or mounted folders '\(targetName)'\u{001B}[0m\n")
                 return
             }
             if !fm.fileExists(atPath: targetURL.path) {
                 try? fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let starter = CodeLanguage.detect(from: targetURL).starterTemplate
                 try? starter.write(to: targetURL, atomically: true, encoding: .utf8)
-                emit("\u{001B}[36m[NEW]\u{001B}[0m Created \(parent.workspace.relativePath(for: targetURL))\n")
+                emit("\u{001B}[36m[NEW]\u{001B}[0m Created \(workspaceRelativeLabel(targetURL))\n")
             }
-            parent.workspace.reloadTree()
+            if isWithinWorkspace(targetURL, allowRoot: true) {
+                parent.workspace.reloadTree()
+            }
             parent.workspace.openFile(at: targetURL)
-            emit("\u{001B}[1;32m[OPENED]\u{001B}[0m \(parent.workspace.relativePath(for: targetURL)) in 3012 Code Editor.\n")
+            emit("\u{001B}[1;32m[OPENED]\u{001B}[0m \(workspaceRelativeLabel(targetURL)) in 3012 Code Editor.\n")
 
         // MARK: Screen & Directory Info
         case "clear", "cls":
@@ -126,8 +205,8 @@ extension SwiftTermTerminalContainer.Coordinator {
 
         case "dir":
             let targetDir = args.first.map { resolvePath($0, cwd: cwd) } ?? cwd
-            guard isWithinWorkspace(targetDir, allowRoot: true) else {
-                emit("\u{001B}[31mdir: refusing path outside Workspace\u{001B}[0m\n")
+            guard isAllowedLocalPath(targetDir, allowRoot: true) else {
+                emit("\u{001B}[31mdir: refusing path outside Workspace or mounted folders\u{001B}[0m\n")
                 return
             }
             let items = (try? fm.contentsOfDirectory(
@@ -194,8 +273,8 @@ extension SwiftTermTerminalContainer.Coordinator {
 
         case "tree":
             let targetDir = args.first.map { resolvePath($0, cwd: cwd) } ?? cwd
-            guard isWithinWorkspace(targetDir, allowRoot: true) else {
-                emit("\u{001B}[31mtree: refusing path outside Workspace\u{001B}[0m\n")
+            guard isAllowedLocalPath(targetDir, allowRoot: true) else {
+                emit("\u{001B}[31mtree: refusing path outside Workspace or mounted folders\u{001B}[0m\n")
                 return
             }
             emit("\(targetDir.lastPathComponent)/\n")
@@ -209,15 +288,17 @@ extension SwiftTermTerminalContainer.Coordinator {
             let targetArg = rawArgString.isEmpty ? "~" : TerminalCommandParser.stripQuotes(rawArgString)
             if targetArg == "~" || targetArg == "/" || targetArg == "\\" {
                 localCWD = parent.workspace.rootURL
+                syncLocalUnixEnvironment()
             } else {
                 let next = resolvePath(targetArg, cwd: cwd)
-                guard isWithinWorkspace(next, allowRoot: true) else {
-                    emit("\u{001B}[31mcd: refusing path outside Workspace '\(targetArg)'\u{001B}[0m\n")
+                guard isAllowedLocalPath(next, allowRoot: true) else {
+                    emit("\u{001B}[31mcd: refusing path outside Workspace or mounted folders '\(targetArg)' (use 'mount' to add a Files.app folder)\u{001B}[0m\n")
                     return
                 }
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: next.path, isDirectory: &isDir), isDir.boolValue {
                     localCWD = next
+                    syncLocalUnixEnvironment()
                 } else {
                     emit("\u{001B}[31mcd: no such directory: \(targetArg)\u{001B}[0m\n")
                 }
@@ -409,7 +490,8 @@ extension SwiftTermTerminalContainer.Coordinator {
                     }
                     return
                 }
-                guard parent.workspace.saveAllTabs() else {
+                let moveRoot = parent.workspace.rootURL
+                guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == moveRoot else {
                     emit("\u{001B}[31m\(cmd): failed to save open tabs before moving\u{001B}[0m\n")
                     return
                 }
@@ -485,8 +567,8 @@ extension SwiftTermTerminalContainer.Coordinator {
                     emit("\u{001B}[31m\(cmd): \(clean[1]): No such readable UTF-8 file\u{001B}[0m\n")
                 }
             } else {
-                parent.workspace.performWorkspaceSearch(query)
-                for hit in parent.workspace.searchResults.prefix(30) {
+                let results = await parent.workspace.searchFiles(query)
+                for hit in results.prefix(30) {
                     emit("\u{001B}[36m\(parent.workspace.relativePath(for: hit.url)):\(hit.line)\u{001B}[0m: \(hit.preview)\n")
                 }
             }
@@ -497,6 +579,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             if (cmd == "which" || cmd == "where") && builtins.contains(q.lowercased()) {
                 emit("/usr/local/bin/\(q.lowercased()) (3012 Workstation Built-in)\n")
             } else {
+                guard await parent.workspace.waitForTree() else { return }
                 let allFiles = parent.workspace.flattenFiles(in: parent.workspace.fileTree)
                 let hits = allFiles.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(q) }
                 for h in hits.prefix(30) {
@@ -924,11 +1007,16 @@ extension SwiftTermTerminalContainer.Coordinator {
         case "systeminfo", "uname", "ver":
             let sysVer = UIDevice.current.systemVersion
             let model = UIDevice.current.model
+            let unixRuntimeDesc = LocalUnixTerminalEngine.isRuntimeAvailable
+                ? "ios_system v3.0.6 POSIX (61 commands + sh, BSD-3-Clause)"
+                : "3012 Builtin Fallback Shell"
             emit("""
             Host OS      : iOS \(sysVer) (\(model) • Non-Jailbreak Secure Container)
-            Shell Engine : 3012 Full Workstation Terminal v3.7 (Windows + Linux + AI CLI)
+            Shell Engine : 3012 Local Unix Terminal v4.0
+            Unix Runtime : \(unixRuntimeDesc)
             Workspace    : On My iPhone > 3012 > Workspace
             Sandbox Path : \(parent.workspace.rootURL.path)
+            Mounts       : \(mountedFolderStore.records.count) mounted external folder(s)
             Battery      : \(parent.daemonService.batteryPercentage)% (\(parent.daemonService.isCharging ? "Charging" : "Battery"))
             Active Jobs  : \(parent.daemonService.runningJobsCount) running
             \n
@@ -953,11 +1041,20 @@ extension SwiftTermTerminalContainer.Coordinator {
                 let key = kv[0].trimmingCharacters(in: .whitespaces)
                 let val = TerminalCommandParser.stripQuotes(kv.count > 1 ? kv[1] : "")
                 sessionEnv[key] = val
+                syncLocalUnixEnvironment()
                 emit("Set \(key)=\(val)\n")
             } else {
                 let key = rawArgString.trimmingCharacters(in: .whitespaces)
                 emit("\(key)=\(sessionEnv[key] ?? "")\n")
             }
+
+        case "unset":
+            let key = rawArgString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { emit("usage: unset <KEY>\n"); return }
+            sessionEnv.removeValue(forKey: key)
+            unixEngine.unsetEnvironmentVariable(key)
+            syncLocalUnixEnvironment()
+            emit("Unset \(key)\n")
 
         case "ssh":
             let sub = args.first?.lowercased() ?? ""

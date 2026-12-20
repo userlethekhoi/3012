@@ -36,13 +36,11 @@ extension SSHWorkspaceService {
             case .timedOut(let seconds):
                 return L10n.tr(
                     "Lệnh SSH vượt quá thời gian chờ (\(seconds)s).",
-                    "SSH command timed out after \(seconds)s."
-                )
+                    "SSH command timed out after {0}s.", values: ["\(seconds)"])
             case .responseTooLarge(let maxBytes):
                 return L10n.tr(
                     "Kết quả lệnh SSH vượt giới hạn \(maxBytes / (1024 * 1024)) MiB.",
-                    "SSH command output exceeded \(maxBytes / (1024 * 1024)) MiB limit."
-                )
+                    "SSH command output exceeded {0} MiB limit.", values: ["\(maxBytes / (1024 * 1024))"])
             }
         }
     }
@@ -159,7 +157,7 @@ extension SSHWorkspaceService {
 
     public func executeCommandOnVPS(_ command: String, timeoutSeconds: Int = 120) async -> String {
         guard let client = sshClient else {
-            return "Chưa kết nối SSH tới VPS."
+            return "[SSH Error] " + L10n.tr("Chưa kết nối SSH tới VPS.", "Not connected to SSH VPS.")
         }
         let marker = "__3012_EXIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: "")):"
         let wrapped = "(\n\(command)\n); printf '\\n\(marker)%d__' $?"
@@ -310,7 +308,7 @@ extension SSHWorkspaceService {
 
     /// All executable languages receive the same bounded saved project snapshot.
     /// A real exit code is returned; stderr text is not a substitute for process status.
-    func executeRunCommand(_ command: String) async throws -> (exitCode: Int, output: String) {
+    func executeRunCommand(_ command: String, timeoutSeconds: UInt64 = 8) async throws -> (exitCode: Int, output: String) {
         guard let client = sshClient else { throw ProjectAgentFailure.recovery("SSH is disconnected") }
         let epoch = connectionEpoch
         let marker = "__3012_CTL_" + UUID().uuidString + ":"
@@ -336,7 +334,7 @@ extension SSHWorkspaceService {
                     return buffer
                 }
                 group.addTask {
-                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    try await Task.sleep(nanoseconds: min(180, timeoutSeconds) * 1_000_000_000)
                     throw ProjectAgentFailure.recovery("Run control SSH response timed out")
                 }
                 defer { group.cancelAll() }
@@ -347,6 +345,54 @@ extension SSHWorkspaceService {
         guard epoch == connectionEpoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
         let (code, output) = try AgentTestScript.parse(String(buffer: data), marker: marker)
         return (code, output)
+    }
+
+    private func pythonEnvironment(_ root: URL) -> String {
+        let hash = SHA256.hash(data: Data(root.standardizedFileURL.path.utf8))
+        return ".local/share/3012/venvs/" + hash.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func installTelebot(root: URL, epoch: UInt64) async throws {
+        _ = try await managePython(["pyTelegramBotAPI"], root: root, epoch: epoch)
+    }
+
+    func managePython(_ packages: [String], root: URL, epoch: UInt64, remove: Bool = false) async throws -> String {
+        guard epoch == connectionEpoch, isConnected else { throw URLError(.networkConnectionLost) }
+        guard packages.count <= 100, packages.allSatisfy(PythonRequirements.valid) else { throw CocoaError(.fileReadCorruptFile) }
+        let args = packages.map(AgentTestScript.quote).joined(separator:" ")
+        let env = pythonEnvironment(root)
+        let prefix = """
+        set -e
+        umask 077
+        test -n "$HOME"
+        cd "$HOME"
+        envdir="$HOME/\(env)"
+        """
+        let command: String
+        if packages.isEmpty {
+            command = """
+            if [ -x "$envdir/bin/python3" ]; then
+              "$envdir/bin/python3" --version
+              "$envdir/bin/python3" -m pip --isolated --disable-pip-version-check list --format=freeze
+            else
+              python3 --version
+            fi
+            """
+        } else if remove {
+            command = """
+            "$envdir/bin/python3" -m pip --isolated --disable-pip-version-check uninstall -y \(args)
+            """
+        } else {
+            command = """
+            if [ ! -x "$envdir/bin/python3" ]; then python3 -m venv "$envdir"; fi
+            "$envdir/bin/python3" -m pip --isolated --disable-pip-version-check install --only-binary=:all: --no-input \(args)
+            "$envdir/bin/python3" -m pip --isolated check
+            touch "$envdir/.3012-ready"
+            """
+        }
+        let reply = try await executeRunCommand(prefix + "\n" + command, timeoutSeconds: 150)
+        guard reply.exitCode == 0 else { throw ProjectAgentFailure.recovery("Python · venv / pip / PyPI · \(reply.exitCode)") }
+        return packages.isEmpty ? String(reply.output.prefix(32000)) : "✓ " + packages.joined(separator: ", ")
     }
 
     public func executeProjectSnapshot(code: String, language: CodeLanguage, root: URL?, entry: String,
@@ -374,6 +420,16 @@ extension SSHWorkspaceService {
                 }
             }
             let plan = try RuntimeRunPlan.make(language: language.rawValue, entry: entry, code: code)
+            var runCommand = plan.command
+            if language == .python, let root {
+                let env = pythonEnvironment(root)
+                runCommand = """
+                if [ -n "$HOME" ] && [ -f "$HOME/\(env)/.3012-ready" ]; then
+                  export VIRTUAL_ENV="$HOME/\(env)"
+                  export PATH="$VIRTUAL_ENV/bin:$PATH"
+                fi
+                """ + "\n" + plan.command
+            }
             guard let worker = Bundle.main.url(forResource: "run_supervisor", withExtension: "py") else {
                 throw ProjectAgentFailure.recovery("Run supervisor resource is missing")
             }
@@ -436,7 +492,7 @@ extension SSHWorkspaceService {
                 }
             }
             for (name, data) in [("supervisor.py", try Data(contentsOf: worker)),
-                                  ("request.json", try RemoteRunProtocol.request(command: plan.command)),
+                                  ("request.json", try RemoteRunProtocol.request(command: runCommand)),
                                   ("stdin", Data(stdin.utf8))] {
                 try Task.checkCancellation()
                 guard connectionEpoch == epoch else { throw ProjectAgentFailure.recovery("SSH connection changed") }
@@ -499,7 +555,7 @@ extension SSHWorkspaceService {
     }
 
     public func provisionVPSToolchain() async -> String {
-        guard sshClient != nil else { return "Chưa kết nối SSH tới VPS." }
+        guard sshClient != nil else { return "[SSH Error] " + L10n.tr("Chưa kết nối SSH tới VPS.", "Not connected to SSH VPS.") }
         isInstallingCompiler = true
         defer { isInstallingCompiler = false }
         let script = """
@@ -517,7 +573,7 @@ extension SSHWorkspaceService {
     }
 
     public func provisionTheosOnVPS() async -> String {
-        guard sshClient != nil else { return "Chưa kết nối SSH tới VPS." }
+        guard sshClient != nil else { return "[SSH Error] " + L10n.tr("Chưa kết nối SSH tới VPS.", "Not connected to SSH VPS.") }
         isProvisioningTheos = true
         defer { isProvisioningTheos = false }
 

@@ -135,7 +135,7 @@ enum AIChatBrandingHelper {
         let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed != "Chọn model",
-              trimmed != "Chưa cấu hình" else {
+              trimmed != "Chưa cấu hình", trimmed != L10n.tr("Chưa cấu hình", "Not configured") else {
             return fallback
         }
         let lower = trimmed.lowercased()
@@ -145,13 +145,19 @@ enum AIChatBrandingHelper {
         if lower == "openrouter/free" {
             return "OpenRouter Free"
         }
-        if let slashIdx = trimmed.lastIndex(of: "/") {
-            let tail = String(trimmed[trimmed.index(after: slashIdx)...]).trimmingCharacters(in: .whitespaces)
-            if !tail.isEmpty {
-                return tail
-            }
-        }
-        return trimmed
+        let name = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        let base = name.lowercased().hasSuffix(":free") ? String(name.dropLast(5)) : name
+        if base.lowercased().hasPrefix("nemotron-3-nano-omni") { return "Nemotron 3 Nano Omni" }
+        if base.lowercased().hasPrefix("nemotron-3-nano-") { return "Nemotron 3 Nano" }
+        return base.replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(separator: " ").map { word in
+                switch word.lowercased() {
+                case "gpt", "oss", "vl": return word.uppercased()
+                case "deepseek": return "DeepSeek"
+                default: return word.prefix(1).uppercased() + word.dropFirst()
+                }
+            }.joined(separator: " ")
     }
 
     static func assistantBrand(for message: AIChatMessage) -> AIProviderBrand? {
@@ -193,9 +199,9 @@ enum AIChatBrandingHelper {
 
     static func modeShortPillTitle(_ mode: AgentChatMode) -> String {
         switch mode {
-        case .ask: return "Chat"
-        case .plan: return "Plan"
-        case .agent: return "Agent"
+        case .ask: return L10n.tr("Hỏi", "Ask")
+        case .plan: return L10n.tr("Kế hoạch", "Plan")
+        case .agent: return L10n.tr("Trợ lý", "Agent")
         }
     }
 
@@ -285,7 +291,7 @@ struct AIImageLightboxSheet: View {
                         }
                 }
             } else {
-                Text(isVietnamese ? "Không thể hiển thị hình ảnh." : "Unable to display image.")
+                Text(L10n.tr("Không thể hiển thị hình ảnh.", "Unable to display image."))
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(.white.opacity(0.8))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -303,7 +309,7 @@ struct AIImageLightboxSheet: View {
             }
             .buttonStyle(.plain)
             .padding(16)
-            .accessibilityLabel(isVietnamese ? "Đóng xem ảnh" : "Close Image Preview")
+            .accessibilityLabel(L10n.tr("Đóng xem ảnh", "Close Image Preview"))
         }
     }
 }
@@ -338,15 +344,6 @@ private struct AIChatCodeBlockView: View {
         return Self.runnableLanguages.contains(normalized)
     }
 
-    private var visibleActionCount: Int {
-        var count = 1 // Copy
-        if onOpenCodeCanvas != nil { count += 1 }
-        if canRunSnippet { count += 1 }
-        if onSmartApplyCode != nil { count += 1 }
-        if onInsertCodeInEditor != nil { count += 1 }
-        return count
-    }
-
     private var codeActionButtons: some View {
         HStack(spacing: 5) {
             if let onOpenCodeCanvas {
@@ -355,54 +352,54 @@ private struct AIChatCodeBlockView: View {
                     icon: "arrow.up.left.and.arrow.down.right",
                     tone: .neutral,
                     theme: theme,
-                    height: 24,
+                    height: 30,
                     horizontalPadding: 7
                 ) {
                     appInteractions.lightHaptic()
                     onOpenCodeCanvas(language, code)
                 }
-                .accessibilityLabel(isVietnamese ? "Mở Code Canvas" : "Open Code Canvas")
+                .accessibilityLabel(L10n.tr("Mở Code Canvas", "Open Code Canvas"))
             }
 
             if canRunSnippet, let onRunCodeSnippet {
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Chạy" : "Run",
+                    title: L10n.tr("Chạy", "Run"),
                     icon: "play.fill",
                     tone: .positive,
                     theme: theme,
-                    height: 24,
+                    height: 30,
                     horizontalPadding: 8
                 ) {
                     appInteractions.lightHaptic()
                     onRunCodeSnippet(language, code)
                 }
-                .accessibilityLabel(isVietnamese ? "Chạy đoạn mã" : "Run Code Snippet")
+                .accessibilityLabel(L10n.tr("Chạy đoạn mã", "Run Code Snippet"))
             }
 
             if let onSmartApplyCode {
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Áp dụng" : "Apply",
+                    title: L10n.tr("Áp dụng", "Apply"),
                     icon: "doc.badge.gearshape",
                     tone: .accent,
                     theme: theme,
-                    height: 24,
+                    height: 30,
                     horizontalPadding: 8
                 ) {
                     appInteractions.lightHaptic()
                     onSmartApplyCode(language, code)
                 }
-                .accessibilityLabel(isVietnamese ? "Áp dụng vào file đang mở" : "Smart Apply to File")
+                .accessibilityLabel(L10n.tr("Áp dụng vào file đang mở", "Smart Apply to File"))
             }
 
             if let onInsertCodeInEditor {
                 StudioMicroPillButton(
                     title: didInsert
-                        ? (isVietnamese ? "Đã chèn" : "Inserted")
-                        : (isVietnamese ? "Chèn" : "Insert"),
+                        ? (L10n.tr("Đã chèn", "Inserted"))
+                        : (L10n.tr("Chèn", "Insert")),
                     icon: didInsert ? "checkmark" : "text.insert",
                     tone: didInsert ? .positive : (onSmartApplyCode == nil ? .accent : .neutral),
                     theme: theme,
-                    height: 24,
+                    height: 30,
                     horizontalPadding: 8
                 ) {
                     appInteractions.lightHaptic()
@@ -417,12 +414,12 @@ private struct AIChatCodeBlockView: View {
 
             StudioMicroPillButton(
                 title: didCopy
-                    ? (isVietnamese ? "Đã chép" : "Copied")
-                    : (isVietnamese ? "Chép" : "Copy"),
+                    ? (L10n.tr("Đã chép", "Copied"))
+                    : (L10n.tr("Chép", "Copy")),
                 icon: didCopy ? "checkmark" : "doc.on.doc",
                 tone: didCopy ? .positive : .neutral,
                 theme: theme,
-                height: 24,
+                height: 30,
                 horizontalPadding: 8
             ) {
                 appInteractions.lightHaptic()
@@ -440,28 +437,19 @@ private struct AIChatCodeBlockView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text(language.isEmpty ? "code" : language)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.caption.monospaced().weight(.semibold))
                     .foregroundColor(theme.textSecondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .frame(height: 22)
-                    .background(theme.elevatedChip)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
-                    .fixedSize(horizontal: true, vertical: false)
-
-                if visibleActionCount <= 2 {
-                    Spacer(minLength: 4)
-                    codeActionButtons
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        codeActionButtons
-                    }
-                    .frame(height: 24)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 88, alignment: .leading)
+                    .layoutPriority(1)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    codeActionButtons.fixedSize(horizontal: true, vertical: true)
                 }
+                .frame(minHeight: 34)
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .background(theme.codeHeader)
 
             Rectangle()
@@ -517,8 +505,8 @@ private struct StudioMessageSpeakButton: View {
                 : theme.border,
             isDisabled: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             accessibilityLabel: isThisMessageSpeaking
-                ? (isVietnamese ? "Dừng đọc phản hồi" : "Stop Reading Aloud")
-                : (isVietnamese ? "Đọc phản hồi thành tiếng" : "Read Response Aloud")
+                ? (L10n.tr("Dừng đọc phản hồi", "Stop Reading Aloud"))
+                : (L10n.tr("Đọc phản hồi thành tiếng", "Read Response Aloud"))
         ) {
             appInteractions.lightHaptic()
             speech.toggle(messageID: messageID, text: text, isVietnamese: isVietnamese)
@@ -563,10 +551,10 @@ struct AIChatThinkingDisclosureView: View {
                     }
                     Text(
                         isLiveThinking
-                            ? (isVietnamese ? "Đang suy luận…" : "Reasoning…")
-                            : (isVietnamese ? "Quá trình suy luận" : "Thought process")
+                            ? (L10n.tr("Đang suy luận…", "Reasoning…"))
+                            : (L10n.tr("Quá trình suy luận", "Thought process"))
                     )
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
 
                     if !durationBadge.isEmpty {
@@ -580,7 +568,7 @@ struct AIChatThinkingDisclosureView: View {
                         .foregroundColor(theme.textSecondary)
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 30)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -599,18 +587,13 @@ struct AIChatThinkingDisclosureView: View {
                 .padding(.bottom, 9)
             }
         }
-        .background(theme.accentSecondary.opacity(theme.isDark ? 0.09 : 0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(theme.accentSecondary.opacity(0.24), lineWidth: 0.5)
-        )
     }
 }
 
 // MARK: - Shared Compact Grouped Tool Timeline
 
 struct AIChatToolTimelineView: View {
+    var agentRunning = false
     let steps: [AgentInlineToolStep]
     let palette: IDEColorPalette
     let isVietnamese: Bool
@@ -646,18 +629,16 @@ struct AIChatToolTimelineView: View {
         }
 
         var segments: [String] = [
-            isVietnamese
-                ? "Đã dùng \(steps.count) công cụ"
-                : "Used \(steps.count) tool\(steps.count == 1 ? "" : "s")"
+            L10n.tr("Công cụ đã dùng", "Tools used") + " · \(steps.count)"
         ]
         if readCount > 0 {
-            segments.append(isVietnamese ? "\(readCount) đọc" : "\(readCount) read")
+            segments.append(L10n.tr("Đọc", "Read") + " · \(readCount)")
         }
         if editCount > 0 {
-            segments.append(isVietnamese ? "\(editCount) sửa" : "\(editCount) edit")
+            segments.append(L10n.tr("Sửa", "Edit") + " · \(editCount)")
         }
         if checkCount > 0 {
-            segments.append(isVietnamese ? "\(checkCount) kiểm tra" : "\(checkCount) check")
+            segments.append(L10n.tr("Kiểm tra", "Check") + " · \(checkCount)")
         }
         let summaryText = segments.joined(separator: " · ") + (hasRunning ? "" : (hasFailed ? " !" : " ✓"))
         let accent: Color = hasRunning ? theme.accent : (hasFailed ? theme.warning : theme.positive)
@@ -686,7 +667,7 @@ struct AIChatToolTimelineView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    if info.hasRunning {
+                    if info.hasRunning && !agentRunning {
                         StudioThinkingRingView(size: 12, lineWidth: 1.5)
                     } else {
                         Image(systemName: info.hasFailed ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver")
@@ -694,7 +675,7 @@ struct AIChatToolTimelineView: View {
                             .foregroundColor(info.accent)
                     }
                     Text(info.text)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -703,7 +684,7 @@ struct AIChatToolTimelineView: View {
                         .foregroundColor(theme.textSecondary)
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 30)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -761,12 +742,6 @@ struct AIChatToolTimelineView: View {
                 .padding(.bottom, 8)
             }
         }
-        .background(theme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(info.accent.opacity(0.24), lineWidth: 0.5)
-        )
     }
 }
 
@@ -774,6 +749,7 @@ struct AIChatToolTimelineView: View {
 
 struct ActiveStreamingAssistantView: View {
     let message: AIChatMessage
+    let agentRunning: Bool
     @ObservedObject var streamState: AIAgentStreamState
     let palette: IDEColorPalette
     let isVietnamese: Bool
@@ -805,9 +781,9 @@ struct ActiveStreamingAssistantView: View {
             return status
         }
         if !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return isVietnamese ? "Đang phân tích…" : "Analyzing…"
+            return L10n.tr("Đang phân tích…", "Analyzing…")
         }
-        return isVietnamese ? "Đang kết nối…" : "Connecting…"
+        return L10n.tr("Đang kết nối…", "Connecting…")
     }
 
     var body: some View {
@@ -826,23 +802,14 @@ struct ActiveStreamingAssistantView: View {
                 )
 
                 Text(label)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
 
                 if let mode, mode == .plan || mode == .agent {
-                    let modeAccent = AIChatBrandingHelper.modeAccentColor(mode, theme: theme)
                     Text(AIChatBrandingHelper.modeShortPillTitle(mode))
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(modeAccent.opacity(theme.isDark ? 0.16 : 0.11))
-                        .foregroundColor(modeAccent)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(modeAccent.opacity(0.28), lineWidth: 0.5))
+                        .font(.caption).foregroundColor(theme.textSecondary)
                 }
-
-                StudioThinkingRingView(size: 12, lineWidth: 1.5)
 
                 Spacer(minLength: 0)
             }
@@ -851,7 +818,7 @@ struct ActiveStreamingAssistantView: View {
                 AIChatThinkingDisclosureView(
                     thinkingText: liveReasoning,
                     durationSec: message.thinkingDurationSec,
-                    isLiveThinking: liveText.isEmpty,
+                    isLiveThinking: !agentRunning && liveText.isEmpty,
                     palette: palette,
                     isVietnamese: isVietnamese
                 )
@@ -859,13 +826,14 @@ struct ActiveStreamingAssistantView: View {
 
             if !message.toolSteps.isEmpty {
                 AIChatToolTimelineView(
+                    agentRunning: agentRunning,
                     steps: message.toolSteps,
                     palette: palette,
                     isVietnamese: isVietnamese
                 )
             }
 
-            if liveText.isEmpty {
+            if liveText.isEmpty && !agentRunning && liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // Instant 0ms TTFT indicator so users NEVER see a frozen empty bubble
                 HStack(spacing: 8) {
                     StudioThinkingRingView(size: 13, lineWidth: 1.7)
@@ -875,7 +843,7 @@ struct ActiveStreamingAssistantView: View {
                         .lineLimit(2)
                 }
                 .padding(.vertical, 2)
-            } else {
+            } else if !liveText.isEmpty {
                 // Lightweight plain Text during active streaming for locked 60-120fps scrolling
                 Text(liveText + " ▍")
                     .font(.system(size: 14.5))
@@ -1058,7 +1026,7 @@ struct AIChatMessageRow: View {
                 // Refined 24-26pt micro-controls under user bubble
                 HStack(spacing: 6) {
                     StudioMicroPillButton(
-                        title: didCopyMessage ? (isVietnamese ? "Đã chép" : "Copied") : "",
+                        title: didCopyMessage ? (L10n.tr("Đã chép", "Copied")) : "",
                         icon: didCopyMessage ? "checkmark" : "doc.on.doc",
                         tone: didCopyMessage ? .positive : .neutral,
                         theme: theme,
@@ -1067,10 +1035,10 @@ struct AIChatMessageRow: View {
                     ) {
                         copyMessageText()
                     }
-                    .accessibilityLabel(isVietnamese ? "Sao chép" : "Copy")
+                    .accessibilityLabel(L10n.tr("Sao chép", "Copy"))
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Sửa" : "Edit",
+                        title: L10n.tr("Sửa", "Edit"),
                         icon: "pencil",
                         tone: .neutral,
                         theme: theme,
@@ -1106,13 +1074,13 @@ struct AIChatMessageRow: View {
         Button {
             copyMessageText()
         } label: {
-            Label(isVietnamese ? "Sao chép" : "Copy", systemImage: "doc.on.doc")
+            Label(L10n.tr("Sao chép", "Copy"), systemImage: "doc.on.doc")
         }
 
         Button {
             onEditAndResend()
         } label: {
-            Label(isVietnamese ? "Sửa & gửi lại" : "Edit & Resend", systemImage: "pencil")
+            Label(L10n.tr("Sửa & gửi lại", "Edit & Resend"), systemImage: "pencil")
         }
         .disabled(isBusy)
 
@@ -1121,13 +1089,13 @@ struct AIChatMessageRow: View {
         Button {
             onTimeTravel()
         } label: {
-            Label(isVietnamese ? "Quay lại mốc này (Time-Travel)" : "Time-Travel to Here", systemImage: "clock.arrow.circlepath")
+            Label(L10n.tr("Quay lại mốc này (Time-Travel)", "Time-Travel to Here"), systemImage: "clock.arrow.circlepath")
         }
 
         Button {
             onFork()
         } label: {
-            Label(isVietnamese ? "Rẽ nhánh hội thoại (Fork)" : "Fork Thread Here", systemImage: "arrow.triangle.branch")
+            Label(L10n.tr("Rẽ nhánh hội thoại (Fork)", "Fork Thread Here"), systemImage: "arrow.triangle.branch")
         }
     }
 
@@ -1150,21 +1118,14 @@ struct AIChatMessageRow: View {
                 )
 
                 Text(label)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
                 if let mode, mode == .plan || mode == .agent {
-                    let modeAccent = AIChatBrandingHelper.modeAccentColor(mode, theme: theme)
                     Text(AIChatBrandingHelper.modeShortPillTitle(mode))
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(modeAccent.opacity(theme.isDark ? 0.16 : 0.11))
-                        .foregroundColor(modeAccent)
-                        .clipShape(Capsule())
-                        .overlay(Capsule().stroke(modeAccent.opacity(0.28), lineWidth: 0.5))
+                        .font(.caption).foregroundColor(theme.textSecondary)
                 }
 
                 Spacer(minLength: 0)
@@ -1242,7 +1203,7 @@ struct AIChatMessageRow: View {
                 HStack(spacing: 7) {
                     if let onRetryErrorMessage {
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Thử lại" : "Retry",
+                            title: L10n.tr("Thử lại", "Retry"),
                             icon: "arrow.clockwise",
                             tone: .accent,
                             theme: theme,
@@ -1256,7 +1217,7 @@ struct AIChatMessageRow: View {
 
                     if let onOpenModelSwitcherForError {
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Đổi Model" : "Switch Model",
+                            title: L10n.tr("Đổi Model", "Switch Model"),
                             icon: "slider.horizontal.3",
                             tone: .neutral,
                             theme: theme,
@@ -1283,9 +1244,7 @@ struct AIChatMessageRow: View {
                     HStack(spacing: 6) {
                         if pendingEditsCount > 1 {
                             StudioMicroPillButton(
-                                title: isVietnamese
-                                    ? "Duyệt tất cả (\(pendingEditsCount))"
-                                    : "Accept All (\(pendingEditsCount))",
+                                title: L10n.tr("Duyệt tất cả", "Accept All") + " · \(pendingEditsCount)",
                                 icon: "checkmark",
                                 tone: .solidPositive,
                                 theme: theme,
@@ -1298,7 +1257,7 @@ struct AIChatMessageRow: View {
                             }
 
                             StudioMicroPillButton(
-                                title: isVietnamese ? "Từ chối hết" : "Reject All",
+                                title: L10n.tr("Từ chối hết", "Reject All"),
                                 icon: "xmark",
                                 tone: .destructive,
                                 theme: theme,
@@ -1310,7 +1269,7 @@ struct AIChatMessageRow: View {
                         }
 
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Review model khác" : "Cross-Model",
+                            title: L10n.tr("Review model khác", "Cross-Model"),
                             icon: "checkmark.shield",
                             tone: .custom(theme.accentSecondary),
                             theme: theme,
@@ -1347,7 +1306,7 @@ struct AIChatMessageRow: View {
 
                     let hasPending = message.proposedEdits.contains(where: { $0.state == .pending })
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Duyệt SSH test" : "Review SSH test",
+                        title: L10n.tr("Duyệt SSH test", "Review SSH test"),
                         icon: "terminal",
                         tone: .accent,
                         theme: theme,
@@ -1359,9 +1318,7 @@ struct AIChatMessageRow: View {
 
                     if hasPending {
                         Text(
-                            isVietnamese
-                                ? "Áp dụng hoặc bỏ qua diff trước khi chạy SSH test"
-                                : "Resolve pending edits before running SSH test"
+                            L10n.tr("Áp dụng hoặc bỏ qua diff trước khi chạy SSH test", "Resolve pending edits before running SSH test")
                         )
                         .font(.system(size: 11))
                         .foregroundColor(theme.textSecondary)
@@ -1379,7 +1336,7 @@ struct AIChatMessageRow: View {
             // Resume Interrupted Codex Stream
             if message.pendingCodexOperationID != nil && !message.isStreaming {
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Tiếp tục nhận phản hồi Codex" : "Resume Codex Stream",
+                    title: L10n.tr("Tiếp tục nhận phản hồi Codex", "Resume Codex Stream"),
                     icon: "arrow.clockwise",
                     tone: .accent,
                     theme: theme,
@@ -1393,7 +1350,7 @@ struct AIChatMessageRow: View {
             // Crisp 26pt Bottom Micro-Action Bar (Copy, Speak, Regenerate, More ...)
             HStack(spacing: 6) {
                 StudioMicroPillButton(
-                    title: didCopyMessage ? (isVietnamese ? "Đã chép" : "Copied") : "Copy",
+                    title: didCopyMessage ? (L10n.tr("Đã chép", "Copied")) : "Copy",
                     icon: didCopyMessage ? "checkmark" : "doc.on.doc",
                     tone: didCopyMessage ? .positive : .neutral,
                     theme: theme,
@@ -1418,7 +1375,7 @@ struct AIChatMessageRow: View {
                     tint: theme.textSecondary,
                     fill: theme.elevatedChip,
                     isDisabled: isBusy,
-                    accessibilityLabel: isVietnamese ? "Tạo lại phản hồi" : "Regenerate Response"
+                    accessibilityLabel: L10n.tr("Tạo lại phản hồi", "Regenerate Response")
                 ) {
                     onRegenerate()
                 }
@@ -1428,7 +1385,7 @@ struct AIChatMessageRow: View {
                         onTimeTravel()
                     } label: {
                         Label(
-                            isVietnamese ? "Quay lại mốc này (Time-Travel)" : "Time-Travel to Here",
+                            L10n.tr("Quay lại mốc này (Time-Travel)", "Time-Travel to Here"),
                             systemImage: "clock.arrow.circlepath"
                         )
                     }
@@ -1437,7 +1394,7 @@ struct AIChatMessageRow: View {
                         onFork()
                     } label: {
                         Label(
-                            isVietnamese ? "Rẽ nhánh hội thoại (Fork)" : "Fork Thread Here",
+                            L10n.tr("Rẽ nhánh hội thoại (Fork)", "Fork Thread Here"),
                             systemImage: "arrow.triangle.branch"
                         )
                     }
@@ -1448,7 +1405,7 @@ struct AIChatMessageRow: View {
                             onCrossModelReview(message.proposedEdits)
                         } label: {
                             Label(
-                                isVietnamese ? "Review bằng model khác" : "Cross-Model Review",
+                                L10n.tr("Review bằng model khác", "Cross-Model Review"),
                                 systemImage: "checkmark.shield"
                             )
                         }
@@ -1456,7 +1413,7 @@ struct AIChatMessageRow: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.textSecondary)
                         .frame(width: 26, height: 26)
                         .background(theme.elevatedChip)
@@ -1464,7 +1421,7 @@ struct AIChatMessageRow: View {
                         .overlay(Circle().stroke(theme.border, lineWidth: 0.5))
                         .contentShape(Circle())
                 }
-                .accessibilityLabel(isVietnamese ? "Tùy chọn khác" : "More Options")
+                .accessibilityLabel(L10n.tr("Tùy chọn khác", "More Options"))
 
                 Spacer(minLength: 0)
             }
@@ -1476,23 +1433,23 @@ struct AIChatMessageRow: View {
             Button {
                 copyMessageText()
             } label: {
-                Label(isVietnamese ? "Sao chép nội dung" : "Copy Text", systemImage: "doc.on.doc")
+                Label(L10n.tr("Sao chép nội dung", "Copy Text"), systemImage: "doc.on.doc")
             }
             Button {
                 onRegenerate()
             } label: {
-                Label(isVietnamese ? "Tạo lại" : "Regenerate", systemImage: "arrow.clockwise")
+                Label(L10n.tr("Tạo lại", "Regenerate"), systemImage: "arrow.clockwise")
             }
             .disabled(isBusy)
             Button {
                 onTimeTravel()
             } label: {
-                Label(isVietnamese ? "Quay lại mốc này" : "Time-Travel to Here", systemImage: "clock.arrow.circlepath")
+                Label(L10n.tr("Quay lại mốc này", "Time-Travel to Here"), systemImage: "clock.arrow.circlepath")
             }
             Button {
                 onFork()
             } label: {
-                Label(isVietnamese ? "Rẽ nhánh hội thoại" : "Fork Thread Here", systemImage: "arrow.triangle.branch")
+                Label(L10n.tr("Rẽ nhánh hội thoại", "Fork Thread Here"), systemImage: "arrow.triangle.branch")
             }
         }
     }
@@ -1600,7 +1557,7 @@ struct AIChatMessageRow: View {
                     .foregroundColor(theme.textPrimary)
                 Spacer()
                 if plan.isApproved {
-                    Label(isVietnamese ? "Đã duyệt" : "Approved", systemImage: "checkmark.seal.fill")
+                    Label(L10n.tr("Đã duyệt", "Approved"), systemImage: "checkmark.seal.fill")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(theme.positive)
                 }
@@ -1631,7 +1588,7 @@ struct AIChatMessageRow: View {
                             .foregroundColor(theme.warning)
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text(step.title)
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(theme.textPrimary)
                             if !step.detail.isEmpty {
                                 Text(step.detail)
@@ -1645,7 +1602,7 @@ struct AIChatMessageRow: View {
 
             HStack {
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Thực thi Plan" : "Execute Plan",
+                    title: L10n.tr("Thực thi Plan", "Execute Plan"),
                     icon: "play.fill",
                     tone: .warning,
                     theme: theme,
@@ -1689,12 +1646,12 @@ struct AIChatMessageRow: View {
                 switch edit.state {
                 case .applied:
                     HStack(spacing: 6) {
-                        Label(isVietnamese ? "Đã áp dụng" : "Applied", systemImage: "checkmark")
+                        Label(L10n.tr("Đã áp dụng", "Applied"), systemImage: "checkmark")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundColor(theme.positive)
                         if edit.checkpointID != nil || edit.previousContent != nil || !edit.existedBeforeEdit {
                             StudioMicroPillButton(
-                                title: isVietnamese ? "Hoàn tác" : "Undo",
+                                title: L10n.tr("Hoàn tác", "Undo"),
                                 icon: "arrow.uturn.backward",
                                 tone: .warning,
                                 theme: theme,
@@ -1708,7 +1665,7 @@ struct AIChatMessageRow: View {
                         }
                     }
                 case .rejected:
-                    Label(isVietnamese ? "Đã bỏ qua" : "Rejected", systemImage: "xmark")
+                    Label(L10n.tr("Đã bỏ qua", "Rejected"), systemImage: "xmark")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(theme.textSecondary)
                 case .pending:
@@ -1741,7 +1698,7 @@ struct AIChatMessageRow: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         StudioMicroPillButton(
-                            title: "Diff",
+                            title: L10n.tr("Thay đổi", "Diff"),
                             icon: "text.magnifyingglass",
                             tone: .accent,
                             theme: theme,
@@ -1751,7 +1708,7 @@ struct AIChatMessageRow: View {
                         }
 
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Áp dụng" : "Accept",
+                            title: L10n.tr("Áp dụng", "Accept"),
                             icon: "checkmark",
                             tone: .solidPositive,
                             theme: theme,
@@ -1762,7 +1719,7 @@ struct AIChatMessageRow: View {
                         }
 
                         StudioMicroPillButton(
-                            title: isVietnamese ? "Bỏ qua" : "Reject",
+                            title: L10n.tr("Bỏ qua", "Reject"),
                             icon: "xmark",
                             tone: .destructive,
                             theme: theme,

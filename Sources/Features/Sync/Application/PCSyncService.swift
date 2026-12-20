@@ -264,6 +264,21 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var previewOutboxID: UUID?
     private var previewRoot: String?
     private var previewGeneration: UInt64?
+    @Published public var showQueueBanner = UserDefaults.standard.object(forKey: "3012.sync.showQueueBanner") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showQueueBanner, forKey: "3012.sync.showQueueBanner") }
+    }
+    public var pauseWorkspaceSync: Bool {
+        get { UserDefaults.standard.bool(forKey: "3012.sync.pause." + (boundWorkspaceStorageKey ?? "")) }
+        set {
+            objectWillChange.send()
+            UserDefaults.standard.set(newValue, forKey: "3012.sync.pause." + (boundWorkspaceStorageKey ?? ""))
+            if newValue {
+                for task in debounceTasks.values { task.cancel() }
+                debounceTasks.removeAll()
+            }
+        }
+    }
+
     private var boundWorkspaceStorageKey: String?
     private var remoteWorkspaceIdentity: String?
     private var reviewOrigin: String?
@@ -336,7 +351,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         if isConnected || isConnecting {
             disconnectInternal(keepDesired: false)
             isConnecting = false
-            statusMessage = "Đã đổi Workspace — tạm ngắt PC Sync cũ để tránh ghi đè chéo dự án."
+            statusMessage = L10n.tr("Đã đổi Workspace — tạm ngắt PC Sync cũ để tránh ghi đè chéo dự án.", "Workspace changed. Previous PC sync paused to protect your files.")
             appendLog("SYS", "Đổi Workspace: giữ Outbox riêng từng project và ngắt phiên PC Sync cũ.")
         }
     }
@@ -602,7 +617,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 }
             }
             appendLog("SYS", "Đã nạp cấu hình ghép đôi PC Sync thành công.")
-            statusMessage = "Đã lưu thông số ghép đôi. Bấm Kết nối."
+            statusMessage = L10n.tr("Đã lưu thông số ghép đôi. Bấm Kết nối.", "Pairing settings saved. Tap Connect.")
             return true
         }
 
@@ -651,7 +666,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     public func connectWithQuickPIN(_ rawPin: String) async {
         let pin = rawPin.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pin.isEmpty else {
-            statusMessage = "Nhập mã PIN 6 số hiển thị trên VS Code."
+            statusMessage = L10n.tr("Nhập mã PIN 6 số hiển thị trên VS Code.", "Enter the six-digit PIN shown in VS Code.")
             return
         }
         quickPairPin = pin
@@ -675,7 +690,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         let cleanPin = quickPairPin.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !cleanPerm.isEmpty || !cleanPin.isEmpty || !cleanLAN.isEmpty || !cleanWAN.isEmpty else {
-            statusMessage = "Nhập mã PIN 6 số hoặc Khóa Vĩnh Viễn để nối PC."
+            statusMessage = L10n.tr("Nhập mã PIN 6 số hoặc Khóa Vĩnh Viễn để nối PC.", "Enter a six-digit PIN or permanent key to connect.")
             return
         }
 
@@ -683,7 +698,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         defer { isConnecting = false }
 
         if isOnWiFi && !cleanLAN.isEmpty && !effectiveAuthToken().isEmpty {
-            statusMessage = "Đang thử nối nhanh Wi-Fi LAN..."
+            statusMessage = L10n.tr("Đang thử nối nhanh Wi-Fi LAN...", "Connecting over Wi-Fi…")
             if await openDirectWebSocket(urlString: cleanLAN, mode: .wifiLAN, token: effectiveAuthToken(), timeoutSeconds: 2.2) {
                 return
             }
@@ -703,14 +718,14 @@ public final class PCSyncService: NSObject, ObservableObject {
         }
 
         if !cleanWAN.isEmpty {
-            statusMessage = "Đang kết nối qua 4G/5G Tunnel..."
+            statusMessage = L10n.tr("Đang kết nối qua 4G/5G Tunnel...", "Connecting over the mobile network…")
             if await openDirectWebSocket(urlString: cleanWAN, mode: .internet4G, token: effectiveAuthToken(), timeoutSeconds: 8.0) {
                 return
             }
         }
 
         if !isOnWiFi && !cleanLAN.isEmpty && !effectiveAuthToken().isEmpty {
-            statusMessage = "Đang thử lại URL LAN..."
+            statusMessage = L10n.tr("Đang thử lại URL LAN...", "Retrying LAN address…")
             if await openDirectWebSocket(urlString: cleanLAN, mode: .wifiLAN, token: effectiveAuthToken(), timeoutSeconds: 3.5) {
                 return
             }
@@ -723,7 +738,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         outboxPreview = []
         previewOutboxID = nil
         continuationBox.drainReviews(throwing: EditorContinuityFailure.invalid("PC Sync disconnected"))
-        statusMessage = "Không thể kết nối PC Sync. Thay đổi vẫn được lưu trong Outbox (\(outbox.count))."
+        statusMessage = L10n.tr("Không thể kết nối PC Sync. Thay đổi vẫn được lưu trong Outbox (\(outbox.count)).", "PC connection failed. Your changes are still saved in the outbox ({0}).", values: ["\(outbox.count)"])
         scheduleReconnectIfNeeded()
     }
 
@@ -731,7 +746,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         shouldStayConnected = false
         reconnectTask?.cancel()
         disconnectInternal(keepDesired: false)
-        statusMessage = "Đã ngắt kết nối PC Sync"
+        statusMessage = L10n.tr("Đã ngắt kết nối PC Sync", "PC disconnected")
         appendLog("SYS", "Người dùng đã ngắt kết nối.")
     }
 
@@ -776,7 +791,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
         let endpoint = relayWebSocketEndpoint()
         guard let url = URL(string: endpoint) else {
-            statusMessage = "Relay URL không hợp lệ: \(endpoint)"
+            statusMessage = L10n.tr("Relay URL không hợp lệ: \(endpoint)", "Invalid relay URL: {0}", values: ["\(endpoint)"])
             return false
         }
 
@@ -1044,7 +1059,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             self.activeHandshakeCompleted = true
             self.transportMode = .wifiLAN
             self.lanWebSocketURL = cleanLAN
-            self.statusMessage = "Đang đồng bộ '\(self.remoteProjectName.isEmpty ? "PC" : self.remoteProjectName)' (Wi-Fi LAN <5ms)"
+            self.statusMessage = L10n.tr("Đang đồng bộ '\(self.remoteProjectName.isEmpty ? "PC" : self.remoteProjectName)' (Wi-Fi LAN <5ms)", "Syncing {0} over Wi-Fi (under 5 ms)", values: ["\(self.remoteProjectName.isEmpty ? "PC" : self.remoteProjectName)"])
             self.appendLog("SYS", "Đã tự nâng cấp lên kết nối Wi-Fi LAN <5ms.")
             self.startReceiveLoop(for: lanTask, generation: lanGen)
             self.startPingLoop(generation: lanGen)
@@ -1069,7 +1084,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                         self.transportMode = .disconnected
                         self.isRelayRoomActive = false
                         self.isPeerOnlineInRelay = false
-                        self.statusMessage = "Mất kết nối (\(error.localizedDescription))"
+                        self.statusMessage = L10n.tr("Mất kết nối (\(error.localizedDescription))", "Connection lost ({0})", values: ["\(error.localizedDescription)"])
                         self.appendLog("ERR", "Mất kết nối WebSocket: \(error.localizedDescription)")
                         self.disconnectInternal(keepDesired: self.shouldStayConnected)
                         self.scheduleReconnectIfNeeded()
@@ -1140,12 +1155,12 @@ public final class PCSyncService: NSObject, ObservableObject {
                 let hasPC = peers.contains { ($0["role"] as? String) == "pc" }
                 if hasPC {
                     isPeerOnlineInRelay = true
-                    statusMessage = "Đang bắt tay E2EE với PC..."
+                    statusMessage = L10n.tr("Đang bắt tay E2EE với PC...", "Establishing encrypted connection to PC…")
                     sendRelayHello(generation: generation)
                 } else {
                     isPeerOnlineInRelay = false
                     transportMode = .disconnected
-                    statusMessage = "Đang chờ PC mở VS Code..."
+                    statusMessage = L10n.tr("Đang chờ PC mở VS Code...", "Waiting for VS Code on your PC…")
                     appendLog("SYS", "Đã vào phòng Relay \(relayServerURL). Chờ PC kết nối...")
                 }
                 return
@@ -1154,7 +1169,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 let role = (envelope["role"] as? String) ?? "pc"
                 if role == "pc" {
                     isPeerOnlineInRelay = true
-                    statusMessage = "PC vừa online -> Đang bắt tay E2EE..."
+                    statusMessage = L10n.tr("PC vừa online -> Đang bắt tay E2EE...", "PC online. Establishing encrypted connection…")
                     appendLog("SYS", "PC vừa tham gia Relay room -> gửi hello...")
                     sendRelayHello(generation: generation)
                 }
@@ -1178,14 +1193,14 @@ public final class PCSyncService: NSObject, ObservableObject {
                     isPeerOnlineInRelay = false
                     activeHandshakeCompleted = false
                     transportMode = .disconnected
-                    statusMessage = "PC đã tạm ngắt -> Đang chờ PC mở VS Code lại..."
+                    statusMessage = L10n.tr("PC đã tạm ngắt -> Đang chờ PC mở VS Code lại...", "Disconnected. Waiting for VS Code to reopen…")
                     appendLog("SYS", "PC rời khỏi phòng đồng bộ (Outbox vẫn giữ chỉnh sửa).")
                 }
                 return
 
             case "relay_error":
                 let errMsg = (envelope["message"] as? String) ?? "Relay error"
-                statusMessage = "Relay báo lỗi: \(errMsg)"
+                statusMessage = L10n.tr("Relay báo lỗi: \(errMsg)", "Relay error: {0}", values: ["\(errMsg)"])
                 appendLog("ERR", errMsg)
                 disconnectInternal(keepDesired: false)
                 return
@@ -1336,7 +1351,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
         case "error":
             let errText = (obj["message"] as? String) ?? "Authentication or protocol error"
-            statusMessage = "PC báo lỗi: \(errText)"
+            statusMessage = L10n.tr("PC báo lỗi: \(errText)", "PC error: {0}", values: ["\(errText)"])
             appendLog("ERR", errText)
             if errText.lowercased().contains("token")
                 || errText.lowercased().contains("unauthorized")
@@ -1404,14 +1419,14 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     // MARK: - Outbound Sync (Mobile -> PC with 250ms debounce & offline Outbox)
     public func handleWorkspaceMutation(_ event: WorkspaceMutationEvent) {
-        guard autoSyncEdits, (isConnected || hasActivePairedPC) else { return }
+        guard autoSyncEdits, !pauseWorkspaceSync, (isConnected || hasActivePairedPC) else { return }
         switch event {
         case .upsertFile(let rel, let content):
             let key = "upsert::\(rel)"
             debounceTasks[key]?.cancel()
             debounceTasks[key] = Task { [weak self] () -> Void in
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled, let self, self.autoSyncEdits, (self.isConnected || self.hasActivePairedPC) else { return }
+                guard !Task.isCancelled, let self, self.autoSyncEdits, !self.pauseWorkspaceSync, (self.isConnected || self.hasActivePairedPC) else { return }
                 let item = SyncOutboxItem(
                     kind: "upsert",
                     path: rel,
@@ -1485,12 +1500,18 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func pushFullWorkspaceToPC() async {
-        guard isConnected, let workspaceManager, workspaceManager.saveAllTabs() else { return }
-        let files = workspaceManager.collectAllSyncableTextFiles()
+        guard isConnected, let workspaceManager, await workspaceManager.saveAllTabsAsync() else { return }
+        let epoch = workspaceManager.projectEpoch
+        let connection = connectionGeneration
+        let files = await workspaceManager.collectAllSyncableTextFiles()
+        guard !Task.isCancelled, connection == connectionGeneration, isConnected,
+              self.workspaceManager === workspaceManager, epoch == workspaceManager.projectEpoch else { return }
         for path in files.keys.sorted() {
+            guard !Task.isCancelled, connection == connectionGeneration, isConnected,
+                  self.workspaceManager === workspaceManager, epoch == workspaceManager.projectEpoch else { return }
             await enqueueOrSend(SyncOutboxItem(kind: "upsert", path: path, oldPath: nil, content: files[path], isDir: false))
         }
-        statusMessage = "Đã xếp hàng; mở Xem trước Outbox để duyệt trước khi ghi lên PC."
+        statusMessage = L10n.tr("Đã xếp hàng; mở Xem trước Outbox để duyệt trước khi ghi lên PC.", "Queued. Review the outbox before sending changes to the PC.")
     }
 
     public func executeCommandOnPC(_ command: String, timeoutSeconds: TimeInterval = 35) async -> (exitCode: Int, output: String) {
@@ -1557,7 +1578,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         outbox.append(item)
         guard outbox.count <= 512, outbox.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 else {
             outbox = previous
-            statusMessage = "Outbox vượt 8 MiB/512 mục; file local vẫn giữ nguyên. Duyệt bớt hàng đợi trước."
+            statusMessage = L10n.tr("Outbox vượt 8 MiB/512 mục; file local vẫn giữ nguyên. Duyệt bớt hàng đợi trước.", "Outbox exceeds 8 MiB or 512 items. Local files are safe. Review the queue first.")
             return
         }
         saveOutboxToDisk()
@@ -1565,7 +1586,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func flushOutbox() async {
-        statusMessage = "Mở Xem trước Outbox để duyệt từng thay đổi. Không tự ghi đè PC."
+        statusMessage = L10n.tr("Mở Xem trước Outbox để duyệt từng thay đổi. Không tự ghi đè PC.", "Review each change in the outbox. PC files will not be overwritten automatically.")
     }
 
     public func clearOutbox() {
@@ -1614,7 +1635,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             guard combined.count <= 512, combined.reduce(0, { $0 + ($1.content?.utf8.count ?? 0) }) <= 8 * 1024 * 1024 else { throw EditorContinuityFailure.limit }
             outbox = combined
             saveOutboxToDisk()
-            statusMessage = "Đã nhập Outbox cũ vào project này để xem trước; chưa gửi PC."
+            statusMessage = L10n.tr("Đã nhập Outbox cũ vào project này để xem trước; chưa gửi PC.", "Previous outbox imported for review. Nothing sent yet.")
         } catch { statusMessage = error.localizedDescription }
     }
 
@@ -1686,14 +1707,14 @@ public final class PCSyncService: NSObject, ObservableObject {
             previewOutboxID = id
             previewRoot = root
             previewGeneration = generation
-            statusMessage = "Đã lấy bản PC để so sánh. Chỉ ghi khi bạn xác nhận; PC sẽ kiểm tra lại phiên bản."
+            statusMessage = L10n.tr("Đã lấy bản PC để so sánh. Chỉ ghi khi bạn xác nhận; PC sẽ kiểm tra lại phiên bản.", "PC version loaded for comparison. Changes require confirmation and another version check.")
         } catch { statusMessage = error.localizedDescription }
     }
 
     func sendReviewedOutgoing(_ id: UUID) async {
         guard !reviewBusy, previewOutboxID == id, previewGeneration == connectionGeneration,
               let root = previewRoot, let item = outbox.first(where: { $0.id == id }),
-              let manager = workspaceManager else { statusMessage = "Xem trước thay đổi này trước khi gửi."; return }
+              let manager = workspaceManager else { statusMessage = L10n.tr("Xem trước thay đổi này trước khi gửi.", "Preview this change before sending."); return }
         reviewBusy = true
         defer { reviewBusy = false }
         let generation = connectionGeneration
@@ -1729,7 +1750,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             previewOutboxID = nil
             outboxPreview = []
             syncedFilesCount += 1
-            statusMessage = "PC đã xác nhận áp dụng \(item.path)."
+            statusMessage = L10n.tr("PC đã xác nhận áp dụng \(item.path).", "PC confirmed applying {0}.", values: ["\(item.path)"])
             appendLog("OUT", "PC xác nhận \(item.kind): \(item.path)")
         } catch {
             previewOutboxID = nil
@@ -1834,7 +1855,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             }
             try JSONEncoder().encode(outbox).write(to: outboxFileURL, options: .atomic)
         }
-        catch { statusMessage = "Không lưu được Outbox: " + error.localizedDescription }
+        catch { statusMessage = L10n.tr("Không lưu được Outbox: ", "Unable to save outbox: ") + error.localizedDescription }
     }
 
     private func loadOutboxFromDisk() {
@@ -1856,7 +1877,7 @@ public final class PCSyncService: NSObject, ObservableObject {
                 outbox = items
             } else {
                 outboxNeedsPreservation = true
-                statusMessage = "Outbox cũ không đọc được; giữ bản sao file hỏng trước lần ghi tiếp theo."
+                statusMessage = L10n.tr("Outbox cũ không đọc được; giữ bản sao file hỏng trước lần ghi tiếp theo.", "Old outbox unreadable. A backup will be kept before the next write.")
             }
         }
         pendingOutboxCount = outbox.count

@@ -62,8 +62,8 @@ extension ProductivityAndTourSheet {
                                 Image(systemName: "folder.badge.plus")
                             }
                             Text(isSandboxReady
-                                 ? L10n.tr("Làm mới \(OnboardingTourCore.demoFolderName)", "Refresh \(OnboardingTourCore.demoFolderName)")
-                                 : L10n.tr("Tạo Sandbox \(OnboardingTourCore.demoFolderName)", "Create \(OnboardingTourCore.demoFolderName) Sandbox"))
+                                 ? L10n.tr("Làm mới \(OnboardingTourCore.demoFolderName)", "Refresh {0}", values: ["\(OnboardingTourCore.demoFolderName)"])
+                                 : L10n.tr("Tạo Sandbox \(OnboardingTourCore.demoFolderName)", "Create {0} Sandbox", values: ["\(OnboardingTourCore.demoFolderName)"]))
                         }
                         .disabled(isCreatingSandbox || workspace.isApplyingAgentCheckpoint)
                     }
@@ -73,7 +73,7 @@ extension ProductivityAndTourSheet {
                             .font(.system(size: 11))
                             .foregroundColor(isSandboxReady ? .green : .secondary)
                         Text(isSandboxReady
-                             ? L10n.tr("Đã sẵn sàng 4 tệp mẫu trong \(OnboardingTourCore.demoFolderName)/", "4 starter files ready inside \(OnboardingTourCore.demoFolderName)/")
+                             ? L10n.tr("Đã sẵn sàng 4 tệp mẫu trong \(OnboardingTourCore.demoFolderName)/", "4 starter files ready inside {0}/", values: ["\(OnboardingTourCore.demoFolderName)"])
                              : L10n.tr("Ghi nguyên tử qua ProjectAgent Checkpoint (4 tệp mẫu).", "Writes 4 starter files atomically via ProjectAgent Checkpoint."))
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)

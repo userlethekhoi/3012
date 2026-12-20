@@ -254,6 +254,10 @@ public final class LocalDaemonService: ObservableObject {
 
     // MARK: - Best-Effort Background Keep-Alive (delegated to shared AudioKeepAliveCoordinator)
     public func syncKeepAliveState() {
+        DaemonNotifications.update(self)
+        if runningJobsCount == 0 || !keepTerminalAliveInBackground {
+            endTransientBackgroundAssertion()
+        }
         let shouldStayAlive = runningJobsCount > 0 && keepTerminalAliveInBackground
         isKeepAliveActive = AudioKeepAliveCoordinator.shared.setDaemonKeepAlive(shouldStayAlive)
         if isKeepAliveActive {
@@ -317,6 +321,7 @@ public final class LocalDaemonService: ObservableObject {
         observerBag.add(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                DaemonNotifications.update(self)
                 if self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
                     self.beginTransientBackgroundAssertion()
                     AudioKeepAliveCoordinator.shared.ensurePlayingIfRequested()
@@ -345,6 +350,7 @@ public final class LocalDaemonService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.backgroundTaskID == expiredTaskID else { return }
                 self.backgroundTaskID = .invalid
+                DaemonNotifications.update(self, expiring: true)
             }
         }
         box.set(taskID)
@@ -1595,10 +1601,13 @@ public final class LocalDaemonService: ObservableObject {
         }
         var pollDelay = Math.max(400, Number(intervalMs) || 1200);
         var selfBot = this;
+        var failures = 0;
         async function pollStep() {
           if (!selfBot._running) return;
           try {
             var updates = await selfBot.api('getUpdates', { offset: selfBot.offset, timeout: 20 });
+            if (!selfBot._running) return;
+            failures = 0;
             for (var i = 0; i < updates.length; i++) {
               var upd = updates[i];
               selfBot.offset = upd.update_id + 1;
@@ -1617,10 +1626,11 @@ public final class LocalDaemonService: ObservableObject {
               }
             }
           } catch (err) {
+            failures = Math.min(6, failures + 1);
             console.warn('[TelegramBot] Poll retry:', err && err.message ? err.message : String(err));
           }
           if (selfBot._running) {
-            setTimeout(pollStep, pollDelay);
+            setTimeout(pollStep, failures ? Math.max(pollDelay, Math.min(30000, 1000 * Math.pow(2, failures - 1))) : pollDelay);
           }
         }
         pollStep();

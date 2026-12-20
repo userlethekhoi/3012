@@ -9,7 +9,7 @@ extension AIProviderProfileEditor {
 
         Section {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Endpoint URL (POST)")
+                Text(L10n.tr("URL điểm cuối (POST)", "Endpoint URL (POST)"))
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.secondary)
                 TextField("https://api.example.com/v1/chat/completions", text: cfg.endpointURL)
@@ -27,7 +27,7 @@ extension AIProviderProfileEditor {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.down.doc")
-                        Text("Import cURL / HTTP")
+                        Text(L10n.tr("Nhập cURL / HTTP", "Import cURL / HTTP"))
                     }
                 }
 
@@ -37,15 +37,15 @@ extension AIProviderProfileEditor {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "play.fill")
-                        Text("Test & Inspect")
+                        Text(L10n.tr("Thử và kiểm tra", "Test & Inspect"))
                     }
                 }
             }
             .padding(.vertical, 2)
         } header: {
-            Text("Custom POST Endpoint")
+            Text(L10n.tr("Điểm cuối POST tùy chỉnh", "Custom POST Endpoint"))
         } footer: {
-            Text("Tự cấu hình trực tiếp request POST của bạn (URL, Header, Body JSON). 3012 chỉ gửi đúng thông tin bạn cấu hình và dùng User-Agent trung thực, không giả mạo ứng dụng khác.")
+            Text(L10n.tr("Tự cấu hình trực tiếp request POST của bạn (URL, Header, Body JSON). 3012 chỉ gửi đúng thông tin bạn cấu hình và dùng User-Agent trung thực, không giả mạo ứng dụng khác.", "Configure the POST request URL, headers and JSON body. 3012 sends only the configured data and identifies itself honestly in the User-Agent header."))
         }
 
         Section {
@@ -54,7 +54,7 @@ extension AIProviderProfileEditor {
                     HStack(spacing: 8) {
                         Toggle("", isOn: headerBoolBinding(cfg, id: header.id, keyPath: \.isEnabled))
                             .labelsHidden()
-                        TextField("Header Name (vd: Authorization)", text: headerStringBinding(cfg, id: header.id, keyPath: \.key))
+                        TextField(L10n.tr("Header Name (vd: Authorization)", "Header name (e.g. Authorization)"), text: headerStringBinding(cfg, id: header.id, keyPath: \.key))
                             .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
@@ -83,12 +83,12 @@ extension AIProviderProfileEditor {
                     }
 
                     if header.isSecret {
-                        SecureField("Secret Value (lưu trong Keychain)", text: headerStringBinding(cfg, id: header.id, keyPath: \.value))
+                        SecureField(L10n.tr("Secret Value (lưu trong Keychain)", "Secret value (stored in Keychain)"), text: headerStringBinding(cfg, id: header.id, keyPath: \.value))
                             .font(.system(size: 12, design: .monospaced))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                     } else {
-                        TextField("Value (hỗ trợ {{api_key}})", text: headerStringBinding(cfg, id: header.id, keyPath: \.value))
+                        TextField(L10n.tr("Value (hỗ trợ {{api_key}})", "Value (supports {{api_key}})"), text: headerStringBinding(cfg, id: header.id, keyPath: \.value))
                             .font(.system(size: 12, design: .monospaced))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
@@ -105,7 +105,7 @@ extension AIProviderProfileEditor {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")
-                        Text("Thêm Header")
+                        Text(L10n.tr("Thêm Header", "Add header"))
                     }
                 }
 
@@ -114,14 +114,14 @@ extension AIProviderProfileEditor {
                 if cfg.wrappedValue.headers.contains(where: { $0.isSecret }) {
                     HStack(spacing: 4) {
                         Image(systemName: "lock.shield")
-                        Text("Secret lưu Keychain")
+                        Text(L10n.tr("Secret lưu Keychain", "Store secret in Keychain"))
                     }
                     .font(.caption2)
                     .foregroundColor(.green)
                 }
             }
         } header: {
-            Text("Headers HTTP")
+            Text(L10n.tr("Headers HTTP", "HTTP headers"))
         }
 
         Section {
@@ -144,18 +144,18 @@ extension AIProviderProfileEditor {
                             updated.selectionMode = .fixed
                             p.wrappedValue = updated
                         }
-                        templateNotice = "Đã tự gắn biến {{...}} vào JSON Body."
+                        templateNotice = L10n.tr("Đã tự gắn biến {{...}} vào JSON Body.", "Variables {{...}} were added to the JSON body.")
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "curlybraces")
-                            Text("Tự gắn biến {{...}}")
+                            Text(L10n.tr("Tự gắn biến {{...}}", "Insert variables {{...}}"))
                         }
                     }
 
                     ForEach(templateTokens, id: \.self) { token in
                         IDEPillButton(prominence: .secondary, tint: .accentColor) {
                             UIPasteboard.general.string = token
-                            templateNotice = "Đã copy \(token) — chạm vào Body để dán."
+                            templateNotice = L10n.tr("Đã copy \(token) — chạm vào Body để dán.", "Copied {0}. Tap the body to paste.", values: ["\(token)"])
                         } label: {
                             Text(token)
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -189,37 +189,37 @@ extension AIProviderProfileEditor {
                     var copy = cfg.wrappedValue
                     copy.bodyTemplate = AICustomPostConfig.defaultBodyTemplate
                     cfg.wrappedValue = copy
-                    templateNotice = "Đã khôi phục Body JSON mặc định."
+                    templateNotice = L10n.tr("Đã khôi phục Body JSON mặc định.", "Restored the default JSON body.")
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.uturn.backward")
-                        Text("Mẫu mặc định")
+                        Text(L10n.tr("Mẫu mặc định", "Default template"))
                     }
                 }
                 Spacer()
             }
         } header: {
-            Text("Body JSON Template")
+            Text(L10n.tr("Body JSON Template", "JSON body template"))
         } footer: {
-            Text("Chạm 'Tự gắn biến' để tự đổi model/messages/input/contents/stream thành placeholder động, hoặc chạm từng biến để copy.")
+            Text(L10n.tr("Chạm 'Tự gắn biến' để tự đổi model/messages/input/contents/stream thành placeholder động, hoặc chạm từng biến để copy.", "Use automatic variables to replace model/messages/input/contents/stream with placeholders, or tap a variable to copy it."))
         }
 
         Section {
-            TextField("Model ID mặc định (khi trống)", text: manualModelBinding(p))
+            TextField(L10n.tr("Model ID mặc định (khi trống)", "Default model ID when empty"), text: manualModelBinding(p))
                 .font(.system(size: 13, design: .monospaced))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-            TextField("Default Model fallback", text: cfg.defaultModel)
+            TextField(L10n.tr("Default Model fallback", "Fallback model"), text: cfg.defaultModel)
                 .font(.system(size: 12.5, design: .monospaced))
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
 
-            Toggle("Server-Sent Events (SSE Streaming)", isOn: cfg.useSSEResponse)
-            Toggle("Cho phép gửi dù chưa điền Model ID", isOn: cfg.allowEmptyModel)
+            Toggle(L10n.tr("Server-Sent Events (SSE Streaming)", "Server-sent events (SSE)"), isOn: cfg.useSSEResponse)
+            Toggle(L10n.tr("Cho phép gửi dù chưa điền Model ID", "Allow sending without a model ID"), isOn: cfg.allowEmptyModel)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Stream Delta Path")
+                Text(L10n.tr("Đường dẫn phần dữ liệu mới khi truyền liên tục", "Stream Delta Path"))
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 TextField("choices.0.delta.content", text: cfg.streamDeltaPath)
@@ -229,7 +229,7 @@ extension AIProviderProfileEditor {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Fallback Delta Path")
+                Text(L10n.tr("Đường dẫn dự phòng", "Fallback Delta Path"))
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 TextField("delta", text: cfg.streamEventTextFallback)
@@ -239,7 +239,7 @@ extension AIProviderProfileEditor {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Non-stream Response Path")
+                Text(L10n.tr("Đường dẫn phản hồi thông thường", "Non-stream Response Path"))
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 TextField("choices.0.message.content", text: cfg.responsePath)
@@ -248,9 +248,9 @@ extension AIProviderProfileEditor {
                     .textInputAutocapitalization(.never)
             }
         } header: {
-            Text("Phân tích Response & Streaming")
+            Text(L10n.tr("Phân tích Response & Streaming", "Response and streaming"))
         } footer: {
-            Text("Đường dẫn dot-path ngăn cách bằng dấu chấm, ví dụ: choices.0.delta.content, output_text, candidates.0.content.parts.0.text, hoặc content.0.text.")
+            Text(L10n.tr("Đường dẫn dot-path ngăn cách bằng dấu chấm, ví dụ: choices.0.delta.content, output_text, candidates.0.content.parts.0.text, hoặc content.0.text.", "Separate path components with dots. Examples: choices.0.delta.content, output_text, candidates.0.content.parts.0.text, content.0.text."))
         }
     }
 }

@@ -15,7 +15,7 @@ struct CodexAccountMetadata: Codable, Equatable {
         case "enterprise", "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based": return "ChatGPT Enterprise"
         case "edu", "edu_plus", "edu_pro": return "ChatGPT Edu"
         case .some(let value): return value
-        case nil: return "Chưa xác định / Unknown"
+        case nil: return localizedCodexAccountCore("Chưa xác định", "Unknown")
         }
     }
 }
@@ -107,4 +107,13 @@ enum CodexAccountProtocol {
         }
         return String(decoding: current.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
     }
+}
+
+// The standalone core test target compiles this file without the app's UI catalog.
+private func localizedCodexAccountCore(_ vi: String, _ en: String, values: [String] = []) -> String {
+    #if os(iOS)
+    return L10n.tr(vi, en, values: values)
+    #else
+    return vi
+    #endif
 }

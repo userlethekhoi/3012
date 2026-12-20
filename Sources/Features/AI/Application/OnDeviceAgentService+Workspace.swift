@@ -225,15 +225,34 @@ extension OnDeviceAgentService {
         editedPaths: [String],
         workspace: WorkspaceManager,
         includeRuntimeSignals: Bool = false
-    ) -> [String] {
+    ) -> AgentWorkReview.Verification {
+        var review = AgentWorkReview.Verification()
         var errors: [String] = []
-        for rel in editedPaths.prefix(10) {
-            guard let target = resolveSafeFile(rel, workspace: workspace),
-                  let content = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
+        var remaining = 2 * 1024 * 1024
+        for rel in editedPaths {
+            guard review.checked < 24, errors.count < 25, remaining > 0 else {
+                review.skipped.append(rel)
                 continue
             }
+            guard let target = resolveSafeFile(rel, workspace: workspace),
+                  let content = readLiveText(url: target.url, workspace: workspace, maxBytes: min(remaining,512 * 1024)),
+                  content.utf8.count <= remaining else {
+                review.skipped.append(rel)
+                continue
+            }
+            remaining -= content.utf8.count
+            review.checked += 1
             let ext = target.url.pathExtension.lowercased()
-            if ext == "plist" {
+            if !["md","txt","rst"].contains(ext), let line = AgentWorkReview.unresolvedConflict(content) {
+                errors.append("\(target.rel):\(line):1 [error] Unresolved merge conflict. Inspect both sides before changing.")
+            }
+            if ext == "json" {
+                do {
+                    _ = try JSONSerialization.jsonObject(with: Data(content.utf8), options:[.fragmentsAllowed])
+                } catch {
+                    errors.append("\(target.rel) [error] Invalid JSON: \(error.localizedDescription)")
+                }
+            } else if ext == "plist" {
                 if let data = content.data(using: .utf8) {
                     do {
                         _ = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
@@ -258,7 +277,6 @@ extension OnDeviceAgentService {
                     if errors.count >= 25 { break }
                 }
             }
-            if errors.count >= 25 { break }
         }
         if includeRuntimeSignals && errors.count < 25 {
             if let live = Self.livePreviewTelemetryProvider?(), live.isRunning {
@@ -281,6 +299,7 @@ extension OnDeviceAgentService {
                 }
             }
         }
-        return errors
+        review.errors = errors
+        return review
     }
 }

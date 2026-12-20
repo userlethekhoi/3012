@@ -62,11 +62,25 @@ public final class WorkspaceManager: ObservableObject {
         return false
     }
 
-    static let ignoredStatusNames: Set<String> = [".git", ".3012", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".theos", "node_modules", ".build", "DerivedData", "__pycache__"]
-    func tracksStatus(for path: String) -> Bool {
+    nonisolated static let ignoredStatusNames: Set<String> = [".git", ".3012", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".theos", "node_modules", ".build", "DerivedData", "__pycache__"]
+    func tracksStatus(for path: String) -> Bool { Self.tracksStatus(for: path) }
+    nonisolated static func tracksStatus(for path: String) -> Bool {
         !path.split(separator: "/").contains { Self.ignoredStatusNames.contains(String($0)) }
     }
+    @Published var isScanningTree = false
+    @Published var isSearchingFiles = false
+    @Published var isReplacingFiles = false
+    var treeTask: Task<Void, Never>?
+    var statusTask: Task<Void, Never>?
+    var statusEdits: [String: WorkspaceFileDiffStatus] = [:]
+    var searchTask: Task<Void, Never>?
+    var folderRequest: UInt64 = 0
+    @Published var isPreparingFolder = false
+    var projectEpoch: UInt64 = 0
+    var pendingEntry = false
+    var baselineLoad: BaselineLoad?
     var baselineSnapshots: [String: String] = [:]
+    var saveTickets: [URL: UUID] = [:]
     var pendingAutoSaves: [URL: Task<Void, Never>] = [:]
     var deletedGhostContents: [String: String] = [:]
     var externalMirroredFolderURL: URL? = nil
@@ -127,8 +141,7 @@ public final class WorkspaceManager: ObservableObject {
         bootstrapDefaultWorkspaceIfNeeded(at: defaultWorkspace)
         if !restoreLastEditorSession() {
             loadOrInitializeBaseline(at: defaultWorkspace)
-            reloadTree()
-            openPreferredEntryFile()
+            reloadTree(openEntry: true)
         }
         refreshAvailableWorkspaces()
         continuityReady = true
@@ -196,35 +209,35 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
-    func isArchiveOrBinaryExtension(_ ext: String) -> Bool {
+    func isArchiveOrBinaryExtension(_ ext: String) -> Bool { Self.isArchiveOrBinaryExtension(ext) }
+    nonisolated static func isArchiveOrBinaryExtension(_ ext: String) -> Bool {
         [
             "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
             "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "woff", "woff2", "ttf", "otf",
             "mp3", "mp4", "mov", "sqlite", "db",
             "p12", "pfx", "cer", "crt", "der", "p8", "key", "mobileprovision", "provisionprofile",
-            "keystore", "jks", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
+            "3105", "keystore", "jks", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
         ].contains(ext)
     }
 
     func persistTabContentIfTextFile(_ tab: OpenTab, emitSync: Bool = true) -> Bool {
+        prepareBaselineForMutation()
         guard !tab.isReadOnlyLargeFile else { return true }
         let ext = tab.fileURL.pathExtension.lowercased()
         guard !isArchiveOrBinaryExtension(ext) else { return !tab.isDirty }
         do {
             if tab.requiresDiskReview { throw EditorContinuityFailure.stale }
-            if tab.isRecoveredDraft {
-                try TextFileTransaction.validate(at: tab.fileURL, expected: tab.recoveryDiskBaseline, buffer: nil, savedBuffer: nil)
+            let expected = tab.isRecoveredDraft ? tab.recoveryDiskBaseline : tab.savedContent
+            _ = try TextFileTransaction.checkedRevision(at: tab.fileURL, expected: expected) {
+                Self.readTextWithEncodingFallback(from: $0, maxBytes: max(Self.maxEditableFileBytes, expected?.utf8.count ?? 0))
             }
             try TextFileTransaction.write(tab.content, to: tab.fileURL)
             try syncFileChangeBackToExternalMirror(localFileURL: tab.fileURL, content: tab.content)
         } catch {
-            if tab.isRecoveredDraft, !tab.requiresDiskReview {
-                stageRecoveryReview(tab)
-                if let index = openTabs.firstIndex(where: { $0.id == tab.id }) { openTabs[index].requiresDiskReview = true }
-            }
-            reportSaveError(error, at: tab.fileURL)
+            handleEditorSaveFailure(error, tab: tab)
             return false
         }
+        saveTickets[tab.id] = nil
         if emitSync && !suppressOutboundSyncEvents,
            let rel = relativePathIfInsideRoot(tab.fileURL) {
             onWorkspaceMutation?(.upsertFile(relativePath: rel, content: tab.content))
@@ -376,18 +389,73 @@ public final class WorkspaceManager: ObservableObject {
         try? readmeSample.write(to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
     }
 
-    public func reloadTree() {
-        fileTree = buildNodes(at: rootURL)
-        recomputeAllFileStatuses()
+    public func reloadTree() { reloadTree(openEntry: false) }
+
+    func reloadTree(openEntry: Bool) {
+        pendingEntry = pendingEntry || openEntry
+        treeTask?.cancel()
+        statusTask?.cancel()
+        statusTask = nil
+        statusEdits.removeAll()
+        if !isScanningTree { isScanningTree = true }
+        let root = rootURL
+        let load = baselineLoad
+        treeTask = Task { @MainActor [weak self] in
+            if let load { await load.ready() }
+            guard let self, !Task.isCancelled, self.rootURL == root else { return }
+            self.prepareBaselineForMutation()
+            let baseline = self.baselineSnapshots
+            let deleted = self.deletedGhostContents
+            let worker = Task.detached(priority: .userInitiated) {
+                Self.buildNodes(at: root, rootURL: root, baselineSnapshots: baseline, deletedGhostContents: deleted)
+            }
+            let nodes = await withTaskCancellationHandler(operation: {
+                await worker.value
+            }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, self.rootURL == root else { return }
+            self.fileTree = nodes
+            self.treeTask = nil
+            self.isScanningTree = false
+            if self.pendingEntry && self.openTabs.isEmpty && self.activeTabID == nil {
+                self.openPreferredEntryFile()
+            }
+            self.pendingEntry = false
+            self.recomputeAllFileStatuses()
+        }
     }
 
-    func buildNodes(at directory: URL) -> [FileNode] {
+    // Consumers that need the refreshed tree also follow a replacement scan in the same workspace.
+    func waitForTree() async -> Bool {
+        let epoch = projectEpoch
+        while let task = treeTask {
+            await task.value
+            guard !Task.isCancelled, projectEpoch == epoch else { return false }
+        }
+        return !Task.isCancelled && projectEpoch == epoch
+    }
+
+    nonisolated static func buildNodes(at directory: URL, rootURL: URL,
+                                       baselineSnapshots: [String: String], deletedGhostContents: [String: String]) -> [FileNode] {
+        // Index deleted entries once per scan, including deletions beyond the visible node budget.
+        var ghosts: [String: [URL]] = [:]
+        var missing = Set(deletedGhostContents.keys)
+        for rel in baselineSnapshots.keys where !missing.contains(rel) {
+            if Task.isCancelled { return [] }
+            if !FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(rel).path) {
+                missing.insert(rel)
+            }
+        }
+        for rel in missing {
+            if Task.isCancelled { return [] }
+            let url = rootURL.appendingPathComponent(rel)
+            ghosts[canonicalPath(url.deletingLastPathComponent()), default: []].append(url)
+        }
         var remainingBudget = 2500
-        return buildNodes(at: directory, depth: 0, remainingBudget: &remainingBudget)
+        return buildNodes(at: directory, depth: 0, remainingBudget: &remainingBudget, ghosts: ghosts)
     }
 
-    func buildNodes(at directory: URL, depth: Int, remainingBudget: inout Int) -> [FileNode] {
-        guard depth <= 10, remainingBudget > 0 else { return [] }
+    nonisolated private static func buildNodes(at directory: URL, depth: Int, remainingBudget: inout Int, ghosts: [String: [URL]]) -> [FileNode] {
+        guard !Task.isCancelled, depth <= 10, remainingBudget > 0 else { return [] }
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(
             at: directory,
@@ -407,6 +475,7 @@ public final class WorkspaceManager: ObservableObject {
         var existingNamesLower = Set<String>()
 
         for url in items {
+            if Task.isCancelled { return [] }
             if remainingBudget <= 0 { break }
             let name = url.lastPathComponent
             if ignoredNames.contains(name) { continue }
@@ -417,7 +486,7 @@ public final class WorkspaceManager: ObservableObject {
             let isSym = (vals?.isSymbolicLink ?? false) || Self.isSymbolicLinkViaLstat(url.path)
             if isSym { continue }
             if isDir {
-                let children = depth < 10 ? buildNodes(at: url, depth: depth + 1, remainingBudget: &remainingBudget) : []
+                let children = depth < 10 ? buildNodes(at: url, depth: depth + 1, remainingBudget: &remainingBudget, ghosts: ghosts) : []
                 dirs.append(FileNode(url: url, isDirectory: true, children: children))
             } else {
                 files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
@@ -425,16 +494,8 @@ public final class WorkspaceManager: ObservableObject {
         }
 
         // Inject recently deleted / baseline-deleted files belonging to this exact folder so they show in Red ("D")
-        let dirCanonicalPath = canonicalPath(directory)
-        let allDeletedRelPaths = Set(deletedGhostContents.keys).union(
-            baselineSnapshots.keys.filter { rel in
-                !fm.fileExists(atPath: rootURL.appendingPathComponent(rel).path)
-            }
-        )
-        for rel in allDeletedRelPaths {
-            let deletedURL = rootURL.appendingPathComponent(rel)
-            let parentPath = canonicalPath(deletedURL.deletingLastPathComponent())
-            if parentPath == dirCanonicalPath && !existingNamesLower.contains(deletedURL.lastPathComponent.lowercased()) {
+        for deletedURL in ghosts[canonicalPath(directory)] ?? [] {
+            if !existingNamesLower.contains(deletedURL.lastPathComponent.lowercased()) {
                 files.append(FileNode(url: deletedURL, isDirectory: false, isDeletedGhost: true, children: nil))
             }
         }

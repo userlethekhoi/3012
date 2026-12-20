@@ -201,15 +201,13 @@ extension DebugTestOpsSheet {
               !isDir.boolValue else {
             errorNotice = L10n.tr(
                 "Không thể nhảy tới vị trí ngoài workspace, thư mục, symlink hoặc tệp nhạy cảm: \(trimmed)",
-                "Refused to jump to a directory, path outside the workspace, symbolic link, or sensitive file: \(trimmed)"
-            )
+                "Refused to jump to a directory, path outside the workspace, symbolic link, or sensitive file: {0}", values: ["\(trimmed)"])
             return
         }
         let targetLine = max(1, line)
         actionNotice = L10n.tr(
             "Đã nhảy tới \(validated.relativePath):\(targetLine)",
-            "Jumped to \(validated.relativePath):\(targetLine)"
-        )
+            "Jumped to {0}:{1}", values: ["\(validated.relativePath)", "\(targetLine)"])
         if let onJumpToLocation {
             onJumpToLocation(validated.relativePath, targetLine)
             dismiss()

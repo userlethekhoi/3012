@@ -42,7 +42,7 @@ struct ConnectionsHubSheet: View {
                             HStack(spacing: 10) {
                                 statusDot(color: st == "running" || st == "queued" ? .orange : .blue)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("VPS Agent • \(st)")
+                                    Text(L10n.tr("Trợ lý VPS • \(st)", "VPS Agent • {0}", values: ["\(st)"]))
                                         .font(.system(size: 13, weight: .semibold))
                                     Text(vpsJob.goal)
                                         .font(.caption)
@@ -89,7 +89,7 @@ struct ConnectionsHubSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(preferences.tr("Thay đổi đồng bộ chờ duyệt", "Pending Sync Reviews"))
                                         .font(.system(size: 13, weight: .semibold))
-                                    Text("Incoming: \(workspace.syncReviews.count) • Outbox: \(pcSyncService.pendingOutboxCount)")
+                                    Text(L10n.tr("Nhận: \(workspace.syncReviews.count) • Gửi: \(pcSyncService.pendingOutboxCount)", "Incoming: {0} • Outbox: {1}", values: ["\(workspace.syncReviews.count)", "\(pcSyncService.pendingOutboxCount)"]))
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
@@ -141,7 +141,7 @@ struct ConnectionsHubSheet: View {
                             } else {
                                 Text(preferences.tr("Chưa kết nối VPS", "Not Connected"))
                                     .font(.system(size: 13, weight: .semibold))
-                                Text(preferences.tr("Đã lưu \(sshService.savedProfiles.count) hồ sơ VPS", "\(sshService.savedProfiles.count) saved VPS profiles"))
+                                Text(preferences.tr("Đã lưu \(sshService.savedProfiles.count) hồ sơ VPS", "{0} saved VPS profiles", values: ["\(sshService.savedProfiles.count)"]))
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -155,7 +155,7 @@ struct ConnectionsHubSheet: View {
                 }
 
                 // 3. GitHub & Actions CI
-                Section("GitHub & Actions CI") {
+                Section(L10n.tr("GitHub và Actions CI", "GitHub & Actions CI")) {
                     HStack(spacing: 10) {
                         statusDot(color: githubAuth.isSignedIn ? .green : .gray)
                         VStack(alignment: .leading, spacing: 2) {
@@ -211,9 +211,9 @@ struct ConnectionsHubSheet: View {
                     HStack(spacing: 10) {
                         statusDot(color: workspace.fileProviderLinks.isEmpty ? .gray : .blue)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Files / iCloud Drive")
+                            Text(L10n.tr("Tệp / iCloud Drive", "Files / iCloud Drive"))
                                 .font(.system(size: 13, weight: .semibold))
-                            Text(preferences.tr("\(workspace.fileProviderLinks.count) file đã liên kết", "\(workspace.fileProviderLinks.count) linked files"))
+                            Text(preferences.tr("\(workspace.fileProviderLinks.count) file đã liên kết", "{0} linked files", values: ["\(workspace.fileProviderLinks.count)"]))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -232,7 +232,7 @@ struct ConnectionsHubSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(aiService.activeProfile?.name ?? preferences.tr("Chưa cấu hình AI", "No AI Provider"))
                                 .font(.system(size: 13, weight: .semibold))
-                            Text("Model: \(aiService.modelName)")
+                            Text(L10n.tr("Mô hình: \(aiService.modelName)", "Model: {0}", values: ["\(aiService.modelName)"]))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
@@ -258,7 +258,7 @@ struct ConnectionsHubSheet: View {
                             Text(liveServer.isRunning ? "Live Server :\(liveServer.port)" : "Live Server (OFF)")
                                 .font(.system(size: 13, weight: .semibold))
                             Text(liveServer.isShareLinkEnabled
-                                 ? preferences.tr("Đang chia sẻ LAN • \(liveServer.sharedViewerCount) người xem", "LAN Sharing ON • \(liveServer.sharedViewerCount) viewers")
+                                 ? preferences.tr("Đang chia sẻ LAN • \(liveServer.sharedViewerCount) người xem", "LAN Sharing ON • {0} viewers", values: ["\(liveServer.sharedViewerCount)"])
                                  : preferences.tr("Chỉ nội bộ 127.0.0.1", "Localhost 127.0.0.1 only"))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -279,7 +279,7 @@ struct ConnectionsHubSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(preferences.tr("Tiến trình JS cục bộ", "Local JS Jobs"))
                                 .font(.system(size: 13, weight: .semibold))
-                            Text(preferences.tr("\(daemonService.runningJobsCount) đang chạy", "\(daemonService.runningJobsCount) running"))
+                            Text(preferences.tr("\(daemonService.runningJobsCount) đang chạy", "{0} running", values: ["\(daemonService.runningJobsCount)"]))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }

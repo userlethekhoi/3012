@@ -153,8 +153,7 @@ extension DeveloperPowerToolsSheet {
             Section(
                 preferences.tr(
                     "Danh sách Request (\(parsedDoc.requests.count))",
-                    "Parsed Requests (\(parsedDoc.requests.count))"
-                )
+                    "Parsed Requests ({0})", values: ["\(parsedDoc.requests.count)"])
             ) {
                 if parsedDoc.requests.isEmpty {
                     Text(
@@ -194,7 +193,7 @@ extension DeveloperPowerToolsSheet {
                             UIPasteboard.general.string = collectionResponseBody
                             collectionNotice = preferences.tr("Đã copy nội dung phản hồi.", "Copied response body.")
                         } label: {
-                            Text("Copy")
+                            Text(L10n.tr("Sao chép", "Copy"))
                         }
                     }
 
@@ -282,17 +281,17 @@ extension DeveloperPowerToolsSheet {
                     Button {
                         copyExportedCollectionRequest(req, document: document, format: .curl)
                     } label: {
-                        Label("Copy cURL (Redacted)", systemImage: "terminal")
+                        Label(L10n.tr("Sao chép cURL (đã ẩn dữ liệu nhạy cảm)", "Copy cURL (Redacted)"), systemImage: "terminal")
                     }
                     Button {
                         copyExportedCollectionRequest(req, document: document, format: .fetchJS)
                     } label: {
-                        Label("Copy JS fetch (Redacted)", systemImage: "curlybraces")
+                        Label(L10n.tr("Sao chép JS fetch (đã ẩn dữ liệu nhạy cảm)", "Copy JS fetch (Redacted)"), systemImage: "curlybraces")
                     }
                     Button {
                         copyExportedCollectionRequest(req, document: document, format: .swiftURLSession)
                     } label: {
-                        Label("Copy Swift URLSession (Redacted)", systemImage: "swift")
+                        Label(L10n.tr("Sao chép Swift URLSession (đã ẩn dữ liệu nhạy cảm)", "Copy Swift URLSession (Redacted)"), systemImage: "swift")
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -507,7 +506,7 @@ extension DeveloperPowerToolsSheet {
         ) {
         case .success(let content):
             httpCollectionSource = content
-            collectionNotice = preferences.tr("Đã mở \(relativePath)", "Loaded \(relativePath)")
+            collectionNotice = preferences.tr("Đã mở \(relativePath)", "Loaded {0}", values: ["\(relativePath)"])
             collectionErrorBanner = nil
         case .tooLarge:
             collectionErrorBanner = preferences.tr(
@@ -522,8 +521,7 @@ extension DeveloperPowerToolsSheet {
         case .missing, .unreadable:
             collectionErrorBanner = preferences.tr(
                 "Không thể đọc nội dung UTF-8 của \(relativePath).",
-                "Could not read UTF-8 content from \(relativePath)."
-            )
+                "Could not read UTF-8 content from {0}.", values: ["\(relativePath)"])
         }
     }
 
@@ -616,13 +614,17 @@ extension DeveloperPowerToolsSheet {
             return
         }
 
-        if workspace.applyAgentFileEdit(relativePath: targetRelPath, newContent: httpCollectionSource) {
-            selectedHTTPFilePath = targetRelPath
-            refreshWorkspaceHTTPFiles(loadFirstIfUnselected: false)
-            collectionNotice = preferences.tr("Đã lưu \(targetRelPath) (không lưu secret thô).", "Saved \(targetRelPath) (secrets stay in Keychain).")
-            collectionErrorBanner = nil
-        } else {
-            collectionErrorBanner = preferences.tr("Không thể lưu file \(targetRelPath).", "Could not save \(targetRelPath).")
+        let sourceSnapshot = httpCollectionSource
+        workspace.afterBaseline {
+            guard workspace.rootURL == rootURL else { return }
+            if workspace.applyAgentFileEdit(relativePath: targetRelPath, newContent: sourceSnapshot) {
+                selectedHTTPFilePath = targetRelPath
+                refreshWorkspaceHTTPFiles(loadFirstIfUnselected: false)
+                collectionNotice = preferences.tr("Đã lưu \(targetRelPath) (không lưu secret thô).", "Saved {0} (secrets stay in Keychain).", values: ["\(targetRelPath)"])
+                collectionErrorBanner = nil
+            } else {
+                collectionErrorBanner = preferences.tr("Không thể lưu file \(targetRelPath).", "Could not save {0}.", values: ["\(targetRelPath)"])
+            }
         }
     }
 
@@ -690,7 +692,7 @@ extension DeveloperPowerToolsSheet {
         }
 
         UIPasteboard.general.string = snippet
-        collectionNotice = preferences.tr("Đã copy \(label) (đã ẩn secret).", "Copied \(label) snippet (secrets redacted).")
+        collectionNotice = preferences.tr("Đã copy \(label) (đã ẩn secret).", "Copied {0} snippet (secrets redacted).", values: ["\(label)"])
         collectionErrorBanner = nil
     }
 
@@ -754,8 +756,7 @@ extension DeveloperPowerToolsSheet {
             }
             collectionErrorBanner = preferences.tr(
                 "Thiếu biến/secret: \(dedupMissing.joined(separator: ", ")). Hãy thêm trong Kho Secret (Keychain).",
-                "Missing variables/secrets: \(dedupMissing.joined(separator: ", ")). Add them in Keychain Secrets."
-            )
+                "Missing variables/secrets: {0}. Add them in Keychain Secrets.", values: ["\(dedupMissing.joined(separator: ", "))"])
             return
         }
 
@@ -812,7 +813,7 @@ extension DeveloperPowerToolsSheet {
             let safeURLDisplay = safeRedactedURL.isEmpty ? req.rawURL : safeRedactedURL
             collectionResponseTitle = req.name
             collectionResponseStatus = "INVALID URL"
-            collectionResponseBody = preferences.tr("URL không hợp lệ: \(safeURLDisplay)", "Invalid HTTP/HTTPS URL: \(safeURLDisplay)")
+            collectionResponseBody = preferences.tr("URL không hợp lệ: \(safeURLDisplay)", "Invalid HTTP/HTTPS URL: {0}", values: ["\(safeURLDisplay)"])
             return
         }
 

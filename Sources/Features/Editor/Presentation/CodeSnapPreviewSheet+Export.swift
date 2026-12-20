@@ -43,8 +43,7 @@ extension CodeSnapPreviewSheet {
                 exportIsError = false
                 exportNotice = preferences.tr(
                     "Đã sao chép ảnh SnapCode PNG @3x (\(result.pixelWidth)×\(result.pixelHeight)px)!",
-                    "Copied @3x Retina PNG (\(result.pixelWidth)×\(result.pixelHeight)px) to clipboard!"
-                )
+                    "Copied @3x Retina PNG ({0}×{1}px) to clipboard!", values: ["\(result.pixelWidth)", "\(result.pixelHeight)"])
             } else {
                 exportIsError = true
                 exportNotice = preferences.tr("Không thể mã hóa ảnh PNG.", "Failed to encode PNG image.")
@@ -92,8 +91,7 @@ extension CodeSnapPreviewSheet {
                             exportIsError = false
                             exportNotice = preferences.tr(
                                 "Đã lưu ảnh SnapCode (\(result.pixelWidth)×\(result.pixelHeight)px) vào Thư viện Ảnh!",
-                                "Saved SnapCode PNG (\(result.pixelWidth)×\(result.pixelHeight)px) to Photos!"
-                            )
+                                "Saved SnapCode PNG ({0}×{1}px) to Photos!", values: ["\(result.pixelWidth)", "\(result.pixelHeight)"])
                         } else {
                             exportIsError = true
                             exportNotice = preferences.tr("Lỗi lưu Ảnh: ", "Save failed: ") + (error?.localizedDescription ?? "Unknown error")

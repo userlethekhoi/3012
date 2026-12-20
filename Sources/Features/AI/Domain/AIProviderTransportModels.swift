@@ -25,11 +25,11 @@ public enum AIProviderError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw): return "Base URL không hợp lệ: \(raw)"
+        case .invalidURL(let raw): return localizedAIProviderTransportModels("Base URL không hợp lệ: \(raw)", "Invalid base URL: {0}", values: ["\(raw)"])
         case .http(let code, let message): return code > 0 ? "HTTP \(code): \(message)" : message
         case .unavailable(let reason): return reason
-        case .emptyResponse: return "Model không trả về nội dung."
-        case .invalidResponse: return "Phản hồi từ máy chủ AI không hợp lệ hoặc vượt giới hạn dung lượng."
+        case .emptyResponse: return localizedAIProviderTransportModels("Model không trả về nội dung.", "The model returned no content.")
+        case .invalidResponse: return localizedAIProviderTransportModels("Phản hồi từ máy chủ AI không hợp lệ hoặc vượt giới hạn dung lượng.", "The AI server response is invalid or too large.")
         }
     }
 }
@@ -245,3 +245,12 @@ public struct AICustomPostInspectionResult: Identifiable, Sendable {
 }
 
 // MARK: - Hardened Redirect Guard Delegate
+
+// The standalone core test target compiles this file without the app's UI catalog.
+private func localizedAIProviderTransportModels(_ vi: String, _ en: String, values: [String] = []) -> String {
+    #if os(iOS)
+    return L10n.tr(vi, en, values: values)
+    #else
+    return vi
+    #endif
+}

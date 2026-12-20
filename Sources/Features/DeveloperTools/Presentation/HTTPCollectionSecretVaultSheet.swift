@@ -52,7 +52,7 @@ struct HTTPCollectionSecretVaultSheet: View {
                         savedKeys.insert(cleanKey)
                         newKeyName = ""
                         newKeyValue = ""
-                        statusBanner = preferences.tr("Đã lưu secret '\(cleanKey)' vào Keychain.", "Saved secret '\(cleanKey)' to Keychain.")
+                        statusBanner = preferences.tr("Đã lưu secret '\(cleanKey)' vào Keychain.", "Saved secret '{0}' to Keychain.", values: ["\(cleanKey)"])
                         onUpdated()
                     } label: {
                         Image(systemName: "lock.shield")
@@ -115,7 +115,7 @@ struct HTTPCollectionSecretVaultSheet: View {
                                         KeychainVault.saveString(val, forKey: "3012.http.secret.\(key)")
                                         draftValues[key] = ""
                                         savedKeys.insert(key)
-                                        statusBanner = preferences.tr("Đã cập nhật '\(key)' trong Keychain.", "Updated '\(key)' in Keychain.")
+                                        statusBanner = preferences.tr("Đã cập nhật '\(key)' trong Keychain.", "Updated '{0}' in Keychain.", values: ["\(key)"])
                                         onUpdated()
                                     } label: {
                                         Text(preferences.tr("Lưu", "Save"))
@@ -126,7 +126,7 @@ struct HTTPCollectionSecretVaultSheet: View {
                                         Button(role: .destructive) {
                                             KeychainVault.delete(forKey: "3012.http.secret.\(key)")
                                             savedKeys.remove(key)
-                                            statusBanner = preferences.tr("Đã xoá '\(key)' khỏi Keychain.", "Deleted '\(key)' from Keychain.")
+                                            statusBanner = preferences.tr("Đã xoá '\(key)' khỏi Keychain.", "Deleted '{0}' from Keychain.", values: ["\(key)"])
                                             onUpdated()
                                         } label: {
                                             Image(systemName: "trash")

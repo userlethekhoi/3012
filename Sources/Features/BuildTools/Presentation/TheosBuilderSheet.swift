@@ -157,25 +157,31 @@ public struct TheosBuilderSheet: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
 
-                        TextField("Target Filter Bundle ID", text: $bundleFilterInput)
+                        TextField(L10n.tr("Lọc theo Bundle ID đích", "Target Filter Bundle ID"), text: $bundleFilterInput)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
 
                         Button {
-                            guard workspace.saveAllTabs() else { return }
-                            let opened = theosService.scaffoldTemplate(
-                                kind: selectedTemplate,
-                                tweakName: tweakNameInput,
-                                packageID: packageIDInput,
-                                bundleFilter: bundleFilterInput,
-                                in: workspace
-                            )
-                            if opened != nil {
-                                templateCreatedNotice = preferences.tr(
-                                    "Đã tạo bộ khung \(tweakNameInput) trong \(workspace.rootURL.lastPathComponent).",
-                                    "Created \(tweakNameInput) scaffold in \(workspace.rootURL.lastPathComponent)."
+                            let root = workspace.rootURL
+                            let template = selectedTemplate
+                            let tweakName = tweakNameInput
+                            let packageID = packageIDInput
+                            let bundleFilter = bundleFilterInput
+                            workspace.afterBaseline {
+                                guard workspace.rootURL == root, workspace.saveAllTabs() else { return }
+                                let opened = theosService.scaffoldTemplate(
+                                    kind: template,
+                                    tweakName: tweakName,
+                                    packageID: packageID,
+                                    bundleFilter: bundleFilter,
+                                    in: workspace
                                 )
-                                refreshTheosProjectDetection()
+                                if opened != nil {
+                                    templateCreatedNotice = preferences.tr(
+                                        "Đã tạo bộ khung \(tweakName) trong \(workspace.rootURL.lastPathComponent).",
+                                        "Created {0} scaffold in {1}.", values: ["\(tweakName)", "\(workspace.rootURL.lastPathComponent)"])
+                                    refreshTheosProjectDetection()
+                                }
                             }
                         } label: {
                             Label(preferences.tr("Khởi Tạo Dự Án Theos 1 Chạm", "1-Tap Scaffold Theos Project"), systemImage: "doc.badge.plus")
@@ -272,8 +278,8 @@ public struct TheosBuilderSheet: View {
                                     .foregroundColor(sshService.isConnected ? .green : .orange)
                                 Text(sshService.isConnected
                                      ? (mountedPath != nil
-                                        ? preferences.tr("Đang mở trực tiếp từ VPS: \(mountedPath ?? "") (0 KB upload)", "Mounted live on VPS: \(mountedPath ?? "") (0 KB upload)")
-                                        : preferences.tr("Đã nối SSH: \(sshService.connectedProfile?.host ?? "VPS") (Đồng bộ delta & cache .theos)", "SSH Connected: \(sshService.connectedProfile?.host ?? "VPS") (Delta sync + .theos cache)"))
+                                        ? preferences.tr("Đang mở trực tiếp từ VPS: \(mountedPath ?? "") (0 KB upload)", "Mounted live on VPS: {0} (0 KB upload)", values: ["\(mountedPath ?? "")"])
+                                        : preferences.tr("Đã nối SSH: \(sshService.connectedProfile?.host ?? "VPS") (Đồng bộ delta & cache .theos)", "SSH Connected: {0} (Delta sync + .theos cache)", values: ["\(sshService.connectedProfile?.host ?? "VPS")"]))
                                      : preferences.tr("Chưa kết nối SSH tới Linux VPS", "Linux VPS SSH Not Connected"))
                                     .font(.system(size: 12))
                             }
@@ -434,7 +440,7 @@ public struct TheosBuilderSheet: View {
                     }
                 }
             }
-            .navigationTitle("Theos Tweak & Mod Menu")
+            .navigationTitle(L10n.tr("Tinh chỉnh Theos và menu mod", "Theos Tweak & Mod Menu"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -507,6 +513,14 @@ public struct TheosBuilderSheet: View {
     }
 
     private func executeBuild() {
+        if workspace.baselineLoad != nil && workspace.openTabs.contains(where: { $0.isDirty }) {
+            let root = workspace.rootURL
+            workspace.afterBaseline {
+                guard workspace.rootURL == root else { return }
+                executeBuild()
+            }
+            return
+        }
         guard workspace.saveAllTabs() else { return }
         let shouldDismissToTerminal = (theosService.buildMode == .directVPSTerminal && sshService.isConnected)
         theosService.startBuild(

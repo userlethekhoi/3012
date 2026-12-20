@@ -7,7 +7,7 @@ extension AIProviderProfileEditor {
     func localManagedAccountEditor(_ p: Binding<AIProviderProfile>) -> some View {
         let profile = p.wrappedValue
         Section(L10n.tr("Tài khoản AI trên iPhone", "On-Device AI Account")) {
-            TextField("Tên hiển thị", text: p.name)
+            TextField(L10n.tr("Tên hiển thị", "Display name"), text: p.name)
             HStack {
                 Text(L10n.tr("Giao thức", "Protocol"))
                 Spacer()
@@ -20,7 +20,7 @@ extension AIProviderProfileEditor {
                 let isBiz = profile.localWorkspaceKind == WorkspaceClassification.business.rawValue
                 let isEdu = profile.localWorkspaceKind == WorkspaceClassification.edu.rawValue
                 HStack {
-                    Text("Workspace")
+                    Text(L10n.tr("Không gian làm việc", "Workspace"))
                     Spacer()
                     Text(wsTitle)
                         .font(.system(size: 12, weight: .semibold))

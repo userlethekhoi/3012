@@ -44,7 +44,7 @@ struct FileProviderSyncSheet: View {
                     ))
                         .font(.caption).foregroundColor(.secondary)
                 }
-                Section(L10n.tr("Liên kết theo project (\(workspace.fileProviderLinks.count))", "Project Links (\(workspace.fileProviderLinks.count))")) {
+                Section(L10n.tr("Liên kết theo project (\(workspace.fileProviderLinks.count))", "Project Links ({0})", values: ["\(workspace.fileProviderLinks.count)"])) {
                     ForEach(workspace.fileProviderLinks) { link in
                         Button { selectedID = link.id } label: {
                             Label(link.relativePath ?? link.name, systemImage: link.isFolder ? "folder" : "doc.text")
@@ -100,7 +100,7 @@ struct FileProviderSyncSheet: View {
 
     @ViewBuilder
     private func linkActions(_ link: FileProviderLink) -> some View {
-        Section(L10n.tr("Nguồn: \(link.name)", "Source: \(link.name)")) {
+        Section(L10n.tr("Nguồn: \(link.name)", "Source: {0}", values: ["\(link.name)"])) {
             Text(link.source.externalURL ?? link.source.documentsPath ?? "Files Bookmark")
                 .font(.caption).textSelection(.enabled)
             if let path = link.relativePath { Text(L10n.tr("Đường dẫn trong nguồn: ", "Path in source: ") + path).font(.caption) }
@@ -121,8 +121,8 @@ struct FileProviderSyncSheet: View {
 
     @ViewBuilder
     private func previewDetails(_ preview: FileProviderPreview) -> some View {
-        Section("Local → Files/iCloud") {
-            Text("Local: " + preview.localURL.lastPathComponent + (preview.local.missing ? L10n.tr(" — không tồn tại", " — missing") : ""))
+        Section(L10n.tr("Trên máy → Tệp/iCloud", "Local → Files/iCloud")) {
+            Text(L10n.tr("Trên máy: ", "Local: ") + preview.localURL.lastPathComponent + (preview.local.missing ? L10n.tr(" — không tồn tại", " — missing") : ""))
                 .font(.caption)
             Text(L10n.tr("Nguồn: ", "Source: ") + preview.externalURL.path + (preview.external.missing ? L10n.tr(" — không tồn tại", " — missing") : ""))
                 .font(.caption).textSelection(.enabled)
@@ -143,7 +143,11 @@ struct FileProviderSyncSheet: View {
                 ))
                     .font(.footnote).foregroundColor(.orange)
                 Button(L10n.tr("Lưu local và lấy lại preview", "Save Local & Refresh Preview")) {
-                    if workspace.saveAllTabs() { Task { await workspace.previewFileProvider(preview.linkID) } }
+                    Task {
+                        if await workspace.saveAllTabsAsync() {
+                            await workspace.previewFileProvider(preview.linkID)
+                        }
+                    }
                 }
             }
             Button(preview.external.missing

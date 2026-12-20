@@ -174,15 +174,12 @@ public struct DebugTestOpsSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Debug & Test Tab", selection: $selectedTab) {
-                    Text("DAP").tag(OpsTab.dap)
-                    Text(L10n.tr("Kiểm thử", "Tests")).tag(OpsTab.tests)
-                    Text("Logs").tag(OpsTab.logs)
-                    Text("CP Stress").tag(OpsTab.cpStress)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (OpsTab.dap, "ant", "DAP"),
+                    (OpsTab.tests, "checkmark.circle", L10n.tr("Kiểm thử", "Tests")),
+                    (OpsTab.logs, "doc.plaintext", L10n.tr("Nhật ký", "Logs")),
+                    (OpsTab.cpStress, "speedometer", L10n.tr("Kiểm thử áp lực", "CP Stress"))
+                ])
 
                 if let notice = actionNotice {
                     statusBannerRow(text: notice, isError: false) {

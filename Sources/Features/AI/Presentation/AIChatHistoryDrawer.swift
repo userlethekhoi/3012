@@ -2,28 +2,16 @@ import Foundation
 import SwiftUI
 
 private enum AIChatSessionDateFormatter {
-    private static let shortTime: DateFormatter = {
-        let df = DateFormatter()
-        df.dateStyle = .none
-        df.timeStyle = .short
-        return df
-    }()
-
-    private static let shortDate: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "dd/MM"
-        return df
-    }()
-
-    static func string(for date: Date, isVietnamese: Bool) -> String {
-        let cal = Calendar.current
-        if cal.isDateInToday(date) {
-            return shortTime.string(from: date)
+    static func string(for date: Date) -> String {
+        let locale = Locale(identifier: AppLanguage.current.localeIdentifier)
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) {
+            return date.formatted(.dateTime.hour().minute().locale(locale))
         }
-        if cal.isDateInYesterday(date) {
-            return isVietnamese ? "Hôm qua" : "Yesterday"
+        if calendar.isDateInYesterday(date) {
+            return L10n.tr("Hôm qua", "Yesterday")
         }
-        return shortDate.string(from: date)
+        return date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).locale(locale))
     }
 }
 
@@ -97,10 +85,10 @@ struct AIChatHistoryDrawer: View {
                     .foregroundColor(theme.textSecondary)
 
                 TextField(
-                    isVietnamese ? "Tìm đoạn chat…" : "Search chats…",
+                    L10n.tr("Tìm đoạn chat…", "Search chats…"),
                     text: $searchText
                 )
-                .font(.system(size: 13))
+                .font(.body)
                 .foregroundColor(theme.textPrimary)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -117,7 +105,7 @@ struct AIChatHistoryDrawer: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(minHeight: 44)
             .background(theme.surface)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
@@ -128,11 +116,11 @@ struct AIChatHistoryDrawer: View {
             StudioIconChipButton(
                 systemImage: "square.and.pencil",
                 theme: theme,
-                size: 30,
-                iconSize: 14,
+                size: 44,
+                iconSize: 18,
                 tint: theme.textPrimary,
                 fill: theme.surface,
-                accessibilityLabel: isVietnamese ? "Chat mới" : "New Chat"
+                accessibilityLabel: L10n.tr("Chat mới", "New Chat")
             ) {
                 appInteractions.lightHaptic()
                 StudioKeyboardDismiss.dismiss()
@@ -157,8 +145,8 @@ struct AIChatHistoryDrawer: View {
                     .foregroundColor(theme.textSecondary.opacity(0.6))
                 Text(
                     searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? (isVietnamese ? "Chưa có đoạn chat nào" : "No chats yet")
-                        : (isVietnamese ? "Không tìm thấy kết quả" : "No matching chats")
+                        ? (L10n.tr("Chưa có đoạn chat nào", "No chats yet"))
+                        : (L10n.tr("Không tìm thấy kết quả", "No matching chats"))
                 )
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(theme.textSecondary)
@@ -174,7 +162,7 @@ struct AIChatHistoryDrawer: View {
                             listSessionRow(session)
                         }
                     } header: {
-                        sectionHeader(isVietnamese ? "Đã ghim" : "Pinned")
+                        sectionHeader(L10n.tr("Đã ghim", "Pinned"))
                     }
                 }
 
@@ -184,7 +172,7 @@ struct AIChatHistoryDrawer: View {
                             listSessionRow(session)
                         }
                     } header: {
-                        sectionHeader(isVietnamese ? "Gần đây" : "Recent")
+                        sectionHeader(L10n.tr("Gần đây", "Recent"))
                     }
                 }
             }
@@ -195,7 +183,7 @@ struct AIChatHistoryDrawer: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
                     if !pinnedSessions.isEmpty {
-                        sectionHeader(isVietnamese ? "Đã ghim" : "Pinned")
+                        sectionHeader(L10n.tr("Đã ghim", "Pinned"))
                             .padding(.horizontal, 12)
                             .padding(.top, 9)
                             .padding(.bottom, 2)
@@ -206,7 +194,7 @@ struct AIChatHistoryDrawer: View {
                     }
 
                     if !recentSessions.isEmpty {
-                        sectionHeader(isVietnamese ? "Gần đây" : "Recent")
+                        sectionHeader(L10n.tr("Gần đây", "Recent"))
                             .padding(.horizontal, 12)
                             .padding(.top, pinnedSessions.isEmpty ? 9 : 13)
                             .padding(.bottom, 2)
@@ -240,8 +228,8 @@ struct AIChatHistoryDrawer: View {
                 } label: {
                     Label(
                         session.isPinned
-                            ? (isVietnamese ? "Bỏ ghim" : "Unpin")
-                            : (isVietnamese ? "Ghim" : "Pin"),
+                            ? (L10n.tr("Bỏ ghim", "Unpin"))
+                            : (L10n.tr("Ghim", "Pin")),
                         systemImage: session.isPinned ? "pin.slash" : "pin"
                     )
                 }
@@ -254,13 +242,13 @@ struct AIChatHistoryDrawer: View {
                     }
                     onDeleteSession(session.id)
                 } label: {
-                    Label(isVietnamese ? "Xóa" : "Delete", systemImage: "trash")
+                    Label(L10n.tr("Xóa", "Delete"), systemImage: "trash")
                 }
 
                 Button {
                     beginRenaming(session)
                 } label: {
-                    Label(isVietnamese ? "Đổi tên" : "Rename", systemImage: "pencil")
+                    Label(L10n.tr("Đổi tên", "Rename"), systemImage: "pencil")
                 }
                 .tint(.blue)
             }
@@ -274,7 +262,7 @@ struct AIChatHistoryDrawer: View {
         if isRenaming {
             HStack(spacing: 6) {
                 TextField(
-                    isVietnamese ? "Tên đoạn chat…" : "Chat title…",
+                    L10n.tr("Tên đoạn chat…", "Chat title…"),
                     text: $renameDraft
                 )
                 .font(.system(size: 13, weight: .medium))
@@ -301,7 +289,7 @@ struct AIChatHistoryDrawer: View {
                     tint: .white,
                     fill: theme.accent,
                     borderColor: theme.accent.opacity(0.4),
-                    accessibilityLabel: isVietnamese ? "Lưu tên" : "Save Title"
+                    accessibilityLabel: L10n.tr("Lưu tên", "Save Title")
                 ) {
                     commitRename(sessionID: session.id)
                 }
@@ -314,7 +302,7 @@ struct AIChatHistoryDrawer: View {
                     weight: .bold,
                     tint: theme.textSecondary,
                     fill: theme.elevatedChip,
-                    accessibilityLabel: isVietnamese ? "Huỷ đổi tên" : "Cancel Rename"
+                    accessibilityLabel: L10n.tr("Huỷ đổi tên", "Cancel Rename")
                 ) {
                     renamingSessionID = nil
                 }
@@ -347,10 +335,11 @@ struct AIChatHistoryDrawer: View {
                         }
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(session.title.isEmpty ? (isVietnamese ? "Phiên mới" : "New Chat") : session.title)
-                                .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                            Text(session.title.isEmpty ? (L10n.tr("Phiên mới", "New Chat")) : session.title)
+                                .font(.system(size: 15, weight: isActive ? .semibold : .regular))
                                 .foregroundColor(theme.textPrimary)
-                                .lineLimit(1)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
 
                             if let searchExcerpt, !searchExcerpt.isEmpty {
                                 Text(searchExcerpt)
@@ -360,13 +349,13 @@ struct AIChatHistoryDrawer: View {
                             }
 
                             let msgCount = aiService.liveMessages(for: session).filter { $0.role != .system }.count
-                            let dateLabel = AIChatSessionDateFormatter.string(for: session.updatedAt, isVietnamese: isVietnamese)
+                            let dateLabel = AIChatSessionDateFormatter.string(for: session.updatedAt)
                             Text(
                                 msgCount > 0
-                                    ? "\(dateLabel) · \(msgCount) \(isVietnamese ? "tin" : "msgs")"
+                                    ? "\(dateLabel) · \(msgCount) \(L10n.tr("tin", "msgs"))"
                                     : dateLabel
                             )
-                            .font(.system(size: 10.5))
+                            .font(.caption)
                             .foregroundColor(theme.textSecondary)
                             .lineLimit(1)
                         }
@@ -383,7 +372,7 @@ struct AIChatHistoryDrawer: View {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(theme.textSecondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
             }
@@ -391,17 +380,10 @@ struct AIChatHistoryDrawer: View {
             .padding(.vertical, 7)
             .background(
                 isActive
-                    ? theme.accent.opacity(theme.isDark ? 0.16 : 0.10)
+                    ? theme.elevatedChip
                     : Color.clear
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        isActive ? theme.accent.opacity(0.28) : Color.clear,
-                        lineWidth: 0.5
-                    )
-            )
             .contextMenu {
                 sessionActionButtons(for: session)
             }
@@ -415,8 +397,8 @@ struct AIChatHistoryDrawer: View {
         } label: {
             Label(
                 session.isPinned
-                    ? (isVietnamese ? "Bỏ ghim" : "Unpin")
-                    : (isVietnamese ? "Ghim đoạn chat" : "Pin Chat"),
+                    ? (L10n.tr("Bỏ ghim", "Unpin"))
+                    : (L10n.tr("Ghim đoạn chat", "Pin Chat")),
                 systemImage: session.isPinned ? "pin.slash" : "pin"
             )
         }
@@ -424,7 +406,7 @@ struct AIChatHistoryDrawer: View {
         Button {
             beginRenaming(session)
         } label: {
-            Label(isVietnamese ? "Đổi tên" : "Rename", systemImage: "pencil")
+            Label(L10n.tr("Đổi tên", "Rename"), systemImage: "pencil")
         }
 
         Button {
@@ -433,7 +415,7 @@ struct AIChatHistoryDrawer: View {
             onExportSessionMarkdown(session.id)
         } label: {
             Label(
-                isVietnamese ? "Xuất Markdown (.md)" : "Export Markdown (.md)",
+                L10n.tr("Xuất Markdown (.md)", "Export Markdown (.md)"),
                 systemImage: "square.and.arrow.up"
             )
         }
@@ -446,18 +428,17 @@ struct AIChatHistoryDrawer: View {
             }
             onDeleteSession(session.id)
         } label: {
-            Label(isVietnamese ? "Xóa đoạn chat" : "Delete Chat", systemImage: "trash")
+            Label(L10n.tr("Xóa đoạn chat", "Delete Chat"), systemImage: "trash")
         }
     }
 
     // MARK: - Footer Quick Access Rows
 
     private var footerActionsSection: some View {
-        VStack(spacing: 1.5) {
+        Menu {
             drawerFooterButton(
-                title: isVietnamese ? "Bộ nhớ AI" : "AI Memory",
-                icon: "bookmark",
-                iconTint: theme.accent
+                title: L10n.tr("Bộ nhớ AI", "AI Memory"),
+                icon: "bookmark"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
@@ -466,9 +447,8 @@ struct AIChatHistoryDrawer: View {
 
             let canExportActive = aiService.canExportActiveSession
             drawerFooterButton(
-                title: isVietnamese ? "Xuất đoạn chat (.md)" : "Export Current Chat",
-                icon: "square.and.arrow.up",
-                iconTint: theme.textSecondary
+                title: L10n.tr("Xuất đoạn chat (.md)", "Export Current Chat"),
+                icon: "square.and.arrow.up"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 if canExportActive, let activeID = aiService.activeSessionID {
@@ -482,9 +462,8 @@ struct AIChatHistoryDrawer: View {
             .opacity(canExportActive ? 1.0 : 0.45)
 
             drawerFooterButton(
-                title: isVietnamese ? "Token & Hạn mức (Giờ / Tuần)" : "Tokens & Quotas (Hourly / Weekly)",
-                icon: "chart.bar.xaxis",
-                iconTint: theme.accent
+                title: L10n.tr("Token & Hạn mức (Giờ / Tuần)", "Tokens & Quotas (Hourly / Weekly)"),
+                icon: "chart.bar.xaxis"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
@@ -492,9 +471,8 @@ struct AIChatHistoryDrawer: View {
             }
 
             drawerFooterButton(
-                title: isVietnamese ? "Cài đặt AI & MCP Servers" : "AI Settings & MCP Servers",
-                icon: "slider.horizontal.3",
-                iconTint: theme.textSecondary
+                title: L10n.tr("Cài đặt AI & MCP Servers", "AI Settings & MCP Servers"),
+                icon: "slider.horizontal.3"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
@@ -502,9 +480,8 @@ struct AIChatHistoryDrawer: View {
             }
 
             drawerFooterButton(
-                title: isVietnamese ? "Project Memory & Checkpoints" : "Project Memory & Checkpoints",
-                icon: "square.stack.3d.up",
-                iconTint: theme.textSecondary
+                title: L10n.tr("Project Memory & Checkpoints", "Project Memory & Checkpoints"),
+                icon: "square.stack.3d.up"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
@@ -512,9 +489,8 @@ struct AIChatHistoryDrawer: View {
             }
 
             drawerFooterButton(
-                title: "AI Arena",
-                icon: "square.split.2x1",
-                iconTint: theme.textSecondary
+                title: L10n.tr("So sánh AI", "AI Arena"),
+                icon: "square.split.2x1"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
@@ -522,42 +498,32 @@ struct AIChatHistoryDrawer: View {
             }
 
             drawerFooterButton(
-                title: isVietnamese ? "Quản lý '/' Skills" : "Manage '/' Skills",
-                icon: "slash.circle",
-                iconTint: theme.textSecondary
+                title: L10n.tr("Quản lý '/' Skills", "Manage '/' Skills"),
+                icon: "slash.circle"
             ) {
                 StudioKeyboardDismiss.dismiss()
                 onDismiss()
                 onOpenSkillCreator()
             }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "slider.horizontal.3")
+                Text(L10n.tr("Công cụ và cài đặt", "Tools & settings", zh: "工具与设置", ja: "ツールと設定", ko: "도구 및 설정", ru: "Инструменты и настройки", es: "Herramientas y ajustes"))
+                    .font(.subheadline.weight(.medium))
+                Spacer()
+                Image(systemName: "chevron.up").font(.caption)
+            }
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 16).frame(minHeight: 50).contentShape(Rectangle())
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
     }
 
     private func drawerFooterButton(
         title: String,
         icon: String,
-        iconTint: Color,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(iconTint)
-                    .frame(width: 20)
-                Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 31)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        Button(action: action) { Label(title, systemImage: icon) }
     }
 
     // MARK: - Rename Helpers

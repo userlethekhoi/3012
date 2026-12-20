@@ -538,7 +538,7 @@ private struct AccountQuotaMicroStrip: View {
                         Circle()
                             .fill(Color.green)
                             .frame(width: 5, height: 5)
-                        Text("Live")
+                        Text(L10n.tr("Trực tiếp", "Live"))
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundColor(.green)
                     }

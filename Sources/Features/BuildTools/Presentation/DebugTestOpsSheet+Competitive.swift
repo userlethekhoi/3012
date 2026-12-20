@@ -18,7 +18,7 @@ extension DebugTestOpsSheet {
                     Label(L10n.tr("So khớp tự động CP Stress-Tester", "CP Auto Stress-Tester"), systemImage: "gauge")
                         .font(.system(size: 13.5, weight: .semibold))
 
-                    Picker("CP Language", selection: $cpLanguage) {
+                    Picker(L10n.tr("Ngôn ngữ thi đấu", "CP Language"), selection: $cpLanguage) {
                         ForEach(CPLanguage.allCases) { lang in
                             Text(lang.displayName).tag(lang)
                         }
@@ -229,8 +229,7 @@ extension DebugTestOpsSheet {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L10n.tr(
                             "ĐẠT TOÀN BỘ \(report.passedIterations)/\(report.requestedIterations) TEST NGẪU NHIÊN!",
-                            "ALL \(report.passedIterations)/\(report.requestedIterations) RANDOM TESTS PASSED!"
-                        ))
+                            "ALL {0}/{1} RANDOM TESTS PASSED!", values: ["\(report.passedIterations)", "\(report.requestedIterations)"]))
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundColor(.green)
                         Text(L10n.tr("Không tìm thấy phản ví dụ sai lệch giữa Fast và Brute.", "No counterexample mismatch found between Fast and Brute."))
@@ -258,7 +257,7 @@ extension DebugTestOpsSheet {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Label(
-                            L10n.tr("Tìm thấy Counterexample tại Test #\(mismatch.iteration)", "Counterexample Found at Test #\(mismatch.iteration)"),
+                            L10n.tr("Tìm thấy Counterexample tại Test #\(mismatch.iteration)", "Counterexample Found at Test #{0}", values: ["\(mismatch.iteration)"]),
                             systemImage: "xmark.circle.fill"
                         )
                         .font(.system(size: 13, weight: .bold))
@@ -380,13 +379,12 @@ extension DebugTestOpsSheet {
         }) {
             errorNotice = L10n.tr(
                 "Tệp \(blockedTab.title) đang chỉ đọc cỡ lớn hoặc chờ duyệt khôi phục.",
-                "Open tab \(blockedTab.title) is read-only or requires disk review."
-            )
+                "Open tab {0} is read-only or requires disk review.", values: ["\(blockedTab.title)"])
             return
         }
 
         // Persist open tabs before capturing disk baseline for atomic checkpoint validation.
-        guard workspace.saveAllTabs() else {
+        guard await workspace.saveAllTabsAsync() else {
             errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi tạo Checkpoint.", "Could not save open tabs before creating atomic checkpoint.")
             return
         }
@@ -460,8 +458,7 @@ extension DebugTestOpsSheet {
             refreshValidationCaches()
             actionNotice = L10n.tr(
                 "Đã tạo \(recheckedBrute.relativePath) & \(recheckedGen.relativePath) an toàn với Checkpoint nguyên tử.",
-                "Scaffolded \(recheckedBrute.relativePath) & \(recheckedGen.relativePath) atomically with rollback checkpoint."
-            )
+                "Scaffolded {0} & {1} atomically with rollback checkpoint.", values: ["\(recheckedBrute.relativePath)", "\(recheckedGen.relativePath)"])
         } catch {
             guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot else { return }
             errorNotice = error.localizedDescription
@@ -554,13 +551,11 @@ extension DebugTestOpsSheet {
         if report.allPassed {
             actionNotice = L10n.tr(
                 "Stress-Test ĐẠT \(report.passedIterations)/\(report.requestedIterations) bộ test!",
-                "Stress-Test PASSED \(report.passedIterations)/\(report.requestedIterations) cases!"
-            )
+                "Stress-Test PASSED {0}/{1} cases!", values: ["\(report.passedIterations)", "\(report.requestedIterations)"])
         } else if let mismatch = report.mismatch {
             actionNotice = L10n.tr(
                 "Phát hiện Counterexample tại test #\(mismatch.iteration).",
-                "Found counterexample on test #\(mismatch.iteration)."
-            )
+                "Found counterexample on test #{0}.", values: ["\(mismatch.iteration)"])
         }
     }
 }

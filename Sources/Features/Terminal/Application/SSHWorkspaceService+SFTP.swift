@@ -51,7 +51,7 @@ extension SSHWorkspaceService {
             self.remoteEntries = parsed
         } catch {
             guard self.connectGeneration == gen else { return }
-            self.statusMessage = "Lỗi đọc SFTP: \(error.localizedDescription)"
+            self.statusMessage = L10n.tr("Lỗi đọc SFTP: \(error.localizedDescription)", "SFTP read error: {0}", values: ["\(error.localizedDescription)"])
         }
     }
 
@@ -94,7 +94,7 @@ extension SSHWorkspaceService {
             return localMirrorURL
         } catch {
             if self.connectGeneration == gen {
-                statusMessage = "Không tải được file SFTP: \(error.localizedDescription)"
+                statusMessage = L10n.tr("Không tải được file SFTP: \(error.localizedDescription)", "Could not download SFTP file: {0}", values: ["\(error.localizedDescription)"])
             }
             return nil
         }
@@ -187,9 +187,9 @@ extension SSHWorkspaceService {
                     try await sftp.withFile(filePath: next.remotePath, flags: [.write, .create, .truncate]) { file in
                         try await file.write(finalBuf)
                     }
-                    self.statusMessage = "Đã lưu SFTP: \((next.remotePath as NSString).lastPathComponent)"
+                    self.statusMessage = L10n.tr("Đã lưu SFTP: \((next.remotePath as NSString).lastPathComponent)", "Saved via SFTP: {0}", values: ["\((next.remotePath as NSString).lastPathComponent)"])
                 } catch {
-                    self.statusMessage = "Lỗi lưu SFTP: \(error.localizedDescription)"
+                    self.statusMessage = L10n.tr("Lỗi lưu SFTP: \(error.localizedDescription)", "SFTP save error: {0}", values: ["\(error.localizedDescription)"])
                 }
             }
         }
@@ -208,9 +208,9 @@ extension SSHWorkspaceService {
     }
 
     public func mountRemoteProjectDirectory(remotePath: String, into workspace: WorkspaceManager) async -> URL? {
-        guard !isMountingRemoteProject, workspace.saveAllTabs() else { return nil }
+        guard !isMountingRemoteProject, await workspace.saveAllTabsAsync() else { return nil }
         guard let sftp = sftpClient, let profile = connectedProfile else {
-            statusMessage = "Chưa kết nối SSH/SFTP tới VPS."
+            statusMessage = L10n.tr("Chưa kết nối SSH/SFTP tới VPS.", "Not connected to VPS over SSH or SFTP.")
             return nil
         }
         let generation = connectGeneration
@@ -267,7 +267,7 @@ extension SSHWorkspaceService {
         if fm.fileExists(atPath: localMountRoot.path) {
             let canonicalLocal = Self.normalizedCanonDir(WorkspaceManager.canonicalPath(localMountRoot))
             guard directoryBindings.contains(where: { $0.localCanonicalPath == canonicalLocal && $0.profileID == profile.id && $0.remotePath == canonicalRemote }) else {
-                statusMessage = "Cache local đã tồn tại nhưng không khớp project/VPS. Giữ nguyên file; đổi tên thư mục cache trước khi tải mới."
+                statusMessage = L10n.tr("Cache local đã tồn tại nhưng không khớp project/VPS. Giữ nguyên file; đổi tên thư mục cache trước khi tải mới.", "The local cache belongs to another project or VPS. Files were preserved. Rename the cache folder before downloading.")
                 return nil
             }
             // Reopening a project must not delete offline edits or pending SFTP writes.
@@ -275,7 +275,7 @@ extension SSHWorkspaceService {
             currentRemoteDirectory = canonicalRemote
             refreshActiveMountedStatus(for: localMountRoot)
             if ptyStdinWriter != nil { sendPTYCommand("cd \(Self.shellQuote(canonicalRemote))") }
-            statusMessage = "Đã mở cache local của \(canonicalRemote); giữ nguyên thay đổi offline, không tải đè. Git/SFTP dùng để đồng bộ nội dung mới."
+            statusMessage = L10n.tr("Đã mở cache local của \(canonicalRemote); giữ nguyên thay đổi offline, không tải đè. Git/SFTP dùng để đồng bộ nội dung mới.", "Opened local cache for {0}. Offline changes are preserved. Use Git or SFTP to sync new content.", values: ["\(canonicalRemote)"])
             return localMountRoot
         }
         let mountParent = localMountRoot.deletingLastPathComponent()
@@ -290,7 +290,7 @@ extension SSHWorkspaceService {
             try fm.createDirectory(at: mountParent, withIntermediateDirectories: true)
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         } catch {
-            statusMessage = "Không tạo được thư mục gắn VPS: \(error.localizedDescription)"
+            statusMessage = L10n.tr("Không tạo được thư mục gắn VPS: \(error.localizedDescription)", "Could not create VPS mount folder: {0}", values: ["\(error.localizedDescription)"])
             return nil
         }
 
@@ -371,16 +371,16 @@ extension SSHWorkspaceService {
             }
         }
 
-        guard stillCurrent(), workspace.saveAllTabs() else { return nil }
+        guard stillCurrent(), await workspace.saveAllTabsAsync(), stillCurrent() else { return nil }
         guard !fm.fileExists(atPath: localMountRoot.path) else {
-            statusMessage = "Cache local đã tồn tại trước khi hoàn tất tải. Hủy gắn để tránh ghi đè."
+            statusMessage = L10n.tr("Cache local đã tồn tại trước khi hoàn tất tải. Hủy gắn để tránh ghi đè.", "A local cache appeared during download. Mount cancelled to avoid overwriting files.")
             return nil
         }
         do {
             try fm.moveItem(at: stagingDir, to: localMountRoot)
             didCommitStaging = true
         } catch {
-            statusMessage = "Không thể hoàn tất gắn thư mục VPS: \(error.localizedDescription)"
+            statusMessage = L10n.tr("Không thể hoàn tất gắn thư mục VPS: \(error.localizedDescription)", "Unable to mount VPS folder: {0}", values: ["\(error.localizedDescription)"])
             return nil
         }
 
@@ -412,7 +412,7 @@ extension SSHWorkspaceService {
         if ptyStdinWriter != nil {
             sendPTYCommand("cd \(Self.shellQuote(canonicalRemote))")
         }
-        statusMessage = "Đã mở dự án VPS: \(canonicalRemote) (\(downloadedCount) file nguồn, 0 upload khi make)"
+        statusMessage = L10n.tr("Đã mở dự án VPS: \(canonicalRemote) (\(downloadedCount) file nguồn, 0 upload khi make)", "Opened VPS project {0} with {1} source files. No uploads during make.", values: ["\(canonicalRemote)", "\(downloadedCount)"])
         return localMountRoot
     }
 
@@ -433,7 +433,7 @@ extension SSHWorkspaceService {
         let gen = connectGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeSingleRemoteComponent(trimmed) else {
-            statusMessage = "Tên file SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
+            statusMessage = L10n.tr("Tên file SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..').", "Invalid SFTP file name. Use a single name without slashes or double dots.")
             return nil
         }
         let remotePath = currentRemoteDirectory == "/" ? "/\(trimmed)" : "\(currentRemoteDirectory)/\(trimmed)"
@@ -451,7 +451,7 @@ extension SSHWorkspaceService {
             return await downloadRemoteFileToLocalCache(remotePath: remotePath)
         } catch {
             if self.connectGeneration == gen {
-                statusMessage = "Lỗi tạo file SFTP: \(error.localizedDescription)"
+                statusMessage = L10n.tr("Lỗi tạo file SFTP: \(error.localizedDescription)", "SFTP file creation failed: {0}", values: ["\(error.localizedDescription)"])
             }
             return nil
         }
@@ -462,7 +462,7 @@ extension SSHWorkspaceService {
         let gen = connectGeneration
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeSingleRemoteComponent(trimmed) else {
-            statusMessage = "Tên thư mục SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..')."
+            statusMessage = L10n.tr("Tên thư mục SFTP không hợp lệ (chỉ cho phép tên đơn, không chứa '/', '\\', hoặc '..').", "Invalid SFTP directory name. Use a single name without slashes or double dots.")
             return
         }
         let remotePath = currentRemoteDirectory == "/" ? "/\(trimmed)" : "\(currentRemoteDirectory)/\(trimmed)"
@@ -472,7 +472,7 @@ extension SSHWorkspaceService {
             await refreshRemoteDirectory()
         } catch {
             if self.connectGeneration == gen {
-                statusMessage = "Lỗi tạo thư mục SFTP: \(error.localizedDescription)"
+                statusMessage = L10n.tr("Lỗi tạo thư mục SFTP: \(error.localizedDescription)", "SFTP directory creation failed: {0}", values: ["\(error.localizedDescription)"])
             }
         }
     }
@@ -490,7 +490,7 @@ extension SSHWorkspaceService {
             await refreshRemoteDirectory()
         } catch {
             if self.connectGeneration == gen {
-                statusMessage = "Lỗi xóa trên VPS: \(error.localizedDescription)"
+                statusMessage = L10n.tr("Lỗi xóa trên VPS: \(error.localizedDescription)", "Deletion on VPS failed: {0}", values: ["\(error.localizedDescription)"])
             }
         }
     }

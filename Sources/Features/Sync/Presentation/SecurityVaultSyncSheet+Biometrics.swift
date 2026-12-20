@@ -85,7 +85,7 @@ extension SecurityVaultSyncSheet {
 
                     Toggle(isOn: appLockBinding) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L10n.tr("Khóa bằng \(vaultService.biometryDisplayName)", "Require \(vaultService.biometryDisplayName) to Unlock"))
+                            Text(L10n.tr("Khóa bằng \(vaultService.biometryDisplayName)", "Require {0} to Unlock", values: ["\(vaultService.biometryDisplayName)"]))
                                 .font(.system(size: 13, weight: .semibold))
                             Text(L10n.tr(
                                 "Yêu cầu xác thực khi bật/tắt và khi quay lại ứng dụng sau thời gian chờ.",
@@ -100,7 +100,7 @@ extension SecurityVaultSyncSheet {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(L10n.tr("Thời gian chờ khóa lại (Grace Period)", "Re-Lock Grace Period"))
                             .font(.system(size: 12, weight: .semibold))
-                        Picker("Grace Period", selection: $vaultService.lockGracePeriodSeconds) {
+                        Picker(L10n.tr("Thời gian gia hạn", "Grace Period"), selection: $vaultService.lockGracePeriodSeconds) {
                             Text(L10n.tr("Ngay lập tức", "Immediate")).tag(0)
                             Text("30s").tag(30)
                             Text("2m").tag(120)

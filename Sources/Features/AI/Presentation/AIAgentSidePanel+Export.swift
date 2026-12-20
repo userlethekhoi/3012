@@ -29,8 +29,7 @@ extension AIAgentSidePanel {
             UIPasteboard.general.string = exported.markdown
             statusNotice = preferences.tr(
                 "Đã xuất \(safeTarget.relativePath) và sao chép Markdown vào bộ nhớ tạm.",
-                "Exported \(safeTarget.relativePath) and copied Markdown to clipboard."
-            )
+                "Exported {0} and copied Markdown to clipboard.", values: ["\(safeTarget.relativePath)"])
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                 presentMarkdownShareSheet(fileURL: safeTarget.url)
             }
@@ -38,8 +37,7 @@ extension AIAgentSidePanel {
             UIPasteboard.general.string = exported.markdown
             statusNotice = preferences.tr(
                 "Đã sao chép Markdown vào bộ nhớ tạm (không ghi được file: \(error.localizedDescription)).",
-                "Copied Markdown to clipboard (could not write file: \(error.localizedDescription))."
-            )
+                "Copied Markdown to clipboard (could not write file: {0}).", values: ["\(error.localizedDescription)"])
         }
     }
 
@@ -359,13 +357,17 @@ extension AIAgentSidePanel {
                 }
             }
         } else {
-            aiService.revertAppliedEdit(
-                messageID: messageID,
-                editID: edit.id,
-                restoreHandler: { targetEdit in
-                    workspace.applyProposedAgentEdit(targetEdit, reverting: true)
-                }
-            )
+            let root = workspace.rootURL
+            workspace.afterBaseline {
+                guard workspace.rootURL == root else { return }
+                aiService.revertAppliedEdit(
+                    messageID: messageID,
+                    editID: edit.id,
+                    restoreHandler: { targetEdit in
+                        workspace.applyProposedAgentEdit(targetEdit, reverting: true)
+                    }
+                )
+            }
         }
     }
 
@@ -451,8 +453,7 @@ extension AIAgentSidePanel {
                         title: preferences.tr("Không thể khôi phục Checkpoint", "Checkpoint Restore Failed"),
                         message: preferences.tr(
                             "Đã dừng Time-Travel để bảo vệ lịch sử hội thoại và dữ liệu:\n\(err)",
-                            "Time-Travel aborted to protect chat history and files:\n\(err)"
-                        )
+                            "Time-Travel aborted to protect chat history and files:\n{0}", values: ["\(err)"])
                     )
                     if aiService.activeSessionID == originSessionID {
                         statusNotice = err
@@ -539,8 +540,7 @@ extension AIAgentSidePanel {
                 title: preferences.tr("Bị chặn bởi Cách ly Business/Edu", "Blocked by Business/Edu Isolation"),
                 message: preferences.tr(
                     "Bạn đang dùng Workspace Business/Edu (\(active.localWorkspaceName ?? active.name)). Để bảo mật dữ liệu tổ chức, chế độ cách ly chặn gửi diff sang model/nhà cung cấp bên ngoài.",
-                    "You are currently on a Business/Edu-isolated workspace (\(active.localWorkspaceName ?? active.name)). To protect organization data, workspace isolation blocks sending diffs to external models."
-                )
+                    "You are currently on a Business/Edu-isolated workspace ({0}). To protect organization data, workspace isolation blocks sending diffs to external models.", values: ["\(active.localWorkspaceName ?? active.name)"])
             )
             return
         }
@@ -578,12 +578,10 @@ extension AIAgentSidePanel {
                 let header = outcome.usedAlternateModel
                     ? preferences.tr(
                         "**Kiểm duyệt độc lập (\(outcome.modelLabel)):**",
-                        "**Independent Cross-Model Review (\(outcome.modelLabel)):**"
-                    )
+                        "**Independent Cross-Model Review ({0}):**", values: ["\(outcome.modelLabel)"])
                     : preferences.tr(
                         "**Kiểm duyệt mã nguồn (\(outcome.modelLabel)):**\n_(Chỉ có 1 nhà cung cấp khả dụng — thêm provider khác trong Cấu hình AI để kiểm duyệt chéo độc lập.)_",
-                        "**Code Review (\(outcome.modelLabel)):**\n_(Only one eligible provider configured — add another provider in AI Settings for independent cross-model review.)_"
-                    )
+                        "**Code Review ({0}):**\n_(Only one eligible provider configured — add another provider in AI Settings for independent cross-model review.)_", values: ["\(outcome.modelLabel)"])
                 var reviewMsg = AIChatMessage(
                     role: .assistant,
                     text: "\(header)\n\n\(outcome.reviewText)",

@@ -18,7 +18,7 @@ extension DebugTestOpsSheet {
                         Label(L10n.tr("Trình chạy Kiểm thử & Độ phủ", "Test Explorer & Coverage"), systemImage: "checkmark.shield.fill")
                             .font(.system(size: 13.5, weight: .semibold))
                         Spacer()
-                        Text("Auto: \(detectedFramework.displayName)")
+                        Text(L10n.tr("Tự động: \(detectedFramework.displayName)", "Auto: {0}", values: ["\(detectedFramework.displayName)"]))
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -31,7 +31,7 @@ extension DebugTestOpsSheet {
                         Text(L10n.tr("Framework", "Framework"))
                             .font(.system(size: 13, weight: .medium))
                         Spacer()
-                        Picker("Framework", selection: $selectedFramework) {
+                        Picker(L10n.tr("Khung phát triển", "Framework"), selection: $selectedFramework) {
                             ForEach(TestFrameworkKind.allCases) { fw in
                                 Text(fw.displayName).tag(fw)
                             }
@@ -91,7 +91,7 @@ extension DebugTestOpsSheet {
                 // Offline Paste Inspector
                 if showTestOfflinePaste {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(L10n.tr("Dán đầu ra Test (\(selectedFramework.displayName))", "Paste Test Output (\(selectedFramework.displayName))"))
+                        Text(L10n.tr("Dán đầu ra Test (\(selectedFramework.displayName))", "Paste Test Output ({0})", values: ["\(selectedFramework.displayName)"]))
                             .font(.system(size: 12.5, weight: .semibold))
                         TextEditor(text: $testOfflineOutputPaste)
                             .font(.system(size: 11, design: .monospaced))
@@ -135,16 +135,16 @@ extension DebugTestOpsSheet {
                             summaryChip(title: L10n.tr("Lỗi", "Failed"), value: "\(summary.failedCount)", color: .red)
                             summaryChip(title: L10n.tr("Bỏ qua", "Skipped"), value: "\(summary.skippedCount)", color: .orange)
                             if let totalMs = summary.totalDurationMs {
-                                summaryChip(title: "Time", value: "\(totalMs)ms", color: .blue)
+                                summaryChip(title: L10n.tr("Thời gian", "Time"), value: "\(totalMs)ms", color: .blue)
                             }
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                testFilterPill(.all, label: L10n.tr("Tất cả (\(summary.cases.count))", "All (\(summary.cases.count))"))
-                                testFilterPill(.failed, label: L10n.tr("Lỗi (\(summary.failedCount))", "Failed (\(summary.failedCount))"))
-                                testFilterPill(.passed, label: L10n.tr("Đạt (\(summary.passedCount))", "Passed (\(summary.passedCount))"))
-                                testFilterPill(.skipped, label: L10n.tr("Bỏ qua (\(summary.skippedCount))", "Skipped (\(summary.skippedCount))"))
+                                testFilterPill(.all, label: L10n.tr("Tất cả (\(summary.cases.count))", "All ({0})", values: ["\(summary.cases.count)"]))
+                                testFilterPill(.failed, label: L10n.tr("Lỗi (\(summary.failedCount))", "Failed ({0})", values: ["\(summary.failedCount)"]))
+                                testFilterPill(.passed, label: L10n.tr("Đạt (\(summary.passedCount))", "Passed ({0})", values: ["\(summary.passedCount)"]))
+                                testFilterPill(.skipped, label: L10n.tr("Bỏ qua (\(summary.skippedCount))", "Skipped ({0})", values: ["\(summary.skippedCount)"]))
                             }
                         }
 
@@ -182,7 +182,7 @@ extension DebugTestOpsSheet {
                 // LCOV Coverage Section
                 VStack(alignment: .leading, spacing: 8) {
                     Label(
-                        L10n.tr("Độ phủ mã LCOV (\(coverageSummaries.count) tệp)", "LCOV File Coverage (\(coverageSummaries.count) files)"),
+                        L10n.tr("Độ phủ mã LCOV (\(coverageSummaries.count) tệp)", "LCOV File Coverage ({0} files)", values: ["\(coverageSummaries.count)"]),
                         systemImage: "checkmark.circle.fill"
                     )
                     .font(.system(size: 13.5, weight: .semibold))
@@ -216,7 +216,7 @@ extension DebugTestOpsSheet {
                                     if !cov.uncoveredLines.isEmpty {
                                         let previewLines = cov.uncoveredLines.prefix(10).map(String.init).joined(separator: ", ")
                                         let suffix = cov.uncoveredLines.count > 10 ? " (+\(cov.uncoveredLines.count - 10))" : ""
-                                        Text(L10n.tr("Dòng chưa phủ: \(previewLines)\(suffix)", "Uncovered lines: \(previewLines)\(suffix)"))
+                                        Text(L10n.tr("Dòng chưa phủ: \(previewLines)\(suffix)", "Uncovered lines: {0}{1}", values: ["\(previewLines)", "\(suffix)"]))
                                             .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundColor(.secondary)
                                             .lineLimit(2)
@@ -455,8 +455,7 @@ extension DebugTestOpsSheet {
 
         actionNotice = L10n.tr(
             "Hoàn tất \(fw.displayName): \(parsed.passedCount) đạt, \(parsed.failedCount) lỗi, \(parsed.skippedCount) bỏ qua.",
-            "Finished \(fw.displayName): \(parsed.passedCount) passed, \(parsed.failedCount) failed, \(parsed.skippedCount) skipped."
-        )
+            "Finished {0}: {1} passed, {2} failed, {3} skipped.", values: ["\(fw.displayName)", "\(parsed.passedCount)", "\(parsed.failedCount)", "\(parsed.skippedCount)"])
     }
 
     private func rerunSingleTestCase(_ testCase: TestCaseResult) async {
@@ -535,10 +534,9 @@ extension DebugTestOpsSheet {
             recomputeFilteredTestCases()
             actionNotice = L10n.tr(
                 "Đã chạy lại \(testCase.name): \(updated.outcome.rawValue.uppercased()).",
-                "Re-ran \(testCase.name): \(updated.outcome.rawValue.uppercased())."
-            )
+                "Re-ran {0}: {1}.", values: ["\(testCase.name)", "\(updated.outcome.rawValue.uppercased())"])
         } else {
-            actionNotice = L10n.tr("Đã chạy lại \(testCase.name).", "Re-ran \(testCase.name).")
+            actionNotice = L10n.tr("Đã chạy lại \(testCase.name).", "Re-ran {0}.", values: ["\(testCase.name)"])
         }
     }
 
@@ -556,7 +554,6 @@ extension DebugTestOpsSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã phân tích offline \(testSummary?.cases.count ?? 0) test và \(coverageSummaries.count) tệp LCOV.",
-            "Parsed \(testSummary?.cases.count ?? 0) test cases and \(coverageSummaries.count) LCOV files offline."
-        )
+            "Parsed {0} test cases and {1} LCOV files offline.", values: ["\(testSummary?.cases.count ?? 0)", "\(coverageSummaries.count)"])
     }
 }

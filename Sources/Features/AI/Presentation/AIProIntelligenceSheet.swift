@@ -76,15 +76,12 @@ public struct AIProIntelligenceSheet: View {
 
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("AI Studio Tab", selection: $selectedTab) {
-                    Text(preferences.tr("Đa Agent", "Multi-Agent")).tag(StudioTab.multiAgent)
-                    Text(preferences.tr("Hàng đợi", "Queue")).tag(StudioTab.queue)
-                    Text(preferences.tr("Ngữ nghĩa", "Index")).tag(StudioTab.semanticRules)
-                    Text(preferences.tr("Token/$", "Usage")).tag(StudioTab.tokenUsage)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (StudioTab.multiAgent, "person.2", preferences.tr("Đa Agent", "Multi-Agent")),
+                    (StudioTab.queue, "text.badge.plus", preferences.tr("Hàng đợi", "Queue")),
+                    (StudioTab.semanticRules, "list.bullet.rectangle", preferences.tr("Ngữ nghĩa", "Index")),
+                    (StudioTab.tokenUsage, "chart.bar", preferences.tr("Token/$", "Usage"))
+                ])
 
                 if let notice = actionNotice {
                     HStack(spacing: 6) {
@@ -325,7 +322,7 @@ public struct AIProIntelligenceSheet: View {
                         Spacer()
                         Button {
                             UIPasteboard.general.string = stage.output
-                            actionNotice = preferences.tr("Đã chép kết quả \(stage.title)", "Copied \(stage.title) output")
+                            actionNotice = preferences.tr("Đã chép kết quả \(stage.title)", "Copied {0} output", values: ["\(stage.title)"])
                         } label: {
                             Label(preferences.tr("Chép", "Copy"), systemImage: "doc.on.doc")
                                 .font(.system(size: 10.5, weight: .semibold))
@@ -374,7 +371,7 @@ public struct AIProIntelligenceSheet: View {
         let pendingCount = orchestrator.proposedEdits.filter { $0.state == .pending }.count
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(preferences.tr("Đề xuất sửa File (\(orchestrator.proposedEdits.count))", "Proposed File Edits (\(orchestrator.proposedEdits.count))"))
+                Text(preferences.tr("Đề xuất sửa File (\(orchestrator.proposedEdits.count))", "Proposed File Edits ({0})", values: ["\(orchestrator.proposedEdits.count)"]))
                     .font(.system(size: 12.5, weight: .bold))
                 Spacer()
                 if pendingCount > 0 {
@@ -387,11 +384,11 @@ public struct AIProIntelligenceSheet: View {
                                 projectAgent: projectAgent
                             )
                             if applied > 0 {
-                                actionNotice = preferences.tr("Đã áp dụng \(applied) file kèm Checkpoint.", "Applied \(applied) file(s) with Checkpoint.")
+                                actionNotice = preferences.tr("Đã áp dụng \(applied) file kèm Checkpoint.", "Applied {0} file(s) with Checkpoint.", values: ["\(applied)"])
                             }
                         }
                     } label: {
-                        Text(preferences.tr("Áp dụng tất cả (\(pendingCount))", "Accept All (\(pendingCount))"))
+                        Text(preferences.tr("Áp dụng tất cả (\(pendingCount))", "Accept All ({0})", values: ["\(pendingCount)"]))
                             .font(.system(size: 11, weight: .bold))
                     }
                     .disabled(isApplyingCheckpointMutation)
@@ -457,7 +454,7 @@ public struct AIProIntelligenceSheet: View {
                                         projectAgent: projectAgent
                                     )
                                     if ok {
-                                        actionNotice = preferences.tr("Đã áp dụng \(edit.relativePath)", "Applied \(edit.relativePath)")
+                                        actionNotice = preferences.tr("Đã áp dụng \(edit.relativePath)", "Applied {0}", values: ["\(edit.relativePath)"])
                                     }
                                 }
                             } label: {
@@ -675,7 +672,7 @@ public struct AIProIntelligenceSheet: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "safari")
-                                    Text("Live Preview")
+                                    Text(L10n.tr("Xem trước trực tiếp", "Live Preview"))
                                         .font(.system(size: 11, weight: .bold))
                                 }
                             }
@@ -761,7 +758,7 @@ public struct AIProIntelligenceSheet: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "play.circle.fill")
-                                Text(preferences.tr("Chạy hàng đợi (\(pending))", "Run Queue (\(pending))"))
+                                Text(preferences.tr("Chạy hàng đợi (\(pending))", "Run Queue ({0})", values: ["\(pending)"]))
                                     .font(.system(size: 11.5, weight: .bold))
                             }
                         }
@@ -778,7 +775,7 @@ public struct AIProIntelligenceSheet: View {
 
                     Spacer()
 
-                    Text("\(orchestrator.queuedTasks.count) tasks")
+                    Text(L10n.tr("\(orchestrator.queuedTasks.count) tác vụ", "{0} tasks", values: ["\(orchestrator.queuedTasks.count)"]))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -905,11 +902,11 @@ public struct AIProIntelligenceSheet: View {
                             projectAgent: projectAgent
                         )
                         if applied > 0 {
-                            actionNotice = preferences.tr("Đã áp dụng \(applied) file từ hàng đợi.", "Applied \(applied) file edit(s) from queue task.")
+                            actionNotice = preferences.tr("Đã áp dụng \(applied) file từ hàng đợi.", "Applied {0} file edit(s) from queue task.", values: ["\(applied)"])
                         }
                     }
                 } label: {
-                    Text(preferences.tr("Áp dụng \(pendingEdits.count) đề xuất sửa file", "Apply \(pendingEdits.count) Proposed Edit(s)"))
+                    Text(preferences.tr("Áp dụng \(pendingEdits.count) đề xuất sửa file", "Apply {0} Proposed Edit(s)", values: ["\(pendingEdits.count)"]))
                         .font(.system(size: 11, weight: .bold))
                 }
                 .disabled(isApplyingCheckpointMutation)
@@ -980,8 +977,7 @@ public struct AIProIntelligenceSheet: View {
                     orchestrator.refreshRulesAndIndex(workspace: workspace)
                     actionNotice = preferences.tr(
                         "Đã lập chỉ mục \(orchestrator.indexedFileCount) file & \(orchestrator.indexedSymbolCount) symbol.",
-                        "Indexed \(orchestrator.indexedFileCount) files & \(orchestrator.indexedSymbolCount) symbols."
-                    )
+                        "Indexed {0} files & {1} symbols.", values: ["\(orchestrator.indexedFileCount)", "\(orchestrator.indexedSymbolCount)"])
                 } label: {
                     Label(preferences.tr("Quét lại", "Reindex"), systemImage: "arrow.clockwise")
                         .font(.system(size: 11, weight: .semibold))
@@ -989,7 +985,7 @@ public struct AIProIntelligenceSheet: View {
                 .buttonStyle(.borderless)
             }
 
-            Text("\(orchestrator.indexedFileCount) files • \(orchestrator.indexedSymbolCount) symbols indexed (SecretGuard active)")
+            Text(L10n.tr("Đã lập chỉ mục \(orchestrator.indexedFileCount) tệp • \(orchestrator.indexedSymbolCount) định danh (SecretGuard đang bật)", "{0} files • {1} symbols indexed (SecretGuard active)", values: ["\(orchestrator.indexedFileCount)", "\(orchestrator.indexedSymbolCount)"]))
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundColor(.secondary)
 
@@ -1015,7 +1011,7 @@ public struct AIProIntelligenceSheet: View {
                                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                                     .foregroundColor(.primary)
                                 Spacer()
-                                Text("\(doc.characterCount) chars")
+                                Text(L10n.tr("\(doc.characterCount) ký tự", "{0} chars", values: ["\(doc.characterCount)"]))
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.secondary)
                                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
@@ -1180,16 +1176,14 @@ public struct AIProIntelligenceSheet: View {
                 if orchestrator.lastCallers.isEmpty {
                     Text(preferences.tr(
                         "Không tìm thấy điểm gọi nào cho `\(orchestrator.lastCallGraphSymbol)`.",
-                        "No callers found for `\(orchestrator.lastCallGraphSymbol)`."
-                    ))
+                        "No callers found for `{0}`.", values: ["\(orchestrator.lastCallGraphSymbol)"]))
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
                 } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(preferences.tr(
                             "\(orchestrator.lastCallers.count) vị trí gọi `\(orchestrator.lastCallGraphSymbol)`:",
-                            "\(orchestrator.lastCallers.count) caller(s) of `\(orchestrator.lastCallGraphSymbol)`:"
-                        ))
+                            "{0} caller(s) of `{1}`:", values: ["\(orchestrator.lastCallers.count)", "\(orchestrator.lastCallGraphSymbol)"]))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.secondary)
 
@@ -1259,13 +1253,12 @@ public struct AIProIntelligenceSheet: View {
                     if orchestrator.nextEditSuggestions.isEmpty {
                         actionNotice = preferences.tr(
                             "Chưa thấy đổi tên/chữ ký hàm mới trong thay đổi chưa lưu của \(tab.title).",
-                            "No rename or signature changes found in unsaved edits of \(tab.title)."
-                        )
+                            "No rename or signature changes found in unsaved edits of {0}.", values: ["\(tab.title)"])
                     }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.turn.down.right")
-                        Text(preferences.tr("Dự đoán từ thay đổi trong \(tab.title)", "Predict from \(tab.title) Edits"))
+                        Text(preferences.tr("Dự đoán từ thay đổi trong \(tab.title)", "Predict from {0} Edits", values: ["\(tab.title)"]))
                             .font(.system(size: 11.5, weight: .bold))
                     }
                 }
@@ -1350,8 +1343,7 @@ public struct AIProIntelligenceSheet: View {
                                 if orchestrator.applyNextEditSuggestion(suggestion, workspace: workspace) {
                                     actionNotice = preferences.tr(
                                         "Đã cập nhật \(suggestion.filePath):\(suggestion.lineNumber)",
-                                        "Applied edit at \(suggestion.filePath):\(suggestion.lineNumber)"
-                                    )
+                                        "Applied edit at {0}:{1}", values: ["\(suggestion.filePath)", "\(suggestion.lineNumber)"])
                                 }
                             } label: {
                                 Label(preferences.tr("Áp dụng 1 chạm", "Apply"), systemImage: "checkmark.circle.fill")
@@ -1393,8 +1385,7 @@ public struct AIProIntelligenceSheet: View {
                                 .foregroundColor(.red)
                             Text(preferences.tr(
                                 "Chi phí ước tính hôm nay (\(Self.formatUSD(summary.todayUSD))) vượt ngưỡng \(Self.formatUSD(orchestrator.dailyBudgetUSD)). Cân nhắc chuyển sang model :free / GitHub / Ollama.",
-                                "Estimated today spend (\(Self.formatUSD(summary.todayUSD))) exceeds \(Self.formatUSD(orchestrator.dailyBudgetUSD)). Consider switching to :free / GitHub / local models."
-                            ))
+                                "Estimated today spend ({0}) exceeds {1}. Consider switching to :free / GitHub / local models.", values: ["\(Self.formatUSD(summary.todayUSD))", "\(Self.formatUSD(orchestrator.dailyBudgetUSD))"]))
                             .font(.system(size: 11.5))
                             .foregroundColor(.primary)
                         }
@@ -1487,7 +1478,7 @@ public struct AIProIntelligenceSheet: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundColor(.secondary)
                                 if row.usd == 0.0 {
-                                    Text("FREE")
+                                    Text(L10n.tr("MIỄN PHÍ", "FREE"))
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -1512,7 +1503,7 @@ public struct AIProIntelligenceSheet: View {
                 // Recent Records + Reset
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text(preferences.tr("Lịch sử gần đây (\(orchestrator.usageRecords.count))", "Recent Calls (\(orchestrator.usageRecords.count))"))
+                        Text(preferences.tr("Lịch sử gần đây (\(orchestrator.usageRecords.count))", "Recent Calls ({0})", values: ["\(orchestrator.usageRecords.count)"]))
                             .font(.system(size: 13, weight: .bold))
                         Spacer()
                         Button(role: .destructive) {
@@ -1670,7 +1661,7 @@ public struct AIProIntelligenceSheet: View {
         } else {
             workspace.openFile(at: targetURL)
         }
-        actionNotice = preferences.tr("Đã mở \(resolvedRel)", "Opened \(resolvedRel)")
+        actionNotice = preferences.tr("Đã mở \(resolvedRel)", "Opened {0}", values: ["\(resolvedRel)"])
         dismiss()
     }
 

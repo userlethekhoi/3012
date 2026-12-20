@@ -2,6 +2,9 @@ import Foundation
 
 // External adapters are test doubles; the foreground state machine and URLSession
 // cancellation below are the actual CodeRunnerService implementation.
+enum L10n {
+    static func tr(_ vietnamese: String, _ english: String) -> String { english }
+}
 enum KeychainVault {
     static func loadString(forKey: String) -> String? { nil }
     static func saveString(_ value: String, forKey: String) {}

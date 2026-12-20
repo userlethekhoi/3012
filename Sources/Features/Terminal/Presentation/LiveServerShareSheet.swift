@@ -24,12 +24,23 @@ public struct LiveServerShareSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             Form {
-                // Status + Kill Switch
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "network").font(.title2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(workspace.workspaceDisplayName).font(.headline)
+                                .lineLimit(2).truncationMode(.middle)
+                            Text("127.0.0.1:\(liveServer.port)").font(.footnote.monospaced())
+                                .foregroundColor(.secondary).textSelection(.enabled)
+                        }
+                    }
+                }
+
                 Section {
                     Toggle(isOn: $liveServer.isShareLinkEnabled) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(preferences.tr("Cho phép người khác xem Preview", "Allow Others to View Live Preview"))
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.body.weight(.medium))
                             Text(liveServer.isShareLinkEnabled
                                  ? preferences.tr("ĐANG MỞ — Ai có link (& PIN nếu đặt) đều xem được.", "LIVE — Shared link is active.")
                                  : preferences.tr("ĐANG TẮT — Mọi IP ngoài bị chặn (403 Forbidden).", "OFF — External viewers blocked immediately (403)."))
@@ -37,19 +48,14 @@ public struct LiveServerShareSheet: View {
                                 .foregroundColor(liveServer.isShareLinkEnabled ? .green : .secondary)
                         }
                     }
-                    .tint(.green)
+                    .tint(.accentColor)
 
                     if liveServer.isShareLinkEnabled {
                         HStack {
                             Label(preferences.tr("Khách đang xem", "Active Viewers"), systemImage: "person.2.fill")
                             Spacer()
                             Text("\(liveServer.sharedViewerCount)")
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.green.opacity(0.18))
-                                .foregroundColor(.green)
-                                .clipShape(Capsule())
+                                .font(.body.weight(.semibold)).monospacedDigit()
                         }
                     }
                 } header: {
@@ -58,20 +64,22 @@ public struct LiveServerShareSheet: View {
 
                 // Local Wi-Fi LAN Share Link + QR Code
                 if liveServer.isShareLinkEnabled {
-                    Section(preferences.tr("Link Wi-Fi cùng mạng (Có cổng :\(liveServer.port))", "Same-WiFi Share Link (with Port :\(liveServer.port))")) {
+                    Section(preferences.tr("Link Wi-Fi cùng mạng (Có cổng :\(liveServer.port))", "Same-WiFi Share Link (with Port :{0})", values: ["\(liveServer.port)"])) {
                         if let lanURL = liveServer.shareableLANURLString {
-                            HStack {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Text(lanURL)
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.blue)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
-                                Spacer()
-                                IDEPillButton(prominence: .secondary, tint: .blue) {
+                                Button {
                                     UIPasteboard.general.string = lanURL
-                                    copiedLinkNotice = preferences.tr("Đã copy link \(lanURL)", "Copied \(lanURL)")
+                                    copiedLinkNotice = preferences.tr("Đã copy link \(lanURL)", "Copied {0}", values: ["\(lanURL)"])
                                 } label: {
-                                    Text(preferences.tr("Copy", "Copy"))
-                                        .font(.system(size: 12, weight: .semibold))
+                                    Label(preferences.tr("Copy", "Copy"), systemImage: "doc.on.doc")
+                                        .frame(minHeight: 44)
+                                }.buttonStyle(.borderless)
+                                if let copiedLinkNotice {
+                                    Text(copiedLinkNotice).font(.footnote).foregroundColor(.secondary)
                                 }
                             }
 
@@ -83,8 +91,9 @@ public struct LiveServerShareSheet: View {
                                             .interpolation(.none)
                                             .resizable()
                                             .scaledToFit()
-                                            .frame(width: 150, height: 150)
-                                            .padding(8)
+                                            .frame(maxWidth: 210, maxHeight: 210)
+                                            .accessibilityHidden(true)
+                                            .padding(14)
                                             .background(Color.white)
                                             .cornerRadius(12)
                                         Text(preferences.tr("Quét mã QR từ điện thoại khác", "Scan QR from another device"))
@@ -122,24 +131,17 @@ public struct LiveServerShareSheet: View {
                         ))
                     }
 
-                    if let copiedLinkNotice {
-                        Section {
-                            Text(copiedLinkNotice)
-                                .font(.caption)
-                                .foregroundColor(.green)
-                        }
-                    }
                 } else {
                     Section {
                         Text(preferences.tr(
                             "Chỉ riêng bạn xem được tại http://127.0.0.1:\(liveServer.port). Bật công tắc phía trên để lấy Link kèm Port (hoặc QR Code) gửi cho người khác xem bản dựng web của bạn — khi tắt đi mọi kết nối ngoài sẽ bị ngắt ngay.",
-                            "Currently restricted to local 127.0.0.1:\(liveServer.port). Turn sharing ON above to generate a shareable link with port and QR code."
-                        ))
+                            "Currently restricted to local 127.0.0.1:{0}. Turn sharing ON above to generate a shareable link with port and QR code.", values: ["\(liveServer.port)"]))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     }
                 }
             }
+            .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle(preferences.tr("Chia sẻ Live Server", "Share Live Preview"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -154,7 +156,9 @@ public struct LiveServerShareSheet: View {
                 }
                 refreshQRCodeIfNeeded(for: liveServer.shareableLANURLString)
             }
+            .onChange(of: liveServer.isShareLinkEnabled) { _ in copiedLinkNotice = nil }
             .onChange(of: liveServer.shareableLANURLString) { newURL in
+                copiedLinkNotice = nil
                 refreshQRCodeIfNeeded(for: newURL)
             }
         }

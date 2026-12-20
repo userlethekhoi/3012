@@ -325,7 +325,7 @@ private struct StudioKeyboardDismissToolbarModifier: ViewModifier {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                         }
-                        .accessibilityLabel(isVietnamese ? "Chèn @ ngữ cảnh" : "Insert @ mention")
+                        .accessibilityLabel(L10n.tr("Chèn @ ngữ cảnh", "Insert @ mention"))
                     }
 
                     if let onInsertSlash {
@@ -337,7 +337,7 @@ private struct StudioKeyboardDismissToolbarModifier: ViewModifier {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                         }
-                        .accessibilityLabel(isVietnamese ? "Chèn lệnh /" : "Insert / command")
+                        .accessibilityLabel(L10n.tr("Chèn lệnh /", "Insert / command"))
                     }
 
                     Spacer()
@@ -348,7 +348,7 @@ private struct StudioKeyboardDismissToolbarModifier: ViewModifier {
                         Image(systemName: "keyboard.chevron.compact.down")
                             .font(.system(size: 15, weight: .semibold))
                     }
-                    .accessibilityLabel(isVietnamese ? "Ẩn bàn phím" : "Dismiss keyboard")
+                    .accessibilityLabel(L10n.tr("Ẩn bàn phím", "Dismiss keyboard"))
                 }
             }
         }

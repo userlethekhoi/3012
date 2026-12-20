@@ -139,6 +139,18 @@ extension CoreRegressionTests {
     }
 
     static func testAIWorkspaceIndexCore() throws {
+        let references = CodebaseSemanticIndex()
+        references.index(files: [
+            ("B.swift", "foo()\nfoo()\nfoo()\nfoo()"),
+            ("A.swift", "func foo() {}\n// foo()\nfoo1()\nfoo()\n\"foo\"\n/*\nfoo()\n*/\n_xfoo()\nfoo_bar()"),
+            (".env", "foo()")
+        ])
+        precondition(references.referenceLocations(for: "foo") == ["A.swift:4", "B.swift:1", "B.swift:2", "B.swift:3"])
+        precondition(references.referenceLocations(for: "foo", limit: 1) == ["A.swift:4"])
+        precondition(references.referenceLocations(for: ".*").isEmpty)
+        references.removeDocument(path: "B.swift")
+        precondition(references.referenceLocations(for: "foo") == ["A.swift:4"])
+
         // 1. Semantic BM25 index + Call Graph + SecretGuard exclusion
         let idx = CodebaseSemanticIndex()
         idx.index(files: [

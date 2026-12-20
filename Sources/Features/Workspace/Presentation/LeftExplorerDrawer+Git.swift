@@ -6,7 +6,7 @@ extension LeftExplorerDrawer {
     @ViewBuilder
     func gitSourceControlSection(palette: IDEColorPalette) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 16) {
                 // GitHub Account Status & Quick Hub
                 VStack(alignment: .leading, spacing: 6) {
                     if let acc = githubAuth.activeAccount {
@@ -16,21 +16,21 @@ extension LeftExplorerDrawer {
                                 .foregroundColor(.green)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("@\(acc.login)")
-                                    .font(.system(size: 12, weight: .bold))
+                                    .font(.system(size: 15, weight: .bold))
                                     .foregroundColor(Color(hex: palette.foreground))
                                 Text(acc.hasPrivateRepoAccess
-                                     ? preferences.tr("Private & Public Repo • \(acc.scopesSummary)", "Private & Public Repos • \(acc.scopesSummary)")
-                                     : preferences.tr("Public Repo only (\(acc.scopesSummary))", "Public Repos only (\(acc.scopesSummary))"))
-                                    .font(.system(size: 9.5))
-                                    .foregroundColor(.green)
-                                    .lineLimit(1)
+                                     ? preferences.tr("Private & Public Repo • \(acc.scopesSummary)", "Private & Public Repos • {0}", values: ["\(acc.scopesSummary)"])
+                                     : preferences.tr("Public Repo only (\(acc.scopesSummary))", "Public Repos only ({0})", values: ["\(acc.scopesSummary)"]))
+                                    .font(.system(size: 13))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                    .lineLimit(2)
                             }
                             Spacer()
                             Button {
                                 onOpenGitHubSheet(0)
                             } label: {
                                 Text(preferences.tr("Đổi", "Switch"))
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 4)
                                     .background(Color(hex: palette.editorBackground))
@@ -45,12 +45,12 @@ extension LeftExplorerDrawer {
                                 onOpenGitHubSheet(1)
                             } label: {
                                 Label(preferences.tr("Kho Repo", "Repos"), systemImage: "folder.badge.person.crop")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 5)
-                                    .background(Color.purple.opacity(0.22))
-                                    .foregroundColor(.purple)
-                                    .cornerRadius(6)
+                                    .background(Color(hex: palette.editorBackground))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(10)
                             }
                             .buttonStyle(.plain)
 
@@ -58,12 +58,12 @@ extension LeftExplorerDrawer {
                                 onOpenGitHubSheet(2)
                             } label: {
                                 Label(preferences.tr("Publish / PR", "Publish / PR"), systemImage: "arrow.up.forward.app")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 5)
                                     .background(Color(hex: palette.editorBackground))
                                     .foregroundColor(Color(hex: palette.accent))
-                                    .cornerRadius(6)
+                                    .cornerRadius(10)
                             }
                             .buttonStyle(.plain)
                         }
@@ -74,22 +74,22 @@ extension LeftExplorerDrawer {
                             HStack(spacing: 8) {
                                 Image(systemName: "key.fill")
                                     .font(.system(size: 14))
-                                    .foregroundColor(.purple)
+                                    .foregroundColor(Color(hex: palette.foreground))
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(preferences.tr("Kết nối Tài khoản GitHub", "Connect GitHub Account"))
-                                        .font(.system(size: 11.5, weight: .bold))
+                                        .font(.system(size: 13, weight: .bold))
                                         .foregroundColor(Color(hex: palette.foreground))
                                     Text(preferences.tr("1-chạm để đọc Private Repo, Pull & Push", "1-tap for Private Repos, Pull & Push"))
-                                        .font(.system(size: 9.5))
+                                        .font(.system(size: 13))
                                         .foregroundColor(Color(hex: palette.gutterForeground))
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 13))
                                     .foregroundColor(Color(hex: palette.gutterForeground))
                             }
                             .padding(8)
-                            .background(Color.purple.opacity(0.14))
+                            .background(Color(hex: palette.editorBackground))
                             .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
@@ -101,12 +101,12 @@ extension LeftExplorerDrawer {
 
                 if !gitService.statusBanner.isEmpty {
                     Text(gitService.statusBanner)
-                        .font(.system(size: 11))
+                        .font(.system(size: 13))
                         .foregroundColor(Color(hex: palette.accent))
                         .padding(7)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color(hex: palette.currentLineBackground))
-                        .cornerRadius(6)
+                        .cornerRadius(10)
                 }
 
                 // Commit, Pull & Push Box
@@ -150,8 +150,8 @@ extension LeftExplorerDrawer {
                             .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
                         } label: {
                             HStack(spacing: 4) {
-                                Label("Branch: \(gitService.currentBranch)", systemImage: "arrow.triangle.branch")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                Label(L10n.tr("Nhánh: \(gitService.currentBranch)", "Branch: {0}", values: ["\(gitService.currentBranch)"]), systemImage: "arrow.triangle.branch")
+                                    .font(.system(size: 13, weight: .bold, design: .monospaced))
                                     .foregroundColor(Color(hex: palette.foreground))
                                 if isLoadingBranches {
                                     ProgressView().scaleEffect(0.6)
@@ -169,12 +169,12 @@ extension LeftExplorerDrawer {
                             HStack(spacing: 4) {
                                 if gitService.aheadCount > 0 {
                                     Text("↑\(gitService.aheadCount)")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                                         .foregroundColor(.green)
                                 }
                                 if gitService.behindCount > 0 {
                                     Text("↓\(gitService.behindCount)")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                                         .foregroundColor(.orange)
                                 }
                             }
@@ -195,39 +195,40 @@ extension LeftExplorerDrawer {
                                 }
                             }
                         } label: {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                            Image(systemName: "arrow.clockwise").font(.system(size: 13))
                         }
                         .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
                     }
 
                     if !gitService.remoteOriginURL.isEmpty {
                         Text(gitService.remoteOriginURL)
-                            .font(.system(size: 9.5, design: .monospaced))
+                            .font(.system(size: 13, design: .monospaced))
                             .foregroundColor(Color(hex: palette.gutterForeground))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
 
-                    TextField("Commit message...", text: $commitMessageInput)
-                        .font(.system(size: 12))
+                    TextField(L10n.tr("Nội dung commit…", "Commit message..."), text: $commitMessageInput)
+                        .font(.subheadline).frame(minHeight: 32)
                         .padding(7)
                         .background(Color(hex: palette.editorBackground))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .cornerRadius(6)
+                        .cornerRadius(10)
 
                     let isGitActionLocked = vaultService.isLocked || isRunningGitAction || gitService.isBusy
 
-                    HStack(spacing: 5) {
+                    Group {
                         Button {
                             guard !isGitActionLocked else { return }
                             StudioKeyboardDismiss.dismiss()
-                            guard workspace.saveAllTabs() else { return }
                             let root = workspace.rootURL
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
                             isRunningGitAction = true
                             Task {
                                 defer { isRunningGitAction = false }
+                                guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                      workspace.rootURL == root else { return }
                                 let ok = await gitService.commitAll(
                                     message: msg,
                                     workspaceRoot: root,
@@ -243,21 +244,22 @@ extension LeftExplorerDrawer {
                             let stagedCount = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath))).count
                             Label(
                                 stagedCount > 0
-                                    ? preferences.tr("Commit (\(stagedCount))", "Commit (\(stagedCount))")
-                                    : "Commit All",
+                                    ? preferences.tr("Commit (\(stagedCount))", "Commit ({0})", values: ["\(stagedCount)"])
+                                    : L10n.tr("Commit tất cả", "Commit All", zh: "全部提交", ja: "すべてコミット", ko: "모두 커밋", ru: "Коммит всех", es: "Confirmar todo"),
                                 systemImage: "checkmark.circle.fill"
                             )
-                                .font(.system(size: 10.5, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(6)
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color(hex: palette.foreground))
+                                .foregroundColor(Color(hex: palette.editorBackground))
+                                .cornerRadius(10)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
                         .opacity(isGitActionLocked ? 0.55 : 1.0)
 
+                    }
+                    HStack(spacing: 8) {
                         Button {
                             guard !isGitActionLocked else { return }
                             let root = workspace.rootURL
@@ -284,13 +286,12 @@ extension LeftExplorerDrawer {
                                 }
                             }
                         } label: {
-                            Label("Pull", systemImage: "icloud.and.arrow.down")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
+                            Label(L10n.tr("Kéo về", "Pull"), systemImage: "icloud.and.arrow.down")
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(Color(hex: palette.currentLineBackground))
                                 .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(6)
+                                .cornerRadius(10)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
@@ -303,10 +304,13 @@ extension LeftExplorerDrawer {
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
                             if let boundRemote = sshService.remoteDirectoryBound(to: root) {
-                                guard sshService.isConnected, workspace.saveAllTabs() else { return }
+                                guard sshService.isConnected else { return }
                                 isRunningGitAction = true
                                 Task {
                                     defer { isRunningGitAction = false }
+                                    guard sshService.isConnected,
+                                          await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                          workspace.rootURL == root else { return }
                                     let trimmedMsg = msg.trimmingCharacters(in: .whitespacesAndNewlines)
                                     if !trimmedMsg.isEmpty {
                                         let committed = await gitService.commitAll(
@@ -349,10 +353,11 @@ extension LeftExplorerDrawer {
                                     onOpenGitHubSheet(2)
                                     return
                                 }
-                                guard workspace.saveAllTabs() else { return }
                                 isRunningGitAction = true
                                 Task {
                                     defer { isRunningGitAction = false }
+                                    guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                          workspace.rootURL == root else { return }
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg)
                                     guard ok, workspace.rootURL == root else { return }
                                     if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -363,13 +368,12 @@ extension LeftExplorerDrawer {
                                 }
                             }
                         } label: {
-                            Label("Push", systemImage: "arrow.up.to.line")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(Color.green.opacity(0.85))
-                                .foregroundColor(.black)
-                                .cornerRadius(6)
+                            Label(L10n.tr("Đẩy lên", "Push"), systemImage: "arrow.up.to.line")
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color(hex: palette.currentLineBackground))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .cornerRadius(10)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
@@ -393,7 +397,7 @@ extension LeftExplorerDrawer {
                                 }
                             } label: {
                                 Label(preferences.tr("Pull Trước", "Pull First"), systemImage: "icloud.and.arrow.down")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: 13, weight: .bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 5)
                                     .background(Color.orange.opacity(0.22))
@@ -408,10 +412,11 @@ extension LeftExplorerDrawer {
                                 guard !isGitActionLocked else { return }
                                 let root = workspace.rootURL
                                 let msg = commitMessageInput
-                                guard workspace.saveAllTabs() else { return }
                                 isRunningGitAction = true
                                 Task {
                                     defer { isRunningGitAction = false }
+                                    guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                          workspace.rootURL == root else { return }
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg, force: true)
                                     guard ok, workspace.rootURL == root else { return }
                                     commitMessageInput = ""
@@ -419,8 +424,8 @@ extension LeftExplorerDrawer {
                                     workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                                 }
                             } label: {
-                                Label("Force Push", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10, weight: .bold))
+                                Label(L10n.tr("Ép đẩy lên", "Force Push"), systemImage: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13, weight: .bold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 5)
                                     .background(Color.red.opacity(0.22))
@@ -438,8 +443,8 @@ extension LeftExplorerDrawer {
 
                 // Changed Files List
                 HStack {
-                    Text(preferences.tr("THAY ĐỔI (\(gitService.changedFiles.count))", "CHANGES (\(gitService.changedFiles.count))"))
-                        .font(.system(size: 10, weight: .bold))
+                    Text(preferences.tr("THAY ĐỔI (\(gitService.changedFiles.count))", "CHANGES ({0})", values: ["\(gitService.changedFiles.count)"]))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                     Spacer()
                     if !gitService.changedFiles.isEmpty {
@@ -451,16 +456,23 @@ extension LeftExplorerDrawer {
                                 selectedGitPaths = all
                             }
                         } label: {
-                            Text(selectedGitPaths.isEmpty
-                                 ? preferences.tr("Chọn từng file", "Select files")
-                                 : preferences.tr("Bỏ chọn (\(selectedGitPaths.count))", "Clear (\(selectedGitPaths.count))"))
-                                .font(.system(size: 9.5, weight: .semibold))
+                            let selectedCount = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath))).count
+                            Text(selectedCount == gitService.changedFiles.count
+                                 ? preferences.tr("Bỏ chọn (\(selectedCount))", "Clear ({0})", values: ["\(selectedCount)"])
+                                 : L10n.tr("Chọn tất cả", "Select all", zh: "全选", ja: "すべて選択", ko: "모두 선택", ru: "Выбрать все", es: "Seleccionar todo"))
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(Color(hex: palette.accent))
                         }
                         .buttonStyle(.plain)
                     }
                 }
 
+                if isRunningGitAction || gitService.isBusy {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if gitService.changedFiles.isEmpty && gitService.statusBanner.isEmpty {
+                    Label(L10n.tr("Không có thay đổi", "No changes", zh: "无更改", ja: "変更なし", ko: "변경 사항 없음", ru: "Нет изменений", es: "Sin cambios"), systemImage: "checkmark.circle")
+                        .font(.subheadline).foregroundColor(Color(hex: palette.foreground))
+                }
                 ForEach(gitService.changedFiles) { item in
                     let statusColor: Color = {
                         if let hex = item.diffKind.colorHex(isDark: palette.isDark) {
@@ -479,13 +491,16 @@ extension LeftExplorerDrawer {
                             }
                         } label: {
                             Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 11.5))
+                                .font(.body).frame(width: 44, height: 44).contentShape(Rectangle())
                                 .foregroundColor(isSelected ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
                         }
                         .buttonStyle(.plain)
 
+                        .accessibilityLabel(item.relativePath)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+
                         Text(item.statusBadge)
-                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .font(.system(size: 13, weight: .black, design: .monospaced))
                             .foregroundColor(statusColor)
                             .frame(width: 15)
 
@@ -493,9 +508,10 @@ extension LeftExplorerDrawer {
                             selectedGitDiffText = gitService.diffPreview(for: item.relativePath, workspaceRoot: workspace.rootURL)
                         } label: {
                             Text(item.relativePath)
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .font(.system(.footnote, design: .monospaced))
                                 .foregroundColor(statusColor)
                                 .strikethrough(item.diffKind.isStrikethrough, color: statusColor)
+                                .truncationMode(.middle)
                                 .lineLimit(1)
                         }
 
@@ -512,7 +528,7 @@ extension LeftExplorerDrawer {
                                         .foregroundColor(Color(hex: palette.isDark ? "#F14C4C" : "#CF222E"))
                                 }
                             }
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
                         }
 
                         Button {
@@ -522,6 +538,8 @@ extension LeftExplorerDrawer {
                             Task {
                                 defer { isRunningGitAction = false }
                                 if item.diffKind == .deleted {
+                                    guard await workspace.awaitBaseline(workspace.projectEpoch),
+                                          workspace.rootURL == root, !vaultService.isLocked else { return }
                                     workspace.restoreDeletedFile(at: root.appendingPathComponent(item.relativePath))
                                     await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 } else {
@@ -544,7 +562,7 @@ extension LeftExplorerDrawer {
                             }
                         } label: {
                             Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 13))
                                 .foregroundColor(statusColor)
                         }
                         .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy)
@@ -555,17 +573,17 @@ extension LeftExplorerDrawer {
                 if let diff = selectedGitDiffText {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Diff Preview").font(.system(size: 10, weight: .bold)).foregroundColor(Color(hex: palette.accent))
+                            Text(L10n.tr("Xem trước thay đổi", "Diff Preview")).font(.system(size: 13, weight: .bold)).foregroundColor(Color(hex: palette.accent))
                             Spacer()
-                            Button("Ẩn") { selectedGitDiffText = nil }.font(.system(size: 10))
+                            Button(L10n.tr("Ẩn", "Hide")) { selectedGitDiffText = nil }.font(.system(size: 13))
                         }
                         Text(diff)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 13, design: .monospaced))
                             .foregroundColor(Color(hex: palette.foreground))
                     }
                     .padding(6)
                     .background(Color(hex: palette.editorBackground))
-                    .cornerRadius(6)
+                    .cornerRadius(10)
                 }
 
                 Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
@@ -573,28 +591,28 @@ extension LeftExplorerDrawer {
                 // Clone GitHub Repo (Auth handled automatically via GitHubAccountService)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("CLONE TỪ GITHUB")
-                            .font(.system(size: 10, weight: .bold))
+                        Text(L10n.tr("CLONE TỪ GITHUB", "Clone from GitHub"))
+                            .font(.system(size: 13, weight: .bold))
                             .foregroundColor(Color(hex: palette.gutterForeground))
                         Spacer()
                         Button {
                             onOpenGitHubSheet(1)
                         } label: {
                             Text(preferences.tr("Chọn từ Kho Repo ↗", "Browse Repos ↗"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.purple)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Color(hex: palette.foreground))
                         }
                         .buttonStyle(.plain)
                     }
 
-                    TextField("owner/repo hoặc link GitHub...", text: $cloneRepoInput)
-                        .font(.system(size: 11.5))
+                    TextField(L10n.tr("owner/repo hoặc link GitHub...", "owner/repo or GitHub link"), text: $cloneRepoInput)
+                        .font(.system(size: 13))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .padding(6)
                         .background(Color(hex: palette.editorBackground))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .cornerRadius(6)
+                        .cornerRadius(10)
 
                     Button {
                         guard !vaultService.isLocked, !isRunningGitAction, !gitService.isBusy else { return }
@@ -611,13 +629,13 @@ extension LeftExplorerDrawer {
                             }
                         }
                     } label: {
-                        Label((isRunningGitAction || gitService.isBusy) ? "Đang tải..." : "Clone & Mở Project", systemImage: "icloud.and.arrow.down")
-                            .font(.system(size: 11, weight: .bold))
+                        Label((isRunningGitAction || gitService.isBusy) ? L10n.tr("Đang tải...", "Loading…") : L10n.tr("Clone & Mở Project", "Clone and open project"), systemImage: "icloud.and.arrow.down")
+                            .font(.system(size: 13, weight: .bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                             .background(Color(hex: palette.currentLineBackground))
                             .foregroundColor(Color(hex: palette.foreground))
-                            .cornerRadius(6)
+                            .cornerRadius(10)
                     }
                     .buttonStyle(.plain)
                     .disabled(vaultService.isLocked || isRunningGitAction || gitService.isBusy || cloneRepoInput.trimmingCharacters(in: .whitespaces).isEmpty)

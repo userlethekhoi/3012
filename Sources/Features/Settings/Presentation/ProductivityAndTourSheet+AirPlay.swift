@@ -318,7 +318,7 @@ extension ProductivityAndTourSheet {
             }
 
             HStack(spacing: 8) {
-                Text(L10n.tr("\(cachedLines.count) dòng đã tải", "\(cachedLines.count) lines ready"))
+                Text(L10n.tr("\(cachedLines.count) dòng đã tải", "{0} lines ready", values: ["\(cachedLines.count)"]))
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(cachedLines.isEmpty ? .orange : .green)
 

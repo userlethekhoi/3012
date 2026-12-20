@@ -15,6 +15,7 @@ public final class CodeIntelligenceService: ObservableObject {
 
     var diagnosticsTask: Task<Void, Never>?
     var symbolTask: Task<Void, Never>?
+    var breadcrumbLine: Int?
     var analysisGeneration: Int = 0
     var workspaceSymbols: [WorkspaceIndexedSymbol] = []
     var workspaceIndexTask: Task<Void, Never>?

@@ -14,6 +14,8 @@ extension AIAgentSidePanel {
         ZStack(alignment: .leading) {
             mainChatWorkspace(palette: palette, theme: theme)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityHidden(showHistoryDrawer)
+                .allowsHitTesting(!showHistoryDrawer)
 
             // Zero-size decoupled lifecycle bridge for `onDeviceAgent.isRunning`
             StudioAgentLifecycleObserver(
@@ -27,7 +29,7 @@ extension AIAgentSidePanel {
 
             if showHistoryDrawer {
                 let effectiveWidth = measuredPanelWidth > 0 ? measuredPanelWidth : 390
-                let drawerWidth = min(312, max(256, effectiveWidth * 0.82))
+                let drawerWidth = min(320, effectiveWidth * 0.88)
 
                 Color.black.opacity(theme.isDark ? 0.46 : 0.30)
                     .ignoresSafeArea()
@@ -124,6 +126,12 @@ extension AIAgentSidePanel {
                 .zIndex(2)
             }
         }
+        .transaction { transaction in
+            if reduceAgentMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
         .background(
             ZStack {
                 theme.canvas.ignoresSafeArea()
@@ -164,6 +172,8 @@ extension AIAgentSidePanel {
             }
         }
         .onDisappear {
+            workspaceCacheTask?.cancel()
+            workspaceCacheTask = nil
             followUpAlertTask?.cancel()
             followUpAlertTask = nil
             pendingFollowUpAlert = nil
@@ -463,15 +473,14 @@ extension AIAgentSidePanel {
 
             case .confirmQuotaFallbackCrossBoundary(let rec):
                 let safeTargetName = AIChatBrandingHelper.sanitizedName(rec.targetDisplayName)
-                Button(preferences.tr("Đổi sang \(safeTargetName)", "Switch to \(safeTargetName)")) {
+                Button(preferences.tr("Đổi sang \(safeTargetName)", "Switch to {0}", values: ["\(safeTargetName)"])) {
                     dismissKeyboard()
                     stopActiveGeneration()
                     aiService.setActiveProfile(rec.targetProfileID)
                     aiService.dismissQuotaFallbackRecommendation()
                     statusNotice = preferences.tr(
                         "Đã chuyển sang \(safeTargetName) trong phiên cô lập mới.",
-                        "Switched to \(safeTargetName) in a fresh isolated session."
-                    )
+                        "Switched to {0} in a fresh isolated session.", values: ["\(safeTargetName)"])
                 }
                 Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
 
@@ -505,26 +514,22 @@ extension AIAgentSidePanel {
             case .confirmCodexWorkspaceSwitch(let target, let sourceLabel):
                 Text(preferences.tr(
                     "\(sourceLabel) → \(target.label)\n\nChuyển ranh giới Personal ↔ Business trên Codex sẽ mở phiên chat cô lập mới để tránh rò rỉ dữ liệu.",
-                    "\(sourceLabel) → \(target.label)\n\nSwitching Personal ↔ Business workspaces on Codex starts a fresh isolated chat thread to prevent data cross-leak."
-                ))
+                    "{0} → {1}\n\nSwitching Personal ↔ Business workspaces on Codex starts a fresh isolated chat thread to prevent data cross-leak.", values: ["\(sourceLabel)", "\(target.label)"]))
 
             case .confirmQuotaFallbackCrossBoundary(let rec):
                 Text(preferences.tr(
                     "\(rec.reason)\n\nThao tác này chuyển qua ranh giới Personal ↔ Business. Hệ thống sẽ mở phiên chat cô lập mới để ngữ cảnh và mã nguồn không rò rỉ chéo.",
-                    "\(rec.reason)\n\nThis switch crosses the Personal ↔ Business boundary. A fresh isolated chat thread will start so code and context never cross-leak."
-                ))
+                    "{0}\n\nThis switch crosses the Personal ↔ Business boundary. A fresh isolated chat thread will start so code and context never cross-leak.", values: ["\(rec.reason)"]))
 
             case .confirmTimeTravel(_, let checkpointIDs, let preview, _):
                 if checkpointIDs.isEmpty {
                     Text(preferences.tr(
                         "Xóa toàn bộ tin nhắn sau mốc \"\(preview)\" để tiếp tục từ đây.",
-                        "Removes all messages after \"\(preview)\" so you can continue from here."
-                    ))
+                        "Removes all messages after \"{0}\" so you can continue from here.", values: ["\(preview)"]))
                 } else {
                     Text(preferences.tr(
                         "Khôi phục \(checkpointIDs.count) Checkpoint file đã thay đổi sau mốc \"\(preview)\" và cắt hội thoại về đúng thời điểm này.",
-                        "Restores \(checkpointIDs.count) workspace Checkpoint(s) created after \"\(preview)\" and truncates the thread back to this point."
-                    ))
+                        "Restores {0} workspace Checkpoint(s) created after \"{1}\" and truncates the thread back to this point.", values: ["\(checkpointIDs.count)", "\(preview)"]))
                 }
 
             case .notice(_, let message):

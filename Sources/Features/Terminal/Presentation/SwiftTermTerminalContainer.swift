@@ -122,9 +122,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         var isDrainingCommands: Bool = false
         var drainRunID: UInt64 = 0
         var activeCommandTask: Task<Void, Never>? = nil
+        let unixEngine = LocalUnixTerminalEngine()
+        @MainActor lazy var mountedFolderStore = LocalMountedFolderStore()
+        var interactiveStdinBuffer: String = ""
         var sessionEnv: [String: String] = [
             "OS": "iOS_NonJB_Sandbox",
-            "SHELL": "3012-Workstation-Shell",
+            "SHELL": LocalUnixTerminalEngine.isRuntimeAvailable ? "/bin/sh (ios_system)" : "3012-Workstation-Shell",
             "TERM": "xterm-256color",
             "HOME": "Documents/Workspace",
             "PATH": "/usr/local/bin:/usr/bin:/bin"
@@ -139,6 +142,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             wasConnectedSSH = parent.sshService.isConnected
             lastSyncedWorkspaceRoot = parent.workspace.rootURL.standardizedFileURL
             localCWD = parent.workspace.rootURL
+            syncLocalUnixEnvironment()
             Self.activePTYOwner = self
             Self.activePTYService = parent.sshService
             parent.sshService.onPTYOutput = { [weak self] bytes in
@@ -167,8 +171,11 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         func teardown() {
             drainRunID &+= 1
             pendingCommands.removeAll()
+            unixEngine.interruptRunningCommand()
             activeCommandTask?.cancel()
             activeCommandTask = nil
+            interactiveStdinBuffer = ""
+            mountedFolderStore.releaseAllSecurityScopedAccess()
             isDrainingCommands = false
             isExecutingAsyncCommand = false
             terminalView?.terminalDelegate = nil
@@ -204,11 +211,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 localCWD = parent.workspace.rootURL
                 drainRunID &+= 1
                 pendingCommands.removeAll()
+                unixEngine.interruptRunningCommand()
                 activeCommandTask?.cancel()
                 activeCommandTask = nil
+                interactiveStdinBuffer = ""
                 isDrainingCommands = false
                 isExecutingAsyncCommand = false
                 activeREPL = nil
+                syncLocalUnixEnvironment()
                 if !nowSSH {
                     terminalView?.feed(text: "\r\n\u{001B}[1;36m[WORKSPACE]\u{001B}[0m Switched directory -> \u{001B}[1;33m\(parent.workspace.rootURL.lastPathComponent)\u{001B}[0m\r\n")
                     printLocalPrompt()
@@ -225,24 +235,50 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let keepTag = parent.daemonService.isKeepAliveActive
                     ? "\u{001B}[1;32mKeep-Alive ON\u{001B}[0m"
                     : "\u{001B}[33mKeep-Alive OFF\u{001B}[0m"
-                tv.feed(text: "\u{001B}[1;36m3012 Workstation Terminal v3.7\u{001B}[0m (\(keepTag) • Full Sandbox R/W)\r\n")
-                tv.feed(text: "Supports Windows + Linux CLI, \u{001B}[1;35mclaude\u{001B}[0m / \u{001B}[1;35mopencode\u{001B}[0m, \u{001B}[36mcode <file>\u{001B}[0m, \u{001B}[36mgit\u{001B}[0m, \u{001B}[36mg++/py/node\u{001B}[0m, \u{001B}[36mzip\u{001B}[0m. Type \u{001B}[1;33mhelp\u{001B}[0m.\r\n")
+                let unixTag = LocalUnixTerminalEngine.isRuntimeAvailable
+                    ? "\u{001B}[1;32mPOSIX ios_system (61 cmds + sh)\u{001B}[0m"
+                    : "\u{001B}[33mFallback Builtin Shell\u{001B}[0m"
+                tv.feed(text: "\u{001B}[1;36m3012 Local Unix Terminal v4.0\u{001B}[0m (\(unixTag) • \(keepTag))\r\n")
+                tv.feed(text: "Real pipes \u{001B}[36m|\u{001B}[0m, \u{001B}[36msh\u{001B}[0m, \u{001B}[36mgrep/sed/awk/find/tar/curl\u{001B}[0m, \u{001B}[1;32mmount\u{001B}[0m (Files.app), \u{001B}[1;35mclaude\u{001B}[0m/\u{001B}[1;35mopencode\u{001B}[0m, \u{001B}[36mcode\u{001B}[0m, \u{001B}[36mgit\u{001B}[0m. Type \u{001B}[1;33mhelp\u{001B}[0m or \u{001B}[1;33munix\u{001B}[0m.\r\n")
             }
         }
 
         @MainActor
+        func syncLocalUnixEnvironment() {
+            let cwd = localCWD ?? parent.workspace.rootURL
+            let allowed = mountedFolderStore.allowedRootPaths(workspaceRoot: parent.workspace.rootURL)
+            unixEngine.syncSessionEnvironment(
+                workspaceRoot: parent.workspace.rootURL,
+                cwd: cwd,
+                allowedPaths: allowed,
+                env: sessionEnv
+            )
+        }
+
+        @MainActor
         func printLocalPrompt() {
-            if let existingCWD = localCWD, !isWithinWorkspace(existingCWD, allowRoot: true) {
+            if let existingCWD = localCWD, !isAllowedLocalPath(existingCWD, allowRoot: true) {
                 localCWD = parent.workspace.rootURL
             }
             let cwd = localCWD ?? parent.workspace.rootURL
-            let dirName = (WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(parent.workspace.rootURL))
-                ? "Workspace"
-                : cwd.lastPathComponent
-            if let repl = activeREPL {
-                terminalView?.feed(text: "\u{001B}[1;35m\(repl)\u{001B}[0m:\u{001B}[1;34m\(dirName)\u{001B}[0m> ")
+            let dirName: String
+            let dirColor: String
+            if let mount = mountedFolderStore.containingMount(for: cwd, allowRoot: true),
+               let mountRoot = mountedFolderStore.resolvedURL(for: mount.id) {
+                let canonCWD = WorkspaceManager.canonicalPath(cwd)
+                let canonMount = WorkspaceManager.canonicalPath(mountRoot)
+                dirName = (canonCWD == canonMount) ? "@\(mount.alias)" : "@\(mount.alias)/\(cwd.lastPathComponent)"
+                dirColor = "\u{001B}[1;36m"
             } else {
-                terminalView?.feed(text: "\u{001B}[1;32m3012\u{001B}[0m:\u{001B}[1;34m\(dirName)\u{001B}[0m$ ")
+                dirName = (WorkspaceManager.canonicalPath(cwd) == WorkspaceManager.canonicalPath(parent.workspace.rootURL))
+                    ? "Workspace"
+                    : cwd.lastPathComponent
+                dirColor = "\u{001B}[1;34m"
+            }
+            if let repl = activeREPL {
+                terminalView?.feed(text: "\u{001B}[1;35m\(repl)\u{001B}[0m:\(dirColor)\(dirName)\u{001B}[0m> ")
+            } else {
+                terminalView?.feed(text: "\u{001B}[1;32m3012\u{001B}[0m:\(dirColor)\(dirName)\u{001B}[0m$ ")
             }
         }
 
@@ -278,8 +314,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 (nil, "arrow.right", [0x1B, 0x5B, 0x43]),
                 ("-", nil, Array("-".utf8)),
                 ("/", nil, Array("/".utf8)),
+                ("|", nil, Array(" | ".utf8)),
                 (">", nil, Array(">".utf8)),
                 ("&&", nil, Array(" && ".utf8)),
+                ("mount", nil, Array("mount\r".utf8)),
+                ("ls -la", nil, Array("ls -la\r".utf8)),
+                ("sh", nil, Array("sh -c '".utf8)),
                 ("make", nil, Array("make\r".utf8)),
                 ("make pkg", nil, Array("make -j2 package FINALPACKAGE=1\r".utf8)),
                 ("claude", nil, Array("claude ".utf8)),

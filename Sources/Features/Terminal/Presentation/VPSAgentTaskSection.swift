@@ -20,11 +20,11 @@ struct VPSAgentTaskSection: View {
             case .forceClear:
                 return L10n.tr("Xóa bản ghi tác vụ trên máy?", "Discard local task record?")
             case .start:
-                return "Giao việc cho VPS? / Start VPS Agent?"
+                return L10n.tr("Giao việc cho VPS?", "Start VPS Agent?")
             case .apply:
-                return "Áp dụng thay đổi? / Apply changes?"
+                return L10n.tr("Áp dụng thay đổi?", "Apply changes?")
             case .remove:
-                return "Xóa bản sao VPS? / Remove remote copy?"
+                return L10n.tr("Xóa bản sao VPS?", "Remove remote copy?")
             }
         }
     }
@@ -34,8 +34,8 @@ struct VPSAgentTaskSection: View {
     @State private var commandPresets: [ProjectTestPreset] = []
 
     var body: some View {
-        Section(header: Text("Agent tự động • VPS")) {
-            Text("Agent đọc/sửa bản sao project và tự chạy lệnh test đã duyệt. VPS tiếp tục làm khi điện thoại mất mạng; mở lại mục này và bấm cập nhật để lấy kết quả.")
+        Section(header: Text(L10n.tr("Agent tự động • VPS", "Autonomous agent on VPS"))) {
+            Text(L10n.tr("Agent đọc/sửa bản sao project và tự chạy lệnh test đã duyệt. VPS tiếp tục làm khi điện thoại mất mạng; mở lại mục này và bấm cập nhật để lấy kết quả.", "The agent edits a copy and runs approved tests. The VPS continues if your phone disconnects. Return here and refresh to see results."))
                 .font(.caption).foregroundColor(.secondary)
             if let error = agent.errorMessage { Text(error).font(.caption).foregroundColor(.orange) }
             if let job = agent.job {
@@ -44,22 +44,22 @@ struct VPSAgentTaskSection: View {
                 if let status = agent.status {
                     Text("\(status.state) • \(status.detail)").font(.caption)
                     Text(Date(timeIntervalSince1970: status.updated), style: .relative).font(.caption2)
-                    DisclosureGroup("Hoạt động / Activity") {
+                    DisclosureGroup(L10n.tr("Hoạt động / Activity", "Activity")) {
                         ForEach(Array(status.events.enumerated()), id: \.offset) { _, event in Text(event).font(.caption) }
                     }
                     if let test = status.tests.last {
-                        Text("Test exit: \(test.exitCode)").foregroundColor(test.exitCode == 0 ? .green : .red)
+                        Text(L10n.tr("Mã thoát kiểm thử: \(test.exitCode)", "Test exit: {0}", values: ["\(test.exitCode)"])).foregroundColor(test.exitCode == 0 ? .green : .red)
                         ScrollView { Text(test.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }.frame(maxHeight: 180)
                     }
                 }
-                Button("Cập nhật / Reconnect & refresh") { Task { await agent.refresh(ssh: ssh) } }
-                Button("Tiếp tục gửi / Retry submission") { Task { await agent.retrySubmission(ssh: ssh) } }
+                Button(L10n.tr("Cập nhật / Reconnect & refresh", "Reconnect and refresh")) { Task { await agent.refresh(ssh: ssh) } }
+                Button(L10n.tr("Tiếp tục gửi / Retry submission", "Retry sending")) { Task { await agent.retrySubmission(ssh: ssh) } }
                     .font(.caption)
-                Button("Yêu cầu dừng / Request cancellation", role: .destructive) { Task { await agent.cancel(ssh: ssh) } }
+                Button(L10n.tr("Yêu cầu dừng / Request cancellation", "Request stop"), role: .destructive) { Task { await agent.cancel(ssh: ssh) } }
                 if let result = agent.result {
                     Text(result.summary).font(.caption)
-                    Button("Xem \(result.changes.count) file thay đổi / Review changes") { previewChanges = true }
-                    Button(job.applied ? "Đã áp dụng / Applied" : "Áp dụng với checkpoint / Apply with checkpoint") { activeAlert = .apply }
+                    Button(L10n.tr("Xem \(result.changes.count) file thay đổi / Review changes", "Review changed files ({0})", values: ["\(result.changes.count)"])) { previewChanges = true }
+                    Button(job.applied ? L10n.tr("Đã áp dụng", "Applied") : L10n.tr("Áp dụng với checkpoint", "Apply with checkpoint")) { activeAlert = .apply }
                         .disabled(job.applied || result.changes.isEmpty || projectAgent.isApplying || projectAgent.isRunningTest)
                 }
                 if let state = agent.status?.state, ["completed", "needsReview", "cancelled", "failed", "interrupted"].contains(state) {
@@ -70,7 +70,7 @@ struct VPSAgentTaskSection: View {
                 }
                 .font(.caption)
             } else {
-                Text("Provider: \(ai.activeProfile?.name ?? "—") • \(ai.activeProfile?.resolvedModelID ?? "—")").font(.caption)
+                Text(L10n.tr("Nhà cung cấp: \(ai.activeProfile?.name ?? "—") • \(ai.activeProfile?.resolvedModelID ?? "—")", "Provider: {0} • {1}", values: ["\(ai.activeProfile?.name ?? "—")", "\(ai.activeProfile?.resolvedModelID ?? "—")"])).font(.caption)
                 TextField(L10n.tr("Mục tiêu (Agent cần làm gì?)", "Goal (What should the Agent do?)"), text: $goal)
                 if !commandPresets.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -93,10 +93,10 @@ struct VPSAgentTaskSection: View {
                     }
                 }
                 TextEditor(text: $testCommand).font(.system(.caption, design: .monospaced)).frame(minHeight: 65)
-                Stepper("Tối đa \(steps) lượt / turns", value: $steps, in: 4...24, step: 4)
-                Text("Bản đầu hỗ trợ provider OpenAI-compatible HTTPS. API key được chuyển qua SSH đến VPS bạn chọn, lưu riêng cho tác vụ và xóa khi worker kết thúc. Lệnh chạy bằng quyền SSH, không phải sandbox hệ điều hành. Phí API theo tài khoản của bạn; tối đa 20 phút, 180 giây mỗi lần test.")
+                Stepper(L10n.tr("Tối đa \(steps) lượt", "Maximum turns: {0}", values: ["\(steps)"]), value: $steps, in: 4...24, step: 4)
+                Text(L10n.tr("Bản đầu hỗ trợ provider OpenAI-compatible HTTPS. API key được chuyển qua SSH đến VPS bạn chọn, lưu riêng cho tác vụ và xóa khi worker kết thúc. Lệnh chạy bằng quyền SSH, không phải sandbox hệ điều hành. Phí API theo tài khoản của bạn; tối đa 20 phút, 180 giây mỗi lần test.", "Requires an OpenAI-compatible HTTPS provider. Your API key goes over SSH to the selected VPS and is removed after the job. Commands use SSH permissions without a system sandbox. Your account pays API fees. Maximum duration is 20 minutes and 180 seconds per test."))
                     .font(.caption).foregroundColor(.secondary)
-                Button("Duyệt và giao việc / Review & start") { activeAlert = .start }
+                Button(L10n.tr("Duyệt và giao việc / Review & start", "Review and start")) { activeAlert = .start }
                     .disabled(!ssh.isConnected || goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || testCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || projectAgent.isApplying || projectAgent.isRunningTest)
             }
             if agent.busy { ProgressView() }
@@ -133,16 +133,16 @@ struct VPSAgentTaskSection: View {
                 Button(L10n.tr("Xóa bản ghi", "Discard record"), role: .destructive) { agent.forceClearLocalJob() }
                 Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
             case .start:
-                Button("Giao việc / Start") {
+                Button(L10n.tr("Giao việc / Start", "Start")) {
                     Task { await agent.start(goal: goal, testCommand: testCommand, steps: steps, workspace: workspace, ssh: ssh, ai: ai) }
                 }
-                Button("Hủy / Cancel", role: .cancel) {}
+                Button(L10n.tr("Hủy / Cancel", "Cancel"), role: .cancel) {}
             case .apply:
-                Button("Áp dụng / Apply") { Task { await agent.apply(workspace: workspace, projectAgent: projectAgent) } }
-                Button("Hủy / Cancel", role: .cancel) {}
+                Button(L10n.tr("Áp dụng / Apply", "Apply")) { Task { await agent.apply(workspace: workspace, projectAgent: projectAgent) } }
+                Button(L10n.tr("Hủy / Cancel", "Cancel"), role: .cancel) {}
             case .remove:
-                Button("Xóa / Remove", role: .destructive) { Task { await agent.remove(ssh: ssh) } }
-                Button("Hủy / Cancel", role: .cancel) {}
+                Button(L10n.tr("Xóa / Remove", "Remove"), role: .destructive) { Task { await agent.remove(ssh: ssh) } }
+                Button(L10n.tr("Hủy / Cancel", "Cancel"), role: .cancel) {}
             }
         } message: { alert in
             switch alert {
@@ -152,11 +152,11 @@ struct VPSAgentTaskSection: View {
                     "Only clears the local iOS job record so you can start a new task if the VPS rebooted or lost its temp directory."
                 ))
             case .start:
-                Text("\(goal)\n\nTest: \(testCommand)\n\nSource và API key được gửi đến VPS đã kết nối. Agent được sửa bản sao và chạy test nhiều lần. Thay đổi trên điện thoại cần bạn xem và áp dụng.")
+                Text(L10n.tr("\(goal)\n\nTest: \(testCommand)\n\nSource và API key được gửi đến VPS đã kết nối. Agent được sửa bản sao và chạy test nhiều lần. Thay đổi trên điện thoại cần bạn xem và áp dụng.", "{0}\n\nTest: {1}\n\nSource and API key will be sent to the connected VPS. The agent can edit a copy and run tests repeatedly. Changes on your phone require your approval.", values: ["\(goal)", "\(testCommand)"]))
             case .apply:
-                Text("Kiểm tra diff và kết quả test trước. Checkpoint giữ bản trước khi sửa; nếu file local đã thay đổi thì dừng để bạn xử lý xung đột.")
+                Text(L10n.tr("Kiểm tra diff và kết quả test trước. Checkpoint giữ bản trước khi sửa; nếu file local đã thay đổi thì dừng để bạn xử lý xung đột.", "Check changes and test results first. A checkpoint saves the previous version. If local files changed, resolve the conflict before continuing."))
             case .remove:
-                Text("Xóa source, kết quả và log của tác vụ trên VPS. Hãy áp dụng hoặc lưu kết quả cần giữ trước.")
+                Text(L10n.tr("Xóa source, kết quả và log của tác vụ trên VPS. Hãy áp dụng hoặc lưu kết quả cần giữ trước.", "Delete source, results and logs for this job on the VPS. Save any results you need first."))
             }
         }
         .sheet(isPresented: $previewChanges) {
@@ -169,8 +169,8 @@ struct VPSAgentTaskSection: View {
                         }
                     }
                 }
-                .navigationTitle("VPS Agent Diff")
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng / Close") { previewChanges = false } } }
+                .navigationTitle(L10n.tr("Thay đổi của trợ lý VPS", "VPS Agent Diff"))
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.tr("Đóng / Close", "Close")) { previewChanges = false } } }
             }
         }
     }

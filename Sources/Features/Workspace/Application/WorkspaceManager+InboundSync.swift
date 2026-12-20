@@ -20,8 +20,12 @@ extension WorkspaceManager {
         Self.isSafeRelativeSyncPath(rel) && (try? ProjectFileAccess.target(rel, root: rootURL)) != nil
     }
 
-    public func collectAllSyncableTextFiles(maxFileBytes: Int = 512_000) -> [String: String] {
-        var result = snapshotCurrentDiskTextFiles(at: rootURL)
+    public func collectAllSyncableTextFiles(maxFileBytes: Int = 512_000) async -> [String: String] {
+        let root = rootURL
+        let epoch = projectEpoch
+        let worker = Task.detached(priority: .utility) { Self.snapshotCurrentDiskTextFiles(at: root) }
+        var result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+        guard !Task.isCancelled, projectEpoch == epoch else { return [:] }
         for tab in openTabs {
             guard !tab.isReadOnlyLargeFile else { continue }
             let rel = relativePath(for: tab.fileURL)
@@ -38,6 +42,7 @@ extension WorkspaceManager {
             stageSyncReview(operation: .upsert, path: rel, content: content)
             return
         }
+        prepareBaselineForMutation()
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteUpsert(relativePath: rel, content: content, recordConflictTimeline: recordConflictTimeline) }
             return
@@ -72,6 +77,7 @@ extension WorkspaceManager {
             let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
             pendingAutoSaves[openTabs[idx].id]?.cancel()
             pendingAutoSaves[openTabs[idx].id] = nil
+            saveTickets[openTabs[idx].id] = nil
             openTabs[idx].content = content
             openTabs[idx].savedContent = content
             openTabs[idx].isRecoveredDraft = false
@@ -89,6 +95,7 @@ extension WorkspaceManager {
             stageSyncReview(operation: .delete, path: rel)
             return
         }
+        prepareBaselineForMutation()
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteDelete(relativePath: rel) }
             return
@@ -107,6 +114,7 @@ extension WorkspaceManager {
             stageSyncReview(operation: .rename, path: oldRelativePath, newPath: newRelativePath)
             return
         }
+        prepareBaselineForMutation()
         if isApplyingAgentCheckpoint {
             deferredAgentMutations.append { [weak self] in self?.applyRemoteRename(oldRelativePath: oldRelativePath, newRelativePath: newRelativePath) }
             return
@@ -306,6 +314,7 @@ extension WorkspaceManager {
                 let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
                 pendingAutoSaves[openTabs[idx].id]?.cancel()
                 pendingAutoSaves[openTabs[idx].id] = nil
+                saveTickets[openTabs[idx].id] = nil
                 openTabs[idx].content = content
                 openTabs[idx].savedContent = content
                 openTabs[idx].selectedRangeLocation = clampedLoc

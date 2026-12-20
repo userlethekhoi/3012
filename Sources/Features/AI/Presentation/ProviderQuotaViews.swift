@@ -40,7 +40,7 @@ struct ActiveProviderQuotaSummaryRow: View {
                                 Circle()
                                     .fill(Color.green)
                                     .frame(width: 5, height: 5)
-                                Text("Live")
+                                Text(L10n.tr("Trực tiếp", "Live"))
                                     .font(.system(size: 9.5, weight: .bold))
                                     .foregroundColor(.green)
                             }
@@ -101,17 +101,17 @@ struct ActiveProviderQuotaSummaryRow: View {
 
         let primaryLabel: String = {
             switch primary.window {
-            case .oneHour: return isVietnamese ? "Giờ" : "1h"
-            case .fiveHours: return isVietnamese ? "Phiên 5h" : "5h"
-            case .oneDay: return isVietnamese ? "Ngày" : "24h"
-            case .sevenDays: return isVietnamese ? "Tuần" : "7d"
+            case .oneHour: return L10n.tr("Giờ", "1h")
+            case .fiveHours: return L10n.tr("Phiên 5h", "5h")
+            case .oneDay: return L10n.tr("Ngày", "24h")
+            case .sevenDays: return L10n.tr("Tuần", "7d")
             }
         }()
 
         let primaryPart: String = {
             if status.policy.isUnlimitedLocal {
                 let tok = AIQuotaAndUsageCore.formatCompactTokens(status.hourlySummary.totalTokens)
-                return isVietnamese ? "Giờ: \(tok) tok (Local)" : "1h: \(tok) tok (Local)"
+                return L10n.tr("Giờ: \(tok) tok (Local)", "1h: {0} tok (Local)", values: ["\(tok)"])
             }
             if status.liveHeaderSnapshot?.primaryUsedPercent != nil,
                status.liveHeaderSnapshot?.primaryLimitRequests == nil,
@@ -128,7 +128,7 @@ struct ActiveProviderQuotaSummaryRow: View {
         }()
 
         let weeklyPart: String = {
-            let label = isVietnamese ? "Tuần" : "Week"
+            let label = L10n.tr("Tuần", "Week")
             let tok = AIQuotaAndUsageCore.formatCompactTokens(weekly.totalTokens)
             if weekly.isLiveServerMetric, let fraction = weekly.usedFraction {
                 let pct = Int((fraction * 100).rounded())
@@ -146,7 +146,7 @@ struct ActiveProviderQuotaSummaryRow: View {
             now: now,
             isVietnamese: isVietnamese
         ) {
-            parts.append(isVietnamese ? "Làm mới: \(countdown)" : "Reset: \(countdown)")
+            parts.append(L10n.tr("Làm mới: \(countdown)", "Reset: {0}", values: ["\(countdown)"]))
         }
         return parts.joined(separator: " • ")
     }

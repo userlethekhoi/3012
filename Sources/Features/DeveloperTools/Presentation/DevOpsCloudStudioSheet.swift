@@ -92,11 +92,11 @@ public struct DevOpsCloudStudioSheet: View {
             case .dockerComposeDown:
                 return L10n.tr("Chạy Docker Compose Down?", "Run Docker Compose Down?")
             case .vpsServiceAction(_, _, let action):
-                return L10n.tr("Xác nhận \(action.rawValue) dịch vụ VPS?", "Confirm VPS Service \(action.rawValue)?")
+                return L10n.tr("Xác nhận \(action.rawValue) dịch vụ VPS?", "Confirm VPS Service {0}?", values: ["\(action.rawValue)"])
             case .dbMutatingQuery:
                 return L10n.tr("Truy vấn có thay đổi dữ liệu!", "Mutating Database Command!")
             case .cloudTriggerDeploy(let provider, _, _):
-                return L10n.tr("Kích hoạt Deploy \(provider.displayName)?", "Trigger \(provider.displayName) Deploy?")
+                return L10n.tr("Kích hoạt Deploy \(provider.displayName)?", "Trigger {0} Deploy?", values: ["\(provider.displayName)"])
             case .sftpChmod:
                 return L10n.tr("Áp dụng quyền chmod trên VPS?", "Apply chmod Permissions on VPS?")
             }
@@ -107,35 +107,29 @@ public struct DevOpsCloudStudioSheet: View {
             case .dockerStop(let container):
                 return L10n.tr(
                     "Dừng container '\(container)' trên VPS SSH hiện tại?",
-                    "Stop container '\(container)' on the connected SSH VPS?"
-                )
+                    "Stop container '{0}' on the connected SSH VPS?", values: ["\(container)"])
             case .dockerComposeDown(let dir):
                 let dirLabel = dir.map { " (\($0))" } ?? ""
                 return L10n.tr(
                     "Thao tác `docker compose down`\(dirLabel) sẽ dừng và gỡ các container trong stack hiện tại.",
-                    "`docker compose down`\(dirLabel) will stop and remove containers in the current compose stack."
-                )
+                    "`docker compose down`{0} will stop and remove containers in the current compose stack.", values: ["\(dirLabel)"])
             case .vpsServiceAction(let manager, let name, let action):
                 return L10n.tr(
                     "Thực thi `\(manager.rawValue) \(action.rawValue)` cho dịch vụ '\(name)' trên VPS?",
-                    "Execute `\(manager.rawValue) \(action.rawValue)` for service '\(name)' on VPS?"
-                )
+                    "Execute `{0} {1}` for service '{2}' on VPS?", values: ["\(manager.rawValue)", "\(action.rawValue)", "\(name)"])
             case .dbMutatingQuery(let config, let query):
                 let preview = String(query.prefix(160))
                 return L10n.tr(
                     "Lệnh \(config.engine.displayName) này có thể sửa hoặc xóa dữ liệu:\n\(preview)",
-                    "This \(config.engine.displayName) command may modify or delete data:\n\(preview)"
-                )
+                    "This {0} command may modify or delete data:\n{1}", values: ["\(config.engine.displayName)", "\(preview)"])
             case .cloudTriggerDeploy(let provider, _, _):
                 return L10n.tr(
                     "Gửi yêu cầu triển khai mới lên \(provider.displayName)?",
-                    "Send a new deployment trigger request to \(provider.displayName)?"
-                )
+                    "Send a new deployment trigger request to {0}?", values: ["\(provider.displayName)"])
             case .sftpChmod(let path, let octal):
                 return L10n.tr(
                     "Đặt quyền `chmod \(octal)` cho tệp/thư mục:\n\(path)",
-                    "Set `chmod \(octal)` on remote path:\n\(path)"
-                )
+                    "Set `chmod {0}` on remote path:\n{1}", values: ["\(octal)", "\(path)"])
             }
         }
 

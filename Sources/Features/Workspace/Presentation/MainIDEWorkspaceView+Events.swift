@@ -29,7 +29,7 @@ extension MainIDEWorkspaceView {
                     rootDropRunID &+= 1
                     rootDropImportTask?.cancel()
                     rootDropImportTask = nil
-                    isRootDropTargeted = false
+                    rootDropPath = nil
                     rootDropToastID &+= 1
                     rootDropToastDismissTask?.cancel()
                     rootDropToastDismissTask = nil
@@ -38,6 +38,10 @@ extension MainIDEWorkspaceView {
                 } else {
                     scheduleStickyScopeUpdate(immediate: true)
                     scheduleActiveTabMetricsUpdate(immediate: true)
+                    if let deferred = pendingWorkspaceLink.url, deferred.isFileURL {
+                        pendingWorkspaceLink.url = deferred
+                    }
+                    openPendingDaemon()
                     if App3012NotificationDelegate.pendingOpenAIChatOnAppear {
                         App3012NotificationDelegate.pendingOpenAIChatOnAppear = false
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -96,8 +100,8 @@ extension MainIDEWorkspaceView {
             }
             .onReceive(pendingWorkspaceLink.$url.compactMap { $0 }.receive(on: DispatchQueue.main)) { url in
                 guard pendingWorkspaceLink.url == url else { return }
-                pendingWorkspaceLink.url = nil
                 guard !vaultService.isLocked else { return }
+                pendingWorkspaceLink.url = nil
                 if url.scheme?.lowercased() == LocalOAuthEndpoints.customURLScheme {
                     // OAuth callback handled by ASWebAuthenticationSession / loopback; ignore cleanly.
                     return

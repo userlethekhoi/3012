@@ -23,7 +23,7 @@ extension ProductivityAndTourSheet {
             VStack(alignment: .leading, spacing: 12) {
                 // Timer Card
                 VStack(spacing: 14) {
-                    Picker("Pomodoro Preset", selection: presetBinding) {
+                    Picker(L10n.tr("Mẫu Pomodoro", "Pomodoro Preset"), selection: presetBinding) {
                         ForEach(PomodoroPreset.allCases) { preset in
                             Text(preset.shortLabel).tag(preset)
                         }
@@ -51,8 +51,7 @@ extension ProductivityAndTourSheet {
 
                         Text(L10n.tr(
                             "Phiên #\(pomodoroState.completedWorkSessions + 1)",
-                            "Session #\(pomodoroState.completedWorkSessions + 1)"
-                        ))
+                            "Session #{0}", values: ["\(pomodoroState.completedWorkSessions + 1)"]))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundColor(.secondary)
                     }
@@ -134,8 +133,7 @@ extension ProductivityAndTourSheet {
                             Image(systemName: "checkmark.circle.fill")
                             Text(L10n.tr(
                                 "Ghi nhận \(PomodoroAndActivityCore.formatDuration(elapsedWorkSeconds)) đã tập trung",
-                                "Log \(PomodoroAndActivityCore.formatDuration(elapsedWorkSeconds)) Focused"
-                            ))
+                                "Log {0} Focused", values: ["\(PomodoroAndActivityCore.formatDuration(elapsedWorkSeconds))"]))
                         }
                     }
                 }
@@ -154,7 +152,7 @@ extension ProductivityAndTourSheet {
                         )
                         analyticsMetricCard(
                             title: L10n.tr("Chuỗi ngày", "Streak"),
-                            value: L10n.tr("\(activitySummary.currentStreakDays) ngày", "\(activitySummary.currentStreakDays)d"),
+                            value: L10n.tr("\(activitySummary.currentStreakDays) ngày", "{0}d", values: ["\(activitySummary.currentStreakDays)"]),
                             icon: "flame.fill",
                             color: .orange
                         )
@@ -162,7 +160,7 @@ extension ProductivityAndTourSheet {
                     HStack(spacing: 8) {
                         analyticsMetricCard(
                             title: L10n.tr("Kỷ lục chuỗi", "Best Streak"),
-                            value: L10n.tr("\(activitySummary.longestStreakDays) ngày", "\(activitySummary.longestStreakDays)d"),
+                            value: L10n.tr("\(activitySummary.longestStreakDays) ngày", "{0}d", values: ["\(activitySummary.longestStreakDays)"]),
                             icon: "star.fill",
                             color: Color(red: 0.78, green: 0.54, blue: 0.0)
                         )
@@ -207,8 +205,7 @@ extension ProductivityAndTourSheet {
                     HStack {
                         Text(L10n.tr(
                             "\(activityRecords.count) bản ghi hoạt động",
-                            "\(activityRecords.count) logged session\(activityRecords.count == 1 ? "" : "s")"
-                        ))
+                            "Sessions: {0}", values: ["\(activityRecords.count)"]))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
 

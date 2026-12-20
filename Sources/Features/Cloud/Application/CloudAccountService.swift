@@ -296,8 +296,7 @@ public final class CloudAccountService: ObservableObject {
                 let detail = err.localizedDescription
                 errorMessage = L10n.tr(
                     "Đăng nhập \(provider.displayName) thất bại: \(detail)",
-                    "\(provider.displayName) sign-in failed: \(detail)"
-                )
+                    "{0} sign-in failed: {1}", values: ["\(provider.displayName)", "\(detail)"])
                 return false
             case .success(let code):
                 return await exchangePKCECode(code: code, verifier: pkce.verifier, expectedOrigin: startOrigin)
@@ -452,7 +451,7 @@ public final class CloudAccountService: ObservableObject {
             guard (200...299).contains(result.statusCode),
                   let session = CloudAccountCore.parseSessionResponseJSON(result.data) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
-                    ?? L10n.tr("Đổi mã đăng nhập thất bại (HTTP \(result.statusCode)).", "PKCE exchange failed (HTTP \(result.statusCode)).")
+                    ?? L10n.tr("Đổi mã đăng nhập thất bại (HTTP \(result.statusCode)).", "PKCE exchange failed (HTTP {0}).", values: ["\(result.statusCode)"])
                 return false
             }
             guard generation == sessionGeneration else { return false }
@@ -461,8 +460,7 @@ public final class CloudAccountService: ObservableObject {
             if isSignedIn {
                 statusMessage = L10n.tr(
                     "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
-                    "Signed in as @\(session.user.username) (\(session.user.planName))."
-                )
+                    "Signed in as @{0} ({1}).", values: ["\(session.user.username)", "\(session.user.planName)"])
             }
             return isSignedIn
         } catch {
@@ -500,14 +498,13 @@ public final class CloudAccountService: ObservableObject {
             )
             guard (200...299).contains(result.statusCode) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
-                    ?? L10n.tr("Không gửi được mã OTP (HTTP \(result.statusCode)).", "Failed to send OTP (HTTP \(result.statusCode)).")
+                    ?? L10n.tr("Không gửi được mã OTP (HTTP \(result.statusCode)).", "Failed to send OTP (HTTP {0}).", values: ["\(result.statusCode)"])
                 return false
             }
             otpPendingEmail = email
             statusMessage = L10n.tr(
                 "Đã gửi mã 6 số tới \(email). Kiểm tra hộp thư (kể cả Spam).",
-                "Sent a 6-digit code to \(email). Check your inbox."
-            )
+                "Sent a 6-digit code to {0}. Check your inbox.", values: ["\(email)"])
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -595,7 +592,7 @@ public final class CloudAccountService: ObservableObject {
             guard (200...299).contains(result.statusCode),
                   let session = CloudAccountCore.parseSessionResponseJSON(result.data) else {
                 errorMessage = CloudAccountCore.parseErrorMessage(result.data)
-                    ?? L10n.tr("Đăng nhập thất bại (HTTP \(result.statusCode)).", "Sign-in failed (HTTP \(result.statusCode)).")
+                    ?? L10n.tr("Đăng nhập thất bại (HTTP \(result.statusCode)).", "Sign-in failed (HTTP {0}).", values: ["\(result.statusCode)"])
                 return false
             }
             otpPendingEmail = nil
@@ -604,8 +601,7 @@ public final class CloudAccountService: ObservableObject {
             if isSignedIn {
                 statusMessage = L10n.tr(
                     "Đã đăng nhập @\(session.user.username) (\(session.user.planName)).",
-                    "Signed in as @\(session.user.username) (\(session.user.planName))."
-                )
+                    "Signed in as @{0} ({1}).", values: ["\(session.user.username)", "\(session.user.planName)"])
             }
             return isSignedIn
         } catch {
@@ -731,8 +727,7 @@ public final class CloudAccountService: ObservableObject {
             if !silent {
                 statusMessage = L10n.tr(
                     "Đã đồng bộ gói \(freshUser.planName) • \(gatewayModels.count) model khả dụng.",
-                    "Synced \(freshUser.planName) plan • \(gatewayModels.count) models available."
-                )
+                    "Synced {0} plan • {1} models available.", values: ["\(freshUser.planName)", "\(gatewayModels.count)"])
             }
             return true
         } catch {

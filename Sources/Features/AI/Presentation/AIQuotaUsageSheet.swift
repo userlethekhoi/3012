@@ -28,6 +28,10 @@ public struct AIQuotaUsageSheet: View {
         AppLanguage.current == .vietnamese
     }
 
+    private func tr(_ vi: String, _ en: String, values: [String]) -> String {
+        L10n.tr(vi, en, values: values)
+    }
+
     private func tr(_ vi: String, _ en: String) -> String {
         L10n.tr(vi, en)
     }
@@ -243,7 +247,7 @@ public struct AIQuotaUsageSheet: View {
                 } else {
                     // Row 2: Primary Hourly / Session / Daily Quota
                     quotaWindowRow(
-                        title: status.primarySummary.window.localizedLabel(isVietnamese: isVN),
+                        title: L10n.tr(status.primarySummary.window.localizedLabel(isVietnamese: true), status.primarySummary.window.localizedLabel(isVietnamese: false)),
                         summary: status.primarySummary,
                         liveSnapshot: status.liveHeaderSnapshot,
                         isWeekly: false,
@@ -263,7 +267,7 @@ public struct AIQuotaUsageSheet: View {
 
                     // Row 3: Weekly Quota (7d)
                     quotaWindowRow(
-                        title: status.weeklySummary.window.localizedLabel(isVietnamese: isVN),
+                        title: L10n.tr(status.weeklySummary.window.localizedLabel(isVietnamese: true), status.weeklySummary.window.localizedLabel(isVietnamese: false)),
                         summary: status.weeklySummary,
                         liveSnapshot: status.liveHeaderSnapshot,
                         isWeekly: true,
@@ -286,8 +290,7 @@ public struct AIQuotaUsageSheet: View {
                                 .foregroundColor(theme.warning)
                             Text(tr(
                                 "Máy chủ yêu cầu chờ \(retryReset) (Retry-After).",
-                                "Server requested waiting \(retryReset) (Retry-After)."
-                            ))
+                                "Server requested waiting {0} (Retry-After).", values: ["\(retryReset)"]))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(theme.warning)
                         }
@@ -346,7 +349,7 @@ public struct AIQuotaUsageSheet: View {
         )
         let metricText: String = {
             if isUnlimitedLocal {
-                return tr("Cục bộ • \(summary.requestsUsed) req", "Local • \(summary.requestsUsed) req")
+                return tr("Cục bộ • \(summary.requestsUsed) req", "Local • {0} req", values: ["\(summary.requestsUsed)"])
             }
             if isPercentageOnlyLiveMetric {
                 let pct = Int((min(1.0, max(0.0, fraction)) * 100.0).rounded())
@@ -400,7 +403,7 @@ public struct AIQuotaUsageSheet: View {
                 let cacheSuffix = summary.cachedInputTokens > 0
                     ? " · Cache \(AIQuotaAndUsageCore.formatCompactTokens(summary.cachedInputTokens))"
                     : ""
-                Text("In \(inStr) · Out \(outStr)\(cacheSuffix)")
+                Text(L10n.tr("Vào \(inStr) · Ra \(outStr)\(cacheSuffix)", "In {0} · Out {1}{2}", values: ["\(inStr)", "\(outStr)", "\(cacheSuffix)"]))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(theme.textSecondary)
                     .lineLimit(1)
@@ -411,7 +414,7 @@ public struct AIQuotaUsageSheet: View {
                     HStack(spacing: 3) {
                         Image(systemName: "clock")
                             .font(.system(size: 9.5, weight: .medium))
-                        Text(tr("Đặt lại \(resetLabel)", "Resets \(resetLabel)"))
+                        Text(tr("Đặt lại \(resetLabel)", "Resets {0}", values: ["\(resetLabel)"]))
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     }
                     .foregroundColor(theme.textSecondary)
@@ -443,7 +446,7 @@ public struct AIQuotaUsageSheet: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(theme.textPrimary)
 
-            Text("\(hourly.requestsUsed) req · \(inStr)/\(outStr)")
+            Text(L10n.tr("\(hourly.requestsUsed) yêu cầu · \(inStr)/\(outStr)", "{0} req · {1}/{2}", values: ["\(hourly.requestsUsed)", "\(inStr)", "\(outStr)"]))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(theme.textSecondary)
                 .lineLimit(1)
@@ -478,7 +481,7 @@ public struct AIQuotaUsageSheet: View {
             cloudQuotaProgressRow(
                 title: tr("Lượt AI hôm nay (24h)", "Daily AI Requests (24h)"),
                 metric: "\(q.dayRequestsUsed) / \(q.dailyRequestsLimit) req (\(pct)%)",
-                detail: tr("Còn lại \(q.dayRequestsRemaining) lượt", "\(q.dayRequestsRemaining) requests remaining"),
+                detail: tr("Còn lại \(q.dayRequestsRemaining) lượt", "{0} requests remaining", values: ["\(q.dayRequestsRemaining)"]),
                 fraction: q.dayRequestUsedFraction,
                 theme: theme
             )
@@ -492,7 +495,7 @@ public struct AIQuotaUsageSheet: View {
             cloudQuotaProgressRow(
                 title: tr("Token trọng số hôm nay", "Daily Weighted Tokens"),
                 metric: "\(usedStr) / \(limitStr) (\(pct)%)",
-                detail: tr("Còn lại \(leftStr) token", "\(leftStr) tokens remaining"),
+                detail: tr("Còn lại \(leftStr) token", "{0} tokens remaining", values: ["\(leftStr)"]),
                 fraction: q.dayTokenUsedFraction,
                 theme: theme
             )
@@ -503,7 +506,7 @@ public struct AIQuotaUsageSheet: View {
             cloudQuotaProgressRow(
                 title: tr("Lượt AI trong tháng", "Monthly AI Requests"),
                 metric: "\(q.monthRequestsUsed) / \(q.monthlyRequestsLimit) req (\(pct)%)",
-                detail: tr("Còn lại \(q.monthRequestsRemaining) lượt", "\(q.monthRequestsRemaining) requests remaining"),
+                detail: tr("Còn lại \(q.monthRequestsRemaining) lượt", "{0} requests remaining", values: ["\(q.monthRequestsRemaining)"]),
                 fraction: q.monthRequestUsedFraction,
                 theme: theme
             )
@@ -516,7 +519,7 @@ public struct AIQuotaUsageSheet: View {
             cloudQuotaProgressRow(
                 title: tr("Token trọng số tháng", "Monthly Weighted Tokens"),
                 metric: "\(usedStr) / \(limitStr) (\(pct)%)",
-                detail: tr("Gói \(q.planName) · \(cloudAccount.gatewayModels.count) models", "\(q.planName) plan · \(cloudAccount.gatewayModels.count) models"),
+                detail: tr("Gói \(q.planName) · \(cloudAccount.gatewayModels.count) models", "{0} plan · {1} models", values: ["\(q.planName)", "\(cloudAccount.gatewayModels.count)"]),
                 fraction: q.monthTokenUsedFraction,
                 theme: theme
             )
@@ -756,8 +759,8 @@ public struct AIQuotaUsageSheet: View {
                         ? "\(q.dayRequestsUsed)/\(q.dailyRequestsLimit)"
                         : "\(q.dayRequestsUsed) req",
                     sublabel: q.monthlyRequestsLimit > 0
-                        ? tr("Tháng: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit)", "Mo: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit)")
-                        : tr("Còn \(q.dayRequestsRemaining)", "\(q.dayRequestsRemaining) left"),
+                        ? tr("Tháng: \(q.monthRequestsUsed)/\(q.monthlyRequestsLimit)", "Mo: {0}/{1}", values: ["\(q.monthRequestsUsed)", "\(q.monthlyRequestsLimit)"])
+                        : tr("Còn \(q.dayRequestsRemaining)", "{0} left", values: ["\(q.dayRequestsRemaining)"]),
                     fraction: q.dayRequestUsedFraction,
                     theme: theme
                 )
@@ -768,7 +771,7 @@ public struct AIQuotaUsageSheet: View {
                         ? "\(CloudAccountCore.formatCompactCount(q.dayTokensUsed))/\(CloudAccountCore.formatCompactCount(q.dailyTokensLimit))"
                         : CloudAccountCore.formatCompactCount(q.dayTokensUsed),
                     sublabel: q.monthlyTokensLimit > 0
-                        ? tr("Tháng: \(CloudAccountCore.formatCompactCount(q.monthTokensUsed))/\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))", "Mo: \(CloudAccountCore.formatCompactCount(q.monthTokensUsed))/\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))")
+                        ? tr("Tháng: \(CloudAccountCore.formatCompactCount(q.monthTokensUsed))/\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))", "Mo: {0}/{1}", values: ["\(CloudAccountCore.formatCompactCount(q.monthTokensUsed))", "\(CloudAccountCore.formatCompactCount(q.monthlyTokensLimit))"])
                         : "\(q.rpmLimit) RPM",
                     fraction: q.dayTokenUsedFraction,
                     theme: theme
@@ -880,7 +883,7 @@ public struct AIQuotaUsageSheet: View {
             // Side-by-side Hourly/Primary + Weekly compact quota bars
             HStack(spacing: 12) {
                 compactWindowColumn(
-                    label: status.primarySummary.window.shortLabel(isVietnamese: isVN),
+                    label: L10n.tr(status.primarySummary.window.shortLabel(isVietnamese: true), status.primarySummary.window.shortLabel(isVietnamese: false)),
                     summary: status.primarySummary,
                     liveSnapshot: status.liveHeaderSnapshot,
                     isWeekly: false,
@@ -891,7 +894,7 @@ public struct AIQuotaUsageSheet: View {
                 )
 
                 compactWindowColumn(
-                    label: status.weeklySummary.window.shortLabel(isVietnamese: isVN),
+                    label: L10n.tr(status.weeklySummary.window.shortLabel(isVietnamese: true), status.weeklySummary.window.shortLabel(isVietnamese: false)),
                     summary: status.weeklySummary,
                     liveSnapshot: status.liveHeaderSnapshot,
                     isWeekly: true,

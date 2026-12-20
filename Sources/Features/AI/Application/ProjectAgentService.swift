@@ -47,7 +47,7 @@ public final class ProjectAgentService: ObservableObject {
             checkpoints = list
             loading = nil
             if list.contains(where: { $0.state == .prepared || $0.state == .recoveryRequired }) {
-                errorMessage = "Checkpoint chưa hoàn tất. Mở /checkpoints để khôi phục. / An interrupted checkpoint needs recovery."
+                errorMessage = L10n.tr("Checkpoint chưa hoàn tất. Mở /checkpoints để khôi phục.", "An interrupted checkpoint needs recovery. Open /checkpoints to restore it.")
             }
         } catch {
             if activation == request { loading = nil; errorMessage = error.localizedDescription }
@@ -78,10 +78,12 @@ public final class ProjectAgentService: ObservableObject {
         await activate(requestedRoot)
         guard workspace.rootURL == requestedRoot, root == requestedRoot,
               !isApplying, !workspace.isApplyingAgentCheckpoint,
-              let repository, let root, workspace.saveAllTabs() else { return }
+              let repository, let root, await workspace.saveAllTabsAsync(),
+              workspace.rootURL == requestedRoot, self.root == requestedRoot,
+              !isApplying, !workspace.isApplyingAgentCheckpoint else { return }
         let canonical = WorkspaceManager.canonicalPath(root)
         guard edits.allSatisfy({ $0.workspacePath == nil || $0.workspacePath == canonical }) else {
-            errorMessage = "Đề xuất thuộc project khác / Proposal belongs to another project."
+            errorMessage = L10n.tr("Đề xuất thuộc project khác", "This proposal belongs to another project.")
             return
         }
         isApplying = true
@@ -117,7 +119,9 @@ public final class ProjectAgentService: ObservableObject {
         await activate(requestedRoot)
         guard workspace.rootURL == requestedRoot, root == requestedRoot,
               !isApplying, !workspace.isApplyingAgentCheckpoint,
-              let repository, let root, workspace.saveAllTabs() else { return }
+              let repository, let root, await workspace.saveAllTabsAsync(),
+              workspace.rootURL == requestedRoot, self.root == requestedRoot,
+              !isApplying, !workspace.isApplyingAgentCheckpoint else { return }
         isApplying = true
         workspace.isApplyingAgentCheckpoint = true
         defer { isApplying = false; workspace.endAgentCheckpoint() }
@@ -158,7 +162,9 @@ public final class ProjectAgentService: ObservableObject {
         await activate(project)
         guard root == project, workspace.rootURL == project,
               !isApplying, !isRunningTest, !workspace.isApplyingAgentCheckpoint,
-              let repository, workspace.saveAllTabs() else {
+              let repository, await workspace.saveAllTabsAsync(),
+              root == project, workspace.rootURL == project,
+              !isApplying, !isRunningTest, !workspace.isApplyingAgentCheckpoint else {
             throw ProjectAgentFailure.conflict("Project changed or could not be saved")
         }
         guard !changes.isEmpty else { return }
@@ -191,8 +197,10 @@ public final class ProjectAgentService: ObservableObject {
         await activate(requestedRoot)
         guard workspace.rootURL == requestedRoot, root == requestedRoot,
               !isRunningTest, !isApplying, !workspace.isApplyingAgentCheckpoint else { return nil }
-        guard ssh.isConnected else { errorMessage = "Kết nối VPS SSH trước / Connect your SSH VPS first."; return nil }
-        guard workspace.saveAllTabs() else { return nil }
+        guard ssh.isConnected else { errorMessage = L10n.tr("Kết nối VPS SSH trước", "Connect to a VPS over SSH first."); return nil }
+        guard await workspace.saveAllTabsAsync(),
+              workspace.rootURL == requestedRoot, root == requestedRoot,
+              !isRunningTest, !isApplying, !workspace.isApplyingAgentCheckpoint else { return nil }
         let project = workspace.rootURL
         let request = activation
         let connection = ssh.connectionEpoch

@@ -10,6 +10,8 @@ extension SwiftTermTerminalContainer.Coordinator {
         Task { @MainActor in
             if parent.sshService.isConnected {
                 parent.sshService.resizePTY(cols: newCols, rows: newRows)
+            } else {
+                unixEngine.updateWindowSize(cols: newCols, rows: newRows)
             }
         }
     }

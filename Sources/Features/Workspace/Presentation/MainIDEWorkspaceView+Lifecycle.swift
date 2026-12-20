@@ -23,7 +23,14 @@ extension MainIDEWorkspaceView {
         }
     }
 
+    func openPendingDaemon() {
+        guard DaemonNotifications.pending, !vaultService.isLocked else { return }
+        DaemonNotifications.pending = false
+        presentRootSheet(.daemonManager)
+    }
+
     private func consumePendingNotificationOpenAIChatIfReady() {
+        openPendingDaemon()
         guard hasResolvedWorkspaceLayout,
               App3012NotificationDelegate.pendingOpenAIChatOnAppear,
               !vaultService.isLocked else {
@@ -38,9 +45,20 @@ extension MainIDEWorkspaceView {
 
     func applyWorkspaceLifecycleModifiers<Content: View>(to content: Content) -> some View {
         content
-            .onDrop(of: [UTType.fileURL, UTType.item], isTargeted: $isRootDropTargeted) { providers in
-                handleRootFileDrop(providers)
-            }
+            .environment(\.workspaceDropPath, rootDropPath)
+            .environment(\.importFolderHere, { path in
+                guard !vaultService.isLocked, rootDropImportTask == nil else { return }
+                folderPickerTarget = path
+                folderPickerEpoch = workspace.projectEpoch
+                dropFolderPicker = true
+            })
+            .fileImporter(isPresented:$dropFolderPicker,allowedContentTypes:[.folder],onCompletion:importFolderHere)
+            .background(NativeFileDrop(
+                enabled: !vaultService.isLocked && rootDropImportTask == nil && !workspace.isApplyingAgentCheckpoint,
+                directory:"",hover:{ rootDropPath = $0 },
+                accept:{ providers,path in handleRootFileDrop(providers,destination:path) }
+            ))
+            .onChange(of:workspace.projectEpoch) { _ in rootDropPath = nil }
             .onDisappear {
                 dismissInlineGhostSuggestion()
                 stickyScopeRunID &+= 1
@@ -64,12 +82,15 @@ extension MainIDEWorkspaceView {
                 cloudBootstrapLaunchTask = nil
             }
             .onAppear {
+                if DaemonNotifications.enabled { Task { await DaemonNotifications.configure() } }
+                openPendingDaemon()
                 appInteractions.monitor().start()
                 appInteractions.monitor().setActiveScreenTag(showRightAIPanel ? "ai_chat" : "editor")
                 aiService.codexAccount.attach(sshService)
                 aiService.activateProject(WorkspaceManager.canonicalPath(workspace.rootURL))
                 if !hasTriggeredCloudBootstrapLaunch {
                     hasTriggeredCloudBootstrapLaunch = true
+                    CloudDeviceUpdates.shared.activate()
                     cloudBootstrapLaunchTask?.cancel()
                     cloudBootstrapLaunchTask = Task { @MainActor () -> Void in
                         await aiService.refreshFreeLLMDirectory(force: false)
@@ -178,10 +199,20 @@ extension MainIDEWorkspaceView {
                 scheduleActiveTabMetricsUpdate(immediate: true)
                 consumePendingNotificationOpenAIChatIfReady()
             }
+            .onReceive(NotificationCenter.default.publisher(for: DaemonNotifications.open)) { _ in
+                openPendingDaemon()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: CloudDeviceUpdates.check)) { _ in
+                Task { _ = await aiService.refreshCloudBootstrap(force: true) }
+            }
             .onChange(of: scenePhase) { newPhase in
                 appInteractions.monitor().handleScenePhaseChange(newPhase)
                 switch newPhase {
                 case .active:
+                    if !aiService.isCheckingCloudBootstrap {
+                        Task { _ = await aiService.refreshCloudBootstrap(force: false) }
+                    }
+                    openPendingDaemon()
                     pcSyncService.autoConnectIfConfigured()
                 case .inactive, .background:
                     workspace.flushEditorSession()
@@ -199,7 +230,11 @@ extension MainIDEWorkspaceView {
             .onChange(of: workspace.saveErrorMessage) { message in
                 guard !vaultService.isLocked, let message else { return }
                 appInteractions.documents().presentSaveFailure(message) {
-                    if workspace.saveAllTabs() { workspace.saveErrorMessage = nil }
+                    Task { @MainActor in
+                        if await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }) {
+                            workspace.saveErrorMessage = nil
+                        }
+                    }
                 }
             }
             .onChange(of: workspace.fileTree) { updatedTree in

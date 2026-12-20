@@ -692,16 +692,14 @@ public final class GitHubGistAndCollabService: ObservableObject {
                 let apiMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
                 errorMessage = apiMsg ?? L10n.tr(
                     "Không thể tải danh sách Gist (HTTP \(http.statusCode)).",
-                    "Failed to load Gists (HTTP \(http.statusCode))."
-                )
+                    "Failed to load Gists (HTTP {0}).", values: ["\(http.statusCode)"])
                 return
             }
             let parsed = GitHubGistCore.parseGistList(from: data)
             myGists = parsed
             statusMessage = L10n.tr(
                 "Đã tải \(parsed.count) Gist từ GitHub.",
-                "Loaded \(parsed.count) Gists from GitHub."
-            )
+                "Loaded {0} Gists from GitHub.", values: ["\(parsed.count)"])
         } catch {
             guard self.gistListRunID == runID,
                   GitHubAccountService.shared.activeAccountID == capturedAccountID else {
@@ -709,8 +707,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
             }
             errorMessage = L10n.tr(
                 "Lỗi tải Gist: \(error.localizedDescription)",
-                "Failed to load Gists: \(error.localizedDescription)"
-            )
+                "Failed to load Gists: {0}", values: ["\(error.localizedDescription)"])
         }
     }
 
@@ -728,8 +725,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
             || (sourceRelativePath.map { AgentContextSecretGuard.isSensitivePath($0) } ?? false) {
             errorMessage = L10n.tr(
                 "SecretGuard đã chặn xuất bản tệp nhạy cảm lên Gist: \(fileName)",
-                "SecretGuard blocked publishing sensitive file to Gist: \(fileName)"
-            )
+                "SecretGuard blocked publishing sensitive file to Gist: {0}", values: ["\(fileName)"])
             return nil
         }
 
@@ -750,8 +746,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
                 let overflow = findings.count > 3 ? " (+\(findings.count - 3))" : ""
                 errorMessage = L10n.tr(
                     "SecretGuard đã chặn xuất bản Gist vì phát hiện \(findings.count) secret tiềm ẩn: \(titles)\(overflow)",
-                    "SecretGuard blocked publishing Gist — detected \(findings.count) potential secret(s): \(titles)\(overflow)"
-                )
+                    "SecretGuard blocked publishing Gist — detected {0} potential secret(s): {1}{2}", values: ["\(findings.count)", "\(titles)", "\(overflow)"])
                 return nil
             }
         }
@@ -803,8 +798,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
                 let apiMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
                 errorMessage = apiMsg ?? L10n.tr(
                     "Xuất bản Gist thất bại (HTTP \(http.statusCode)). Kiểm tra quyền scope 'gist'.",
-                    "Failed to publish Gist (HTTP \(http.statusCode)). Check that your token includes the 'gist' scope."
-                )
+                    "Failed to publish Gist (HTTP {0}). Check that your token includes the 'gist' scope.", values: ["\(http.statusCode)"])
                 return nil
             }
             if GitHubAccountService.shared.activeAccountID == capturedAccountID {
@@ -813,14 +807,12 @@ public final class GitHubGistAndCollabService: ObservableObject {
             }
             statusMessage = L10n.tr(
                 "Đã xuất bản Gist \(fileName) thành công.",
-                "Published Gist \(fileName) successfully."
-            )
+                "Published Gist {0} successfully.", values: ["\(fileName)"])
             return created
         } catch {
             errorMessage = L10n.tr(
                 "Lỗi xuất bản Gist: \(error.localizedDescription)",
-                "Error publishing Gist: \(error.localizedDescription)"
-            )
+                "Error publishing Gist: {0}", values: ["\(error.localizedDescription)"])
             return nil
         }
     }
@@ -861,8 +853,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
                 let apiMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String
                 errorMessage = apiMsg ?? L10n.tr(
                     "Không thể đọc nội dung Gist (HTTP \(status)).",
-                    "Could not fetch Gist content (HTTP \(status))."
-                )
+                    "Could not fetch Gist content (HTTP {0}).", values: ["\(status)"])
                 return nil
             }
             if GitHubAccountService.shared.activeAccountID == capturedAccountID,
@@ -874,8 +865,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
             if self.gistDetailRunID == runID {
                 errorMessage = L10n.tr(
                     "Lỗi đọc Gist: \(error.localizedDescription)",
-                    "Error fetching Gist: \(error.localizedDescription)"
-                )
+                    "Error fetching Gist: {0}", values: ["\(error.localizedDescription)"])
             }
             return nil
         }
@@ -1062,8 +1052,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
         errorMessage = nil
         statusMessage = L10n.tr(
             "Đã mở phòng \(snap.roomCode) cho \(capturedRelPath).",
-            "Started room \(snap.roomCode) for \(capturedRelPath)."
-        )
+            "Started room {0} for {1}.", values: ["\(snap.roomCode)", "\(capturedRelPath)"])
         return snap
     }
 
@@ -1120,8 +1109,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
                     isUsingLocalFallbackGraph = false
                     statusMessage = L10n.tr(
                         "Đã tải \(parsed.count) commit từ SSH Git.",
-                        "Loaded \(parsed.count) commits from SSH Git."
-                    )
+                        "Loaded {0} commits from SSH Git.", values: ["\(parsed.count)"])
                     return
                 }
             } else {
@@ -1185,7 +1173,7 @@ public final class GitHubGistAndCollabService: ObservableObject {
             return result.output
         }
         return result.output.isEmpty
-            ? L10n.tr("git show thất bại (mã \(result.exitCode)).", "git show failed (exit \(result.exitCode)).")
+            ? L10n.tr("git show thất bại (mã \(result.exitCode)).", "git show failed (exit {0}).", values: ["\(result.exitCode)"])
             : result.output
     }
 
@@ -1227,13 +1215,11 @@ public final class GitHubGistAndCollabService: ObservableObject {
             errorMessage = nil
             statusMessage = L10n.tr(
                 "Đã thực thi git \(action.rawValue) \(String(cleanSHA.prefix(7))) thành công.",
-                "git \(action.rawValue) \(String(cleanSHA.prefix(7))) succeeded."
-            )
+                "git {0} {1} succeeded.", values: ["\(action.rawValue)", "\(String(cleanSHA.prefix(7)))"])
         } else {
             errorMessage = L10n.tr(
                 "git \(action.rawValue) thất bại (mã \(result.exitCode)).",
-                "git \(action.rawValue) failed (exit \(result.exitCode))."
-            )
+                "git {0} failed (exit {1}).", values: ["\(action.rawValue)", "\(result.exitCode)"])
         }
         return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1319,13 +1305,12 @@ public final class GitHubGistAndCollabService: ObservableObject {
             blameLines = GitBlameCore.parsePorcelainBlame(result.output)
             statusMessage = L10n.tr(
                 "Đã tải Git Blame (\(blameLines.count) dòng) cho \(resolvedRel).",
-                "Loaded Git Blame (\(blameLines.count) lines) for \(resolvedRel)."
-            )
+                "Loaded Git Blame ({0} lines) for {1}.", values: ["\(blameLines.count)", "\(resolvedRel)"])
         } else {
             blameLines = []
             let trimmed = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             errorMessage = trimmed.isEmpty
-                ? L10n.tr("git blame thất bại (mã \(result.exitCode)).", "git blame failed (exit \(result.exitCode)).")
+                ? L10n.tr("git blame thất bại (mã \(result.exitCode)).", "git blame failed (exit {0}).", values: ["\(result.exitCode)"])
                 : String(trimmed.prefix(240))
         }
     }
@@ -1423,13 +1408,12 @@ public final class GitHubGistAndCollabService: ObservableObject {
             errorMessage = nil
             statusMessage = L10n.tr(
                 "git stash \(action.rawValue) thành công.",
-                "git stash \(action.rawValue) succeeded."
-            )
+                "git stash {0} succeeded.", values: ["\(action.rawValue)"])
             await loadStashes(workspace: workspace, sshService: sshService)
         } else {
             lastStashActionSucceeded = false
             errorMessage = output.isEmpty
-                ? L10n.tr("git stash \(action.rawValue) thất bại (mã \(result.exitCode)).", "git stash \(action.rawValue) failed (exit \(result.exitCode)).")
+                ? L10n.tr("git stash \(action.rawValue) thất bại (mã \(result.exitCode)).", "git stash {0} failed (exit {1}).", values: ["\(action.rawValue)", "\(result.exitCode)"])
                 : String(output.prefix(240))
         }
         return output

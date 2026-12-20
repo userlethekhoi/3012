@@ -409,8 +409,7 @@ extension GitService {
                 let extra = binaryConflictPaths.count > 3 ? " (+\(binaryConflictPaths.count - 3))" : ""
                 let detail = L10n.tr(
                     "Xung đột file nhị phân/lớn không thể trộn trong khung duyệt văn bản: \(preview)\(extra). Hãy sao lưu hoặc xóa file cục bộ rồi Pull lại.",
-                    "Binary/large file conflict cannot be staged for text review: \(preview)\(extra). Back up or remove the local file and pull again."
-                )
+                    "Binary/large file conflict cannot be staged for text review: {0}{1}. Back up or remove the local file and pull again.", values: ["\(preview)", "\(extra)"])
                 throw NSError(domain: "GitService", code: -1005, userInfo: [
                     NSLocalizedDescriptionKey: detail
                 ])

@@ -71,7 +71,7 @@ extension LocalAIAuthService {
                 existingAccountID: existingAccountID,
                 preferredWorkspaceID: workspaceHint
             )
-            statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as \(record.displayName).")
+            statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as {0}.", values: ["\(record.displayName)"])
             onAccountAuthenticated?(record)
             return record
         } catch LocalOAuthError.cancelled {
@@ -227,7 +227,7 @@ extension LocalAIAuthService {
                     preferredWorkspaceID: nil
                 )
                 activeDeviceChallenge = nil
-                statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as \(record.displayName).")
+                statusMessage = L10n.tr("Đã đăng nhập \(record.displayName).", "Signed in as {0}.", values: ["\(record.displayName)"])
                 onAccountAuthenticated?(record)
                 return
             }

@@ -8,16 +8,16 @@ extension AIAgentSidePanel {
 
     func topNavigationBar(theme: StudioAIChatTheme) -> some View {
         let isApplyingCheckpoint = projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
-        return HStack(spacing: 6) {
+        return HStack(spacing: 0) {
             // Left: Sidebar / History Drawer (28x28pt)
             StudioIconChipButton(
                 systemImage: "line.3.horizontal",
                 theme: theme,
-                size: 28,
-                iconSize: 13.5,
+                size: 44,
+                iconSize: 17,
                 weight: .medium,
                 tint: theme.textPrimary,
-                fill: theme.surface,
+                showsBackground: false,
                 isDisabled: isApplyingCheckpoint,
                 accessibilityLabel: preferences.tr("Lịch sử đoạn chat", "Chat History")
             ) {
@@ -37,15 +37,15 @@ extension AIAgentSidePanel {
             Spacer(minLength: 4)
 
             // Right: New Chat + Optional iPad Split/Expand + 28pt Minimize/Close Chip
-            HStack(spacing: 5) {
+            HStack(spacing: 0) {
                 StudioIconChipButton(
                     systemImage: "square.and.pencil",
                     theme: theme,
-                    size: 28,
-                    iconSize: 13,
+                    size: 44,
+                    iconSize: 17,
                     weight: .medium,
                     tint: theme.textPrimary,
-                    fill: theme.surface,
+                    showsBackground: false,
                     isDisabled: isApplyingCheckpoint,
                     accessibilityLabel: preferences.tr("Đoạn chat mới", "New Chat")
                 ) {
@@ -60,11 +60,11 @@ extension AIAgentSidePanel {
                             ? "arrow.down.right.and.arrow.up.left"
                             : "arrow.up.left.and.arrow.down.right",
                         theme: theme,
-                        size: 28,
-                        iconSize: 11.5,
+                        size: 44,
+                        iconSize: 17,
                         weight: .medium,
                         tint: theme.textPrimary,
-                        fill: theme.surface,
+                        showsBackground: false,
                         accessibilityLabel: isFullScreenMode
                             ? preferences.tr("Thu gọn khung chia đôi", "Switch to Split View")
                             : preferences.tr("Mở toàn màn hình", "Expand Full Screen")
@@ -77,14 +77,11 @@ extension AIAgentSidePanel {
                 StudioIconChipButton(
                     systemImage: isBusy ? "chevron.down" : "xmark",
                     theme: theme,
-                    size: 28,
-                    iconSize: isBusy ? 12.5 : 11.5,
+                    size: 44,
+                    iconSize: 17,
                     weight: .semibold,
                     tint: isBusy ? theme.accent : theme.textPrimary,
-                    fill: isBusy
-                        ? theme.accent.opacity(theme.isDark ? 0.16 : 0.11)
-                        : theme.elevatedChip,
-                    borderColor: isBusy ? theme.accent.opacity(0.36) : theme.border,
+                    showsBackground: false,
                     accessibilityLabel: isBusy
                         ? preferences.tr("Thu nhỏ (Agent tiếp tục chạy ngầm)", "Minimize (Agent continues in background)")
                         : preferences.tr("Quay lại trình soạn thảo Code", "Return to Code Editor")
@@ -95,13 +92,19 @@ extension AIAgentSidePanel {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 44)
+        .padding(.horizontal, 6)
+        .frame(minHeight: 52)
         .background(theme.canvas)
+        .sheet(isPresented: $showAgentModels) {
+            AgentModelBrowser(service: aiService)
+        }
     }
 
     private func centeredModelSelectorPill(theme: StudioAIChatTheme) -> some View {
         Menu {
+            if !aiService.modelName.isEmpty {
+                Section(activeProviderTitle) { Text(aiService.modelName) }
+            }
             if !aiService.profiles.isEmpty {
                 Section(preferences.tr("Nhà cung cấp", "Providers")) {
                     ForEach(aiService.profiles) { profile in
@@ -132,6 +135,12 @@ extension AIAgentSidePanel {
                     format: active.format
                 )
                 if !candidates.isEmpty {
+                    Button {
+                        dismissKeyboard()
+                        showAgentModels = true
+                    } label: {
+                        Label(AgentModelBrowser.title, systemImage: "magnifyingglass")
+                    }
                     Section(preferences.tr("Chọn nhanh Model", "Quick Switch Model")) {
                         ForEach(Array(candidates.prefix(8))) { model in
                             Button {
@@ -169,7 +178,7 @@ extension AIAgentSidePanel {
                 } label: {
                     let meter = formattedContextMeter(cachedContextUsage)
                     Label(
-                        preferences.tr("Ngữ cảnh (\(meter))", "Context (\(meter))"),
+                        preferences.tr("Ngữ cảnh", "Context") + " (\(meter))",
                         systemImage: "gauge"
                     )
                 }
@@ -297,30 +306,23 @@ extension AIAgentSidePanel {
                     tint: theme.textPrimary
                 )
 
-                Text(activeModelShortLabel)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(theme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                StudioActiveQuotaPill(
-                    profile: aiService.activeProfile,
-                    localAccounts: localAuth.accounts,
-                    theme: theme
-                )
-
+                VStack(spacing: 1) {
+                    Text(activeModelShortLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    StudioActiveQuotaPill(
+                        profile: aiService.activeProfile,
+                        localAccounts: localAuth.accounts,
+                        theme: theme
+                    )
+                }
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundColor(theme.textSecondary)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(theme.surface)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(theme.border, lineWidth: 0.5)
-            )
+            .frame(minHeight: 44).contentShape(Rectangle())
         }
         .accessibilityLabel(preferences.tr("Chọn nhà cung cấp, model và hạn mức", "Select Provider, Model, and Quotas"))
     }
@@ -557,5 +559,67 @@ extension AIAgentSidePanel {
             return .business
         }
         return WorkspaceClassification.classify(planType: planType)
+    }
+}
+
+private struct AgentModelBrowser: View {
+    @ObservedObject var service: AIAgentService
+    @State private var query = ""
+    @Environment(\.dismiss) private var dismiss
+
+    static var title: String {
+        L10n.tr("Tìm mô hình", "Search models", zh: "搜索模型", ja: "モデルを検索", ko: "모델 검색", ru: "Поиск моделей", es: "Buscar modelos")
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if let profile = service.activeProfile {
+                    let models = AIModelRanker.rankedCandidates(
+                        from: profile.cachedModels, presetID: profile.presetID,
+                        filter: profile.modelFilter, format: profile.format
+                    ).filter { query.isEmpty || ($0.id + " " + $0.displayName).localizedStandardContains(query) }
+                    Section(AIChatBrandingHelper.providerDisplayName(for: profile)) {
+                        if models.isEmpty {
+                            Label(L10n.tr("Không có kết quả", "No results"), systemImage: "magnifyingglass")
+                                .foregroundColor(.secondary)
+                        }
+                        ForEach(models) { model in
+                            Button {
+                                guard service.activeProfile?.id == profile.id else { return }
+                                service.selectFixedModel(model.id, for: profile.id)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    AIProviderLogo(brand: AIProviderBrand.model(model.id) ?? profile.displayBrand, size: 22)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(model.displayName == model.id
+                                             ? AIChatBrandingHelper.shortModelName(model.id, fallback: model.displayName)
+                                             : model.displayName).font(.body.weight(.medium))
+                                        Text(model.id).font(.caption.monospaced()).foregroundColor(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    if profile.resolvedModelID == model.id {
+                                        Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                    }
+                                }
+                                .multilineTextAlignment(.leading)
+                                .padding(.vertical, 6).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(profile.resolvedModelID == model.id ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            .navigationTitle(Self.title).navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(Self.title))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
+                }
+            }
+        }.navigationViewStyle(.stack)
     }
 }

@@ -125,9 +125,11 @@ final class VPSAgentService: ObservableObject {
         }
         let key = ai.apiKey(for: profile)
         guard !key.isEmpty || !profile.requiresAPIKey else { errorMessage = "Provider API key is missing."; return }
-        guard workspace.saveAllTabs() else { return }
         let project = workspace.rootURL
         let epoch = ssh.connectionEpoch
+        guard await workspace.saveAllTabsAsync(),
+              workspace.rootURL == project,
+              ssh.connectionEpoch == epoch else { return }
         busy = true; errorMessage = nil
         defer { finishBusyOperation() }
         let snapshot = FileManager.default.temporaryDirectory.appendingPathComponent("vps-agent-" + UUID().uuidString)

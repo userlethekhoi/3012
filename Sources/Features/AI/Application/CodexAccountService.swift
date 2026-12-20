@@ -78,7 +78,7 @@ final class CodexAccountService: ObservableObject {
         return CodexAccountProtocol.hostKey(id: p.id, host: p.host, port: p.port, username: p.username)
     }
     var hostLabel: String {
-        guard let p = ssh?.connectedProfile else { return "Chưa kết nối SSH / SSH disconnected" }
+        guard let p = ssh?.connectedProfile else { return L10n.tr("Chưa kết nối SSH", "SSH disconnected") }
         return "\(p.username)@\(p.host):\(p.port)"
     }
     private var rootStoreKey: String { "3012.codex.roots" }
@@ -151,7 +151,7 @@ final class CodexAccountService: ObservableObject {
             try await ssh.uploadDataViaSFTP(data: Data(contentsOf: resource), remotePath: root + "/codex_bridge.py")
             saveRoot(root, host: host)
             _ = try await command("nohup python3 " + AgentTestScript.quote(root + "/codex_bridge.py") + " install " + AgentTestScript.quote(root) + " </dev/null >/dev/null 2>&1 &", ssh: ssh, host: host, epoch: epoch)
-            errorMessage = "Đang tải Codex chính thức (~420 MB sau giải nén). Bấm Cập nhật; tải tiếp tục độc lập SSH."
+            errorMessage = L10n.tr("Đang tải Codex chính thức (~420 MB sau giải nén). Bấm Cập nhật; tải tiếp tục độc lập SSH.", "Downloading Codex (about 420 MB after extraction). Tap refresh to check progress. The download continues independently of SSH.")
         } catch { errorMessage = error.localizedDescription }
     }
     func refresh() async {

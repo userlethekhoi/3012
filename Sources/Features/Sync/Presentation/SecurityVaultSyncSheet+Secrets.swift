@@ -63,11 +63,11 @@ extension SecurityVaultSyncSheet {
                 if scanner.hasRunSecretScan {
                     // Summary Pills
                     HStack(spacing: 8) {
-                        severitySummaryPill(title: "CRITICAL", count: criticalCount, color: .red)
-                        severitySummaryPill(title: "HIGH", count: highCount, color: .orange)
-                        severitySummaryPill(title: "MEDIUM", count: mediumCount, color: Color(red: 0.78, green: 0.54, blue: 0.0))
+                        severitySummaryPill(title: L10n.tr("NGHIÊM TRỌNG", "CRITICAL"), count: criticalCount, color: .red)
+                        severitySummaryPill(title: L10n.tr("CAO", "HIGH"), count: highCount, color: .orange)
+                        severitySummaryPill(title: L10n.tr("TRUNG BÌNH", "MEDIUM"), count: mediumCount, color: Color(red: 0.78, green: 0.54, blue: 0.0))
                         Spacer()
-                        Text(L10n.tr("\(scanner.scannedFileCount) file", "\(scanner.scannedFileCount) files"))
+                        Text(L10n.tr("\(scanner.scannedFileCount) file", "{0} files", values: ["\(scanner.scannedFileCount)"]))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
@@ -79,8 +79,7 @@ extension SecurityVaultSyncSheet {
                                 .foregroundColor(.green)
                             Text(L10n.tr(
                                 "Tuyệt vời! Không phát hiện secret bị lộ trong \(scanner.scannedFileCount) tệp đã quét.",
-                                "All clear! No secrets detected across \(scanner.scannedFileCount) scanned files."
-                            ))
+                                "All clear! No secrets detected across {0} scanned files.", values: ["\(scanner.scannedFileCount)"]))
                             .font(.system(size: 12.5, weight: .semibold))
                             .multilineTextAlignment(.center)
                         }

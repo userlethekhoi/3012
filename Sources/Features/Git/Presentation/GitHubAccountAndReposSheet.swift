@@ -146,17 +146,13 @@ public struct GitHubAccountAndReposSheet: View {
 
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                githubTabPill(tag: 0, icon: "person.crop.circle", title: preferences.tr("Tài khoản", "Account"))
-                                githubTabPill(tag: 1, icon: "folder", title: "Repos")
-                                githubTabPill(tag: 2, icon: "square.and.arrow.up", title: "Publish")
-                                githubTabPill(tag: 3, icon: "gearshape.2", title: "Actions CI")
-                                githubTabPill(tag: 4, icon: "arrow.triangle.pull", title: "PR / Issues")
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                        }
+                        IDESectionTabs(selection: $selectedTab, items: [
+                            (0, "person.crop.circle", preferences.tr("Tài khoản", "Account")),
+                            (1, "folder", L10n.tr("Kho mã", "Repos")),
+                            (2, "square.and.arrow.up", L10n.tr("Công bố", "Publish")),
+                            (3, "gearshape.2", "Actions CI"),
+                            (4, "arrow.triangle.pull", L10n.tr("Yêu cầu hợp nhất / Vấn đề", "PR / Issues"))
+                        ])
                         Divider()
                     }
                     .background(Color(uiColor: .secondarySystemGroupedBackground))
@@ -174,7 +170,7 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                 }
             }
-            .navigationTitle("GitHub Integration")
+            .navigationTitle(L10n.tr("Tích hợp GitHub", "GitHub Integration"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -321,7 +317,7 @@ public struct GitHubAccountAndReposSheet: View {
                                                 .lineLimit(1)
                                         }
 
-                                        Text("Scopes: \(acct.scopesSummary)")
+                                        Text(L10n.tr("Phạm vi: \(acct.scopesSummary)", "Scopes: {0}", values: ["\(acct.scopesSummary)"]))
                                             .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundColor(.secondary)
                                             .lineLimit(2)
@@ -436,7 +432,7 @@ public struct GitHubAccountAndReposSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundColor(.green)
-                        Text(preferences.tr("Đã kết nối thành công @\(login)!", "Successfully authorized @\(login)!"))
+                        Text(preferences.tr("Đã kết nối thành công @\(login)!", "Successfully authorized @{0}!", values: ["\(login)"]))
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
                         IDEPillButton(prominence: .secondary, tint: .blue) {
@@ -464,7 +460,7 @@ public struct GitHubAccountAndReposSheet: View {
                     preferences.tr("OAuth Client ID riêng (Tùy chọn)", "Custom OAuth Client ID (Optional)"),
                     isExpanded: $showCustomOAuthConfig
                 ) {
-                    TextField("Iv1... hoặc client_id GitHub OAuth App", text: $githubAuth.customOAuthClientID)
+                    TextField(L10n.tr("Iv1... hoặc client_id GitHub OAuth App", "Iv1... or GitHub OAuth App client_id"), text: $githubAuth.customOAuthClientID)
                         .font(.system(size: 12.5, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
@@ -480,7 +476,7 @@ public struct GitHubAccountAndReposSheet: View {
             }
 
             Section {
-                SecureField("ghp_... hoặc github_pat_...", text: $patInput)
+                SecureField(L10n.tr("ghp_... hoặc github_pat_...", "ghp_... or github_pat_..."), text: $patInput)
                     .font(.system(size: 13, design: .monospaced))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -520,7 +516,7 @@ public struct GitHubAccountAndReposSheet: View {
                 }
                 .padding(.vertical, 2)
             } header: {
-                Text("Personal Access Token (Classic & Fine-grained)")
+                Text(L10n.tr("Mã truy cập cá nhân (Classic và Fine-grained)", "Personal Access Token (Classic & Fine-grained)"))
             } footer: {
                 Text(preferences.tr(
                     "Token được mã hóa an toàn trong iOS Keychain. Chọn đủ quyền 'repo' (Classic) hoặc 'Contents: Read & Write' (Fine-grained) để Clone & Push Private Repo.",
@@ -662,7 +658,7 @@ public struct GitHubAccountAndReposSheet: View {
 
                 Section(preferences.tr("Clone Nhanh Theo Link / Tên Repo", "Quick Clone by URL / owner/repo")) {
                     HStack(spacing: 8) {
-                        TextField("owner/repo hoặc https://github.com/...", text: $quickCloneInput)
+                        TextField(L10n.tr("owner/repo hoặc https://github.com/...", "owner/repo or https://github.com/..."), text: $quickCloneInput)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
@@ -688,7 +684,7 @@ public struct GitHubAccountAndReposSheet: View {
                 }
 
                 if githubAuth.isSignedIn {
-                    Section(preferences.tr("Danh sách Kho Repo (\(filteredRepos.count))", "Repositories (\(filteredRepos.count))")) {
+                    Section(preferences.tr("Danh sách Kho Repo (\(filteredRepos.count))", "Repositories ({0})", values: ["\(filteredRepos.count)"])) {
                         if githubAuth.isLoadingRepos && filteredRepos.isEmpty {
                             HStack(spacing: 10) {
                                 ProgressView()
@@ -746,7 +742,7 @@ public struct GitHubAccountAndReposSheet: View {
                 Spacer()
 
                 if repo.isPrivate {
-                    Text("Private")
+                    Text(L10n.tr("Riêng tư", "Private"))
                         .font(.system(size: 10, weight: .bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -854,7 +850,7 @@ public struct GitHubAccountAndReposSheet: View {
                             ProgressView()
                                 .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                 .scaleEffect(0.7)
-                            Text("Clone...")
+                            Text(L10n.tr("Sao chép kho…", "Clone..."))
                                 .font(.system(size: 11.5, weight: .bold))
                         }
                     } else {
@@ -876,6 +872,15 @@ public struct GitHubAccountAndReposSheet: View {
     // MARK: - Tab 2: Publish Workspace & Quick Pull Request
     private var publishAndPRTabView: some View {
         Form {
+            if githubAuth.isSignedIn {
+                Section {
+                    NavigationLink {
+                        ExistingRepoUpload(git: gitService, workspace: workspace, account: githubAuth)
+                    } label: {
+                        Label(preferences.tr("Đưa tệp vào kho có sẵn", "Upload to existing repository"), systemImage: "arrow.up.doc")
+                    }
+                }
+            }
             Section {
                 if !githubAuth.isSignedIn {
                     VStack(alignment: .leading, spacing: 10) {
@@ -925,11 +930,12 @@ public struct GitHubAccountAndReposSheet: View {
                     }
 
                     IDEActionButton(prominence: .prominent, tint: .blue, fullWidth: true) {
-                        guard workspace.saveAllTabs() else { return }
+                        let root = workspace.rootURL
                         let name = publishRepoName
                         let desc = publishDescription
                         let isPriv = publishIsPrivate
                         Task { @MainActor () -> Void in
+                            guard await workspace.saveAllTabsAsync(), workspace.rootURL == root else { return }
                             let ok = await gitService.publishWorkspaceToNewRepo(
                                 name: name,
                                 description: desc,
@@ -976,7 +982,7 @@ public struct GitHubAccountAndReposSheet: View {
             if !gitService.remoteOriginURL.isEmpty {
                 Section {
                     HStack {
-                        Text("Remote")
+                        Text(L10n.tr("Kho từ xa", "Remote"))
                             .foregroundColor(.secondary)
                         Spacer()
                         Text(gitService.remoteOriginURL)
@@ -1019,8 +1025,12 @@ public struct GitHubAccountAndReposSheet: View {
                         }
                     }
                     .padding(.vertical, 2)
-                    .disabled(gitService.isBusy || !githubAuth.isSignedIn || prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(gitService.currentBranch == prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines) || gitService.isBusy || !githubAuth.isSignedIn || prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
+                    if gitService.currentBranch == prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        Text(preferences.tr("Chọn nhánh đích khác hoặc dùng mục đưa tệp vào kho có sẵn để tạo nhánh mới.", "Choose another base or use Upload to existing repository to create a branch."))
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     if let prLink = createdPRURLString, validSafariHTTPURL(prLink) != nil {
                         IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
                             openInSafariIfHTTP(prLink)
@@ -1038,8 +1048,19 @@ public struct GitHubAccountAndReposSheet: View {
 
             if !gitService.statusBanner.isEmpty {
                 Section(preferences.tr("Trạng thái Git", "Git Status")) {
+                    if !gitService.lastSecretGuardFindings.isEmpty {
+                        DisclosureGroup("Secret Guard · \(gitService.lastSecretGuardFindings.count)") {
+                            ForEach(gitService.lastSecretGuardFindings, id: \.id) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(item.relativePath):\(item.lineNumber)").font(.footnote.monospaced()).textSelection(.enabled)
+                                    Text(item.ruleTitle).font(.caption).foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    }
                     Text(gitService.statusBanner)
-                        .font(.system(size: 12))
+                        .font(.footnote)
+                        .textSelection(.enabled)
                         .foregroundColor(.secondary)
                 }
             }
@@ -1109,7 +1130,7 @@ public struct GitHubAccountAndReposSheet: View {
                 }
             }
 
-            Section(preferences.tr("Lượt chạy GitHub Actions (\(ciRuns.count))", "GitHub Actions Runs (\(ciRuns.count))")) {
+            Section(preferences.tr("Lượt chạy GitHub Actions (\(ciRuns.count))", "GitHub Actions Runs ({0})", values: ["\(ciRuns.count)"])) {
                 if ciRuns.isEmpty && !isLoadingCI {
                     Text(preferences.tr(
                         "Nhập owner/repo rồi bấm Tải để theo dõi CI, xem log và chạy lại job lỗi.",
@@ -1155,7 +1176,7 @@ public struct GitHubAccountAndReposSheet: View {
                                 Button {
                                     openInSafariIfHTTP(run.htmlURL)
                                 } label: {
-                                    Label("Logs ↗", systemImage: "safari")
+                                    Label(L10n.tr("Nhật ký ↗", "Logs ↗"), systemImage: "safari")
                                         .font(.system(size: 11, weight: .semibold))
                                 }
                                 .buttonStyle(.bordered)
@@ -1393,7 +1414,7 @@ public struct GitHubAccountAndReposSheet: View {
         do {
             try await githubAuth.rerunFailedJobs(owner: owner, repo: repo, runID: run.id)
             guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
-            ciStatusMessage = preferences.tr("Đã gửi yêu cầu chạy lại #\(run.runNumber).", "Requested re-run for #\(run.runNumber).")
+            ciStatusMessage = preferences.tr("Đã gửi yêu cầu chạy lại #\(run.runNumber).", "Requested re-run for #{0}.", values: ["\(run.runNumber)"])
             await loadActionsAndReleases()
         } catch {
             guard ciFetchGeneration == generation, githubAuth.activeAccountID == accountSnapshot else { return }
@@ -1422,11 +1443,10 @@ public struct GitHubAccountAndReposSheet: View {
                     .buttonStyle(.bordered)
                 }
 
-                Picker("", selection: $prSubMode) {
-                    Text("Pull Requests (\(pullRequests.count))").tag(0)
-                    Text("Issues (\(issues.count))").tag(1)
-                }
-                .pickerStyle(.segmented)
+                IDESectionTabs(selection: $prSubMode, items: [
+                    (0, "arrow.triangle.pull", L10n.tr("Yêu cầu hợp nhất (\(pullRequests.count))", "Pull Requests ({0})", values: ["\(pullRequests.count)"])),
+                    (1, "exclamationmark.circle", L10n.tr("Vấn đề (\(issues.count))", "Issues ({0})", values: ["\(issues.count)"])),
+                ])
 
                 Picker(preferences.tr("Trạng thái", "State"), selection: $prStateFilter) {
                     Text(preferences.tr("Đang mở", "Open")).tag("open")
@@ -1470,7 +1490,7 @@ public struct GitHubAccountAndReposSheet: View {
                                 }
                                 Spacer()
                                 if pr.isDraft {
-                                    Text("Draft")
+                                    Text(L10n.tr("Bản nháp", "Draft"))
                                         .font(.system(size: 9.5, weight: .bold))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 2)
@@ -1500,7 +1520,7 @@ public struct GitHubAccountAndReposSheet: View {
                                     Button {
                                         openInSafariIfHTTP(pr.htmlURL)
                                     } label: {
-                                        Text("Web ↗")
+                                        Text(L10n.tr("Web ↗", "Web ↗"))
                                             .font(.system(size: 11.5, weight: .semibold))
                                     }
                                     .buttonStyle(.bordered)
@@ -1542,13 +1562,13 @@ public struct GitHubAccountAndReposSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("#\(issue.number) \(issue.title)")
                                         .font(.system(size: 13, weight: .semibold))
-                                    Text("@\(issue.authorLogin) • \(issue.commentsCount) comments")
+                                    Text(L10n.tr("@\(issue.authorLogin) • \(issue.commentsCount) bình luận", "@{0} • {1} comments", values: ["\(issue.authorLogin)", "\(issue.commentsCount)"]))
                                         .font(.caption2)
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 if validSafariHTTPURL(issue.htmlURL) != nil {
-                                    Button("Web ↗") {
+                                    Button(L10n.tr("Web ↗", "Web ↗")) {
                                         openInSafariIfHTTP(issue.htmlURL)
                                     }
                                     .font(.caption)
@@ -1612,7 +1632,7 @@ public struct GitHubAccountAndReposSheet: View {
                 }
 
                 List {
-                Section(preferences.tr("Thông tin PR #\(pr.number)", "PR #\(pr.number) Overview")) {
+                Section(preferences.tr("Thông tin PR #\(pr.number)", "PR #{0} Overview", values: ["\(pr.number)"])) {
                     Text(pr.title)
                         .font(.system(size: 14, weight: .bold))
                     Text("\(pr.headRef) → \(pr.baseRef) • @\(pr.authorLogin)")
@@ -1635,7 +1655,7 @@ public struct GitHubAccountAndReposSheet: View {
                             Button {
                                 Task { await sendPRReview(owner: owner, repo: repo, pr: pr, event: .approve) }
                             } label: {
-                                Text("Approve")
+                                Text(L10n.tr("Phê duyệt", "Approve"))
                                     .font(.system(size: 12, weight: .bold))
                                     .frame(maxWidth: .infinity)
                             }
@@ -1646,7 +1666,7 @@ public struct GitHubAccountAndReposSheet: View {
                             Button {
                                 Task { await sendPRReview(owner: owner, repo: repo, pr: pr, event: .comment) }
                             } label: {
-                                Text("Comment")
+                                Text(L10n.tr("Bình luận", "Comment"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .frame(maxWidth: .infinity)
                             }
@@ -1666,7 +1686,7 @@ public struct GitHubAccountAndReposSheet: View {
                         } label: {
                             HStack {
                                 Image(systemName: "arrow.triangle.merge")
-                                Text(preferences.tr("Merge Pull Request #\(pr.number)", "Merge Pull Request #\(pr.number)"))
+                                Text(preferences.tr("Merge Pull Request #\(pr.number)", "Merge Pull Request #{0}", values: ["\(pr.number)"]))
                             }
                             .font(.system(size: 13, weight: .bold))
                             .frame(maxWidth: .infinity)
@@ -1677,7 +1697,7 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                 }
 
-                Section(preferences.tr("Thay đổi File (\(selectedPRFiles.count))", "Changed Files (\(selectedPRFiles.count))")) {
+                Section(preferences.tr("Thay đổi File (\(selectedPRFiles.count))", "Changed Files ({0})", values: ["\(selectedPRFiles.count)"])) {
                     if isLoadingPRFiles {
                         HStack {
                             ProgressView()
@@ -1731,30 +1751,6 @@ public struct GitHubAccountAndReposSheet: View {
                 }
             }
         }
-    }
-
-    private func githubTabPill(tag: Int, icon: String, title: String) -> some View {
-        let isSelected = selectedTab == tag
-        return Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                selectedTab = tag
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 12, weight: isSelected ? .bold : .medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(isSelected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground))
-            .foregroundColor(isSelected ? .white : .primary)
-            .clipShape(Capsule())
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(.plain)
     }
 
     private func loadPRsAndIssues() async {
@@ -1821,7 +1817,7 @@ public struct GitHubAccountAndReposSheet: View {
         do {
             try await githubAuth.submitPullRequestReview(owner: owner, repo: repo, number: pr.number, event: event, body: prReviewComment)
             guard githubAuth.activeAccountID == accountSnapshot else { return }
-            prStatusMessage = preferences.tr("Đã gửi \(event.rawValue) cho PR #\(pr.number).", "Submitted \(event.rawValue) on PR #\(pr.number).")
+            prStatusMessage = preferences.tr("Đã gửi \(event.rawValue) cho PR #\(pr.number).", "Submitted {0} on PR #{1}.", values: ["\(event.rawValue)", "\(pr.number)"])
             prReviewComment = ""
             activeSheet = nil
         } catch {
@@ -1861,7 +1857,7 @@ public struct GitHubAccountAndReposSheet: View {
         do {
             let created = try await githubAuth.createIssue(owner: owner, repo: repo, title: title, body: newIssueBody)
             guard githubAuth.activeAccountID == accountSnapshot else { return }
-            prStatusMessage = preferences.tr("Đã tạo Issue #\(created.number).", "Created Issue #\(created.number).")
+            prStatusMessage = preferences.tr("Đã tạo Issue #\(created.number).", "Created Issue #{0}.", values: ["\(created.number)"])
             newIssueTitle = ""
             newIssueBody = ""
             await loadPRsAndIssues()

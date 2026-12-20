@@ -17,6 +17,7 @@ enum EditorContinuityTests {
         }
         try choices()
         try diskAndReview()
+        try stagedSaves()
         try storeAndRestart()
         try FileProviderSyncTests.run()
         companionScriptSanitization()
@@ -51,6 +52,44 @@ enum EditorContinuityTests {
         let rebased = try EditorResource.documentsURL("Project/main.py", base: docs)
         precondition(rebased.path == docs.appendingPathComponent("Project/main.py").path)
     }
+    static func stagedSaves() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("source.txt")
+        func prepare(_ text: String, _ expected: String?) throws -> TextFileTransaction.PreparedSave {
+            try TextFileTransaction.PreparedSave(text, to: url, expected: expected) {
+                TextFileTransaction.readSnapshot(at: $0)
+            }
+        }
+        let first = try prepare("Tiếng Việt 🙂", nil)
+        defer { first.discard() }
+        try first.commit()
+        let stale = try prepare("stale", "Tiếng Việt 🙂")
+        defer { stale.discard() }
+        let fresh = try prepare("latest", "Tiếng Việt 🙂")
+        defer { fresh.discard() }
+        try fresh.commit()
+        expectFailure { try stale.commit() }
+        precondition(TextFileTransaction.readSnapshot(at: url) == "latest")
+        let pending = try prepare("blocked", "latest")
+        defer { pending.discard() }
+        try TextFileTransaction.write("extern", to: url)
+        expectFailure { try pending.commit() }
+        precondition(TextFileTransaction.readSnapshot(at: url) == "extern")
+        expectFailure { _ = try prepare("modified", nil) }
+        try TextFileTransaction.write("e\u{301}", to: url)
+        expectFailure { _ = try prepare("changed", "é") }
+        try FileManager.default.removeItem(at: url)
+        expectFailure { _ = try prepare("stale", "extern") }
+        let other = dir.appendingPathComponent("other.txt")
+        try TextFileTransaction.write("protected", to: other)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: other)
+        expectFailure { _ = try prepare("stale", "protected") }
+        precondition(TextFileTransaction.readSnapshot(at: other) == "protected")
+        print("Staged save checks passed")
+    }
+
     static func diskAndReview() throws {
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

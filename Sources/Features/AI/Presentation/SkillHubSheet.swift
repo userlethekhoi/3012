@@ -108,7 +108,7 @@ public struct SkillHubSheet: View {
                         }
                     }
 
-                    Section(preferences.tr("Thư viện Skill chuẩn hóa (\(filteredCatalog.count))", "Curated Engineering Skills (\(filteredCatalog.count))")) {
+                    Section(preferences.tr("Thư viện Skill chuẩn hóa (\(filteredCatalog.count))", "Curated Engineering Skills ({0})", values: ["\(filteredCatalog.count)"])) {
                         ForEach(filteredCatalog) { pack in
                             skillRow(pack, canExportToRepo: true)
                         }
@@ -154,7 +154,7 @@ public struct SkillHubSheet: View {
                     Button(preferences.tr("Gỡ", "Remove")) {
                         if let existing = aiService.customSkills.first(where: { $0.slashCommand.lowercased() == pack.slashCommand.lowercased() }) {
                             aiService.deleteCustomSkill(id: existing.id)
-                            statusBanner = preferences.tr("Đã gỡ \(pack.slashCommand).", "Removed \(pack.slashCommand).")
+                            statusBanner = preferences.tr("Đã gỡ \(pack.slashCommand).", "Removed {0}.", values: ["\(pack.slashCommand)"])
                         }
                     }
                     .font(.caption.bold())
@@ -174,7 +174,7 @@ public struct SkillHubSheet: View {
                             title: pack.title,
                             instruction: pack.instruction
                         )
-                        statusBanner = preferences.tr("Đã cài \(pack.slashCommand) — gõ \(pack.slashCommand) trong khung Agent!", "Installed \(pack.slashCommand) — type \(pack.slashCommand) in Agent chat!")
+                        statusBanner = preferences.tr("Đã cài \(pack.slashCommand) — gõ \(pack.slashCommand) trong khung Agent!", "Installed {0} — type {1} in Agent chat!", values: ["\(pack.slashCommand)", "\(pack.slashCommand)"])
                     }
                     .font(.caption.bold())
                     .buttonStyle(.borderedProminent)
@@ -364,7 +364,7 @@ public struct SkillHubSheet: View {
 
             try TextFileTransaction.write(SkillHubCore.renderWorkspaceSkillMarkdown(skill: pack), to: target)
             loadWorkspaceSkills()
-            statusBanner = preferences.tr("Đã lưu vào .3012/skills/\(slug).md", "Saved to .3012/skills/\(slug).md")
+            statusBanner = preferences.tr("Đã lưu vào .3012/skills/\(slug).md", "Saved to .3012/skills/{0}.md", values: ["\(slug)"])
         } catch {
             statusBanner = error.localizedDescription
         }

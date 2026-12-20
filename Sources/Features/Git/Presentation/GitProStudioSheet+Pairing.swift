@@ -105,7 +105,7 @@ extension GitProStudioSheet {
                                 .background(Color.blue.opacity(0.16))
                                 .foregroundColor(.blue)
                                 .clipShape(Capsule())
-                            Text("by \(snap.updatedBy)")
+                            Text(L10n.tr("bởi \(snap.updatedBy)", "by {0}", values: ["\(snap.updatedBy)"]))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -191,7 +191,7 @@ extension GitProStudioSheet {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(peer.displayName)
                                         .font(.system(size: 13.5, weight: .semibold))
-                                    Text("Ln \(peer.cursorLine) : Col \(peer.cursorColumn)")
+                                    Text(L10n.tr("Dòng \(peer.cursorLine) : Cột \(peer.cursorColumn)", "Ln {0} : Col {1}", values: ["\(peer.cursorLine)", "\(peer.cursorColumn)"]))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(.secondary)
                                 }
@@ -203,7 +203,7 @@ extension GitProStudioSheet {
                         }
                     }
                 } header: {
-                    Text(preferences.tr("Cộng tác viên (\(snap.peers.count))", "Active Peers (\(snap.peers.count))"))
+                    Text(preferences.tr("Cộng tác viên (\(snap.peers.count))", "Active Peers ({0})", values: ["\(snap.peers.count)"]))
                 }
             } else {
                 Section {
@@ -245,8 +245,7 @@ extension GitProStudioSheet {
             errorNotice = nil
             actionNotice = preferences.tr(
                 "Đã mở phòng \(snap.roomCode) cho \(snap.filePath).",
-                "Started room \(snap.roomCode) for \(snap.filePath)."
-            )
+                "Started room {0} for {1}.", values: ["\(snap.roomCode)", "\(snap.filePath)"])
         }
     }
 

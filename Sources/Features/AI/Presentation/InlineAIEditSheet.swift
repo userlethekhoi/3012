@@ -136,12 +136,10 @@ public struct InlineAIEditSheet: View {
     private func secretGuardBlockedReason(for candidateURL: URL?) -> String? {
         let secretMsg = preferences.tr(
             "3012 Secret Guard đã chặn file nhạy cảm (`\(fileName)`) để bảo vệ khóa và mật khẩu cục bộ.",
-            "3012 Secret Guard blocked sensitive file (`\(fileName)`) to protect local secrets and credentials."
-        )
+            "3012 Secret Guard blocked sensitive file (`{0}`) to protect local secrets and credentials.", values: ["\(fileName)"])
         let symlinkMsg = preferences.tr(
             "3012 Secret Guard đã chặn đường dẫn qua liên kết tượng trưng (symlink) cho `\(fileName)`.",
-            "3012 Secret Guard blocked symbolic link path for `\(fileName)`."
-        )
+            "3012 Secret Guard blocked symbolic link path for `{0}`.", values: ["\(fileName)"])
 
         if AgentContextSecretGuard.isSensitivePath(fileName) {
             return secretMsg
@@ -322,8 +320,7 @@ public struct InlineAIEditSheet: View {
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
                         Text(preferences.tr(
                             "Chỉnh sửa trực tiếp \(targetLineCount) dòng (hỗ trợ Hoàn tác Undo)",
-                            "Inline edit \(targetLineCount) line(s) (Undo-safe)"
-                        ))
+                            "Inline edit {0} line(s) (Undo-safe)", values: ["\(targetLineCount)"]))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     }

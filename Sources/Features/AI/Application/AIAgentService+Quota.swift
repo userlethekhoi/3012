@@ -13,7 +13,7 @@ extension AIAgentService {
     }
 
     public var modelName: String {
-        guard let profile = activeProfile else { return "Chưa cấu hình" }
+        guard let profile = activeProfile else { return L10n.tr("Chưa cấu hình", "Not configured") }
         let model = profile.resolvedModelID
         return model.isEmpty ? "Chọn model" : model
     }
@@ -253,7 +253,7 @@ extension AIAgentService {
         } else {
             let key = apiKey(for: hydrated)
             if hydrated.requiresAPIKey && key.isEmpty {
-                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
+                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile {0} is missing an API key.", values: ["\(hydrated.name)"])))
             }
             if hydrated.presetID == "github_models" && key.isEmpty {
                 return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
@@ -270,7 +270,7 @@ extension AIAgentService {
         }
         let allowsEmptyModel = (hydrated.format == .customPost) && (hydrated.customPostConfig?.allowEmptyModel ?? true)
         guard !model.isEmpty || allowsEmptyModel else {
-            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for \(hydrated.name).")))
+            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for {0}.", values: ["\(hydrated.name)"])))
         }
         let stream: AsyncThrowingStream<String, Error>
         if hydrated.format == .codexAccount {

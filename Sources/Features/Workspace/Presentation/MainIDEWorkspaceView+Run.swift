@@ -22,6 +22,14 @@ extension MainIDEWorkspaceView {
               initialActive.id == workspace.activeTabID,
               !initialActive.isReadOnlyLargeFile,
               !initialActive.requiresDiskReview else { return }
+        if workspace.baselineLoad != nil {
+            workspace.afterBaseline {
+                guard workspace.activeTab?.editorSessionID == initialActive.editorSessionID,
+                      !runner.canStopExecution, !runner.isRunning else { return }
+                triggerSmartRun()
+            }
+            return
+        }
         guard DocumentSave.perform(
             flush: flushPendingSaveSideEffects,
             format: applyFormatOnSaveIfEnabled,

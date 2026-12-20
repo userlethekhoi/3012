@@ -27,6 +27,10 @@ public struct HexAndAssetStudioSheet: View {
     @State private var totalFileBytes: Int = 0
     @State private var cachedMagicSignature: String = "Empty"
     @State private var cachedPrintablePercent: Int = 0
+    @State private var pageOffset = 0
+    @State private var jumpOffset = ""
+    @State private var pageRequest = UUID()
+    @State private var showDecoder = false
     @State private var hexRows: [HexDumpRow] = []
     @State private var hexTruncated: Bool = false
     @State private var hexQuery: String = ""
@@ -189,12 +193,11 @@ public struct HexAndAssetStudioSheet: View {
 
     private var assetTopBar: some View {
         VStack(spacing: 8) {
-            Picker("Filter", selection: $filter) {
-                Text(preferences.tr("Tất cả", "All")).tag(FileFilter.all)
-                Text(preferences.tr("Ảnh / SVG", "Images / SVG")).tag(FileFilter.assets)
-                Text(preferences.tr("Nhị phân", "Binary")).tag(FileFilter.binary)
-            }
-            .pickerStyle(.segmented)
+            IDESectionTabs(selection: $filter, items: [
+                (FileFilter.all, "square.grid.2x2", preferences.tr("Tất cả", "All")),
+                (FileFilter.assets, "photo", preferences.tr("Ảnh / SVG", "Images / SVG")),
+                (FileFilter.binary, "doc", preferences.tr("Nhị phân", "Binary"))
+            ])
 
             HStack(spacing: 8) {
                 Menu {
@@ -326,7 +329,7 @@ public struct HexAndAssetStudioSheet: View {
                         .font(.system(size: 13, weight: .bold))
 
                     HStack {
-                        Text(preferences.tr("Chất lượng JPEG: \(Int(round(jpegQuality * 100)))%", "JPEG Quality: \(Int(round(jpegQuality * 100)))%"))
+                        Text(preferences.tr("Chất lượng JPEG: \(Int(round(jpegQuality * 100)))%", "JPEG Quality: {0}%", values: ["\(Int(round(jpegQuality * 100)))"]))
                             .font(.system(size: 11.5, design: .monospaced))
                         Spacer()
                         if isEstimatingJPEG {
@@ -375,7 +378,7 @@ public struct HexAndAssetStudioSheet: View {
                 HStack(spacing: 10) {
                     statBadge(title: preferences.tr("Định dạng", "Format"), value: "SVG Vector")
                     statBadge(title: preferences.tr("Dung lượng", "File Size"), value: InspectorFileSecurity.humanReadableByteCount(totalFileBytes))
-                    statBadge(title: "JS Sandbox", value: "OFF")
+                    statBadge(title: L10n.tr("Môi trường JS cách ly", "JS Sandbox"), value: "OFF")
                 }
 
                 SandboxedSVGPreviewView(
@@ -432,7 +435,7 @@ public struct HexAndAssetStudioSheet: View {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     statBadge(title: preferences.tr("Kích thước", "Size"), value: InspectorFileSecurity.humanReadableByteCount(totalFileBytes))
-                    statBadge(title: "Magic", value: cachedMagicSignature)
+                    statBadge(title: L10n.tr("Thông minh", "Magic"), value: cachedMagicSignature)
                     statBadge(title: "ASCII", value: "\(cachedPrintablePercent)%")
                 }
 
@@ -462,23 +465,33 @@ public struct HexAndAssetStudioSheet: View {
                     IDEPillButton(prominence: .secondary, tint: .accentColor) {
                         let dump = filteredHexRows.prefix(256).map(\.formattedLine).joined(separator: "\n")
                         UIPasteboard.general.string = dump
-                        statusBanner = preferences.tr("Đã chép \(min(filteredHexRows.count, 256)) dòng Hex.", "Copied \(min(filteredHexRows.count, 256)) hex rows.")
+                        statusBanner = preferences.tr("Đã chép \(min(filteredHexRows.count, 256)) dòng Hex.", "Copied {0} hex rows.", values: ["\(min(filteredHexRows.count, 256))"])
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "doc.on.doc")
-                            Text("Copy")
+                            Text(L10n.tr("Sao chép", "Copy"))
                         }
                     }
                 }
 
-                if hexTruncated || totalFileBytes > loadedData.count {
-                    Text(preferences.tr(
-                        "Hiển thị 16 KiB đầu tiên trong tổng số \(InspectorFileSecurity.humanReadableByteCount(totalFileBytes)) để bảo vệ RAM.",
-                        "Showing first 16 KiB of \(InspectorFileSecurity.humanReadableByteCount(totalFileBytes)) to protect memory."
-                    ))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Button { readPage(max(0, pageOffset - 16384)) } label: {
+                        Image(systemName: "chevron.left").frame(width: 36, height: 40)
+                    }.disabled(pageOffset == 0)
+                    TextField(String(format: "0x%08llX", pageOffset), text: $jumpOffset)
+                        .font(.system(.footnote, design: .monospaced))
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .onSubmit { jumpToHex() }
+                    Button("Go") { jumpToHex() }.disabled(jumpOffset.isEmpty)
+                    Button { readPage(pageOffset + 16384) } label: {
+                        Image(systemName: "chevron.right").frame(width: 36, height: 40)
+                    }.disabled(pageOffset + 16384 >= totalFileBytes)
+                    Button("Hex ⇄ UTF-8") { showDecoder = true }.font(.caption)
+                }
+                .sheet(isPresented: $showDecoder) { ByteConverter() }
+                if hexTruncated {
+                    Text("\(pageOffset + 1) – \(min(pageOffset + 16384, totalFileBytes)) / \(totalFileBytes) B")
+                        .font(.caption.monospacedDigit()).foregroundColor(.secondary)
                 }
             }
             .padding(12)
@@ -502,7 +515,48 @@ public struct HexAndAssetStudioSheet: View {
                 }
                 .padding(10)
             }
+            .id(pageOffset)
             .background(Color(hex: palette.editorBackground))
+        }
+    }
+
+    private func jumpToHex() {
+        var input = jumpOffset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if input.hasPrefix("0x") { input.removeFirst(2) }
+        guard let offset = Int(input, radix: 16), offset >= 0, offset < totalFileBytes else {
+            errorBanner = preferences.tr("Offset ngoài phạm vi", "Offset out of range")
+            return
+        }
+        readPage(offset)
+    }
+
+    private func readPage(_ offset: Int) {
+        guard offset >= 0, offset < totalFileBytes,
+              capturedWorkspaceRoot == WorkspaceManager.canonicalPath(workspace.rootURL),
+              let file = InspectorFileSecurity.resolveExistingSafeFile(relativePath: selectedRelativePath, workspace: workspace) else { return }
+        let id = UUID(), url = file.url
+        pageRequest = id
+        Task { @MainActor in
+            let rows = await Task.detached(priority: .userInitiated) { () -> [HexDumpRow]? in
+                guard let opened = GitService.openRegularFileDescriptor(url) else { return nil }
+                let handle = FileHandle(fileDescriptor: opened.fd, closeOnDealloc: true)
+                defer { try? handle.close() }
+                do {
+                    try handle.seek(toOffset: UInt64(offset))
+                    guard let data = try handle.read(upToCount: 16384), !data.isEmpty else { return nil }
+                    return HexDumpCore.format(data: data).rows.map { row in
+                        HexDumpRow(id: offset + row.id, offsetHex: String(format: "%08llx", offset + row.id),
+                                   hexBytes: row.hexBytes, asciiPreview: row.asciiPreview)
+                    }
+                } catch { return nil }
+            }.value
+            guard pageRequest == id, capturedWorkspaceRoot == WorkspaceManager.canonicalPath(workspace.rootURL) else { return }
+            guard let rows else { errorBanner = preferences.tr("Không đọc được tệp", "Cannot read file"); return }
+            hexRows = rows
+            pageOffset = offset
+            jumpOffset = ""
+            hexQuery = ""
+            errorBanner = nil
         }
     }
 
@@ -551,12 +605,15 @@ public struct HexAndAssetStudioSheet: View {
             : (64 * 1024)
 
         guard let read = InspectorFileSecurity.readBoundedData(at: resolved.url, maxBytes: readCap) else {
-            errorBanner = preferences.tr("Không thể đọc dữ liệu file \(resolved.relativePath).", "Could not read file data for \(resolved.relativePath).")
+            errorBanner = preferences.tr("Không thể đọc dữ liệu file \(resolved.relativePath).", "Could not read file data for {0}.", values: ["\(resolved.relativePath)"])
             return
         }
 
         capturedWorkspaceRoot = WorkspaceManager.canonicalPath(workspace.rootURL)
         selectedRelativePath = resolved.relativePath
+        pageRequest = UUID()
+        pageOffset = 0
+        jumpOffset = ""
         loadedData = read.data
         totalFileBytes = read.totalBytes
         forceHexMode = false
@@ -720,8 +777,7 @@ public struct HexAndAssetStudioSheet: View {
                 errorBanner = nil
                 statusBanner = preferences.tr(
                     "Đã xuất \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))",
-                    "Exported \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(data.count)))"
-                )
+                    "Exported {0} ({1})", values: ["\(resolved.relativePath)", "\(InspectorFileSecurity.humanReadableByteCount(data.count))"])
             } catch {
                 errorBanner = error.localizedDescription
             }
@@ -789,11 +845,48 @@ public struct HexAndAssetStudioSheet: View {
                 errorBanner = nil
                 statusBanner = preferences.tr(
                     "Đã kết xuất SVG → \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(pngData.count)))",
-                    "Rasterized SVG → \(resolved.relativePath) (\(InspectorFileSecurity.humanReadableByteCount(pngData.count)))"
-                )
+                    "Rasterized SVG → {0} ({1})", values: ["\(resolved.relativePath)", "\(InspectorFileSecurity.humanReadableByteCount(pngData.count))"])
             } catch {
                 errorBanner = error.localizedDescription
             }
         }
+    }
+}
+
+
+private struct ByteConverter: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var output = ""
+    var body: some View {
+        NavigationView {
+            Form {
+                TextEditor(text: $input).frame(minHeight: 100).autocorrectionDisabled().textInputAutocapitalization(.never)
+                if input.utf8.count <= 65536 {
+                    Button("Hex → UTF-8") {
+                        let chars = input.filter { !$0.isWhitespace }
+                        var data = Data()
+                        var pos = chars.startIndex
+                        output = L10n.tr("Hex không hợp lệ", "Invalid hex")
+                        while pos < chars.endIndex {
+                            guard let end = chars.index(pos, offsetBy: 2, limitedBy: chars.endIndex),
+                                  let byte = UInt8(chars[pos..<end], radix: 16) else { return }
+                            data.append(byte)
+                            pos = end
+                        }
+                        output = String(data: data, encoding: .utf8) ?? L10n.tr("Không phải UTF-8", "Invalid UTF-8")
+                    }
+                    Button("UTF-8 → Hex") { output = input.utf8.map { String(format: "%02x", $0) }.joined(separator: " ") }
+                    Button("UTF-8 → Base64") { output = Data(input.utf8).base64EncodedString() }
+                    Button("Base64 → UTF-8") {
+                        output = Data(base64Encoded: input).flatMap { String(data: $0, encoding: .utf8) } ?? L10n.tr("Dữ liệu không hợp lệ", "Invalid data")
+                    }
+                } else { Text("Max 64 KiB") }
+                Text(output).textSelection(.enabled)
+            }
+            .font(.system(.body, design: .monospaced))
+            .navigationTitle("Hex · UTF-8 · Base64")
+            .toolbar { Button(L10n.tr("Đóng", "Close")) { dismiss() } }
+        }.navigationViewStyle(.stack)
     }
 }

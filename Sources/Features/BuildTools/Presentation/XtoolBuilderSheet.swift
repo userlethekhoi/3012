@@ -190,24 +190,29 @@ public struct XtoolBuilderSheet: View {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
 
-                        TextField("Bundle ID (com.example.samplextoolapp)", text: $bundleIDInput)
+                        TextField(L10n.tr("Mã định danh gói (com.example.samplextoolapp)", "Bundle ID (com.example.samplextoolapp)"), text: $bundleIDInput)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
 
                         Button {
-                            guard workspace.saveAllTabs() else { return }
-                            let opened = xtoolService.scaffoldTemplate(
-                                kind: selectedTemplate,
-                                appName: appNameInput,
-                                bundleID: bundleIDInput,
-                                in: workspace
-                            )
-                            if opened != nil {
-                                templateNotice = preferences.tr(
-                                    "Đã tạo dự án xtool '\(appNameInput)' trong \(workspace.rootURL.lastPathComponent).",
-                                    "Created xtool project '\(appNameInput)' in \(workspace.rootURL.lastPathComponent)."
+                            let root = workspace.rootURL
+                            let template = selectedTemplate
+                            let appName = appNameInput
+                            let bundleID = bundleIDInput
+                            workspace.afterBaseline {
+                                guard workspace.rootURL == root, workspace.saveAllTabs() else { return }
+                                let opened = xtoolService.scaffoldTemplate(
+                                    kind: template,
+                                    appName: appName,
+                                    bundleID: bundleID,
+                                    in: workspace
                                 )
-                                refreshWorkspaceInspection()
+                                if opened != nil {
+                                    templateNotice = preferences.tr(
+                                        "Đã tạo dự án xtool '\(appName)' trong \(workspace.rootURL.lastPathComponent).",
+                                        "Created xtool project '{0}' in {1}.", values: ["\(appName)", "\(workspace.rootURL.lastPathComponent)"])
+                                    refreshWorkspaceInspection()
+                                }
                             }
                         } label: {
                             Label(preferences.tr("Khởi Tạo Dự Án xtool 1 Chạm", "1-Tap Scaffold xtool Project"), systemImage: "doc.badge.plus")
@@ -242,19 +247,22 @@ public struct XtoolBuilderSheet: View {
                             Image(systemName: sshService.isConnected ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .foregroundColor(sshService.isConnected ? .green : .orange)
                             Text(sshService.isConnected
-                                 ? preferences.tr("Đã nối SSH: \(sshService.connectedProfile?.host ?? "VPS")", "SSH Connected: \(sshService.connectedProfile?.host ?? "VPS")")
+                                 ? preferences.tr("Đã nối SSH: \(sshService.connectedProfile?.host ?? "VPS")", "SSH Connected: {0}", values: ["\(sshService.connectedProfile?.host ?? "VPS")"])
                                  : preferences.tr("Chưa kết nối SSH — mở tab Remote SSH bên trái để đăng nhập VPS", "SSH Disconnected — open Remote SSH tab on the left to sign in"))
                                 .font(.system(size: 12))
                         }
                     }
 
                     Button {
-                        guard workspace.saveAllTabs() else { return }
-                        syncNotice = xtoolService.syncXtoolManifests(
-                            in: workspace,
-                            isEnglish: preferences.appLanguage != .vietnamese
-                        )
-                        refreshWorkspaceInspection()
+                        let root = workspace.rootURL
+                        workspace.afterBaseline {
+                            guard workspace.rootURL == root, workspace.saveAllTabs() else { return }
+                            syncNotice = xtoolService.syncXtoolManifests(
+                                in: workspace,
+                                isEnglish: preferences.appLanguage != .vietnamese
+                            )
+                            refreshWorkspaceInspection()
+                        }
                     } label: {
                         Label(
                             preferences.tr("Đồng bộ Package.swift <-> xtool.yml", "Sync Package.swift <-> xtool.yml"),
@@ -407,8 +415,7 @@ public struct XtoolBuilderSheet: View {
                             if let resultURL {
                                 injectNotice = preferences.tr(
                                     "Đã xuất \(resultURL.lastPathComponent) vào packages/!",
-                                    "Packaged \(resultURL.lastPathComponent) in packages/!"
-                                )
+                                    "Packaged {0} in packages/!", values: ["\(resultURL.lastPathComponent)"])
                             }
                         }
                     } label: {
@@ -495,7 +502,7 @@ public struct XtoolBuilderSheet: View {
                     }
                 }
             }
-            .navigationTitle("xtool Studio & .ipa Injector")
+            .navigationTitle(L10n.tr("xtool Studio và công cụ chèn vào .ipa", "xtool Studio & .ipa Injector"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -539,6 +546,14 @@ public struct XtoolBuilderSheet: View {
     }
 
     private func executeXtoolBuild() {
+        if workspace.baselineLoad != nil && workspace.openTabs.contains(where: { $0.isDirty }) {
+            let root = workspace.rootURL
+            workspace.afterBaseline {
+                guard workspace.rootURL == root else { return }
+                executeXtoolBuild()
+            }
+            return
+        }
         guard workspace.saveAllTabs() else { return }
         xtoolService.startBuild(
             workspaceRoot: workspace.rootURL,

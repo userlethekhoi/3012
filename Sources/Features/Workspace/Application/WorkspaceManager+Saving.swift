@@ -4,6 +4,106 @@ import Foundation
 import SwiftUI
 
 extension WorkspaceManager {
+    /// Suspend without blocking the editor while a project's initial snapshot is being captured.
+    func awaitBaseline(_ epoch: UInt64) async -> Bool {
+        while let pending = baselineLoad {
+            guard !Task.isCancelled, projectEpoch == epoch else { return false }
+            await pending.ready()
+            guard !Task.isCancelled, projectEpoch == epoch else { return false }
+            if baselineLoad === pending { prepareBaselineForMutation() }
+        }
+        return !Task.isCancelled && projectEpoch == epoch && !isApplyingAgentCheckpoint
+    }
+
+    func afterBaseline(_ action: @escaping @MainActor () -> Void) {
+        guard baselineLoad != nil else { action(); return }
+        let epoch = projectEpoch
+        Task { @MainActor [weak self] in
+            guard let self, await self.awaitBaseline(epoch) else { return }
+            action()
+        }
+    }
+
+    func handleEditorSaveFailure(_ error: Error, tab: OpenTab) {
+        if error is TextFileTransaction.Failure,
+           let i = openTabs.firstIndex(where: { $0.editorSessionID == tab.editorSessionID }),
+           !openTabs[i].requiresDiskReview {
+            openTabs[i].requiresDiskReview = true
+            stageRecoveryReview(openTabs[i])
+            reportSaveError(EditorContinuityFailure.stale, at: tab.fileURL)
+        } else {
+            reportSaveError(error, at: tab.fileURL)
+        }
+    }
+
+    /// Capture the requested revision now, not whichever tab happens to be active after the scan.
+    func requestEditorSave(_ tab: OpenTab, formatWidth: Int? = nil,
+                           allowed: @escaping @MainActor () -> Bool = { true },
+                           completed: @escaping @MainActor (String) -> Void = { _ in }) {
+        guard allowed(), !isApplyingAgentCheckpoint, !tab.isReadOnlyLargeFile,
+              !tab.requiresDiskReview, !isArchiveOrBinaryExtension(tab.fileURL.pathExtension.lowercased()) else { return }
+        let id = tab.id
+        let ticket = UUID()
+        let epoch = projectEpoch
+        let url = tab.fileURL
+        let language = tab.language
+        let original = tab.content
+        let expected = tab.isRecoveredDraft ? tab.recoveryDiskBaseline : tab.savedContent
+        pendingAutoSaves.removeValue(forKey: id)?.cancel()
+        saveTickets[id] = ticket
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.saveTickets[id] == ticket { self.saveTickets[id] = nil } }
+            guard await self.awaitBaseline(epoch), self.saveTickets[id] == ticket, allowed() else { return }
+            do {
+                let worker = Task.detached(priority: .userInitiated) {
+                    let output = formatWidth.map {
+                        CodeFormatterService.formatOfflineSynchronously(original, language: language, tabWidth: $0)
+                    } ?? original
+                    let prepared = try TextFileTransaction.PreparedSave(output, to: url, expected: expected) {
+                        Self.readTextWithEncodingFallback(from: $0, maxBytes: max(Self.maxEditableFileBytes, expected?.utf8.count ?? 0))
+                    }
+                    return (prepared, output)
+                }
+                let (prepared, output) = try await worker.value
+                defer { prepared.discard() }
+                guard await self.awaitBaseline(epoch), self.saveTickets[id] == ticket, allowed(),
+                      let index = self.openTabs.firstIndex(where: { $0.editorSessionID == tab.editorSessionID }),
+                      !self.openTabs[index].requiresDiskReview, !self.openTabs[index].isReadOnlyLargeFile,
+                      self.openTabs[index].fileURL == url,
+                      self.openTabs[index].isRecoveredDraft == tab.isRecoveredDraft,
+                      self.openTabs[index].recoveryDiskBaseline == tab.recoveryDiskBaseline,
+                      self.openTabs[index].savedContent.utf8.elementsEqual(tab.savedContent.utf8) else { return }
+                try prepared.commit()
+                try self.syncFileChangeBackToExternalMirror(localFileURL: url, content: output)
+                var current = self.openTabs[index]
+                // Later keystrokes stay in the editor and remain dirty for the next save.
+                if current.content.utf8.elementsEqual(original.utf8) && !output.utf8.elementsEqual(original.utf8) {
+                    current.content = output
+                    current.selectedRangeLocation = min(current.selectedRangeLocation, output.utf16.count)
+                    current.selectedRangeLength = 0
+                }
+                current.savedContent = output
+                current.isRecoveredDraft = false
+                current.recoveryDiskBaseline = nil
+                self.openTabs[index] = current
+                if let rel = self.relativePathIfInsideRoot(url) {
+                    self.updateSingleFileStatus(for: url, liveContent: current.content)
+                    if !self.suppressOutboundSyncEvents {
+                        self.onWorkspaceMutation?(.upsertFile(relativePath: rel, content: output))
+                    }
+                }
+                self.onFileSavedOrChanged?()
+                self.onAnyTabSavedWithURL?(url, output)
+                completed(output)
+            } catch {
+                guard self.projectEpoch == epoch, self.saveTickets[id] == ticket,
+                      self.openTabs.contains(where: { $0.editorSessionID == tab.editorSessionID }) else { return }
+                self.handleEditorSaveFailure(error, tab: tab)
+            }
+        }
+    }
+
     public func cancelPendingAutoSaves() {
         for task in pendingAutoSaves.values { task.cancel() }
         pendingAutoSaves.removeAll()
@@ -56,6 +156,91 @@ extension WorkspaceManager {
         return allSaved
     }
 
+    /// Wait for the initial baseline without blocking the main actor, then stage and commit every dirty text tab safely.
+    @discardableResult
+    public func saveAllTabsAsync(allowed: @escaping @MainActor () -> Bool = { true }) async -> Bool {
+        guard allowed(), !isApplyingAgentCheckpoint else { return false }
+        let epoch = projectEpoch
+        guard await awaitBaseline(epoch), allowed() else { return false }
+        cancelPendingAutoSaves()
+        var targets: [(tab: OpenTab, ticket: UUID, expected: String?)] = []
+        for tab in openTabs where tab.isDirty {
+            guard !tab.isReadOnlyLargeFile else { continue }
+            let ext = tab.fileURL.pathExtension.lowercased()
+            guard !isArchiveOrBinaryExtension(ext) else { return false }
+            if tab.requiresDiskReview {
+                handleEditorSaveFailure(EditorContinuityFailure.stale, tab: tab)
+                return false
+            }
+            let ticket = UUID()
+            saveTickets[tab.id] = ticket
+            let expected = tab.isRecoveredDraft ? tab.recoveryDiskBaseline : tab.savedContent
+            targets.append((tab, ticket, expected))
+        }
+        guard !targets.isEmpty else { return true }
+        defer {
+            for target in targets where saveTickets[target.tab.id] == target.ticket {
+                saveTickets[target.tab.id] = nil
+            }
+        }
+        var didSaveAny = false
+        var allSaved = true
+        for target in targets {
+            let tab = target.tab
+            let id = tab.id
+            let url = tab.fileURL
+            let original = tab.content
+            let expected = target.expected
+            guard projectEpoch == epoch, !Task.isCancelled, !isApplyingAgentCheckpoint,
+                  allowed(), saveTickets[id] == target.ticket else { return false }
+            do {
+                let worker = Task.detached(priority: .userInitiated) {
+                    try TextFileTransaction.PreparedSave(original, to: url, expected: expected) {
+                        Self.readTextWithEncodingFallback(from: $0, maxBytes: max(Self.maxEditableFileBytes, expected?.utf8.count ?? 0))
+                    }
+                }
+                let prepared = try await worker.value
+                defer { prepared.discard() }
+                guard await awaitBaseline(epoch), !Task.isCancelled, allowed(),
+                      saveTickets[id] == target.ticket,
+                      let index = openTabs.firstIndex(where: { $0.editorSessionID == tab.editorSessionID }),
+                      !openTabs[index].requiresDiskReview, !openTabs[index].isReadOnlyLargeFile,
+                      openTabs[index].fileURL == url,
+                      openTabs[index].isRecoveredDraft == tab.isRecoveredDraft,
+                      openTabs[index].recoveryDiskBaseline == tab.recoveryDiskBaseline,
+                      openTabs[index].savedContent.utf8.elementsEqual(tab.savedContent.utf8) else { return false }
+                try prepared.commit()
+                try syncFileChangeBackToExternalMirror(localFileURL: url, content: original)
+                var current = openTabs[index]
+                current.savedContent = original
+                current.isRecoveredDraft = false
+                current.recoveryDiskBaseline = nil
+                openTabs[index] = current
+                if let rel = relativePathIfInsideRoot(url) {
+                    updateSingleFileStatus(for: url, liveContent: current.content)
+                    if !suppressOutboundSyncEvents {
+                        onWorkspaceMutation?(.upsertFile(relativePath: rel, content: original))
+                    }
+                }
+                onAnyTabSavedWithURL?(url, original)
+                didSaveAny = true
+            } catch {
+                guard projectEpoch == epoch, saveTickets[id] == target.ticket,
+                      openTabs.contains(where: { $0.editorSessionID == tab.editorSessionID }) else { return false }
+                handleEditorSaveFailure(error, tab: tab)
+                allSaved = false
+            }
+        }
+        if didSaveAny { onFileSavedOrChanged?() }
+        guard allSaved, projectEpoch == epoch, !Task.isCancelled, !isApplyingAgentCheckpoint, allowed() else {
+            return false
+        }
+        if openTabs.contains(where: { $0.isDirty && !$0.isReadOnlyLargeFile }) {
+            return saveAllTabs()
+        }
+        return true
+    }
+
     private func recordClosedTab(_ tab: OpenTab) {
         let tabCanon = Self.canonicalPath(tab.fileURL)
         recentlyClosedTabs.removeAll { Self.canonicalPath($0.fileURL) == tabCanon }
@@ -84,6 +269,13 @@ extension WorkspaceManager {
     }
 
     public func closeTab(_ tabID: URL) {
+        if baselineLoad != nil, let target = openTabs.first(where: { $0.id == tabID }), target.isDirty {
+            afterBaseline { [weak self] in
+                guard let self, self.openTabs.contains(where: { $0.editorSessionID == target.editorSessionID }) else { return }
+                self.closeTab(tabID)
+            }
+            return
+        }
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
         let closing = openTabs[idx]
         if closing.isDirty {
@@ -101,6 +293,13 @@ extension WorkspaceManager {
     }
 
     public func closeOtherTabs(keeping tabID: URL) {
+        if baselineLoad != nil, let target = openTabs.first(where: { $0.id == tabID }), openTabs.contains(where: { $0.isDirty }) {
+            afterBaseline { [weak self] in
+                guard let self, self.openTabs.contains(where: { $0.editorSessionID == target.editorSessionID }) else { return }
+                self.closeOtherTabs(keeping: tabID)
+            }
+            return
+        }
         guard saveAllTabs() else { return }
         let toClose = openTabs.filter { $0.id != tabID && !$0.isPinned }
         for tab in toClose {
@@ -113,6 +312,14 @@ extension WorkspaceManager {
     }
 
     public func closeAllTabs() {
+        if baselineLoad != nil && openTabs.contains(where: { $0.isDirty }) {
+            let ids = openTabs.map(\.editorSessionID)
+            afterBaseline { [weak self] in
+                guard let self, self.openTabs.map(\.editorSessionID) == ids else { return }
+                self.closeAllTabs()
+            }
+            return
+        }
         guard saveAllTabs() else { return }
         let hasUnpinned = openTabs.contains { !$0.isPinned }
         let toClose = hasUnpinned ? openTabs.filter { !$0.isPinned } : openTabs
@@ -131,18 +338,35 @@ extension WorkspaceManager {
     }
 
     public func reopenLastClosedTab() {
-        guard !recentlyClosedTabs.isEmpty else { return }
-        let record = recentlyClosedTabs.removeFirst()
+        guard !isApplyingAgentCheckpoint, !recentlyClosedTabs.isEmpty else { return }
         let fm = FileManager.default
+        let nextRecord = recentlyClosedTabs[0]
+        if !fm.fileExists(atPath: nextRecord.fileURL.path), baselineLoad != nil {
+            let expectedURL = nextRecord.fileURL
+            afterBaseline { [weak self] in
+                guard let self, self.recentlyClosedTabs.first?.fileURL == expectedURL else { return }
+                self.reopenLastClosedTab()
+            }
+            return
+        }
+        let record = recentlyClosedTabs.removeFirst()
         if !fm.fileExists(atPath: record.fileURL.path) {
             guard !record.isReadOnlyLargeFile,
                   !isArchiveOrBinaryExtension(record.fileURL.pathExtension.lowercased()) else {
                 return
             }
-            let parent = record.fileURL.deletingLastPathComponent()
-            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
-            try? record.content.write(to: record.fileURL, atomically: true, encoding: .utf8)
-            try? syncFileChangeBackToExternalMirror(localFileURL: record.fileURL, content: record.content)
+            prepareBaselineForMutation()
+            do {
+                try TextFileTransaction.restoreDeleted(record.content, to: record.fileURL)
+                try? syncFileChangeBackToExternalMirror(localFileURL: record.fileURL, content: record.content)
+            } catch {
+                reportSaveError(error, at: record.fileURL)
+                return
+            }
+            if let rel = relativePathIfInsideRoot(record.fileURL) {
+                deletedGhostContents.removeValue(forKey: rel)
+                saveDeletedGhostsMeta()
+            }
             reloadTree()
         }
         openFile(at: record.fileURL)
@@ -175,7 +399,8 @@ extension WorkspaceManager {
         activeTabID = tab.id
     }
 
-    func sanitizedSafeRelativePath(_ raw: String) -> String? {
+    func sanitizedSafeRelativePath(_ raw: String) -> String? { Self.sanitizedSafeRelativePath(raw) }
+    nonisolated static func sanitizedSafeRelativePath(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !trimmed.isEmpty, !trimmed.contains("\\") else { return nil }
         let parts = trimmed.split(separator: "/").map(String.init)
@@ -185,6 +410,7 @@ extension WorkspaceManager {
 
     @discardableResult
     public func createFile(named rawName: String, in directory: URL? = nil, initialContent: String? = nil) -> URL? {
+        prepareBaselineForMutation()
         guard let safeName = sanitizedSafeRelativePath(rawName) else { return nil }
         let parent = directory ?? rootURL
         let rootCanonical = canonicalPath(rootURL)
@@ -254,6 +480,7 @@ extension WorkspaceManager {
     @discardableResult
     public func applyAgentFileEdit(relativePath: String, newContent: String,
                                    expectedContent: String? = nil, checkForConflicts: Bool = false) -> Bool {
+        prepareBaselineForMutation()
         guard !isApplyingAgentCheckpoint else { return false }
         guard let cleaned = sanitizedSafeRelativePath(relativePath) else { return false }
         guard !AgentContextSecretGuard.isSensitivePath(cleaned) else { return false }
@@ -297,6 +524,7 @@ extension WorkspaceManager {
         if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
             pendingAutoSaves[openTabs[idx].id]?.cancel()
             pendingAutoSaves[openTabs[idx].id] = nil
+            saveTickets[openTabs[idx].id] = nil
             openTabs[idx].content = newContent
             openTabs[idx].savedContent = newContent
             activeTabID = openTabs[idx].id
@@ -316,6 +544,7 @@ extension WorkspaceManager {
     /// canonical workspace containment, and 512 KiB size limits.
     @discardableResult
     public func saveUserDotEnvFile(newContent: String) -> Bool {
+        prepareBaselineForMutation()
         guard !isApplyingAgentCheckpoint else { return false }
         let maxDotEnvBytes = 512 * 1024
         guard newContent.utf8.count <= maxDotEnvBytes else { return false }
@@ -352,6 +581,7 @@ extension WorkspaceManager {
         if let idx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == targetCanon }) {
             pendingAutoSaves[openTabs[idx].id]?.cancel()
             pendingAutoSaves[openTabs[idx].id] = nil
+            saveTickets[openTabs[idx].id] = nil
             let diskContent = readTextWithEncodingFallback(from: target) ?? newContent
             openTabs[idx].content = diskContent
             openTabs[idx].savedContent = diskContent
@@ -446,6 +676,11 @@ extension WorkspaceManager {
 
     @discardableResult
     public func deleteItem(at url: URL) -> Bool {
+        deleteItem(at:url, trash:nil)
+    }
+
+    func deleteItem(at url:URL, trash:ProjectTrash?) -> Bool {
+        prepareBaselineForMutation()
         guard !isApplyingAgentCheckpoint else { return false }
         var rootStat = Darwin.stat()
         let rootExists = Darwin.lstat(url.path, &rootStat) == 0
@@ -471,7 +706,7 @@ extension WorkspaceManager {
                 ghosts[relativePath(for: file)] = text
             }
         }
-        if isDir && !isRootSymlink, let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+        if trash == nil && isDir && !isRootSymlink, let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
             for case let child as URL in enumerator {
                 var childStat = Darwin.stat()
                 guard Darwin.lstat(child.path, &childStat) == 0 else { continue }
@@ -485,7 +720,7 @@ extension WorkspaceManager {
                 if childType == UInt32(S_IFREG) { capture(child) }
                 if ghosts.count >= 50 { break }
             }
-        } else if rootFileType == UInt32(S_IFREG) {
+        } else if trash == nil && rootFileType == UInt32(S_IFREG) {
             capture(url)
         }
         let matchingTabIDs = Set(openTabs.compactMap { tab -> URL? in
@@ -498,13 +733,23 @@ extension WorkspaceManager {
         })
         do {
             // External deletion is a separately reviewed Files/iCloud operation.
-            try FileManager.default.removeItem(at: url)
+            if let trash {
+                guard let insideRel, !isRootSymlink else { return false }
+                try trash.put(url,path:insideRel,root:rootURL)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
         } catch {
             reportSaveError(error, at: url)
             return false
         }
         deletedGhostContents.merge(ghosts) { _, latest in latest }
         saveDeletedGhostsMeta()
+        for removedID in matchingTabIDs {
+            pendingAutoSaves[removedID]?.cancel()
+            pendingAutoSaves[removedID] = nil
+            saveTickets[removedID] = nil
+        }
         openTabs.removeAll { tab in
             if matchingTabIDs.contains(tab.id) { return true }
             let tabCanon = Self.canonicalPath(tab.fileURL)
@@ -531,6 +776,7 @@ extension WorkspaceManager {
     }
 
     public func restoreDeletedFile(at url: URL) {
+        prepareBaselineForMutation()
         guard let rel = relativePathIfInsideRoot(url),
               let safeURL = try? ProjectFileAccess.target(rel, root: rootURL) else {
             return
@@ -558,6 +804,7 @@ extension WorkspaceManager {
     }
 
     public func dismissDeletedGhost(at url: URL) {
+        prepareBaselineForMutation()
         let rel = relativePath(for: url)
         deletedGhostContents.removeValue(forKey: rel)
         baselineSnapshots.removeValue(forKey: rel)
@@ -567,14 +814,15 @@ extension WorkspaceManager {
     }
 
     @discardableResult
-    public func renameItem(at url: URL, to newName: String) -> Bool {
+    public func renameItem(at url: URL, to newName: String, destinationFolder: URL? = nil) -> Bool {
+        prepareBaselineForMutation()
         guard !isApplyingAgentCheckpoint else { return false }
         guard saveAllTabs() else { return false }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               trimmed != ".",
               trimmed != "..",
-              trimmed != url.lastPathComponent,
+              destinationFolder != nil || trimmed != url.lastPathComponent,
               !trimmed.contains("/"),
               !trimmed.contains("\\"),
               !trimmed.contains("\0") else { return false }
@@ -596,8 +844,12 @@ extension WorkspaceManager {
             return false
         }
 
-        let parentURL = url.deletingLastPathComponent()
-        guard !Self.isSymbolicLinkViaLstat(parentURL.path) else { return false }
+        let parentURL = destinationFolder ?? url.deletingLastPathComponent()
+        let parentPath = canonicalPath(parentURL)
+        guard parentPath == rootCanon || parentPath.hasPrefix(rootPrefix),
+              !isDir || (parentPath != srcCanon && !parentPath.hasPrefix(srcCanon + "/")),
+              Self.lstatFileType(atPath: parentURL.path) == UInt32(S_IFDIR),
+              !Self.isSymbolicLinkViaLstat(parentURL.path) else { return false }
         let dest = parentURL.appendingPathComponent(trimmed)
         let destCanon = canonicalPath(dest)
         guard destCanon.hasPrefix(rootPrefix) else { return false }
@@ -608,7 +860,7 @@ extension WorkspaceManager {
             return false
         }
 
-        let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
+        let isCaseOnlyRename = destinationFolder == nil && url.lastPathComponent.lowercased() == trimmed.lowercased()
         var destStat = Darwin.stat()
         let destLstatOK = (Darwin.lstat(dest.path, &destStat) == 0)
         let destExists = destLstatOK || FileManager.default.fileExists(atPath: dest.path)
@@ -695,6 +947,9 @@ extension WorkspaceManager {
                         let tail = String(tPath.dropFirst(oldCanon.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                         let newTabURL = tail.isEmpty ? dest : dest.appendingPathComponent(tail)
                         let oldTab = openTabs[idx]
+                        pendingAutoSaves[oldTab.id]?.cancel()
+                        pendingAutoSaves[oldTab.id] = nil
+                        saveTickets[oldTab.id] = nil
                         var replacement = OpenTab(
                             fileURL: newTabURL,
                             content: oldTab.content,
@@ -744,6 +999,9 @@ extension WorkspaceManager {
                 }
                 if let idx = openTabs.indices.first(where: { oldTabCanons[$0] == oldCanon }) {
                     let oldTab = openTabs[idx]
+                    pendingAutoSaves[oldTab.id]?.cancel()
+                    pendingAutoSaves[oldTab.id] = nil
+                    saveTickets[oldTab.id] = nil
                     let wasActive = (activeTabID == oldTab.id)
                     openTabs.remove(at: idx)
                     var updated = OpenTab(

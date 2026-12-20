@@ -9,15 +9,15 @@ extension AIProviderProfileEditor {
         let isApple = profile.format == .appleOnDevice
         let isCustomPost = profile.format == .customPost
 
-        Section("Kết nối") {
-            TextField("Tên hiển thị", text: p.name)
-            Picker("Logo hiển thị / Provider logo", selection: p.brandID) {
-                Text("Tự động / Automatic").tag(nil as String?)
+        Section(L10n.tr("Kết nối", "Connection")) {
+            TextField(L10n.tr("Tên hiển thị", "Display name"), text: p.name)
+            Picker(L10n.tr("Logo hiển thị / Provider logo", "Provider logo"), selection: p.brandID) {
+                Text(L10n.tr("Tự động / Automatic", "Automatic")).tag(nil as String?)
                 ForEach(AIProviderBrand.allCases, id: \.rawValue) { brand in
                     HStack { AIProviderLogo(brand: brand); Text(brand.displayName) }.tag(Optional(brand.rawValue))
                 }
             }
-            Text("Logo chỉ nhận diện kết nối bạn cấu hình. Giao thức, quyền tài khoản và nơi xử lý vẫn theo cấu hình bên dưới.").font(.caption).foregroundColor(.secondary)
+            Text(L10n.tr("Logo chỉ nhận diện kết nối bạn cấu hình. Giao thức, quyền tài khoản và nơi xử lý vẫn theo cấu hình bên dưới.", "The logo identifies the connection. Protocol, permissions and processing location depend on the settings below.")).font(.caption).foregroundColor(.secondary)
 
             if isApple {
                 let status = AIProviderClient.appleOnDeviceStatus()
@@ -26,14 +26,14 @@ extension AIProviderProfileEditor {
                     .foregroundColor(status.available ? .green : .orange)
             } else {
                 if !isCustomPost {
-                    TextField("Base URL", text: p.baseURL)
+                    TextField(L10n.tr("URL gốc", "Base URL"), text: p.baseURL)
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .font(.system(size: 13, design: .monospaced))
                 }
 
-                Picker("Định dạng API", selection: formatBinding(p)) {
+                Picker(L10n.tr("Định dạng API", "API format"), selection: formatBinding(p)) {
                     ForEach(editableManualFormats) { format in
                         Text(format.displayName).tag(format)
                     }
@@ -43,12 +43,12 @@ extension AIProviderProfileEditor {
                     Group {
                         if revealKey {
                             TextField(
-                                isCustomPost ? "API Key (biến {{api_key}}, tùy chọn)" : (profile.requiresAPIKey ? "API Key" : "API Key (không bắt buộc)"),
+                                isCustomPost ? L10n.tr("API Key (biến {{api_key}}, tùy chọn)", "API key (optional variable {{api_key}})") : (profile.requiresAPIKey ? L10n.tr("Khóa API", "API Key") : L10n.tr("API Key (không bắt buộc)", "API key (optional)")),
                                 text: $apiKeyInput
                             )
                         } else {
                             SecureField(
-                                isCustomPost ? "API Key (biến {{api_key}}, tùy chọn)" : (profile.requiresAPIKey ? "API Key" : "API Key (không bắt buộc)"),
+                                isCustomPost ? L10n.tr("API Key (biến {{api_key}}, tùy chọn)", "API key (optional variable {{api_key}})") : (profile.requiresAPIKey ? L10n.tr("Khóa API", "API Key") : L10n.tr("API Key (không bắt buộc)", "API key (optional)")),
                                 text: $apiKeyInput
                             )
                         }
@@ -95,13 +95,13 @@ extension AIProviderProfileEditor {
         if !isApple {
             if isCustomPost {
                 Section {
-                    DisclosureGroup("Tuỳ chọn lấy danh sách model (/models)") {
+                    DisclosureGroup(L10n.tr("Tuỳ chọn lấy danh sách model (/models)", "Model list options (/models)")) {
                         modelControlsOnly(p, profile: profile)
                     }
                 }
             }
 
-            Section("Nâng cao") {
+            Section(L10n.tr("Nâng cao", "Advanced")) {
                 if profile.format == .anthropic {
                     Toggle(isOn: p.enablePromptCaching) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -112,7 +112,7 @@ extension AIProviderProfileEditor {
                         }
                     }
                 }
-                Toggle("Tuỳ chỉnh temperature", isOn: p.useCustomTemperature)
+                Toggle(L10n.tr("Tuỳ chỉnh temperature", "Custom temperature"), isOn: p.useCustomTemperature)
                 if profile.useCustomTemperature {
                     HStack {
                         Slider(value: p.temperature, in: 0...2, step: 0.1)

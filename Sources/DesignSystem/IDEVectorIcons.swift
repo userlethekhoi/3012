@@ -57,12 +57,13 @@ public struct IDEActionButton<LabelContent: View>: View {
             }
             .labelStyle(IDEInlineLabelStyle(spacing: compact ? 5 : 6))
             .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-            .lineLimit(1)
-            .minimumScaleFactor(0.84)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .foregroundColor(foreground)
             .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .center)
             .padding(.horizontal, compact ? 12 : 14)
             .padding(.vertical, compact ? 8 : 10)
+            .frame(minHeight: 44)
             .background(
                 RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
                     .fill(backgroundFill)
@@ -136,7 +137,8 @@ public struct IDEPillButton<LabelContent: View>: View {
             .padding(.vertical, 6.5)
             .background(Capsule(style: .continuous).fill(backgroundFill))
             .overlay(Capsule(style: .continuous).stroke(borderStroke, lineWidth: 0.75))
-            .contentShape(Capsule(style: .continuous))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
             .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
@@ -472,6 +474,82 @@ public struct FileLanguageIconView: View {
             return .symbol("slash.circle", Color(red: 0.48, green: 0.82, blue: 0.56))
         case .plainText:
             return .symbol("doc.text", Color(red: 0.60, green: 0.66, blue: 0.74))
+        }
+    }
+}
+
+/// Scroll the current route into view on deep links and tab changes.
+struct IDESectionTabs<Key: Hashable>: View {
+    @Binding var selection: Key
+    let items: [(Key, String, String)]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        if typeSize.isAccessibilitySize, let current = items.first(where: { $0.0 == selection }) {
+            Menu {
+                ForEach(items, id: \.0) { item in
+                    Button { selection = item.0 } label: {
+                        Label(item.2, systemImage: item.0 == selection ? "checkmark" : item.1)
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(current.2).multilineTextAlignment(.leading)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .font(.headline).padding(.horizontal).frame(minHeight: 44)
+            }
+        } else {
+            scrollingTabs
+        }
+    }
+
+    private var scrollingTabs: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(items, id: \.0) { item in
+                        let selected = selection == item.0
+                        Button {
+                            selection = item.0
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: item.1)
+                                    .font(.subheadline.weight(.medium))
+                                    .accessibilityHidden(true)
+                                Text(item.2)
+                            }
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .foregroundColor(selected ? .primary : .secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 11).frame(minHeight: 44)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.06)).padding(.vertical, 5)
+                                }
+                            }
+                            .overlay(alignment: .bottom) {
+                                if selected { Capsule().fill(Color.primary).frame(width: 22, height: 2) }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(item.0)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+            .onAppear { proxy.scrollTo(selection, anchor: .center) }
+            .onChange(of: selection) { route in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                    proxy.scrollTo(route, anchor: .center)
+                }
+            }
         }
     }
 }

@@ -44,7 +44,7 @@ public struct MCPServersSettingsSection: View {
                 Spacer(minLength: 4)
 
                 let totalTools = mcpService.allEnabledTools.count
-                Text("\(totalTools) tools")
+                Text(L10n.tr("\(totalTools) công cụ", "{0} tools", values: ["\(totalTools)"]))
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -70,7 +70,7 @@ public struct MCPServersSettingsSection: View {
         } header: {
             HStack(spacing: 6) {
                 Image(systemName: "puzzlepiece.extension")
-                Text("MCP Servers (Model Context Protocol)")
+                Text(L10n.tr("Máy chủ MCP (Model Context Protocol)", "MCP Servers (Model Context Protocol)"))
             }
             .textCase(nil)
         } footer: {
@@ -144,7 +144,7 @@ public struct MCPServersSettingsSection: View {
             // Status pills + per-server action controls
             HStack(spacing: 8) {
                 Text(
-                    L10n.tr("\(tools.count) công cụ", "\(tools.count) tools")
+                    L10n.tr("\(tools.count) công cụ", "{0} tools", values: ["\(tools.count)"])
                 )
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .padding(.horizontal, 7)
@@ -231,8 +231,7 @@ public struct MCPServersSettingsSection: View {
                         Text(
                             L10n.tr(
                                 "Danh sách công cụ đã khám phá (\(tools.count))",
-                                "Discovered Tools (\(tools.count))"
-                            )
+                                "Discovered Tools ({0})", values: ["\(tools.count)"])
                         )
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.secondary)
@@ -256,14 +255,14 @@ public struct MCPServersSettingsSection: View {
                 Spacer(minLength: 4)
 
                 if tool.readOnlyHint {
-                    Text("Read-Only")
+                    Text(L10n.tr("Chỉ đọc", "Read-Only"))
                         .font(.system(size: 9.5, weight: .bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule(style: .continuous).fill(Color.green.opacity(0.16)))
                         .foregroundColor(.green)
                 } else {
-                    Text("Approval")
+                    Text(L10n.tr("Phê duyệt", "Approval"))
                         .font(.system(size: 9.5, weight: .bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)

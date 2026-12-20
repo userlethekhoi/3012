@@ -9,6 +9,8 @@ options:
 packages:
   WorkspaceKit:
     path: Modules/WorkspaceKit
+  IOSSystemRuntime:
+    path: Modules/IOSSystemRuntime
   Runestone:
     url: https://github.com/simonbs/Runestone
     revision: 00426ba7f8681a90c1ea0b5c03a0e0bec8cba883
@@ -35,6 +37,18 @@ packages:
     url: https://github.com/apple/swift-asn1.git
     minVersion: 1.3.0
     maxVersion: 1.7.99
+  Unrar:
+    url: https://github.com/mtgto/Unrar.swift.git
+    revision: 865beff5175b6e44b7a8b8c278e0cdca8491e3bb
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK.git
+    revision: 85e47662833ef0e368ba5323becd32d3427aa0c9
+  SMBClient:
+    url: https://github.com/kishikawakatsumi/SMBClient.git
+    revision: 66eafaa6d17e034e8036dee4b3ebc1b52cb53919
+  SwiftArchive:
+    url: https://github.com/matteo-pacini/libarchive-for-swift.git
+    revision: e8b70b7f0e15108a828362fe696e63898d5be916
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation
     from: 0.9.20
@@ -51,6 +65,7 @@ targets:
           - Resources/JavaScript
           - Resources/CodexBridge
           - Resources/Runtime
+          - Resources/Terminal
       - path: Sources/Resources/AgentWorker/agent_worker.py
         buildPhase: resources
       - path: Sources/Resources/JavaScript/commonjs_loader.js
@@ -58,6 +73,8 @@ targets:
       - path: Sources/Resources/CodexBridge/codex_bridge.py
         buildPhase: resources
       - path: Sources/Resources/Runtime/run_supervisor.py
+        buildPhase: resources
+      - path: Sources/Resources/Terminal/commandDictionary.plist
         buildPhase: resources
       - path: Tools/vscode-3012-sync/sync_review.js
         buildPhase: resources
@@ -69,9 +86,10 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "9.17.1"
-        CURRENT_PROJECT_VERSION: "60"
+        MARKETING_VERSION: "9.18.0"
+        CURRENT_PROJECT_VERSION: "61"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
         GCC_C_LANGUAGE_STANDARD: gnu11
         OTHER_CFLAGS: ['$(inherited)', '-include', '$(SRCROOT)/Sources/Runtime/AppJavaScriptConfig.h']
@@ -155,6 +173,8 @@ targets:
           NSAllowsArbitraryLoads: true
     dependencies:
       - package: WorkspaceKit
+      - package: IOSSystemRuntime
+        product: IOSSystemRuntime
       - package: Runestone
         product: Runestone
       - package: TreeSitterLanguages
@@ -265,6 +285,11 @@ targets:
         product: NIOSSH
       - package: SwiftCrypto
         product: Crypto
+      - package: Unrar
+      - package: PLzmaSDK
+      - package: SMBClient
+      - package: SwiftArchive
+        product: libarchive
       - package: ZIPFoundation
         product: ZIPFoundation
       - sdk: libsqlite3.tbd

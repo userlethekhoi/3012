@@ -36,7 +36,7 @@ extension OnDeviceAgentService {
                 self.approvalContinuation = continuation
                 AgentBackgroundCoordinator.shared.notifyIfBackgrounded(
                     title: L10n.tr("Cần duyệt thao tác", "Approval Required"),
-                    body: "\(invocation.tool.displayName): \(invocation.targetSummary)"
+                    body: "\(invocation.tool.interfaceTitle): \(invocation.targetSummary)"
                 )
                 AgentBackgroundCoordinator.shared.triggerLightHaptic()
             }
@@ -55,20 +55,39 @@ extension OnDeviceAgentService {
             }
             return invocation.targetSummary
         }()
+        let language = AppLanguage.current
+        if language != .vietnamese && language != .english {
+            let title = invocation.tool.interfaceTitle
+            switch invocation.tool {
+            case .readFile, .patchFile, .applyUnifiedDiff, .writeFile, .deleteFile, .resolveMergeConflict:
+                return "\(title) · \(shortPath)…"
+            case .readMultipleFiles:
+                let count = OnDeviceAgentPolicyEvaluator.parsePathList(from: invocation.arguments["paths"] ?? "").count
+                return "\(title) · \(max(1, count))…"
+            case .mcpTool:
+                return "\(title) · \(invocation.arguments["tool_name"] ?? "MCP")…"
+            case .batchReplaceInProject where invocation.arguments["dry_run"]?.lowercased() == "true":
+                return L10n.tr("Xem trước thay thế", "Preview batch replace",
+                               zh: "预览批量替换", ja: "一括置換のプレビュー", ko: "일괄 바꾸기 미리보기",
+                               ru: "Просмотр замен", es: "Vista previa de sustituciones") + "…"
+            default:
+                return title + "…"
+            }
+        }
         switch invocation.tool {
         case .listFiles:
             return L10n.tr("Đang liệt kê file…", "Listing files…")
         case .readFile:
-            return L10n.tr("Đang đọc \(shortPath)…", "Reading \(shortPath)…")
+            return L10n.tr("Đang đọc \(shortPath)…", "Reading {0}…", values: ["\(shortPath)"])
         case .readMultipleFiles:
             let count = OnDeviceAgentPolicyEvaluator.parsePathList(from: invocation.arguments["paths"] ?? "").count
-            return L10n.tr("Đang đọc \(max(1, count)) file…", "Reading \(max(1, count)) files…")
+            return L10n.tr("Đang đọc \(max(1, count)) file…", "Reading {0} files…", values: ["\(max(1, count))"])
         case .searchCode, .grepRegex, .semanticSearch:
             return L10n.tr("Đang tìm kiếm code…", "Searching code…")
         case .findSymbol, .getFileOutline:
             return L10n.tr("Đang phân tích cấu trúc…", "Inspecting outline…")
         case .patchFile, .applyUnifiedDiff, .writeFile:
-            return L10n.tr("Đang sửa \(shortPath)…", "Editing \(shortPath)…")
+            return L10n.tr("Đang sửa \(shortPath)…", "Editing {0}…", values: ["\(shortPath)"])
         case .multiEdit:
             return L10n.tr("Đang sửa nhiều file…", "Applying multi-file edit…")
         case .batchReplaceInProject:
@@ -79,11 +98,11 @@ extension OnDeviceAgentService {
         case .renameMoveFile:
             return L10n.tr("Đang đổi tên / di chuyển file…", "Moving file…")
         case .deleteFile:
-            return L10n.tr("Đang xóa \(shortPath)…", "Deleting \(shortPath)…")
+            return L10n.tr("Đang xóa \(shortPath)…", "Deleting {0}…", values: ["\(shortPath)"])
         case .undoLastCheckpoint:
             return L10n.tr("Đang hoàn tác Checkpoint…", "Restoring checkpoint…")
         case .resolveMergeConflict:
-            return L10n.tr("Đang xử lý xung đột \(shortPath)…", "Resolving conflict in \(shortPath)…")
+            return L10n.tr("Đang xử lý xung đột \(shortPath)…", "Resolving conflict in {0}…", values: ["\(shortPath)"])
         case .inspectLivePreview:
             return L10n.tr("Đang kiểm tra Live Preview…", "Inspecting Live Preview…")
         case .runHTTPRequest, .webFetchDocs:
@@ -106,7 +125,7 @@ extension OnDeviceAgentService {
             return L10n.tr("Đang lưu trí nhớ dự án…", "Saving project memory…")
         case .mcpTool:
             let name = invocation.arguments["tool_name"] ?? "MCP"
-            return L10n.tr("Đang chạy MCP: \(name)…", "Running MCP: \(name)…")
+            return L10n.tr("Đang chạy MCP: \(name)…", "Running MCP: {0}…", values: ["\(name)"])
         }
     }
 
@@ -210,5 +229,11 @@ extension OnDeviceAgentService {
             $0.toolSteps = inlineSteps
         }
         aiService.bumpStreamRevision()
+    }
+}
+
+extension AgentToolKind {
+    var interfaceTitle: String {
+        L10n.tr(localizedName(isVietnamese: true), displayName)
     }
 }

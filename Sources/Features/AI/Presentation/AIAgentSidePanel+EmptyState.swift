@@ -4,9 +4,9 @@ import SwiftUI
 import UIKit
 
 extension AIAgentSidePanel {
-    // MARK: - 3. Gemini-Style Clean Empty Canvas (36pt Logo + 30pt Action Chip Strip)
+    // MARK: - Workspace actions
 
-    private struct EmptyActionChip: Identifiable {
+    private struct StarterAction: Identifiable {
         let id: String
         let icon: String
         let title: String
@@ -21,17 +21,17 @@ extension AIAgentSidePanel {
             return rel
         }()
 
-        var chips: [EmptyActionChip] = [
-            EmptyActionChip(
+        var chips: [StarterAction] = [
+            StarterAction(
                 id: "explain",
                 icon: "doc.text",
                 title: preferences.tr("Giải thích code", "Explain code"),
                 action: {
                     if let rel = safeActiveRel {
                         executePrompt(
-                            preferences.tr(
-                                "/explain @\(rel) Giải thích rõ luồng hoạt động và các điểm cần chú ý trong file này.",
-                                "/explain @\(rel) Explain how this file works and highlight any potential pitfalls."
+                            "/explain @\(rel) " + preferences.tr(
+                                "Giải thích rõ luồng hoạt động và các điểm cần chú ý trong file này.",
+                                "Explain how this file works and highlight any potential pitfalls."
                             ),
                             mode: .ask,
                             images: []
@@ -48,7 +48,7 @@ extension AIAgentSidePanel {
                     }
                 }
             ),
-            EmptyActionChip(
+            StarterAction(
                 id: "fix-bugs",
                 icon: "wrench.and.screwdriver",
                 title: preferences.tr("Tìm & sửa lỗi", "Find & fix bugs"),
@@ -63,7 +63,7 @@ extension AIAgentSidePanel {
                     )
                 }
             ),
-            EmptyActionChip(
+            StarterAction(
                 id: "review-git",
                 icon: "arrow.triangle.branch",
                 title: preferences.tr("Review Git", "Review Git"),
@@ -78,7 +78,7 @@ extension AIAgentSidePanel {
                     )
                 }
             ),
-            EmptyActionChip(
+            StarterAction(
                 id: "preview-ui",
                 icon: onCaptureLivePreview != nil ? "macwindow" : "slider.horizontal.3",
                 title: onCaptureLivePreview != nil
@@ -99,16 +99,16 @@ extension AIAgentSidePanel {
                     }
                 }
             ),
-            EmptyActionChip(
+            StarterAction(
                 id: "write-tests",
                 icon: "checkmark.circle",
                 title: preferences.tr("Viết test", "Write tests"),
                 action: {
                     if let rel = safeActiveRel {
                         executePrompt(
-                            preferences.tr(
-                                "@\(rel) Viết bộ unit test bao phủ luồng chính và edge case cho file này.",
-                                "@\(rel) Write comprehensive unit tests covering main flows and edge cases for this file."
+                            "@\(rel) " + preferences.tr(
+                                "Viết bộ unit test bao phủ luồng chính và edge case cho file này.",
+                                "Write comprehensive unit tests covering main flows and edge cases for this file."
                             ),
                             mode: aiService.activeChatMode,
                             images: []
@@ -129,7 +129,7 @@ extension AIAgentSidePanel {
 
         if aiService.activeChatMode == .agent {
             chips.insert(
-                EmptyActionChip(
+                StarterAction(
                     id: "fix-until-green",
                     icon: "checkmark.seal",
                     title: preferences.tr("Tự sửa đến xanh", "Fix Until Green"),
@@ -149,89 +149,84 @@ extension AIAgentSidePanel {
             )
         }
 
+        if let path = safeActiveRel, aiService.activeChatMode != .ask, aiService.activeProfile?.format != .codexAccount {
+            chips.insert(StarterAction(
+                id: "impact", icon: "arrow.triangle.branch",
+                title: preferences.tr("Phân tích ảnh hưởng", "Trace impact"),
+                action: {
+                    let request = preferences.tr(
+                        "Dùng get_file_outline rồi find_symbol cho tối đa 3 định danh chính. Nêu nơi sử dụng, rủi ro và đề xuất kiểm thử, dẫn đường dẫn và số dòng đã xác minh. Không sửa tệp.",
+                        "Use get_file_outline then find_symbol for up to three key symbols. Verify file and line references, explain risks and suggest tests. Do not edit files."
+                    )
+                    executePrompt("@\(path) \(request)", mode: .plan, images: [])
+                }
+            ), at: 1)
+        }
+
+        let web = ["html", "htm", "css", "vue", "jsx", "tsx"].contains((safeActiveRel as NSString?)?.pathExtension.lowercased() ?? "")
+        let order = web ? ["preview-ui", "fix-bugs", "explain"] : ["explain", "fix-bugs", "write-tests"]
+        let sorted = chips.sorted { (order.firstIndex(of: $0.id) ?? 9) < (order.firstIndex(of: $1.id) ?? 9) }
+        let visible = expandedStarters ? sorted : Array(sorted.prefix(4))
         return ScrollView {
-            VStack(spacing: 24) {
-                Spacer(minLength: 56)
-
-                // Centered 36pt Provider Mark + Clean Model/Provider Title
+            VStack(spacing: 16) {
                 VStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(theme.surface)
-                            .frame(width: 60, height: 60)
-                            .overlay(
-                                Circle()
-                                    .stroke(theme.border, lineWidth: 0.5)
-                            )
-
-                        AIProviderLogo(
-                            brand: activeBrand,
-                            size: 36,
-                            tint: theme.textPrimary
-                        )
-                    }
-
-                    VStack(spacing: 5) {
-                        Text(activeProviderTitle)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(theme.textPrimary)
-                            .lineLimit(1)
-
-                        if activeModelShortLabel.caseInsensitiveCompare(activeProviderTitle) != .orderedSame {
-                            Text(activeModelShortLabel)
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundColor(theme.textSecondary)
-                                .padding(.horizontal, 10)
-                                .frame(height: 24)
-                                .background(theme.surface)
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                    IDECodeMarkVector(size: 34, showTileBackground: false)
+                        .accessibilityHidden(true)
+                    Text(preferences.tr("Bạn muốn làm gì?", "What would you like to do?"))
+                        .font(.title2.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(theme.textPrimary)
+                    if let path = safeActiveRel {
+                        Label((path as NSString).lastPathComponent, systemImage: (path as NSString).pathExtension.lowercased() == "3105" ? "number" : "doc.text")
+                            .font(.callout).lineLimit(1).truncationMode(.middle)
+                            .foregroundColor(theme.textSecondary)
                     }
                 }
-
-                // Single Clean Horizontal Scrollable Strip of 30pt Action Chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(chips) { chip in
-                            let loading = (chip.id == "preview-ui" && isCapturingEmptyStatePreview)
-                            Button {
-                                appInteractions.lightHaptic()
-                                chip.action()
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if loading {
-                                        StudioThinkingRingView(size: 11.5, lineWidth: 1.5)
-                                    } else {
-                                        Image(systemName: chip.icon)
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            .foregroundColor(theme.accent)
-                                    }
-                                    Text(chip.title)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(theme.textPrimary)
-                                        .lineLimit(1)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 168, maximum: 246), spacing: 8)], spacing: 8) {
+                    ForEach(visible) { chip in
+                        Button {
+                            appInteractions.lightHaptic()
+                            chip.action()
+                        } label: {
+                            HStack(spacing: 9) {
+                                if chip.id == "preview-ui" && isCapturingEmptyStatePreview {
+                                    ProgressView().frame(width: 18)
+                                } else {
+                                    Image(systemName: chip.icon)
+                                        .font(.subheadline)
+                                        .foregroundColor(theme.textSecondary).frame(width: 18)
                                 }
-                                .padding(.horizontal, 12)
-                                .frame(height: 30)
-                                .background(theme.surface)
-                                .clipShape(Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .stroke(theme.border, lineWidth: 0.5)
-                                )
+                                Text(chip.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isBusy || isCapturingEmptyStatePreview)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                            .background(theme.textPrimary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(theme.textPrimary.opacity(0.07)))
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy || isCapturingEmptyStatePreview)
                     }
-                    .padding(.horizontal, 16)
                 }
-
-                Spacer(minLength: 32)
+                if sorted.count > 4 {
+                    Button {
+                        withAnimation(reduceAgentMotion ? nil : .easeInOut(duration: 0.18)) { expandedStarters.toggle() }
+                    } label: {
+                        Label(expandedStarters
+                            ? L10n.tr("Thu gọn", "Show less", zh: "收起", ja: "折りたたむ", ko: "접기", ru: "Свернуть", es: "Ver menos")
+                            : L10n.tr("Tác vụ khác", "More actions", zh: "更多操作", ja: "その他の操作", ko: "더 보기", ru: "Другие действия", es: "Más acciones"),
+                              systemImage: expandedStarters ? "chevron.up" : "chevron.down")
+                            .font(.callout).foregroundColor(theme.textSecondary)
+                            .frame(minHeight: 44)
+                    }
+                }
             }
+            .frame(maxWidth: 500)
+            .padding(.horizontal, 14).padding(.vertical, 22)
             .frame(maxWidth: .infinity)
         }
         .compatibleInteractiveKeyboardDismiss()
@@ -248,7 +243,7 @@ extension AIAgentSidePanel {
             guard let capturedData, let uiImg = UIImage(data: capturedData) else {
                 statusNotice = preferences.tr(
                     "Chưa chụp được Live Web Preview — hãy mở xem trước web trước rồi thử lại.",
-                    "Could not capture Live Web Preview — open web preview first and try again."
+                    "Could not capture Live Web Preview — open web preview first."
                 )
                 return
             }

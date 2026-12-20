@@ -62,7 +62,7 @@ private enum SettingsConfirmationAlert: Identifiable {
         case .pendingWorkspaceSwitch:
             return L10n.tr("Chuyển Workspace ChatGPT?", "Switch ChatGPT Workspace?")
         case .pendingSignOut(let account):
-            return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out \(account.displayName)?")
+            return L10n.tr("Đăng xuất \(account.displayName)?", "Sign out {0}?", values: ["\(account.displayName)"])
         case .codex(let alert):
             return alert.title
         }
@@ -134,7 +134,7 @@ public struct AIProviderSettingsSheet: View {
 
                 Section {
                     if aiService.profiles.isEmpty {
-                        Text("Chưa có cấu hình AI nào. Đăng nhập 1 chạm ở trên hoặc thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất.")
+                        Text(L10n.tr("Chưa có cấu hình AI nào. Đăng nhập 1 chạm ở trên hoặc thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất.", "No AI profile yet. Sign in above or add a provider below. 3012 will load the latest models."))
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -146,10 +146,10 @@ public struct AIProviderSettingsSheet: View {
                         ids.forEach { aiService.deleteProfile(id: $0) }
                     }
                 } header: {
-                    Text("Cấu hình AI của bạn")
+                    Text(L10n.tr("Cấu hình AI của bạn", "Your AI profiles"))
                 } footer: {
                     if !aiService.profiles.isEmpty {
-                        Text("Chạm để chọn dùng • Chạm biểu tượng (i) để chỉnh sửa • Vuốt trái để xoá.")
+                        Text(L10n.tr("Chạm để chọn dùng • Chạm biểu tượng (i) để chỉnh sửa • Vuốt trái để xoá.", "Tap to select. Use the info button to edit."))
                     }
                 }
 
@@ -164,11 +164,11 @@ public struct AIProviderSettingsSheet: View {
                             selection: $aiService.reasoningEffort
                         ) {
                             ForEach(AIReasoningEffort.allCases) { level in
-                                Text(level.localizedLabel(isVietnamese: AppLanguage.current == .vietnamese))
+                                Text(L10n.tr(level.localizedLabel(isVietnamese: true), level.localizedLabel(isVietnamese: false)))
                                     .tag(level)
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
                         Text(reasoningEffortCaption(aiService.reasoningEffort))
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -247,15 +247,15 @@ public struct AIProviderSettingsSheet: View {
                 Section {
                     Toggle(isOn: $aiService.enableAutoFallback) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Tự chuyển AI dự phòng khi quá hạn mức (429)")
+                            Text(L10n.tr("Tự chuyển AI dự phòng khi quá hạn mức (429)", "Switch providers on quota error (429)"))
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("Khi model miễn phí báo Rate Limit / Quota, 3012 tự thử tiếp cấu hình sẵn sàng khác của bạn (không tự nhảy khỏi ChatGPT Business).")
+                            Text(L10n.tr("Khi model miễn phí báo Rate Limit / Quota, 3012 tự thử tiếp cấu hình sẵn sàng khác của bạn (không tự nhảy khỏi ChatGPT Business).", "When a free model reaches its rate or quota limit, 3012 tries another available profile without leaving ChatGPT Business."))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
                 } header: {
-                    Text("Tự động dự phòng (Auto-Fallback)")
+                    Text(L10n.tr("Tự động dự phòng (Auto-Fallback)", "Automatic fallback"))
                 }
 
                 Section {
@@ -279,7 +279,7 @@ public struct AIProviderSettingsSheet: View {
 
                 freeLLMCatalogSection
 
-                Section("Thêm nhà cung cấp — Online (Khác)") {
+                Section(L10n.tr("Thêm nhà cung cấp — Online (Khác)", "Add online provider")) {
                     ForEach(AIProviderPreset.all.filter {
                         !$0.isLocal && !$0.isFreeTierReady
                             && ![.codexAccount, .chatgptLocalOAuth, .githubCopilot].contains($0.format)
@@ -293,9 +293,9 @@ public struct AIProviderSettingsSheet: View {
                         presetButton(preset)
                     }
                 } header: {
-                    Text("Thêm nhà cung cấp — Offline")
+                    Text(L10n.tr("Thêm nhà cung cấp — Offline", "Add offline provider"))
                 } footer: {
-                    Text("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.")
+                    Text(L10n.tr("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.", "Apple runs on this iPhone. Ollama and LM Studio run on your computer or server on the same Wi-Fi network without internet."))
                 }
 
                 MCPServersSettingsSection(
@@ -329,17 +329,17 @@ public struct AIProviderSettingsSheet: View {
                     ))
                 }
 
-                Section("Quyền riêng tư") {
-                    Text("Mọi OAuth token và API Key lưu mã hoá trong iOS Keychain trên thiết bị. Workspace Personal và Business được cách ly riêng theo từng cấu hình và luồng chat. Kết nối API gửi trực tiếp tới nhà cung cấp bạn chọn; 3012 không vận hành máy chủ trung gian.")
+                Section(L10n.tr("Quyền riêng tư", "Privacy")) {
+                    Text(L10n.tr("Mọi OAuth token và API Key lưu mã hoá trong iOS Keychain trên thiết bị. Workspace Personal và Business được cách ly riêng theo từng cấu hình và luồng chat. Kết nối API gửi trực tiếp tới nhà cung cấp bạn chọn; 3012 không vận hành máy chủ trung gian.", "OAuth tokens and API keys are encrypted in the iOS Keychain. Personal and Business workspaces are isolated by profile and chat. Requests go directly to your provider without an intermediary server run by 3012."))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
             }
-            .navigationTitle("Cấu hình AI Agent")
+            .navigationTitle(L10n.tr("Cấu hình AI Agent", "AI Agent settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Xong") { dismiss() }
+                    Button(L10n.tr("Xong", "Done")) { dismiss() }
                 }
             }
             .compatibleNavigationDestination(
@@ -426,8 +426,7 @@ public struct AIProviderSettingsSheet: View {
                 case .pendingSignOut(let account):
                     Text(L10n.tr(
                         "Dừng phản hồi đang chạy, xoá toàn bộ access/refresh token của \(account.displayName) khỏi iOS Keychain và gỡ các hồ sơ liên kết.",
-                        "Stops any active generation, deletes all access/refresh tokens for \(account.displayName) from iOS Keychain, and removes bound profiles."
-                    ))
+                        "Stops any active generation, deletes all access/refresh tokens for {0} from iOS Keychain, and removes bound profiles.", values: ["\(account.displayName)"]))
 
                 case .codex(let codexAlert):
                     Text(codexAlert.message(hostLabel: aiService.codexAccount.hostLabel))
@@ -484,7 +483,7 @@ public struct AIProviderSettingsSheet: View {
                         Text("Kilo Free")
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
-                        Text("0 Key")
+                        Text(L10n.tr("Không cần khóa", "0 Key"))
                             .font(.system(size: 9.5, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -521,7 +520,7 @@ public struct AIProviderSettingsSheet: View {
                         Text(L10n.tr("AI Horde Dự phòng", "AI Horde Backup"))
                             .font(.system(size: 13.5, weight: .semibold))
                             .lineLimit(1)
-                        Text("0 Key")
+                        Text(L10n.tr("Không cần khóa", "0 Key"))
                             .font(.system(size: 9.5, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -563,7 +562,7 @@ public struct AIProviderSettingsSheet: View {
                             Text(mode.title).tag(mode)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
 
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
@@ -595,12 +594,11 @@ public struct AIProviderSettingsSheet: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(L10n.tr(
                                 "Hiển thị \(entries.count) / \(aiService.freeLLMDirectory.count) nguồn HTTPS",
-                                "Showing \(entries.count) / \(aiService.freeLLMDirectory.count) HTTPS sources"
-                            ))
+                                "Showing {0} / {1} HTTPS sources", values: ["\(entries.count)", "\(aiService.freeLLMDirectory.count)"]))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                             if !aiService.freeLLMUpdatedAt.isEmpty {
-                                Text(L10n.tr("Cập nhật: \(aiService.freeLLMUpdatedAt)", "Updated: \(aiService.freeLLMUpdatedAt)"))
+                                Text(L10n.tr("Cập nhật: \(aiService.freeLLMUpdatedAt)", "Updated: {0}", values: ["\(aiService.freeLLMUpdatedAt)"]))
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                     .lineLimit(1)
@@ -643,8 +641,7 @@ public struct AIProviderSettingsSheet: View {
                     if entries.count > 60 {
                         Text(L10n.tr(
                             "Đang hiện 60/\(entries.count) nguồn đầu tiên — gõ tên hoặc model vào ô tìm kiếm để lọc nhanh.",
-                            "Showing first 60/\(entries.count) sources — search by provider or model to narrow results."
-                        ))
+                            "Showing first 60/{0} sources — search by provider or model to narrow results.", values: ["\(entries.count)"]))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                     }
@@ -695,7 +692,7 @@ public struct AIProviderSettingsSheet: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1)
                     if isKeyless {
-                        Text("0 Key")
+                        Text(L10n.tr("Không cần khóa", "0 Key"))
                             .font(.system(size: 9.5, weight: .bold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -712,7 +709,7 @@ public struct AIProviderSettingsSheet: View {
                 }
                 let modelText = entry.models.isEmpty
                     ? L10n.tr("Tự tải /models", "Auto /models")
-                    : L10n.tr("\(entry.models.count) model", "\(entry.models.count) models")
+                    : L10n.tr("\(entry.models.count) model", "{0} models", values: ["\(entry.models.count)"])
                 Text(rateSummary.isEmpty ? modelText : "\(modelText) • \(rateSummary)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -763,7 +760,7 @@ public struct AIProviderSettingsSheet: View {
                             .foregroundColor(isBiz ? .blue : (isEdu ? .purple : .green))
                     }
                 }
-                Text("\(profile.selectionMode.title) • \(model.isEmpty ? "chưa chọn model" : model)")
+                Text("\(profile.selectionMode.title) • \(model.isEmpty ? L10n.tr("Chưa chọn mô hình", "No model selected") : model)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary)
                     .lineLimit(1)

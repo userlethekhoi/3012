@@ -6,14 +6,16 @@ import SwiftUI
 extension WorkspaceManager {
     public func flattenFiles(in nodes: [FileNode]) -> [URL] {
         var result: [URL] = []
-        for node in nodes {
-            if node.isDeletedGhost { continue }
-            if node.isDirectory, let children = node.children {
-                result.append(contentsOf: flattenFiles(in: children))
-            } else {
-                result.append(node.url)
+        func appendFiles(_ items: [FileNode]) {
+            for node in items where !node.isDeletedGhost {
+                if node.isDirectory, let children = node.children {
+                    appendFiles(children)
+                } else {
+                    result.append(node.url)
+                }
             }
         }
+        appendFiles(nodes)
         return result
     }
 
@@ -70,6 +72,21 @@ extension WorkspaceManager {
         relativePathIfInsideRoot(url) ?? url.lastPathComponent
     }
 
+    nonisolated static func relativePaths(for urls: [URL], under root: URL) -> [String] {
+        let base = canonicalPath(root)
+        let prefix = base == "/" ? "/" : base + "/"
+        var paths = [String]()
+        paths.reserveCapacity(urls.count)
+        for url in urls {
+            if Task.isCancelled { break }
+            let path = canonicalPath(url)
+            guard path.hasPrefix(prefix) else { continue }
+            let rel = String(path.dropFirst(prefix.count))
+            if !rel.isEmpty { paths.append(rel) }
+        }
+        return paths
+    }
+
     public func workspaceSummaryTree() -> String {
         let urls = flattenFiles(in: fileTree)
         if urls.isEmpty { return "(Empty workspace)" }
@@ -111,8 +128,7 @@ extension WorkspaceManager {
         guard Darwin.lstat(url.path, &entryStat) == 0 else {
             statusBannerMessage = L10n.tr(
                 "Không thể mở \(url.lastPathComponent): tệp không tồn tại hoặc không truy cập được.",
-                "Could not open \(url.lastPathComponent): file missing or inaccessible."
-            )
+                "Could not open {0}: file missing or inaccessible.", values: ["\(url.lastPathComponent)"])
             return
         }
         let entryType = UInt32(entryStat.st_mode) & UInt32(S_IFMT)
@@ -123,8 +139,7 @@ extension WorkspaceManager {
         guard entryType == UInt32(S_IFREG) else {
             statusBannerMessage = L10n.tr(
                 "Không thể mở \(url.lastPathComponent): chỉ hỗ trợ tệp thông thường.",
-                "Cannot open \(url.lastPathComponent): only regular files are supported."
-            )
+                "Cannot open {0}: only regular files are supported.", values: ["\(url.lastPathComponent)"])
             return
         }
         let urlCanon = Self.canonicalPath(url)
@@ -137,15 +152,19 @@ extension WorkspaceManager {
         let fileSize = entryStat.st_size > 0 ? Int(min(entryStat.st_size, Int64(Int.max))) : 0
         let text: String
         var isReadOnlyLarge = false
-        if isArchiveOrBinaryExtension(ext) {
+        let binary = BinaryPage.detectsBinary(url)
+        if binary {
+            statusBannerMessage = nil
+            isReadOnlyLarge = true
+            text = ""
+        } else if isArchiveOrBinaryExtension(ext) {
             text = "// [Binary / Archive File: \(url.lastPathComponent)]\n// Không thể hiển thị trực tiếp dưới dạng văn bản."
         } else if entryStat.st_size > Int64(maxEditableBytes) {
             isReadOnlyLarge = true
             text = readLargeFilePreview(from: url, byteLimit: largePreviewBytes, totalBytes: fileSize)
             statusBannerMessage = L10n.tr(
                 "Đã mở \(url.lastPathComponent) ở chế độ chỉ đọc (file lớn > 2 MiB)",
-                "Opened \(url.lastPathComponent) in read-only preview (> 2 MiB)"
-            )
+                "Opened {0} in read-only preview (> 2 MiB)", values: ["\(url.lastPathComponent)"])
         } else if let loadedText = readTextWithEncodingFallback(from: url) {
             text = loadedText
         } else {
@@ -158,18 +177,17 @@ extension WorkspaceManager {
                 text = readLargeFilePreview(from: url, byteLimit: largePreviewBytes, totalBytes: retrySize)
                 statusBannerMessage = L10n.tr(
                     "Đã mở \(url.lastPathComponent) ở chế độ chỉ đọc (file lớn > 2 MiB)",
-                    "Opened \(url.lastPathComponent) in read-only preview (> 2 MiB)"
-                )
+                    "Opened {0} in read-only preview (> 2 MiB)", values: ["\(url.lastPathComponent)"])
             } else {
                 statusBannerMessage = L10n.tr(
                     "Không thể đọc nội dung \(url.lastPathComponent).",
-                    "Could not read \(url.lastPathComponent)."
-                )
+                    "Could not read {0}.", values: ["\(url.lastPathComponent)"])
                 return
             }
         }
         recentlyClosedTabs.removeAll { Self.canonicalPath($0.fileURL) == urlCanon }
         var tab = OpenTab(fileURL: url, content: text)
+        tab.isBinaryPreview = binary
         tab.isReadOnlyLargeFile = isReadOnlyLarge
         let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
         openTabs.insert(tab, at: insertIdx)
@@ -181,8 +199,7 @@ extension WorkspaceManager {
         let header = "// [Read-Only Preview: \(url.lastPathComponent) — \(mb) MiB]\n"
             + "// " + L10n.tr(
                 "File lớn hơn 2 MiB nên mở chỉ đọc (hiển thị \(byteLimit / 1024) KiB đầu) để bảo vệ RAM.",
-                "File exceeds 2 MiB and opened in read-only preview (first \(byteLimit / 1024) KiB) to protect memory."
-            ) + "\n\n"
+                "File exceeds 2 MiB and opened in read-only preview (first {0} KiB) to protect memory.", values: ["\(byteLimit / 1024)"]) + "\n\n"
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             return header + "// (Could not open file)"
@@ -231,7 +248,11 @@ extension WorkspaceManager {
         return (data, false)
     }
 
-    func readTextWithEncodingFallback(
+    func readTextWithEncodingFallback(from url: URL, maxBytes: Int = WorkspaceManager.maxEditableFileBytes) -> String? {
+        Self.readTextWithEncodingFallback(from: url, maxBytes: maxBytes)
+    }
+
+    nonisolated static func readTextWithEncodingFallback(
         from url: URL,
         maxBytes: Int = WorkspaceManager.maxEditableFileBytes
     ) -> String? {
@@ -268,19 +289,25 @@ extension WorkspaceManager {
         guard let activeTabID,
               let idx = openTabs.firstIndex(where: { $0.id == activeTabID }),
               !openTabs[idx].isReadOnlyLargeFile else { return }
-        openTabs[idx].content = newText
+        var tab = openTabs[idx]
+        tab.content = newText
         if let selectedRange {
-            openTabs[idx].selectedRangeLocation = selectedRange.location
-            openTabs[idx].selectedRangeLength = selectedRange.length
+            tab.selectedRangeLocation = selectedRange.location
+            tab.selectedRangeLength = selectedRange.length
         }
+        openTabs[idx] = tab
         pendingAutoSaves[activeTabID]?.cancel()
         pendingAutoSaves[activeTabID] = nil
         if autoSave {
+            let sessionID = tab.editorSessionID
+            let epoch = projectEpoch
             pendingAutoSaves[activeTabID] = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
-                guard let self else { return }
+                guard let self, await self.awaitBaseline(epoch) else { return }
                 self.pendingAutoSaves[activeTabID] = nil
-                self.saveTab(activeTabID)
+                if let current = self.openTabs.first(where: { $0.editorSessionID == sessionID }) {
+                    self.requestEditorSave(current)
+                }
             }
         }
         updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: newText)
@@ -292,8 +319,10 @@ extension WorkspaceManager {
         if openTabs[idx].selectedRangeLocation == range.location && openTabs[idx].selectedRangeLength == range.length {
             return
         }
-        openTabs[idx].selectedRangeLocation = range.location
-        openTabs[idx].selectedRangeLength = range.length
+        var tab = openTabs[idx]
+        tab.selectedRangeLocation = range.location
+        tab.selectedRangeLength = range.length
+        openTabs[idx] = tab
     }
 
     public func setLanguageOverrideForActiveTab(_ overrideLanguage: CodeLanguage?) {

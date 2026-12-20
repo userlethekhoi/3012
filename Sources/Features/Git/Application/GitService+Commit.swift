@@ -29,7 +29,7 @@ extension GitService {
         }
 
         isBusy = true
-        statusBanner = L10n.tr("Đang đồng bộ nguyên tử lên \(owner)/\(repo) (\(currentBranch))...", "Pushing atomic commit to \(owner)/\(repo) (\(currentBranch))...")
+        statusBanner = L10n.tr("Đang đồng bộ nguyên tử lên \(owner)/\(repo) (\(currentBranch))...", "Pushing atomic commit to {0}/{1} ({2})...", values: ["\(owner)", "\(repo)", "\(currentBranch)"])
         defer { isBusy = false }
 
         if !pushAllWorkspaceFiles {
@@ -117,7 +117,7 @@ extension GitService {
                   let commitJSON = try? JSONSerialization.jsonObject(with: commitData) as? [String: Any],
                   let treeObj = commitJSON["tree"] as? [String: Any],
                   let baseTreeSHA = treeObj["sha"] as? String else {
-                statusBanner = L10n.tr("Không đọc được commit trên GitHub: \(githubErrorMessage(from: commitData, statusCode: commitHTTP))", "Failed to read remote commit: \(githubErrorMessage(from: commitData, statusCode: commitHTTP))")
+                statusBanner = L10n.tr("Không đọc được commit trên GitHub: \(githubErrorMessage(from: commitData, statusCode: commitHTTP))", "Failed to read remote commit: {0}", values: ["\(githubErrorMessage(from: commitData, statusCode: commitHTTP))"])
                 return false
             }
 
@@ -134,7 +134,7 @@ extension GitService {
             guard (200...299).contains(remoteTreeHTTP),
                   let remoteTreeJSON = try? JSONSerialization.jsonObject(with: remoteTreeData) as? [String: Any],
                   let remoteNodes = remoteTreeJSON["tree"] as? [[String: Any]] else {
-                statusBanner = L10n.tr("Không đọc được cây file trên GitHub: \(githubErrorMessage(from: remoteTreeData, statusCode: remoteTreeHTTP))", "Failed to inspect remote tree: \(githubErrorMessage(from: remoteTreeData, statusCode: remoteTreeHTTP))")
+                statusBanner = L10n.tr("Không đọc được cây file trên GitHub: \(githubErrorMessage(from: remoteTreeData, statusCode: remoteTreeHTTP))", "Failed to inspect remote tree: {0}", values: ["\(githubErrorMessage(from: remoteTreeData, statusCode: remoteTreeHTTP))"])
                 return false
             }
 
@@ -186,8 +186,7 @@ extension GitService {
                       let blobSHA = blobJSON["sha"] as? String else {
                     statusBanner = L10n.tr(
                         "Lỗi upload blob '\(relPath)': \(githubErrorMessage(from: blobData, statusCode: blobHTTP))",
-                        "Failed uploading blob '\(relPath)': \(githubErrorMessage(from: blobData, statusCode: blobHTTP))"
-                    )
+                        "Failed uploading blob '{0}': {1}", values: ["\(relPath)", "\(githubErrorMessage(from: blobData, statusCode: blobHTTP))"])
                     return false
                 }
                 treeEntries.append([
@@ -228,8 +227,7 @@ extension GitService {
                 if skippedLargeCount > 0 {
                     statusBanner = L10n.tr(
                         "Không thể Push qua GitHub REST API: \(skippedLargeCount) file thay đổi vượt quá giới hạn 2 MB. Hãy dùng Git SSH hoặc loại trừ file lớn.",
-                        "Cannot push via GitHub REST API: \(skippedLargeCount) changed file(s) exceed the 2 MiB REST push limit. Use SSH Git or exclude large files."
-                    )
+                        "Cannot push via GitHub REST API: {0} changed file(s) exceed the 2 MiB REST push limit. Use SSH Git or exclude large files.", values: ["\(skippedLargeCount)"])
                     return false
                 }
                 aheadCount = 0
@@ -239,8 +237,7 @@ extension GitService {
                 await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
                 statusBanner = L10n.tr(
                     "Code trên máy đã trùng khớp hoàn toàn với GitHub (\(owner)/\(repo)).",
-                    "Remote \(owner)/\(repo) is already up to date."
-                )
+                    "Remote {0}/{1} is already up to date.", values: ["\(owner)", "\(repo)"])
                 return true
             }
 
@@ -259,7 +256,7 @@ extension GitService {
             guard (200...299).contains(newTreeHTTP),
                   let newTreeJSON = try? JSONSerialization.jsonObject(with: newTreeData) as? [String: Any],
                   let newTreeSHA = newTreeJSON["sha"] as? String else {
-                statusBanner = L10n.tr("Tạo Git Tree thất bại: \(githubErrorMessage(from: newTreeData, statusCode: newTreeHTTP))", "Failed creating Git tree: \(githubErrorMessage(from: newTreeData, statusCode: newTreeHTTP))")
+                statusBanner = L10n.tr("Tạo Git Tree thất bại: \(githubErrorMessage(from: newTreeData, statusCode: newTreeHTTP))", "Failed creating Git tree: {0}", values: ["\(githubErrorMessage(from: newTreeData, statusCode: newTreeHTTP))"])
                 return false
             }
 
@@ -289,7 +286,7 @@ extension GitService {
             guard (200...299).contains(newCommitHTTP),
                   let newCommitJSON = try? JSONSerialization.jsonObject(with: newCommitData) as? [String: Any],
                   let newCommitSHA = newCommitJSON["sha"] as? String else {
-                statusBanner = L10n.tr("Tạo Commit thất bại: \(githubErrorMessage(from: newCommitData, statusCode: newCommitHTTP))", "Failed creating commit: \(githubErrorMessage(from: newCommitData, statusCode: newCommitHTTP))")
+                statusBanner = L10n.tr("Tạo Commit thất bại: \(githubErrorMessage(from: newCommitData, statusCode: newCommitHTTP))", "Failed creating commit: {0}", values: ["\(githubErrorMessage(from: newCommitData, statusCode: newCommitHTTP))"])
                 return false
             }
 
@@ -315,7 +312,7 @@ extension GitService {
                 return false
             }
             guard (200...299).contains(patchHTTP) else {
-                statusBanner = L10n.tr("Cập nhật nhánh thất bại: \(githubErrorMessage(from: patchData, statusCode: patchHTTP))", "Failed updating branch ref: \(githubErrorMessage(from: patchData, statusCode: patchHTTP))")
+                statusBanner = L10n.tr("Cập nhật nhánh thất bại: \(githubErrorMessage(from: patchData, statusCode: patchHTTP))", "Failed updating branch ref: {0}", values: ["\(githubErrorMessage(from: patchData, statusCode: patchHTTP))"])
                 return false
             }
 
@@ -332,7 +329,7 @@ extension GitService {
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
             return ok
         } catch {
-            statusBanner = L10n.tr("Lỗi Git Push: \(error.localizedDescription)", "Git Push error: \(error.localizedDescription)")
+            statusBanner = L10n.tr("Lỗi Git Push: \(error.localizedDescription)", "Git Push error: {0}", values: ["\(error.localizedDescription)"])
             return false
         }
     }
@@ -377,10 +374,9 @@ extension GitService {
 
         var summary = L10n.tr(
             "Đã Push 1 commit [\(String(commitSHA.prefix(7)))] (+\(uploadedCount) / -\(deletedCount) file) lên \(owner)/\(repo).",
-            "Pushed atomic commit [\(String(commitSHA.prefix(7)))] (+\(uploadedCount) / -\(deletedCount)) to \(owner)/\(repo)."
-        )
+            "Pushed atomic commit [{0}] (+{1} / -{2}) to {3}/{4}.", values: ["\(String(commitSHA.prefix(7)))", "\(uploadedCount)", "\(deletedCount)", "\(owner)", "\(repo)"])
         if skippedLargeCount > 0 {
-            summary += L10n.tr(" (Bỏ qua \(skippedLargeCount) file >2MB)", " (Skipped \(skippedLargeCount) files >2MB)")
+            summary += L10n.tr(" (Bỏ qua \(skippedLargeCount) file >2MB)", " (Skipped {0} files >2MB)", values: ["\(skippedLargeCount)"])
         }
         statusBanner = summary
         return true
@@ -471,19 +467,18 @@ extension GitService {
                    let sha = commitObj["sha"] as? String {
                     return (sha, candidatePath)
                 }
-                statusBanner = L10n.tr("Không khởi tạo được repo trống: \(githubErrorMessage(from: putData, statusCode: putHTTP))", "Failed bootstrapping empty repo: \(githubErrorMessage(from: putData, statusCode: putHTTP))")
+                statusBanner = L10n.tr("Không khởi tạo được repo trống: \(githubErrorMessage(from: putData, statusCode: putHTTP))", "Failed bootstrapping empty repo: {0}", values: ["\(githubErrorMessage(from: putData, statusCode: putHTTP))"])
                 return nil
             }
             if skippedLargeBootstrapCount > 0 {
                 statusBanner = L10n.tr(
                     "Không thể khởi tạo repo trống qua GitHub REST API: \(skippedLargeBootstrapCount) file vượt quá giới hạn 2 MB. Hãy dùng Git SSH hoặc thêm file nhỏ hơn 2 MB.",
-                    "Cannot bootstrap empty repository via GitHub REST API: \(skippedLargeBootstrapCount) file(s) exceed the 2 MiB REST limit. Use SSH Git or add a file under 2 MiB."
-                )
+                    "Cannot bootstrap empty repository via GitHub REST API: {0} file(s) exceed the 2 MiB REST limit. Use SSH Git or add a file under 2 MiB.", values: ["\(skippedLargeBootstrapCount)"])
                 return nil
             }
         }
 
-        statusBanner = L10n.tr("Không đọc được nhánh '\(branch)': \(githubErrorMessage(from: refData, statusCode: refHTTP))", "Failed reading branch '\(branch)': \(githubErrorMessage(from: refData, statusCode: refHTTP))")
+        statusBanner = L10n.tr("Không đọc được nhánh '\(branch)': \(githubErrorMessage(from: refData, statusCode: refHTTP))", "Failed reading branch '{0}': {1}", values: ["\(branch)", "\(githubErrorMessage(from: refData, statusCode: refHTTP))"])
         return nil
     }
 }

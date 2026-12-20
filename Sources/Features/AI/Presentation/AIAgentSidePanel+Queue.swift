@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 extension AIAgentSidePanel {
-    // MARK: - 5. Slim 30pt Pending Diff Micro-Bar, Queue Bar & Status Banners
+    // MARK: - Changes, queued prompts and notices
 
     func pendingDiffMicroBar(
         messageID: UUID,
@@ -15,146 +15,82 @@ extension AIAgentSidePanel {
         let totalRemoved = edits.reduce(0) { $0 + $1.removedCount }
         let isApplyingEdits = projectAgent.isApplying || workspace.isApplyingAgentCheckpoint
 
-        return HStack(spacing: 6) {
-            Image(systemName: "doc.badge.gearshape")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(theme.accent)
-
-            Text(
-                preferences.tr(
-                    "\(edits.count) file",
-                    "\(edits.count) file\(edits.count == 1 ? "" : "s")"
-                )
-            )
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundColor(theme.textPrimary)
-            .fixedSize(horizontal: true, vertical: false)
-
-            Text("+\(totalAdded)")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(theme.positive)
-            Text("−\(totalRemoved)")
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(theme.destructive)
-
-            Spacer(minLength: 4)
-
-            StudioMicroPillButton(
-                title: "Diff",
-                icon: "text.magnifyingglass",
-                tone: .accent,
-                theme: theme,
-                height: 26,
-                horizontalPadding: 8,
-                isDisabled: isApplyingEdits
-            ) {
+        return HStack(spacing: 4) {
+            Button {
                 guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                 let livePending = livePendingEdits(matching: edits, in: messageID)
                 guard !livePending.isEmpty else { return }
                 activeSheet = .hunkDiff(messageID: messageID, edits: livePending)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(preferences.tr("\(edits.count) tệp", "Files: {0}", values: ["\(edits.count)"]), systemImage: "doc.on.doc")
+                        .font(.subheadline.weight(.medium)).foregroundColor(theme.textPrimary)
+                    HStack(spacing: 6) {
+                        Text("+\(totalAdded)").foregroundColor(theme.positive)
+                        Text("−\(totalRemoved)").foregroundColor(theme.destructive)
+                    }
+                    .font(.caption.monospacedDigit())
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .multilineTextAlignment(.leading).contentShape(Rectangle())
             }
+            .accessibilityHint(L10n.tr("Thay đổi", "Diff"))
 
-            StudioMicroPillButton(
-                title: preferences.tr("Áp dụng", "Apply"),
-                icon: "checkmark",
-                tone: .solidPositive,
-                theme: theme,
-                height: 26,
-                horizontalPadding: 8,
-                isDisabled: isApplyingEdits
-            ) {
+            Button {
                 appInteractions.lightHaptic()
                 applyEditsSafely(edits, messageID: messageID)
+            } label: {
+                Text(preferences.tr("Áp dụng", "Apply"))
+                    .font(.subheadline.weight(.semibold)).multilineTextAlignment(.center)
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .foregroundColor(theme.canvas)
+                    .background(theme.textPrimary, in: RoundedRectangle(cornerRadius: 12))
             }
 
-            StudioIconChipButton(
-                systemImage: "xmark",
-                theme: theme,
-                size: 24,
-                iconSize: 9.5,
-                weight: .bold,
-                tint: theme.destructive,
-                fill: theme.destructive.opacity(theme.isDark ? 0.16 : 0.10),
-                borderColor: theme.destructive.opacity(0.30),
-                isDisabled: isApplyingEdits,
-                accessibilityLabel: preferences.tr("Từ chối tất cả thay đổi", "Reject All Changes")
-            ) {
+            Button {
                 guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                 aiService.rejectAllEdits(in: messageID)
+            } label: {
+                Image(systemName: "xmark").font(.body)
+                    .frame(width: 44, height: 44).foregroundColor(theme.textSecondary)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(preferences.tr("Từ chối tất cả thay đổi", "Reject All Changes"))
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 5)
-        .frame(height: 30)
-        .background(theme.surface)
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(theme.accent.opacity(0.32), lineWidth: 0.5)
-        )
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .buttonStyle(.plain)
+        .disabled(isApplyingEdits)
+        .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 6)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 12).padding(.top, 4)
     }
 
     func promptQueueBar(theme: StudioAIChatTheme) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: "text.badge.plus")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(theme.warning)
-                Text(preferences.tr(
-                    "Hàng đợi (\(aiService.queuedPrompts.count))",
-                    "Queued (\(aiService.queuedPrompts.count))"
-                ))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(theme.warning)
-                Spacer()
-                StudioMicroPillButton(
-                    title: preferences.tr("Xóa hết", "Clear"),
-                    tone: .neutral,
-                    theme: theme,
-                    height: 22,
-                    horizontalPadding: 7
-                ) {
-                    aiService.clearPromptQueue()
-                }
+        let title = preferences.tr("Hàng đợi (\(aiService.queuedPrompts.count))", "Queued ({0})", values: ["\(aiService.queuedPrompts.count)"])
+        return HStack(spacing: 8) {
+            QueueActions(title: title, theme: theme) {
+                aiService.clearPromptQueue()
             }
-
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 12) {
                     ForEach(aiService.queuedPrompts) { queued in
-                        HStack(spacing: 5) {
-                            Image(systemName: queued.mode.symbol)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(AIChatBrandingHelper.modeAccentColor(queued.mode, theme: theme))
-                            Text(queued.text)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(theme.textPrimary)
-                                .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Image(systemName: queued.mode.symbol).font(.caption)
+                            Text(queued.text).lineLimit(1).font(.callout)
                                 .frame(maxWidth: 180, alignment: .leading)
                             Button {
                                 aiService.removeQueuedPrompt(id: queued.id)
                             } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(theme.textSecondary)
+                                Image(systemName: "xmark.circle").font(.body)
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
-                        .background(theme.surface)
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule()
-                                .stroke(theme.warning.opacity(0.30), lineWidth: 0.5)
-                        )
+                            .accessibilityLabel(L10n.tr("Bỏ khỏi hàng đợi", "Remove from queue", zh: "从队列移除", ja: "キューから削除", ko: "대기열에서 제거", ru: "Удалить из очереди", es: "Quitar de la cola"))
+                            .accessibilityValue(queued.text)
+                        }.foregroundColor(theme.textSecondary)
                     }
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 5)
+        .padding(.horizontal, 16)
     }
 
     @ViewBuilder
@@ -166,8 +102,7 @@ extension AIAgentSidePanel {
                     .foregroundColor(theme.accent)
                 Text(preferences.tr(
                     "Đã dừng sau \(checkpoint.turnsCompleted) lượt (\(checkpoint.toolCallsCompleted) công cụ).",
-                    "Paused at \(checkpoint.turnsCompleted) turns (\(checkpoint.toolCallsCompleted) tools)."
-                ))
+                    "Paused at {0} turns ({1} tools).", values: ["\(checkpoint.turnsCompleted)", "\(checkpoint.toolCallsCompleted)"]))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.textPrimary)
                 .lineLimit(2)
@@ -315,57 +250,41 @@ extension AIAgentSidePanel {
         let crossesBoundary = rec.crossesBusinessBoundary || (isActiveProfileBusinessIsolated() != targetIsBusiness)
         let bannerTint = crossesBoundary ? theme.warning : theme.accent
         let safeTargetName = AIChatBrandingHelper.sanitizedName(rec.targetDisplayName)
-        let shortTargetName: String = {
-            if safeTargetName.count <= 14 { return safeTargetName }
-            return String(safeTargetName.prefix(13)) + "…"
-        }()
-
-        return HStack(spacing: 6) {
-            Image(systemName: crossesBoundary ? "lock.shield.fill" : "bolt.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(bannerTint)
-
-            Text(rec.reason)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(theme.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 4)
-
-            StudioMicroPillButton(
-                title: preferences.tr("Đổi: \(shortTargetName)", "Switch: \(shortTargetName)"),
-                icon: crossesBoundary ? "lock.shield" : "arrow.triangle.2.circlepath",
-                tone: crossesBoundary ? .warning : .solidAccent,
-                theme: theme,
-                height: 24,
-                horizontalPadding: 8
-            ) {
-                appInteractions.lightHaptic()
-                dismissKeyboard()
-                if crossesBoundary {
-                    activeAlert = .confirmQuotaFallbackCrossBoundary(rec)
-                } else {
-                    stopActiveGeneration()
-                    aiService.setActiveProfile(rec.targetProfileID)
-                    aiService.dismissQuotaFallbackRecommendation()
-                    statusNotice = preferences.tr(
-                        "Đã chuyển sang \(safeTargetName).",
-                        "Switched to \(safeTargetName)."
-                    )
-                }
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: crossesBoundary ? "lock.shield.fill" : "arrow.triangle.2.circlepath")
+                .font(.body).foregroundColor(bannerTint)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(rec.reason).font(.footnote).foregroundColor(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    appInteractions.lightHaptic()
+                    dismissKeyboard()
+                    if crossesBoundary {
+                        activeAlert = .confirmQuotaFallbackCrossBoundary(rec)
+                    } else {
+                        stopActiveGeneration()
+                        aiService.setActiveProfile(rec.targetProfileID)
+                        aiService.dismissQuotaFallbackRecommendation()
+                        statusNotice = preferences.tr(
+                            "Đã chuyển sang \(safeTargetName).",
+                            "Switched to {0}.", values: ["\(safeTargetName)"])
+                    }
+                } label: {
+                    Text(preferences.tr("Đổi sang \(safeTargetName)", "Switch to {0}", values: ["\(safeTargetName)"]))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(theme.textPrimary).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
             }
-            .lineLimit(1)
-            .accessibilityLabel(preferences.tr("Đổi sang \(safeTargetName)", "Switch to \(safeTargetName)"))
 
             StudioIconChipButton(
                 systemImage: "xmark",
                 theme: theme,
-                size: 22,
-                iconSize: 9.5,
+                size: 44,
+                iconSize: 14,
                 weight: .bold,
                 tint: theme.textSecondary,
-                fill: theme.elevatedChip,
+                showsBackground: false,
                 accessibilityLabel: preferences.tr("Ẩn gợi ý chuyển model", "Dismiss Fallback Suggestion")
             ) {
                 aiService.dismissQuotaFallbackRecommendation()
@@ -373,14 +292,30 @@ extension AIAgentSidePanel {
         }
         .padding(.leading, 10)
         .padding(.trailing, 5)
-        .frame(height: 30)
-        .background(theme.surface)
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(bannerTint.opacity(0.36), lineWidth: 0.5)
-        )
+        .padding(.vertical, 6)
+        .background(theme.surface, in: RoundedRectangle(cornerRadius: 14))
         .padding(.horizontal, 12)
         .padding(.top, 4)
+    }
+}
+
+private struct QueueActions: View {
+    let title: String
+    let theme: StudioAIChatTheme
+    let clear: () -> Void
+    @State private var confirmClear = false
+
+    var body: some View {
+        Button { confirmClear = true } label: {
+            HStack(spacing: 6) {
+                Text(title).font(.subheadline.weight(.medium))
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .foregroundColor(theme.textPrimary)
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .confirmationDialog(title, isPresented: $confirmClear, titleVisibility: .visible) {
+            Button(L10n.tr("Xóa hết", "Clear"), role: .destructive, action: clear)
+        }
     }
 }

@@ -88,7 +88,7 @@ extension EditorProToolsSheet {
                 Text(preferences.tr("Sticky Scroll & Thu gọn khối", "Sticky Scroll & Code Folding"))
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
-                Text("L\(currentLine) • \(regions.count) blocks")
+                Text(L10n.tr("Dòng \(currentLine) • \(regions.count) khối", "L{0} • {1} blocks", values: ["\(currentLine)", "\(regions.count)"]))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundColor(.secondary)
             }
@@ -231,10 +231,10 @@ extension EditorProToolsSheet {
             // Rainbow Brackets Summary
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(preferences.tr("Cặp ngoặc khớp: \(brackets.count)", "Matched Brackets: \(brackets.count)"))
+                    Text(preferences.tr("Cặp ngoặc khớp: \(brackets.count)", "Matched Brackets: {0}", values: ["\(brackets.count)"]))
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     Spacer()
-                    Text(preferences.tr("Độ sâu tối đa: \(maxDepth)", "Max Depth: \(maxDepth)"))
+                    Text(preferences.tr("Độ sâu tối đa: \(maxDepth)", "Max Depth: {0}", values: ["\(maxDepth)"]))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -258,7 +258,7 @@ extension EditorProToolsSheet {
 
             // Inline Colors with Live ColorPicker
             VStack(alignment: .leading, spacing: 6) {
-                Text(preferences.tr("Bảng màu trong file (\(inlineColors.count))", "Inline Color Swatches (\(inlineColors.count))"))
+                Text(preferences.tr("Bảng màu trong file (\(inlineColors.count))", "Inline Color Swatches ({0})", values: ["\(inlineColors.count)"]))
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.secondary)
 
@@ -312,7 +312,7 @@ extension EditorProToolsSheet {
 
             // Inline Image References
             VStack(alignment: .leading, spacing: 6) {
-                Text(preferences.tr("Ảnh cục bộ tham chiếu (\(imageRefs.count))", "Local Image References (\(imageRefs.count))"))
+                Text(preferences.tr("Ảnh cục bộ tham chiếu (\(imageRefs.count))", "Local Image References ({0})", values: ["\(imageRefs.count)"]))
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.secondary)
 
@@ -392,7 +392,7 @@ extension EditorProToolsSheet {
             }
 
             HStack {
-                Text("Ln \(safeLineIdx + 1), Col \(vimColumn + 1)")
+                Text(L10n.tr("Dòng \(safeLineIdx + 1), cột \(vimColumn + 1)", "Ln {0}, Col {1}", values: ["\(safeLineIdx + 1)", "\(vimColumn + 1)"]))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundColor(.accentColor)
                 if !vimPendingOperator.isEmpty {
@@ -472,7 +472,7 @@ extension EditorProToolsSheet {
             }
 
             if !vimYankBuffer.isEmpty {
-                Text("Yank: \(String(vimYankBuffer.prefix(64)))")
+                Text(L10n.tr("Sao chép: \(String(vimYankBuffer.prefix(64)))", "Yank: {0}", values: ["\(String(vimYankBuffer.prefix(64)))"]))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
                     .lineLimit(1)

@@ -8,7 +8,7 @@ extension SecurityVaultSyncSheet {
 
     func generateSyncBundleExport() {
         let rawMap = readCandidateDefaultsMapForExport()
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.17.1"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.18.0"
         let (bundle, scrubbedCount) = CrossDeviceSyncCore.exportBundle(
             from: rawMap,
             appVersion: appVersion
@@ -23,8 +23,7 @@ extension SecurityVaultSyncSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã tạo gói Sync (\(bundle.settings.count) cài đặt, lọc bỏ \(scrubbedCount) mục).",
-            "Generated Sync Bundle (\(bundle.settings.count) settings, \(scrubbedCount) scrubbed)."
-        )
+            "Generated Sync Bundle ({0} settings, {1} scrubbed).", values: ["\(bundle.settings.count)", "\(scrubbedCount)"])
     }
 
     func validateAndPreviewImportBundle() {
@@ -48,8 +47,7 @@ extension SecurityVaultSyncSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Xem trước Diff: +\(merge.addedKeys.count) mới, ~\(merge.updatedKeys.count) đổi, \(combinedRejected.count) bị từ chối.",
-            "Diff preview ready: +\(merge.addedKeys.count) added, ~\(merge.updatedKeys.count) updated, \(combinedRejected.count) rejected."
-        )
+            "Diff preview ready: +{0} added, ~{1} updated, {2} rejected.", values: ["\(merge.addedKeys.count)", "\(merge.updatedKeys.count)", "\(combinedRejected.count)"])
     }
 
     func applyPendingSyncBundle() {
@@ -100,8 +98,7 @@ extension SecurityVaultSyncSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã áp dụng và đồng bộ trực tiếp \(appliedCount) cài đặt không chứa bí mật.",
-            "Applied and live-reloaded \(appliedCount) validated non-secret preferences."
-        )
+            "Applied and live-reloaded {0} validated non-secret preferences.", values: ["\(appliedCount)"])
     }
 
     private func readCurrentAllowlistedDefaultsMap() -> [String: String] {

@@ -30,9 +30,9 @@ struct AIImageAnnotatorSheet: View {
 
         func accessibilityTitle(isVietnamese: Bool) -> String {
             switch self {
-            case .freehand: return isVietnamese ? "Bút vẽ tự do" : "Freehand Pen"
-            case .circle: return isVietnamese ? "Vòng tròn đánh dấu" : "Oval Highlight"
-            case .rectangle: return isVietnamese ? "Khung chữ nhật" : "Rectangle Box"
+            case .freehand: return L10n.tr("Bút vẽ tự do", "Freehand Pen")
+            case .circle: return L10n.tr("Vòng tròn đánh dấu", "Oval Highlight")
+            case .rectangle: return L10n.tr("Khung chữ nhật", "Rectangle Box")
             }
         }
     }
@@ -69,9 +69,9 @@ struct AIImageAnnotatorSheet: View {
 
         func accessibilityTitle(isVietnamese: Bool) -> String {
             switch self {
-            case .red: return isVietnamese ? "Màu đỏ" : "Red"
-            case .amber: return isVietnamese ? "Màu hổ phách" : "Amber"
-            case .cyan: return isVietnamese ? "Màu xanh lam" : "Cyan"
+            case .red: return L10n.tr("Màu đỏ", "Red")
+            case .amber: return L10n.tr("Màu hổ phách", "Amber")
+            case .cyan: return L10n.tr("Màu xanh lam", "Cyan")
             }
         }
     }
@@ -221,7 +221,7 @@ struct AIImageAnnotatorSheet: View {
                         }
                     }
                 } else {
-                    Text(isVietnamese ? "Không thể tải hình ảnh để chú thích." : "Unable to load image for annotation.")
+                    Text(L10n.tr("Không thể tải hình ảnh để chú thích.", "Unable to load image for annotation."))
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundColor(theme.textSecondary)
                 }
@@ -230,9 +230,7 @@ struct AIImageAnnotatorSheet: View {
                 Group {
                     if strokes.isEmpty && activeStroke == nil && baseImage != nil {
                         Text(
-                            isVietnamese
-                                ? "Vẽ hoặc khoanh vùng cần AI tập trung"
-                                : "Draw or circle the area you want AI to inspect"
+                            L10n.tr("Vẽ hoặc khoanh vùng cần AI tập trung", "Draw or circle the area you want AI to inspect")
                         )
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(theme.textSecondary)
@@ -262,7 +260,7 @@ struct AIImageAnnotatorSheet: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             StudioMicroPillButton(
-                title: isVietnamese ? "Huỷ" : "Cancel",
+                title: L10n.tr("Huỷ", "Cancel"),
                 tone: .neutral,
                 theme: theme,
                 height: 28,
@@ -278,7 +276,7 @@ struct AIImageAnnotatorSheet: View {
                 Image(systemName: "pencil.tip.crop.circle")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(theme.accent)
-                Text(isVietnamese ? "Chú thích ảnh" : "Annotate Image")
+                Text(L10n.tr("Chú thích ảnh", "Annotate Image"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
@@ -296,7 +294,7 @@ struct AIImageAnnotatorSheet: View {
             Spacer(minLength: 4)
 
             StudioMicroPillButton(
-                title: isVietnamese ? "Lưu" : "Save",
+                title: L10n.tr("Lưu", "Save"),
                 icon: "checkmark",
                 tone: .solidAccent,
                 theme: theme,
@@ -382,7 +380,7 @@ struct AIImageAnnotatorSheet: View {
                     tint: theme.textPrimary,
                     fill: theme.elevatedChip,
                     isDisabled: strokes.isEmpty || isSaving,
-                    accessibilityLabel: isVietnamese ? "Hoàn tác nét cuối" : "Undo Last Stroke"
+                    accessibilityLabel: L10n.tr("Hoàn tác nét cuối", "Undo Last Stroke")
                 ) {
                     appInteractions.lightHaptic()
                     if !strokes.isEmpty {
@@ -401,7 +399,7 @@ struct AIImageAnnotatorSheet: View {
                     fill: hasAnyStrokes ? theme.destructive.opacity(0.15) : theme.elevatedChip,
                     borderColor: hasAnyStrokes ? theme.destructive.opacity(0.32) : theme.border,
                     isDisabled: !hasAnyStrokes || isSaving,
-                    accessibilityLabel: isVietnamese ? "Xoá tất cả nét vẽ" : "Clear All Strokes"
+                    accessibilityLabel: L10n.tr("Xoá tất cả nét vẽ", "Clear All Strokes")
                 ) {
                     appInteractions.lightHaptic()
                     strokes.removeAll()
@@ -779,7 +777,7 @@ struct AICodeCanvasSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isVietnamese ? "Đóng" : "Done") {
+                    Button(L10n.tr("Đóng", "Done")) {
                         onDismiss()
                     }
                     .font(.system(size: 14, weight: .semibold))
@@ -800,7 +798,7 @@ struct AICodeCanvasSheet: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(theme.accent.opacity(0.28), lineWidth: 0.5))
 
-                Text(isVietnamese ? "\(lines.count) dòng" : "\(lines.count) lines")
+                Text(L10n.tr("\(lines.count) dòng", "{0} lines", values: ["\(lines.count)"]))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(theme.textSecondary)
                     .lineLimit(1)
@@ -819,7 +817,7 @@ struct AICodeCanvasSheet: View {
             Spacer(minLength: 4)
 
             StudioMicroPillButton(
-                title: isVietnamese ? "Xuống dòng" : "Wrap",
+                title: L10n.tr("Xuống dòng", "Wrap"),
                 icon: "text.alignleft",
                 tone: wrapLines ? .accent : .neutral,
                 theme: theme,
@@ -841,7 +839,7 @@ struct AICodeCanvasSheet: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(fontSize <= 10)
-                .accessibilityLabel(isVietnamese ? "Giảm cỡ chữ" : "Decrease Font Size")
+                .accessibilityLabel(L10n.tr("Giảm cỡ chữ", "Decrease Font Size"))
 
                 Text("\(Int(fontSize.rounded()))")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -858,7 +856,7 @@ struct AICodeCanvasSheet: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(fontSize >= 20)
-                .accessibilityLabel(isVietnamese ? "Tăng cỡ chữ" : "Increase Font Size")
+                .accessibilityLabel(L10n.tr("Tăng cỡ chữ", "Increase Font Size"))
             }
             .padding(.horizontal, 3)
             .background(theme.elevatedChip)
@@ -932,8 +930,8 @@ struct AICodeCanvasSheet: View {
             HStack(spacing: 8) {
                 StudioMicroPillButton(
                     title: didCopy
-                        ? (isVietnamese ? "Đã chép" : "Copied")
-                        : (isVietnamese ? "Chép" : "Copy"),
+                        ? (L10n.tr("Đã chép", "Copied"))
+                        : (L10n.tr("Chép", "Copy")),
                     icon: didCopy ? "checkmark" : "doc.on.doc",
                     tone: didCopy ? .positive : .neutral,
                     theme: theme,
@@ -952,8 +950,8 @@ struct AICodeCanvasSheet: View {
                 if let onInsertInEditor {
                     StudioMicroPillButton(
                         title: didInsert
-                            ? (isVietnamese ? "Đã chèn" : "Inserted")
-                            : (isVietnamese ? "Chèn" : "Insert"),
+                            ? (L10n.tr("Đã chèn", "Inserted"))
+                            : (L10n.tr("Chèn", "Insert")),
                         icon: didInsert ? "checkmark" : "text.insert",
                         tone: didInsert ? .positive : .neutral,
                         theme: theme,
@@ -973,8 +971,8 @@ struct AICodeCanvasSheet: View {
                 if let onSmartApply {
                     StudioMicroPillButton(
                         title: didSmartApply
-                            ? (isVietnamese ? "Đã gửi áp dụng" : "Applying…")
-                            : (isVietnamese ? "Áp dụng vào file" : "Smart Apply"),
+                            ? (L10n.tr("Đã gửi áp dụng", "Applying…"))
+                            : (L10n.tr("Áp dụng vào file", "Smart Apply")),
                         icon: didSmartApply ? "checkmark" : "doc.badge.gearshape",
                         tone: didSmartApply ? .positive : .solidAccent,
                         theme: theme,
@@ -993,7 +991,7 @@ struct AICodeCanvasSheet: View {
 
                 if canRunSnippet, let onRunCode {
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Chạy thử" : "Run",
+                        title: L10n.tr("Chạy thử", "Run"),
                         icon: "play.fill",
                         tone: .positive,
                         theme: theme,
@@ -1096,24 +1094,18 @@ struct AIMemoryManagerSheet: View {
                     if selectedScope == .project && workspaceRoot == nil {
                         emptyStateCard(
                             icon: "folder",
-                            title: isVietnamese ? "Chưa mở thư mục dự án" : "No Project Folder Open",
-                            detail: isVietnamese
-                                ? "Mở một thư mục dự án để lưu quy tắc riêng theo từng repo và đồng bộ với .3012rules."
-                                : "Open a workspace folder to store per-project memories and sync with .3012rules."
+                            title: L10n.tr("Chưa mở thư mục dự án", "No Project Folder Open"),
+                            detail: L10n.tr("Mở một thư mục dự án để lưu quy tắc riêng theo từng repo và đồng bộ với .3012rules.", "Open a workspace folder to store per-project memories and sync with .3012rules.")
                         )
                     } else if currentScopeItems.isEmpty {
                         emptyStateCard(
                             icon: "bookmark",
                             title: selectedScope == .global
-                                ? (isVietnamese ? "Chưa có bộ nhớ Toàn cục" : "No Global Memories Yet")
-                                : (isVietnamese ? "Chưa có bộ nhớ Dự án" : "No Project Memories Yet"),
+                                ? (L10n.tr("Chưa có bộ nhớ Toàn cục", "No Global Memories Yet"))
+                                : (L10n.tr("Chưa có bộ nhớ Dự án", "No Project Memories Yet")),
                             detail: selectedScope == .global
-                                ? (isVietnamese
-                                    ? "Thêm phong cách code, ngôn ngữ phản hồi hoặc quy tắc ưu tiên áp dụng cho mọi dự án."
-                                    : "Add coding conventions, preferred reply style, or rules applied across all workspaces.")
-                                : (isVietnamese
-                                    ? "Thêm kiến trúc, lệnh build hoặc lưu ý riêng cho dự án hiện tại. Có thể đồng bộ 2 chiều với .3012rules."
-                                    : "Add architecture notes, build commands, or conventions for this repo. Two-way sync with .3012rules is supported.")
+                                ? (L10n.tr("Thêm phong cách code, ngôn ngữ phản hồi hoặc quy tắc ưu tiên áp dụng cho mọi dự án.", "Add coding conventions, preferred reply style, or rules applied across all workspaces."))
+                                : (L10n.tr("Thêm kiến trúc, lệnh build hoặc lưu ý riêng cho dự án hiện tại. Có thể đồng bộ 2 chiều với .3012rules.", "Add architecture notes, build commands, or conventions for this repo. Two-way sync with .3012rules is supported."))
                         )
                     } else {
                         LazyVStack(spacing: 8) {
@@ -1129,11 +1121,11 @@ struct AIMemoryManagerSheet: View {
             .studioTapToDismissKeyboard()
             .studioKeyboardDismissToolbar(isVietnamese: isVietnamese)
             .background(theme.canvas.ignoresSafeArea())
-            .navigationTitle(isVietnamese ? "Bộ nhớ AI" : "AI Memory")
+            .navigationTitle(L10n.tr("Bộ nhớ AI", "AI Memory"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(isVietnamese ? "Đóng" : "Done") {
+                    Button(L10n.tr("Đóng", "Done")) {
                         StudioKeyboardDismiss.dismiss()
                         onDismiss()
                     }
@@ -1159,7 +1151,7 @@ struct AIMemoryManagerSheet: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
-                Text(isVietnamese ? "Đồng bộ 2 chiều với tệp .3012rules" : "Two-way sync with .3012rules")
+                Text(L10n.tr("Đồng bộ 2 chiều với tệp .3012rules", "Two-way sync with .3012rules"))
                     .font(.system(size: 11))
                     .foregroundColor(theme.textSecondary)
                     .lineLimit(1)
@@ -1168,7 +1160,7 @@ struct AIMemoryManagerSheet: View {
             Spacer(minLength: 4)
 
             StudioMicroPillButton(
-                title: isVietnamese ? "Đồng bộ" : "Sync",
+                title: L10n.tr("Đồng bộ", "Sync"),
                 icon: "arrow.triangle.2.circlepath",
                 tone: .accent,
                 theme: theme,
@@ -1186,14 +1178,12 @@ struct AIMemoryManagerSheet: View {
                     syncBanner = (true, localizedMemoryError(error))
                 } else {
                     onDidSyncRulesFile?()
-                    let msg = isVietnamese
-                        ? "Đã đồng bộ .3012rules: nhập \(result.imported) mục mới, xuất \(result.exported) quy tắc đang bật."
-                        : "Synced .3012rules: imported \(result.imported) new, exported \(result.exported) active rules."
+                    let msg = L10n.tr("Đã đồng bộ .3012rules: nhập \(result.imported) mục mới, xuất \(result.exported) quy tắc đang bật.", "Synced .3012rules: imported {0} new, exported {1} active rules.", values: ["\(result.imported)", "\(result.exported)"])
                     syncBanner = (false, msg)
                     selectedScope = .project
                 }
             }
-            .accessibilityLabel(isVietnamese ? "Đồng bộ .3012rules" : "Sync .3012rules")
+            .accessibilityLabel(L10n.tr("Đồng bộ .3012rules", "Sync .3012rules"))
         }
         .padding(11)
         .background(theme.surface)
@@ -1215,7 +1205,7 @@ struct AIMemoryManagerSheet: View {
                 Image(systemName: "bookmark")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(theme.accent)
-                Text(isVietnamese ? "Thêm ghi nhớ mới" : "Add New Memory")
+                Text(L10n.tr("Thêm ghi nhớ mới", "Add New Memory"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                 Spacer()
@@ -1227,18 +1217,14 @@ struct AIMemoryManagerSheet: View {
             Group {
                 if #available(iOS 16.0, *) {
                     TextField(
-                        isVietnamese
-                            ? "Ví dụ: Luôn dùng Swift 5.10, tương thích iOS 15+, không thêm phụ thuộc mới…"
-                            : "e.g., Prefer Swift 5.10, iOS 15+ compatibility, no extra third-party deps…",
+                        L10n.tr("Ví dụ: Luôn dùng Swift 5.10, tương thích iOS 15+, không thêm phụ thuộc mới…", "e.g., Prefer Swift 5.10, iOS 15+ compatibility, no extra third-party deps…"),
                         text: $newMemoryText,
                         axis: .vertical
                     )
                     .lineLimit(1...4)
                 } else {
                     TextField(
-                        isVietnamese
-                            ? "Ví dụ: Luôn dùng Swift 5.10, tương thích iOS 15+…"
-                            : "e.g., Prefer Swift 5.10, iOS 15+ compatibility…",
+                        L10n.tr("Ví dụ: Luôn dùng Swift 5.10, tương thích iOS 15+…", "e.g., Prefer Swift 5.10, iOS 15+ compatibility…"),
                         text: $newMemoryText
                     )
                 }
@@ -1273,7 +1259,7 @@ struct AIMemoryManagerSheet: View {
 
             HStack(spacing: 6) {
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Toàn cục" : "Global",
+                    title: L10n.tr("Toàn cục", "Global"),
                     icon: "globe",
                     tone: newMemoryScope == .global ? .accent : .neutral,
                     theme: theme,
@@ -1284,7 +1270,7 @@ struct AIMemoryManagerSheet: View {
                 }
 
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Dự án" : "Project",
+                    title: L10n.tr("Dự án", "Project"),
                     icon: "folder",
                     tone: newMemoryScope == .project ? .accent : .neutral,
                     theme: theme,
@@ -1298,7 +1284,7 @@ struct AIMemoryManagerSheet: View {
                 Spacer(minLength: 4)
 
                 StudioMicroPillButton(
-                    title: isVietnamese ? "Lưu" : "Save",
+                    title: L10n.tr("Lưu", "Save"),
                     icon: "plus",
                     tone: .solidAccent,
                     theme: theme,
@@ -1325,13 +1311,13 @@ struct AIMemoryManagerSheet: View {
         HStack(spacing: 6) {
             scopeSegmentButton(
                 scope: .global,
-                title: isVietnamese ? "Toàn cục" : "Global",
+                title: L10n.tr("Toàn cục", "Global"),
                 icon: "globe",
                 count: globalItems.count
             )
             scopeSegmentButton(
                 scope: .project,
-                title: isVietnamese ? "Dự án" : "Project",
+                title: L10n.tr("Dự án", "Project"),
                 icon: "folder",
                 count: projectItems.count
             )
@@ -1398,14 +1384,14 @@ struct AIMemoryManagerSheet: View {
                 Group {
                     if #available(iOS 16.0, *) {
                         TextField(
-                            isVietnamese ? "Nội dung ghi nhớ…" : "Memory content…",
+                            L10n.tr("Nội dung ghi nhớ…", "Memory content…"),
                             text: $editingText,
                             axis: .vertical
                         )
                         .lineLimit(1...5)
                     } else {
                         TextField(
-                            isVietnamese ? "Nội dung ghi nhớ…" : "Memory content…",
+                            L10n.tr("Nội dung ghi nhớ…", "Memory content…"),
                             text: $editingText
                         )
                     }
@@ -1431,7 +1417,7 @@ struct AIMemoryManagerSheet: View {
                     Spacer()
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Huỷ" : "Cancel",
+                        title: L10n.tr("Huỷ", "Cancel"),
                         tone: .neutral,
                         theme: theme,
                         height: 26,
@@ -1443,7 +1429,7 @@ struct AIMemoryManagerSheet: View {
                     }
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Lưu thay đổi" : "Save Changes",
+                        title: L10n.tr("Lưu thay đổi", "Save Changes"),
                         icon: "checkmark",
                         tone: .solidAccent,
                         theme: theme,
@@ -1477,8 +1463,8 @@ struct AIMemoryManagerSheet: View {
 
                         HStack(spacing: 6) {
                             Text(item.scope == .global
-                                 ? (isVietnamese ? "Toàn cục" : "Global")
-                                 : (isVietnamese ? "Dự án" : "Project"))
+                                 ? (L10n.tr("Toàn cục", "Global"))
+                                 : (L10n.tr("Dự án", "Project")))
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(theme.textSecondary)
                                 .padding(.horizontal, 6)
@@ -1487,7 +1473,7 @@ struct AIMemoryManagerSheet: View {
                                 .clipShape(Capsule())
 
                             if !item.isEnabled {
-                                Text(isVietnamese ? "Đang tắt" : "Paused")
+                                Text(L10n.tr("Đang tắt", "Paused"))
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(theme.warning)
                             }
@@ -1506,14 +1492,14 @@ struct AIMemoryManagerSheet: View {
                     )
                     .labelsHidden()
                     .tint(theme.accent)
-                    .accessibilityLabel(isVietnamese ? "Bật hoặc tắt ghi nhớ" : "Toggle Memory")
+                    .accessibilityLabel(L10n.tr("Bật hoặc tắt ghi nhớ", "Toggle Memory"))
                 }
 
                 HStack(spacing: 6) {
                     Spacer()
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Sửa" : "Edit",
+                        title: L10n.tr("Sửa", "Edit"),
                         icon: "pencil",
                         tone: .neutral,
                         theme: theme,
@@ -1526,7 +1512,7 @@ struct AIMemoryManagerSheet: View {
                     }
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Xoá" : "Delete",
+                        title: L10n.tr("Xoá", "Delete"),
                         icon: "trash",
                         tone: .destructive,
                         theme: theme,
@@ -1552,7 +1538,7 @@ struct AIMemoryManagerSheet: View {
                 editingText = item.content
                 editValidationError = nil
             } label: {
-                Label(isVietnamese ? "Chỉnh sửa" : "Edit", systemImage: "pencil")
+                Label(L10n.tr("Chỉnh sửa", "Edit"), systemImage: "pencil")
             }
 
             Button {
@@ -1560,8 +1546,8 @@ struct AIMemoryManagerSheet: View {
             } label: {
                 Label(
                     item.isEnabled
-                        ? (isVietnamese ? "Tạm tắt" : "Pause")
-                        : (isVietnamese ? "Bật lại" : "Enable"),
+                        ? (L10n.tr("Tạm tắt", "Pause"))
+                        : (L10n.tr("Bật lại", "Enable")),
                     systemImage: item.isEnabled ? "pause.circle" : "checkmark.circle"
                 )
             }
@@ -1569,7 +1555,7 @@ struct AIMemoryManagerSheet: View {
             Button {
                 UIPasteboard.general.string = item.content
             } label: {
-                Label(isVietnamese ? "Sao chép" : "Copy", systemImage: "doc.on.doc")
+                Label(L10n.tr("Sao chép", "Copy"), systemImage: "doc.on.doc")
             }
 
             Divider()
@@ -1577,7 +1563,7 @@ struct AIMemoryManagerSheet: View {
             Button(role: .destructive) {
                 memoryService.deleteMemory(id: item.id)
             } label: {
-                Label(isVietnamese ? "Xoá ghi nhớ" : "Delete Memory", systemImage: "trash")
+                Label(L10n.tr("Xoá ghi nhớ", "Delete Memory"), systemImage: "trash")
             }
         }
     }
@@ -1667,19 +1653,19 @@ struct AIMemoryManagerSheet: View {
         guard isVietnamese else { return raw }
         let lower = raw.lowercased()
         if lower.contains("empty") {
-            return "Nội dung ghi nhớ không được để trống."
+            return L10n.tr("Nội dung ghi nhớ không được để trống.", "Memory cannot be empty.")
         }
         if lower.contains("exceeds") {
-            return "Nội dung ghi nhớ vượt quá giới hạn \(AIMemoryCore.maxContentLength) ký tự."
+            return L10n.tr("Nội dung ghi nhớ vượt quá giới hạn \(AIMemoryCore.maxContentLength) ký tự.", "Memory exceeds the limit of {0} characters.", values: ["\(AIMemoryCore.maxContentLength)"])
         }
         if lower.contains("secret") || lower.contains("credential") {
-            return "Đã từ chối lưu vì nội dung chứa khóa bí mật hoặc token nhạy cảm."
+            return L10n.tr("Đã từ chối lưu vì nội dung chứa khóa bí mật hoặc token nhạy cảm.", "Not saved because the content contains a secret key or sensitive token.")
         }
         if lower.contains("workspace") {
-            return "Chưa có thư mục dự án đang mở cho bộ nhớ Dự án."
+            return L10n.tr("Chưa có thư mục dự án đang mở cho bộ nhớ Dự án.", "Open a project folder to use project memory.")
         }
         if lower.contains("symlink") {
-            return "Từ chối đồng bộ tệp .3012rules dạng liên kết tượng trưng (symlink)."
+            return L10n.tr("Từ chối đồng bộ tệp .3012rules dạng liên kết tượng trưng (symlink).", "Cannot sync .3012rules through a symbolic link.")
         }
         return raw
     }

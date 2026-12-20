@@ -254,6 +254,7 @@ extension WorkspaceManager {
             }
             pendingAutoSaves[old.id]?.cancel()
             pendingAutoSaves[old.id] = nil
+            saveTickets[old.id] = nil
             openTabs[index] = replacement
             if activeTabID == old.id { activeTabID = replacement.id }
         }
@@ -344,6 +345,12 @@ extension WorkspaceManager {
               let item = syncReviews.first(where: { $0.id == id }) else { return }
         do {
             let key = editorSessionKey
+            let epoch = projectEpoch
+            if item.operation != .recovery {
+                guard await awaitBaseline(epoch), editorSessionKey == key, syncReviews.contains(item) else {
+                    throw EditorContinuityFailure.stale
+                }
+            }
             if item.source == "PC Sync" {
                 guard let validateIncomingPCReview else { throw EditorContinuityFailure.invalid("Kết nối lại đúng PC để xác nhận bản nhận về.") }
                 try await validateIncomingPCReview(item)
@@ -548,6 +555,7 @@ extension WorkspaceManager {
         fileProviderBusy = true
         isApplyingAgentCheckpoint = true // Freeze editor writes while coordinated IO is in flight.
         cancelPendingAutoSaves()
+        saveTickets.removeAll()
         defer { fileProviderBusy = false; endAgentCheckpoint() }
         do {
             let key = editorSessionKey

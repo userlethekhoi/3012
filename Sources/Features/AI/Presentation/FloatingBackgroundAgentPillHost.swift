@@ -25,7 +25,7 @@ struct FloatingBackgroundAgentPillHost: View {
 
     private var statusText: String {
         if needsApproval {
-            return isVietnamese ? "Cần duyệt thao tác" : "Approval required"
+            return L10n.tr("Cần duyệt thao tác", "Approval required")
         }
         let activity = onDeviceAgent.liveActivityLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         if !activity.isEmpty {
@@ -35,7 +35,7 @@ struct FloatingBackgroundAgentPillHost: View {
         if !toolSummary.isEmpty {
             return toolSummary
         }
-        return isVietnamese ? "AI đang chạy ngầm…" : "AI running in background…"
+        return L10n.tr("AI đang chạy ngầm…", "AI running in background…")
     }
 
     private var todoBadgeText: String? {
@@ -82,6 +82,7 @@ private struct FloatingBackgroundAgentPill: View {
     let onOpen: () -> Void
     let onStop: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulseExpanded: Bool = false
 
     private var indicatorColor: Color {
@@ -93,7 +94,8 @@ private struct FloatingBackgroundAgentPill: View {
             ZStack {
                 Circle()
                     .fill(indicatorColor.opacity(pulseExpanded ? 0.16 : 0.36))
-                    .frame(width: pulseExpanded ? 14 : 9, height: pulseExpanded ? 14 : 9)
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(pulseExpanded ? 1 : 0.65)
                 Circle()
                     .fill(indicatorColor)
                     .frame(width: 7, height: 7)
@@ -101,7 +103,7 @@ private struct FloatingBackgroundAgentPill: View {
             .frame(width: 14, height: 14)
 
             Text(statusText)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.86))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -117,13 +119,16 @@ private struct FloatingBackgroundAgentPill: View {
                 appInteractions.lightHaptic()
                 onOpen()
             } label: {
-                Text(isVietnamese ? "Mở" : "Open")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white)
+                Text(L10n.tr("Mở", "Open"))
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(needsApproval ? .black : .white)
+                    .fixedSize()
                     .padding(.horizontal, 10)
-                    .frame(height: 24)
+                    .frame(minHeight: 30)
                     .background(indicatorColor)
                     .clipShape(Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -132,18 +137,20 @@ private struct FloatingBackgroundAgentPill: View {
                 onStop()
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.red)
-                    .frame(width: 24, height: 24)
+                    .frame(width: 30, height: 30)
                     .background(Color.red.opacity(isDark ? 0.22 : 0.14))
                     .clipShape(Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isVietnamese ? "Dừng AI đang chạy" : "Stop running AI")
+            .accessibilityLabel(L10n.tr("Dừng AI đang chạy", "Stop running AI"))
         }
         .padding(.leading, 10)
         .padding(.trailing, 6)
-        .frame(height: 34)
+        .frame(minHeight: 44)
         .background(
             ZStack {
                 Capsule().fill(.ultraThinMaterial)
@@ -164,8 +171,9 @@ private struct FloatingBackgroundAgentPill: View {
         )
         .shadow(color: Color.black.opacity(isDark ? 0.36 : 0.14), radius: 10, x: 0, y: 4)
         .frame(maxWidth: 360)
-        .onAppear {
+        .task(id: reduceMotion) {
             pulseExpanded = false
+            guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
                 pulseExpanded = true
             }

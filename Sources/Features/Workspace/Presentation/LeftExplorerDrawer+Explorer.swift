@@ -6,6 +6,19 @@ extension LeftExplorerDrawer {
     @ViewBuilder
     func explorerSection(palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
+            Button { showProjectFiles = true } label: {
+                HStack {
+                    Image(systemName: "folder").foregroundColor(Color(hex: palette.foreground))
+                    Text(preferences.tr("Quản lý tệp", "File manager", zh:"文件管理", ja:"ファイル管理", ko:"파일 관리", ru:"Файлы", es:"Gestor de archivos"))
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(.caption)
+                }.foregroundColor(Color(hex: palette.foreground)).frame(minHeight:44)
+                    .padding(.horizontal,12)
+                    .background(Color(hex: palette.foreground).opacity(0.055), in: RoundedRectangle(cornerRadius:12, style:.continuous))
+                    .padding(.horizontal,10).padding(.vertical,8).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Divider()
             // Project Switcher + Quick File/Folder Actions
             HStack(spacing: 6) {
                 Menu {
@@ -49,209 +62,130 @@ extension LeftExplorerDrawer {
                     }
                     starterTemplatesSubmenu()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(Color(hex: palette.accent))
-                        Text(workspace.workspaceDisplayName.uppercased())
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(Color(hex: palette.accent))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                    HStack(spacing: 5) {
+                        Text(workspace.workspaceDisplayName)
+                            .font(.headline).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.medium))
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .cornerRadius(5)
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
 
-                Spacer()
-
-                if workspace.totalDecoratedFilesCount > 0 {
+                Menu {
                     Button {
-                        workspace.resetDiffBaselineToCurrentDisk()
+                        targetParentDir = workspace.rootURL
+                        newItemName = ""
+                        showNewFileAlert = true
                     } label: {
-                        Image(systemName: "checkmark.seal")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                        Label(L10n.tr("Tệp mới", "New file", zh: "新建文件", ja: "新規ファイル", ko: "새 파일", ru: "Новый файл", es: "Archivo nuevo"), systemImage: "doc.badge.plus")
                     }
-                    .help("Đặt trạng thái hiện tại làm mốc chuẩn (Xóa dấu U/A/M/D)")
-                }
-                Button {
-                    targetParentDir = workspace.rootURL
-                    newItemName = ""
-                    showNewFileAlert = true
-                } label: {
-                    Image(systemName: "doc.badge.plus").font(.system(size: 12.5)).foregroundColor(Color(hex: palette.foreground))
-                }
-                Button {
-                    targetParentDir = workspace.rootURL
-                    newItemName = ""
-                    showNewFolderAlert = true
-                } label: {
-                    Image(systemName: "folder.badge.plus").font(.system(size: 12.5)).foregroundColor(Color(hex: palette.foreground))
-                }
-                Button {
-                    workspace.reloadTree()
-                    workspace.refreshAvailableWorkspaces()
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundColor(Color(hex: palette.gutterForeground))
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            // Prominent 1-Tap Open File / Open Folder / Import Zip Strip
-            HStack(spacing: 5) {
-                Button {
-                    triggerOpenSingleFile()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.up.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr("Mở File", "Open File"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
+                    Button {
+                        targetParentDir = workspace.rootURL
+                        newItemName = ""
+                        showNewFolderAlert = true
+                    } label: {
+                        Label(L10n.tr("Thư mục mới", "New folder", zh: "新建文件夹", ja: "新規フォルダ", ko: "새 폴더", ru: "Новая папка", es: "Nueva carpeta"), systemImage: "folder.badge.plus")
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.accent).opacity(0.16))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    triggerOpenFolder()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr("Folder", "Folder"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
+                    Divider()
+                    Button { triggerOpenSingleFile() } label: {
+                        Label(preferences.tr("Mở tệp", "Open file"), systemImage: "arrow.up.doc")
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    triggerImportZip()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "doc.zipper")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr(".zip", ".zip"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
+                    Button { triggerOpenFolder() } label: {
+                        Label(preferences.tr("Mở Thư mục trên máy (Folder)...", "Open Folder on Device (Folder)..."), systemImage: "folder")
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 5)
-
-            // Quick Strip: PC Sync (Wi-Fi/4G) + Share :5500 + Developer Power Tools
-            HStack(spacing: 5) {
-                Button {
-                    onCloseDrawer()
-                    onOpenPCSyncSheet()
+                    Button { triggerImportZip() } label: {
+                        Label(preferences.tr("Nhập & Tự giải nén .zip...", "Import & Auto-Extract .zip..."), systemImage: "doc.zipper")
+                    }
                 } label: {
-                    HStack(spacing: 4) {
-                        if pcSync?.isConnected == true {
-                            Circle().fill(Color.green).frame(width: 5.5, height: 5.5)
-                        } else {
-                            Image(systemName: "desktopcomputer")
-                                .font(.system(size: 9.5, weight: .semibold))
+                    Image(systemName: "plus").font(.body.weight(.medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(L10n.tr("Tạo hoặc mở tệp", "Create or open files", zh: "创建或打开文件", ja: "作成または開く", ko: "파일 만들기 또는 열기", ru: "Создать или открыть файл", es: "Crear o abrir archivos"))
+
+                Menu {
+                    Button {
+                        workspace.reloadTree()
+                        workspace.refreshAvailableWorkspaces()
+                    } label: {
+                        Label(L10n.tr("Làm mới", "Refresh", zh: "刷新", ja: "更新", ko: "새로 고침", ru: "Обновить", es: "Actualizar"), systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        onCloseDrawer()
+                        onOpenPCSyncSheet()
+                    } label: {
+                        Label(pcSync?.isConnected == true ? (pcSync?.transportMode == .wifiLAN ? "PC Sync · Wi-Fi" : "PC Sync · 4G/5G") : "PC Sync", systemImage: "desktopcomputer")
+                    }
+                    Button {
+                        onCloseDrawer()
+                        onOpenLiveShareSheet()
+                    } label: {
+                        Label(liveServer.isShareLinkEnabled ? "Live Share · \(liveServer.sharedViewerCount)" : "Live Share · :\(liveServer.port)", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    Button {
+                        onCloseDrawer()
+                        onOpenPowerToolsSheet()
+                    } label: {
+                        Label(L10n.tr("Công cụ", "Tools"), systemImage: "wrench.and.screwdriver")
+                    }
+                    if workspace.totalDecoratedFilesCount > 0 {
+                        Divider()
+                        Button { workspace.resetDiffBaselineToCurrentDisk() } label: {
+                            Label(L10n.tr("Đặt trạng thái hiện tại làm mốc chuẩn (Xóa dấu U/A/M/D)", "Set current state as baseline and clear U/A/M/D markers"), systemImage: "checkmark.seal")
                         }
-                        Text(pcSync?.isConnected == true
-                             ? (pcSync?.transportMode == .wifiLAN ? "Wi-Fi" : "4G/5G")
-                             : "PC Sync")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background((pcSync?.isConnected == true) ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                    .foregroundColor((pcSync?.isConnected == true) ? .green : Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    onCloseDrawer()
-                    onOpenLiveShareSheet()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(liveServer.isShareLinkEnabled ? "Share (\(liveServer.sharedViewerCount))" : "Share :\(liveServer.port)")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background(liveServer.isShareLinkEnabled ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                    .foregroundColor(liveServer.isShareLinkEnabled ? .green : Color(hex: palette.foreground))
-                    .cornerRadius(6)
+                    Image(systemName: "ellipsis").font(.body.weight(.medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-
-                Button {
-                    onCloseDrawer()
-                    onOpenPowerToolsSheet()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text("Tools")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .cornerRadius(6)
-                }
+                .accessibilityLabel(L10n.tr("Công cụ", "Tools"))
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+            .foregroundColor(Color(hex: palette.foreground))
+            .padding(.leading, 12)
+            Divider()
 
             if let banner = workspace.statusBannerMessage, !banner.isEmpty {
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: "info.circle")
                         .font(.system(size: 10.5))
-                        .foregroundColor(.green)
-                    Text(banner)
-                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .lineLimit(2)
-                    Spacer()
+                    Text(banner)
+                        .font(.caption)
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(1)
                     Button {
                         workspace.statusBannerMessage = nil
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .frame(width: 36, height: 44).contentShape(Rectangle())
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.green.opacity(0.14))
+                .padding(.vertical, 3)
+                .background(Color(hex: palette.currentLineBackground))
                 .cornerRadius(6)
                 .padding(.horizontal, 10)
-                .padding(.bottom, 6)
+                .padding(.vertical, 6)
             }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
+                    if workspace.isPreparingFolder || (workspace.isScanningTree && workspace.fileTree.isEmpty) {
+                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 28)
+                    } else if workspace.fileTree.isEmpty {
+                        VStack(spacing: 12) {
+                            Image(systemName: "folder").font(.title)
+                            Text(L10n.tr("Thư mục trống", "Empty folder", zh: "空文件夹", ja: "空のフォルダ", ko: "빈 폴더", ru: "Пустая папка", es: "Carpeta vacía")).font(.subheadline)
+                            Button { triggerOpenFolder() } label: {
+                                Label(preferences.tr("Mở Thư mục trên máy (Folder)...", "Open Folder on Device (Folder)..."), systemImage: "folder.badge.plus")
+                                    .font(.callout).multilineTextAlignment(.center).frame(minHeight: 44)
+                            }
+                        }.foregroundColor(Color(hex: palette.foreground)).frame(maxWidth: .infinity).padding(.vertical, 28)
+                    }
                     ForEach(workspace.fileTree) { node in
                         FileNodeRow(
                             node: node,
@@ -286,13 +220,22 @@ extension LeftExplorerDrawer {
                                 showRenameAlert = true
                             },
                             onDelete: { url in
-                                workspace.deleteItem(at: url)
+                                workspace.afterBaseline {
+                                    guard !vaultService.isLocked else { return }
+                                    workspace.deleteItem(at: url)
+                                }
                             },
                             onRestoreDeleted: { url in
-                                workspace.restoreDeletedFile(at: url)
+                                workspace.afterBaseline {
+                                    guard !vaultService.isLocked else { return }
+                                    workspace.restoreDeletedFile(at: url)
+                                }
                             },
                             onDismissDeleted: { url in
-                                workspace.dismissDeletedGhost(at: url)
+                                workspace.afterBaseline {
+                                    guard !vaultService.isLocked else { return }
+                                    workspace.dismissDeletedGhost(at: url)
+                                }
                             }
                         )
                     }

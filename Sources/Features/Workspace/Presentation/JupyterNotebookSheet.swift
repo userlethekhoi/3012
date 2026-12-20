@@ -137,7 +137,7 @@ public struct JupyterNotebookSheet: View {
                 }
             }
             .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
-            .navigationTitle("Jupyter Notebook (.ipynb)")
+            .navigationTitle(L10n.tr("Sổ tay Jupyter (.ipynb)", "Jupyter Notebook (.ipynb)"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -202,11 +202,11 @@ public struct JupyterNotebookSheet: View {
                 Spacer()
 
                 Menu {
-                    Button("Python 3 (SSH / Cloud)") {
+                    Button(L10n.tr("Python 3 (SSH / Đám mây)", "Python 3 (SSH / Cloud)")) {
                         document.languageName = "python"
                         hasUnsavedChanges = true
                     }
-                    Button("JavaScript (Local QuickJS)") {
+                    Button(L10n.tr("JavaScript (QuickJS trên máy)", "JavaScript (Local QuickJS)")) {
                         document.languageName = "javascript"
                         hasUnsavedChanges = true
                     }
@@ -507,7 +507,7 @@ public struct JupyterNotebookSheet: View {
             nextExecutionCount = maxCount + 1
             hasUnsavedChanges = false
             errorBanner = nil
-            statusBanner = preferences.tr("Đã mở \(resolved.relativePath) (\(parsed.cells.count) ô)", "Loaded \(resolved.relativePath) (\(parsed.cells.count) cells)")
+            statusBanner = preferences.tr("Đã mở \(resolved.relativePath) (\(parsed.cells.count) ô)", "Loaded {0} ({1} cells)", values: ["\(resolved.relativePath)", "\(parsed.cells.count)"])
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -565,7 +565,7 @@ public struct JupyterNotebookSheet: View {
             nextExecutionCount = 1
             hasUnsavedChanges = false
             errorBanner = nil
-            statusBanner = preferences.tr("Đã tạo \(resolved.relativePath)", "Created \(resolved.relativePath)")
+            statusBanner = preferences.tr("Đã tạo \(resolved.relativePath)", "Created {0}", values: ["\(resolved.relativePath)"])
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -753,7 +753,7 @@ public struct JupyterNotebookSheet: View {
             workspace.onFileSavedOrChanged?()
             hasUnsavedChanges = false
             errorBanner = nil
-            statusBanner = preferences.tr("Đã lưu nbformat 4: \(resolved.relativePath)", "Saved nbformat 4: \(resolved.relativePath)")
+            statusBanner = preferences.tr("Đã lưu nbformat 4: \(resolved.relativePath)", "Saved nbformat 4: {0}", values: ["\(resolved.relativePath)"])
         } catch {
             errorBanner = error.localizedDescription
         }

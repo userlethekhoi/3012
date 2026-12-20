@@ -12,15 +12,29 @@ public enum WorkspaceFileDropImporter {
         _ providers: [NSItemProvider],
         into workspace: WorkspaceManager,
         projectAgent: ProjectAgentService,
-        targetSubfolder: String? = nil
+        targetSubfolder: String? = nil,
+        canImport: @MainActor () -> Bool
+    ) async -> (importedPaths: [String], skippedReasons: [String]) {
+        await importPreparedProviders(providers,offers:[],into:workspace,projectAgent:projectAgent,
+                                      targetSubfolder:targetSubfolder,canImport:canImport)
+    }
+
+    static func importPreparedProviders(
+        _ providers: [NSItemProvider], offers:[DropOffer],
+        into workspace: WorkspaceManager,
+        projectAgent: ProjectAgentService,
+        targetSubfolder: String? = nil,
+        canImport: @MainActor () -> Bool
     ) async -> (importedPaths: [String], skippedReasons: [String]) {
         guard !providers.isEmpty else {
             return ([], [])
         }
-        guard !workspace.isApplyingAgentCheckpoint else {
+        guard canImport(), !workspace.isApplyingAgentCheckpoint else {
             return ([], [L10n.tr("Workspace đang áp dụng checkpoint khác.", "Another workspace checkpoint is already in progress.")])
         }
 
+        let epoch = workspace.projectEpoch
+        guard await workspace.awaitBaseline(epoch), canImport(), workspace.projectEpoch == epoch else { return ([], []) }
         let capturedRoot = workspace.rootURL
         let capturedRootCanon = WorkspaceManager.canonicalPath(capturedRoot)
 
@@ -36,8 +50,7 @@ public enum WorkspaceFileDropImporter {
             ) != nil else {
                 return ([], [L10n.tr(
                     "Thư mục đích không hợp lệ hoặc nhạy cảm: \(effectiveSubfolder)",
-                    "Invalid or sensitive target subfolder: \(effectiveSubfolder)"
-                )])
+                    "Invalid or sensitive target subfolder: {0}", values: ["\(effectiveSubfolder)"])])
             }
             let normalizedSub = effectiveSubfolder.hasSuffix("/")
                 ? String(effectiveSubfolder.dropLast())
@@ -65,24 +78,63 @@ public enum WorkspaceFileDropImporter {
         if providers.count > WorkspaceDropImportPolicy.maxBatchDropFiles {
             skippedReasons.append(L10n.tr(
                 "Chỉ nhập tối đa \(WorkspaceDropImportPolicy.maxBatchDropFiles) tệp mỗi lượt kéo thả.",
-                "Capped batch import to \(WorkspaceDropImportPolicy.maxBatchDropFiles) files per drop."
-            ))
+                "Capped batch import to {0} files per drop.", values: ["\(WorkspaceDropImportPolicy.maxBatchDropFiles)"]))
             cappedProviders = providers.prefix(WorkspaceDropImportPolicy.maxBatchDropFiles)
         } else {
             cappedProviders = providers[...]
         }
 
+        var rawPaths: [String] = []
         var loadedItems: [(cleanName: String, content: String)] = []
         var cumulativeUTF8Bytes = 0
-        for provider in cappedProviders {
+        for (index,provider) in cappedProviders.enumerated() {
             if Task.isCancelled {
-                return ([], skippedReasons)
+                return (rawPaths, skippedReasons)
+            }
+            var prepared: DropCopy?
+            if offers.indices.contains(index) {
+                var iterator = offers[index].copies.makeAsyncIterator()
+                prepared = await iterator.next()
+            }
+            defer { withExtendedLifetime(prepared) {} }
+            guard !Task.isCancelled, canImport(), workspace.projectEpoch == epoch else { return (rawPaths,skippedReasons) }
+            let readyURL = prepared.map { $0.directory.appendingPathComponent($0.name) }
+            let offersURL = readyURL != nil || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            let url: URL?
+            if let readyURL { url = readyURL }
+            else { url = offersURL ? await loadDroppedFileURL(from: provider) : nil }
+            let folderType = DropOffer.directoryType(provider)
+            let isFolder = folderType != nil || provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier)
+                || url?.hasDirectoryPath == true || url.flatMap({ try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory }) == true
+            let extensions = [url?.pathExtension, provider.suggestedName.map { ($0 as NSString).pathExtension }]
+                .compactMap { $0?.lowercased() }
+            let advertised = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+            let opaque = advertised.contains { $0.conforms(to: .data) && !$0.conforms(to: .url) }
+                && !advertised.contains { $0.conforms(to: .text) } && extensions.allSatisfy { $0.isEmpty }
+            let needsRawCopy = readyURL.map { source in
+                let bytes = (try? ProjectFileCatalog.entry(source,path:source.lastPathComponent).bytes) ?? 0
+                return bytes > Int64(WorkspaceDropImportPolicy.maxDropFileBytes) || (!isFolder && BinaryPage.detectsBinary(source))
+            } ?? false
+            if needsRawCopy || isFolder || opaque || extensions.contains(where: WorkspaceManager.isArchiveOrBinaryExtension)
+                || advertised.contains(where: { $0.preferredFilenameExtension?.lowercased() == "3105" }) {
+                do {
+                    let path = try await importRaw(provider, url: url, folder: isFolder,
+                                                   parent: effectiveSubfolder ?? "", root: capturedRoot, prepared:prepared) {
+                        canImport() && workspace.projectEpoch == epoch && !workspace.isApplyingAgentCheckpoint && WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon
+                    }
+                    rawPaths.append(path)
+                    workspace.reloadTree()
+                    workspace.onFileSavedOrChanged?()
+                } catch {
+                    skippedReasons.append(error.localizedDescription)
+                }
+                continue
             }
             var readOutcome: DroppedProviderReadOutcome
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                if let droppedURL = await loadDroppedFileURL(from: provider) {
+            if offersURL {
+                if let droppedURL = url {
                     if Task.isCancelled {
-                        return ([], skippedReasons)
+                        return (rawPaths, skippedReasons)
                     }
                     readOutcome = await Task.detached(priority: .userInitiated) {
                         WorkspaceFileDropImporter.readDroppedFileSafely(at: droppedURL, suggestedName: nil)
@@ -93,7 +145,7 @@ public enum WorkspaceFileDropImporter {
                         readOutcome = await loadDroppedViaFileRepresentation(from: provider)
                     }
                 } else if Task.isCancelled {
-                    return ([], skippedReasons)
+                    return (rawPaths, skippedReasons)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.item.identifier) {
                     readOutcome = await loadDroppedViaFileRepresentation(from: provider)
                 } else {
@@ -108,7 +160,7 @@ public enum WorkspaceFileDropImporter {
             }
 
             if Task.isCancelled {
-                return ([], skippedReasons)
+                return (rawPaths, skippedReasons)
             }
 
             switch readOutcome {
@@ -117,8 +169,7 @@ public enum WorkspaceFileDropImporter {
                 if cumulativeUTF8Bytes + fileUTF8Bytes > WorkspaceFileDropImporter.maxBatchTotalBytes {
                     skippedReasons.append(L10n.tr(
                         "Bỏ qua \(cleanName): vượt ngân sách tổng 15 MiB cho mỗi lượt kéo thả.",
-                        "Skipped \(cleanName): exceeds 15 MiB cumulative batch drop budget."
-                    ))
+                        "Skipped {0}: exceeds 15 MiB cumulative batch drop budget.", values: ["\(cleanName)"]))
                     continue
                 }
                 cumulativeUTF8Bytes += fileUTF8Bytes
@@ -131,16 +182,16 @@ public enum WorkspaceFileDropImporter {
         }
 
         guard !Task.isCancelled, !loadedItems.isEmpty else {
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+        guard canImport(), workspace.projectEpoch == epoch, WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
               !workspace.isApplyingAgentCheckpoint else {
             skippedReasons.append(L10n.tr(
                 "Workspace đã thay đổi trong lúc nhập tệp.",
                 "Workspace changed or became busy during drop import."
             ))
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
         if workspace.openTabs.contains(where: { $0.requiresDiskReview && $0.isDirty }) {
@@ -148,7 +199,7 @@ public enum WorkspaceFileDropImporter {
                 "Hãy giải quyết xung đột đĩa ở tab đang mở trước khi nhập tệp.",
                 "Resolve pending disk review in open tabs before importing files."
             ))
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
         var existingPaths = await Task.detached(priority: .userInitiated) {
@@ -156,16 +207,16 @@ public enum WorkspaceFileDropImporter {
         }.value
 
         guard !Task.isCancelled else {
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+        guard canImport(), workspace.projectEpoch == epoch, WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
               !workspace.isApplyingAgentCheckpoint else {
             skippedReasons.append(L10n.tr(
                 "Workspace đã thay đổi trong lúc kiểm tra tên tệp.",
                 "Workspace changed while preparing imported file paths."
             ))
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
         for tab in workspace.openTabs {
@@ -214,24 +265,23 @@ public enum WorkspaceFileDropImporter {
             guard let finalRelPath = resolvedRelPath else {
                 skippedReasons.append(L10n.tr(
                     "Không thể cấp đường dẫn an toàn cho \(item.cleanName).",
-                    "Could not assign a collision-free safe path for \(item.cleanName)."
-                ))
+                    "Could not assign a collision-free safe path for {0}.", values: ["\(item.cleanName)"]))
                 continue
             }
             changes.append(ProjectFileChange(path: finalRelPath, before: nil, after: item.content))
         }
 
         guard !Task.isCancelled, !changes.isEmpty else {
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
-        guard WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
+        guard canImport(), workspace.projectEpoch == epoch, WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon,
               !workspace.isApplyingAgentCheckpoint else {
             skippedReasons.append(L10n.tr(
                 "Workspace đã thay đổi trước khi lưu checkpoint.",
                 "Workspace changed before atomic checkpoint commit."
             ))
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
         }
 
         do {
@@ -240,10 +290,114 @@ public enum WorkspaceFileDropImporter {
                 label: "Drop Import • \(changes.count) file\(changes.count == 1 ? "" : "s")",
                 workspace: workspace
             )
-            return (changes.map(\.path), skippedReasons)
+            return (rawPaths + changes.map(\.path), skippedReasons)
         } catch {
             skippedReasons.append(error.localizedDescription)
-            return ([], skippedReasons)
+            return (rawPaths, skippedReasons)
+        }
+    }
+
+    static func importRaw(_ provider: NSItemProvider, url: URL? = nil, folder: Bool? = nil, parent: String,
+                          root: URL, prepared: DropCopy? = nil, current: @MainActor () -> Bool) async throws -> String {
+        if let prepared {
+            guard current(), !Task.isCancelled else { throw CocoaError(.userCancelled) }
+            let source = prepared.directory.appendingPathComponent(prepared.name)
+            let isFolder = try ProjectFileCatalog.entry(source,path:prepared.name).folder
+            let path = try ProjectImport.availablePath(prepared.name,parent:parent,root:root,folder:isFolder)
+            try TextFileTransaction.moveWithoutReplacing(from:source,to:ProjectFileCatalog.resolve(path,root:root))
+            return path
+        }
+        var sourceURL = url
+        if folder == nil && provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            sourceURL = await loadDroppedFileURL(from: provider)
+        }
+        let isFolder = folder ?? (DropOffer.directoryType(provider) != nil || sourceURL?.hasDirectoryPath == true || sourceURL.flatMap { try? $0.resourceValues(forKeys:[.isDirectoryKey]).isDirectory } == true)
+        let types = provider.registeredTypeIdentifiers.filter { id in
+            guard let kind = UTType(id), !kind.conforms(to: .url) else { return false }
+            return kind.conforms(to: isFolder ? .folder : .data)
+        }
+        let type = DropOffer.directoryType(provider) ?? types.first(where: { $0 != UTType.data.identifier }) ?? types.first ??
+            (isFolder ? UTType.folder.identifier : UTType.data.identifier)
+        let stage = try await stageItem(provider, url: sourceURL, type: type, folderOnly: isFolder)
+        defer { Task.detached { try? FileManager.default.removeItem(at: stage) } }
+        let children = try FileManager.default.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
+        guard let source = children.first, children.count == 1, !Task.isCancelled, current() else {
+            throw CocoaError(.userCancelled)
+        }
+        var proposed = sourceURL?.lastPathComponent ?? provider.suggestedName ?? source.lastPathComponent
+        if !isFolder {
+            let names = [sourceURL?.lastPathComponent, provider.suggestedName, source.lastPathComponent].compactMap { $0 }
+            if let name = names.first(where: { $0.lowercased().hasSuffix(".3105") }) {
+                proposed = name
+            } else if BinaryPage.hasPatchHeader(source) {
+                proposed = ((provider.suggestedName ?? proposed) as NSString).deletingPathExtension + ".3105"
+            }
+        }
+        guard let name = WorkspaceDropImportPolicy.sanitizedImportFileName(proposed), name == proposed else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let path = try ProjectImport.availablePath(name, parent: parent, root: root, folder: isFolder)
+        let target = try ProjectFileCatalog.resolve(path, root: root)
+        try TextFileTransaction.moveWithoutReplacing(from: source, to: target)
+        return path
+    }
+
+    private static func stageItem(_ provider: NSItemProvider, url: URL?, type: String, folderOnly: Bool) async throws -> URL {
+        if let url, url.isFileURL {
+            do {
+                return try await Task.detached(priority: .userInitiated) {
+                    try ProjectImport.stage([url], folderOnly: folderOnly)
+                }.value
+            } catch {
+                guard !Task.isCancelled, provider.hasItemConformingToTypeIdentifier(type) else { throw error }
+            }
+        }
+        // File-provider representations exist only for the lifetime of their callbacks.
+        for inPlace in [true, false] {
+            try Task.checkCancellation()
+            let staged: URL? = try await withCheckedThrowingContinuation { continuation in
+                let take: @Sendable (URL?, Error?) -> Void = { source, error in
+                    guard let source, source.isFileURL, error == nil else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    do {
+                        continuation.resume(returning: try ProjectImport.stage([source], folderOnly: folderOnly))
+                    } catch {
+                        if inPlace { continuation.resume(returning: nil) }
+                        else { continuation.resume(throwing: error) }
+                    }
+                }
+                if inPlace {
+                    provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, _, error in take(url,error) }
+                } else {
+                    provider.loadFileRepresentation(forTypeIdentifier: type, completionHandler: take)
+                }
+            }
+            if let staged { return staged }
+        }
+        try Task.checkCancellation()
+        guard !folderOnly, let suggested = provider.suggestedName,
+              suggested.lowercased().hasSuffix(".3105"),
+              WorkspaceDropImportPolicy.sanitizedImportFileName(suggested) == suggested else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                guard let data, error == nil, data.count <= 8 * 1024 * 1024 else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadTooLarge))
+                    return
+                }
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+                    try data.write(to: dir.appendingPathComponent(suggested), options: .withoutOverwriting)
+                    continuation.resume(returning: dir)
+                } catch {
+                    try? FileManager.default.removeItem(at: dir)
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 
@@ -303,7 +457,10 @@ public enum WorkspaceFileDropImporter {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard box.attach(continuation) else { return }
-                let progress = provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, error in
+                let type = provider.registeredTypeIdentifiers.first { id in
+                    id != UTType.fileURL.identifier && UTType(id)?.conforms(to: .data) == true
+                } ?? UTType.item.identifier
+                let progress = provider.loadInPlaceFileRepresentation(forTypeIdentifier: type) { url, _, error in
                     guard let url, error == nil else {
                         box.resumeOnce(returning: .skipped("Could not load file representation from dropped item."))
                         return

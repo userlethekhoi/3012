@@ -378,7 +378,7 @@ public enum AIGhostTextCore {
         maxPrefixChars: Int = 2400,
         maxSuffixChars: Int = 800
     ) -> CompletionContext? {
-        guard !fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard fullText.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else {
             return nil
         }
 

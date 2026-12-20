@@ -9,8 +9,8 @@ extension GitProStudioSheet {
     @ViewBuilder
     func stashAndGitIgnoreTab(palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
-            Picker("Stash Submode", selection: $stashSubMode) {
-                Text("Git Stash").tag(0)
+            Picker(L10n.tr("Chế độ cất tạm", "Stash Submode"), selection: $stashSubMode) {
+                Text(L10n.tr("Cất tạm Git", "Git Stash")).tag(0)
                 Text(".gitignore (\(GitStashAndIgnoreCore.presets.count))").tag(1)
             }
             .pickerStyle(.segmented)
@@ -67,7 +67,7 @@ extension GitProStudioSheet {
                                 }
                             }
                         } label: {
-                            Text("Push")
+                            Text(L10n.tr("Đẩy lên", "Push"))
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -129,7 +129,7 @@ extension GitProStudioSheet {
                                 Button {
                                     Task { await performStashAction(.apply, ref: entry.ref) }
                                 } label: {
-                                    Label("Apply", systemImage: "tray.and.arrow.up.fill")
+                                    Label(L10n.tr("Áp dụng", "Apply"), systemImage: "tray.and.arrow.up.fill")
                                         .font(.system(size: 11.5, weight: .semibold))
                                 }
                                 .buttonStyle(.bordered)
@@ -139,7 +139,7 @@ extension GitProStudioSheet {
                                 Button {
                                     Task { await performStashAction(.pop, ref: entry.ref) }
                                 } label: {
-                                    Label("Pop", systemImage: "arrow.uturn.backward")
+                                    Label(L10n.tr("Lấy ra", "Pop"), systemImage: "arrow.uturn.backward")
                                         .font(.system(size: 11.5, weight: .semibold))
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -155,7 +155,7 @@ extension GitProStudioSheet {
                                         expectedSSHEpoch: sshService.connectionEpoch
                                     ))
                                 } label: {
-                                    Label("Drop", systemImage: "trash")
+                                    Label(L10n.tr("Xóa bản cất", "Drop"), systemImage: "trash")
                                         .font(.system(size: 11.5, weight: .semibold))
                                 }
                                 .buttonStyle(.bordered)
@@ -296,8 +296,7 @@ extension GitProStudioSheet {
                 HStack {
                     Text(preferences.tr(
                         "Đã chọn \(selectedIgnorePresetIDs.count) mẫu (\(filteredIgnorePresets.count) hiển thị)",
-                        "\(selectedIgnorePresetIDs.count) selected (\(filteredIgnorePresets.count) shown)"
-                    ))
+                        "{0} selected ({1} shown)", values: ["\(selectedIgnorePresetIDs.count)", "\(filteredIgnorePresets.count)"]))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     Spacer()
@@ -348,7 +347,7 @@ extension GitProStudioSheet {
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
                         if cachedGitIgnoreAddedCount > 0 {
-                            Text("+\(cachedGitIgnoreAddedCount) rules")
+                            Text(L10n.tr("+\(cachedGitIgnoreAddedCount) quy tắc", "+{0} rules", values: ["\(cachedGitIgnoreAddedCount)"]))
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .foregroundColor(.green)
                                 .padding(.horizontal, 8)
@@ -452,12 +451,11 @@ extension GitProStudioSheet {
         }) {
             errorNotice = preferences.tr(
                 "Tệp \(conflictingTab.title) đang chỉ đọc hoặc chờ duyệt khôi phục.",
-                "Open tab \(conflictingTab.title) is read-only or requires disk review."
-            )
+                "Open tab {0} is read-only or requires disk review.", values: ["\(conflictingTab.title)"])
             return
         }
 
-        guard workspace.saveAllTabs() else {
+        guard await workspace.saveAllTabsAsync() else {
             errorNotice = preferences.tr(
                 "Không thể lưu các tab đang mở trước khi tạo Checkpoint.",
                 "Could not save open tabs before creating atomic checkpoint."

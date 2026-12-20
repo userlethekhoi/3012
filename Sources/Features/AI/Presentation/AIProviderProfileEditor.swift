@@ -63,20 +63,20 @@ struct AIProviderProfileEditor: View {
                             activeCodexAlert = codexAlert
                         }
                     )
-                    Section("Model Codex") {
-                        TextField("Tên hiển thị", text: binding.name)
+                    Section(L10n.tr("Model Codex", "Codex model")) {
+                        TextField(L10n.tr("Tên hiển thị", "Display name"), text: binding.name)
                         if binding.wrappedValue.cachedModels.isEmpty {
                             Text(L10n.tr("Chưa tải được danh sách model Codex. Hãy kết nối SSH và bấm Cập nhật model.", "No Codex models loaded yet. Connect SSH and tap Refresh."))
                                 .font(.footnote)
                                 .foregroundColor(.secondary)
                         } else {
-                            Picker("Model", selection: binding.fixedModelID) {
+                            Picker(L10n.tr("Model", "Model"), selection: binding.fixedModelID) {
                                 ForEach(binding.wrappedValue.cachedModels, id: \.id) { model in
                                     Text(model.displayName).tag(model.id)
                                 }
                             }
                         }
-                        Button("Cập nhật model theo tài khoản") {
+                        Button(L10n.tr("Cập nhật model theo tài khoản", "Update models for this account")) {
                             Task { await aiService.refreshModels(for: profileID) }
                         }
                         .disabled(aiService.isRefreshing(profileID))
@@ -88,11 +88,11 @@ struct AIProviderProfileEditor: View {
                     editorContent(binding)
                 }
             } else {
-                Text("Cấu hình này đã bị xoá.")
+                Text(L10n.tr("Cấu hình này đã bị xoá.", "This profile was deleted."))
                     .foregroundColor(.secondary)
             }
         }
-        .navigationTitle(draftProfile?.name ?? aiService.profile(id: profileID)?.name ?? "Cấu hình")
+        .navigationTitle(draftProfile?.name ?? aiService.profile(id: profileID)?.name ?? L10n.tr("Cấu hình", "Configuration"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if let profile = aiService.profile(id: profileID) {
@@ -301,7 +301,7 @@ struct AIProviderProfileEditor: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle")
-                    Text("Dùng cấu hình này")
+                    Text(L10n.tr("Dùng cấu hình này", "Use this profile"))
                 }
             }
             .padding(.vertical, 2)
@@ -318,7 +318,7 @@ struct AIProviderProfileEditor: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "trash")
-                    Text("Xoá cấu hình")
+                    Text(L10n.tr("Xoá cấu hình", "Delete profile"))
                 }
             }
         }

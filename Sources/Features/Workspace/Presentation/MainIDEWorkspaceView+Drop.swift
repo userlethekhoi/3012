@@ -8,13 +8,51 @@ import UserNotifications
 import Runestone
 
 extension MainIDEWorkspaceView {
-    func handleRootFileDrop(_ providers: [NSItemProvider]) -> Bool {
+    func importFolderHere(_ result:Result<URL,Error>) {
+        defer { folderPickerTarget = nil }
+        guard let parent = folderPickerTarget, !vaultService.isLocked, rootDropImportTask == nil,
+              workspace.projectEpoch == folderPickerEpoch, !workspace.isApplyingAgentCheckpoint else { return }
+        guard case .success(let source) = result else { return }
+        let epoch = workspace.projectEpoch
+        let root = workspace.rootURL
+        let scoped = source.startAccessingSecurityScopedResource()
+        rootDropRunID &+= 1
+        let ticket = rootDropRunID
+        rootDropImportTask = Task { @MainActor in
+            defer {
+                if scoped { source.stopAccessingSecurityScopedResource() }
+                if ticket == rootDropRunID { rootDropImportTask = nil }
+            }
+            do {
+                let stage = try await Task.detached(priority:.userInitiated) {
+                    try ProjectImport.stage([source],folderOnly:true)
+                }.value
+                defer { Task.detached { try? FileManager.default.removeItem(at:stage) } }
+                guard await workspace.awaitBaseline(epoch), ticket == rootDropRunID, !Task.isCancelled,
+                      !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint, workspace.rootURL == root else { return }
+                let path = try ProjectImport.availablePath(source.lastPathComponent,parent:parent,root:root,folder:true)
+                let target = try ProjectFileCatalog.resolve(path,root:root)
+                try TextFileTransaction.moveWithoutReplacing(from:stage.appendingPathComponent(source.lastPathComponent),to:target)
+                workspace.reloadTree()
+                workspace.onFileSavedOrChanged?()
+                showRootDropToast("✓ " + path)
+            } catch {
+                if !vaultService.isLocked, ticket == rootDropRunID, workspace.projectEpoch == epoch {
+                    showRootDropToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func handleRootFileDrop(_ providers: [NSItemProvider], destination: String? = nil) -> Bool {
         guard !vaultService.isLocked,
               rootDropImportTask == nil,
               !workspace.isApplyingAgentCheckpoint,
               !providers.isEmpty else {
             return false
         }
+        let offers = providers.prefix(WorkspaceDropImportPolicy.maxBatchDropFiles).map(DropOffer.init)
+        let epoch = workspace.projectEpoch
         rootDropRunID &+= 1
         let runID = rootDropRunID
         let capturedRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
@@ -24,11 +62,12 @@ extension MainIDEWorkspaceView {
                     rootDropImportTask = nil
                 }
             }
-            let outcome = await WorkspaceFileDropImporter.importDroppedProviders(
-                providers,
+            let outcome = await WorkspaceFileDropImporter.importPreparedProviders(
+                providers, offers:offers,
                 into: workspace,
                 projectAgent: projectAgent,
-                targetSubfolder: nil
+                targetSubfolder: destination,
+                canImport: { !vaultService.isLocked && rootDropRunID == runID && workspace.projectEpoch == epoch }
             )
             guard !Task.isCancelled,
                   rootDropRunID == runID,
@@ -37,12 +76,22 @@ extension MainIDEWorkspaceView {
             if !outcome.importedPaths.isEmpty {
                 let count = outcome.importedPaths.count
                 let first = outcome.importedPaths[0]
+                if count == 1, (first.lowercased().hasSuffix(".3105") || !WorkspaceManager.isArchiveOrBinaryExtension((first as NSString).pathExtension.lowercased())),
+                   let target = try? ProjectFileCatalog.resolve(first, root: workspace.rootURL),
+                   (try? ProjectFileCatalog.entry(target,path:first).folder) == false {
+                    workspace.statusBannerMessage = nil
+                    workspace.openFile(at: target)
+                }
                 let msg = count == 1
-                    ? preferences.tr("Đã nhập tệp kéo thả: \(first)", "Imported dropped file: \(first)")
-                    : preferences.tr("Đã nhập \(count) tệp kéo thả vào Workspace", "Imported \(count) dropped files into Workspace")
-                showRootDropToast(msg)
+                    ? preferences.tr("Đã nhập tệp kéo thả: \(first)", "Imported dropped file: {0}", values: ["\(first)"])
+                    : preferences.tr("Đã nhập \(count) tệp kéo thả vào Workspace", "Imported {0} dropped files into Workspace", values: ["\(count)"])
+                showRootDropToast([msg, outcome.skippedReasons.first].compactMap { $0 }.joined(separator: " · "))
             } else if let firstSkip = outcome.skippedReasons.first {
-                showRootDropToast(preferences.tr("Bỏ qua kéo thả: \(firstSkip)", "Drop skipped: \(firstSkip)"))
+                if offers.contains(where: { $0.folderOnly }), destination?.isEmpty == false {
+                    showRootDropToast(firstSkip + " · " + L10n.tr("Giữ thư mục đích → Nhập thư mục vào đây","Hold the destination folder → Import folder here"))
+                    return
+                }
+                showRootDropToast(preferences.tr("Bỏ qua kéo thả: \(firstSkip)", "Drop skipped: {0}", values: ["\(firstSkip)"]))
             }
         }
         return true
@@ -71,13 +120,12 @@ extension MainIDEWorkspaceView {
 
     @ViewBuilder
     func rootDropFeedbackOverlays(palette: IDEColorPalette) -> some View {
-        if isRootDropTargeted && !vaultService.isLocked {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color(hex: palette.accent), style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
-                .background(Color(hex: palette.accent).opacity(0.08).cornerRadius(12))
-                .padding(6)
-                .allowsHitTesting(false)
-                .zIndex(15)
+        if let path = rootDropPath, !vaultService.isLocked {
+            ProjectDropCurtain(project:workspace.rootURL.lastPathComponent,path:path).zIndex(20)
+        } else if rootDropImportTask != nil && !vaultService.isLocked {
+            ProgressView(L10n.tr("Đang nhập tệp…","Importing files…"))
+                .padding(18).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16))
+                .frame(maxWidth:.infinity,maxHeight:.infinity).allowsHitTesting(false).zIndex(20)
         }
 
         if let toast = rootDropStatusToast, !vaultService.isLocked {
@@ -139,7 +187,7 @@ extension MainIDEWorkspaceView {
                                 Text(preferences.tr("Cần cập nhật 3012", "Update Required for 3012"))
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundColor(Color(hex: palette.foreground))
-                                Text("v\(update.version) • Build \(update.buildNumber)")
+                                Text(L10n.tr("v\(update.version) • Bản dựng \(update.buildNumber)", "v{0} • Build {1}", values: ["\(update.version)", "\(update.buildNumber)"]))
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .foregroundColor(Color(hex: palette.gutterForeground))
                             }
@@ -198,8 +246,7 @@ extension MainIDEWorkspaceView {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(preferences.tr(
                                 "Có bản mới 3012 v\(update.version) (Build \(update.buildNumber))",
-                                "3012 v\(update.version) (Build \(update.buildNumber)) available"
-                            ))
+                                "3012 v{0} (Build {1}) available", values: ["\(update.version)", "\(update.buildNumber)"]))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(Color(hex: palette.foreground))
                             .lineLimit(1)
@@ -316,6 +363,15 @@ extension MainIDEWorkspaceView {
                         RoundedRectangle(cornerRadius: 11)
                             .stroke(tint.opacity(0.45), lineWidth: 1)
                     )
+                    .task(id: notice.id) {
+                        guard notice.id.hasPrefix("maintenance-"),
+                              let end = Double(notice.id.split(separator: "-").last ?? "") else { return }
+                        let seconds = max(0, min(604800, end - Date().timeIntervalSince1970))
+                        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                        if !Task.isCancelled && aiService.cloudAnnouncement?.id == notice.id {
+                            aiService.dismissCloudAnnouncement()
+                        }
+                    }
                     .cornerRadius(11)
                     .shadow(color: .black.opacity(0.24), radius: 8, x: 0, y: 3)
                     .padding(.horizontal, 14)

@@ -106,8 +106,7 @@ public struct GitMergeConflictSheet: View {
                     Text(
                         L10n.tr(
                             "\(totalCount) xung đột • \(effectiveUnresolvedCount) chưa xử lý",
-                            "\(totalCount) conflicts • \(effectiveUnresolvedCount) remaining"
-                        )
+                            "{0} conflicts • {1} remaining", values: ["\(totalCount)", "\(effectiveUnresolvedCount)"])
                     )
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -203,8 +202,7 @@ public struct GitMergeConflictSheet: View {
             Text(
                 L10n.tr(
                     "File \(fileName) hiện không còn khối <<<<<<< / ======= / >>>>>>> nào cần xử lý.",
-                    "File \(fileName) currently has no <<<<<<< / ======= / >>>>>>> blocks left to resolve."
-                )
+                    "File {0} currently has no <<<<<<< / ======= / >>>>>>> blocks left to resolve.", values: ["\(fileName)"])
             )
             .font(.footnote)
             .foregroundColor(.secondary)
@@ -226,7 +224,7 @@ public struct GitMergeConflictSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             // Card Header
             HStack(spacing: 8) {
-                Text("Conflict #\(block.index + 1) · L\(block.startLine)–\(block.endLine)")
+                Text(L10n.tr("Xung đột số \(block.index + 1) · Dòng \(block.startLine)–\(block.endLine)", "Conflict #{0} · L{1}–{2}", values: ["\(block.index + 1)", "\(block.startLine)", "\(block.endLine)"]))
                     .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                     .foregroundColor(.primary)
                     .lineLimit(1)
@@ -486,8 +484,7 @@ public struct GitMergeConflictSheet: View {
                 Text(
                     L10n.tr(
                         "Còn \(effectiveUnresolved) xung đột chưa chọn — các khối chưa chọn sẽ giữ nguyên marker Git.",
-                        "\(effectiveUnresolved) unresolved block(s) remaining — unresolved markers will stay intact."
-                    )
+                        "{0} unresolved block(s) remaining — unresolved markers will stay intact.", values: ["\(effectiveUnresolved)"])
                 )
                 .font(.caption2)
                 .foregroundColor(.secondary)
@@ -519,7 +516,7 @@ public struct GitMergeConflictSheet: View {
                 Text(
                     isEffectivelyFullyResolved || document.conflicts.isEmpty
                         ? L10n.tr("Áp dụng vào file", "Apply Resolved File")
-                        : L10n.tr("Áp dụng vào file (\(effectiveResolvedCount)/\(totalCount))", "Apply Resolved File (\(effectiveResolvedCount)/\(totalCount))")
+                        : L10n.tr("Áp dụng vào file (\(effectiveResolvedCount)/\(totalCount))", "Apply Resolved File ({0}/{1})", values: ["\(effectiveResolvedCount)", "\(totalCount)"])
                 )
             }
             .disabled(document.conflicts.isEmpty || effectiveResolvedCount == 0)

@@ -82,15 +82,12 @@ public struct SecurityVaultSyncSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Security Tab", selection: $selectedTab) {
-                    Text(L10n.tr("Vault", "Vault")).tag(SecurityTab.vault)
-                    Text(L10n.tr("Secrets", "Secrets")).tag(SecurityTab.secrets)
-                    Text(L10n.tr("CVE Audit", "CVE Audit")).tag(SecurityTab.cveAudit)
-                    Text(L10n.tr("Sync", "Sync")).tag(SecurityTab.sync)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (SecurityTab.vault, "lock.shield", L10n.tr("Vault", "Vault")),
+                    (SecurityTab.secrets, "key", L10n.tr("Secrets", "Secrets")),
+                    (SecurityTab.cveAudit, "shield.lefthalf.filled", L10n.tr("CVE Audit", "CVE Audit")),
+                    (SecurityTab.sync, "arrow.triangle.2.circlepath", L10n.tr("Sync", "Sync"))
+                ])
 
                 if let notice = actionNotice {
                     bannerRow(text: notice, isError: false) {
@@ -190,8 +187,7 @@ public struct SecurityVaultSyncSheet: View {
                 let rejected = pendingImportRejectedKeys.count
                 Text(L10n.tr(
                     "Sẽ thêm \(added) mục và cập nhật \(updated) mục cài đặt không chứa bí mật (\(rejected) mục bị từ chối). Khóa API và Keychain sẽ không bị thay đổi.",
-                    "This will add \(added) and update \(updated) non-secret preference keys (\(rejected) rejected). API keys and Keychain secrets are never modified."
-                ))
+                    "This will add {0} and update {1} non-secret preference keys ({2} rejected). API keys and Keychain secrets are never modified.", values: ["\(added)", "\(updated)", "\(rejected)"]))
             }
         }
     }

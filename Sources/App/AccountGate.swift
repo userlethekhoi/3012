@@ -41,7 +41,7 @@ struct AccountGate: View {
                 .environmentObject(pending)
                 .id(ObjectIdentifier(services))
             } else if coordinator.checking && !account.isAuthenticating {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView(L10n.tr("Đang xác minh phiên…", "Verifying session…")).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 welcome
             }
@@ -67,7 +67,7 @@ struct AccountGate: View {
                 guard url.host?.lowercased() == CloudAccountCore.callbackHost else { return }
                 callback = url
                 Task { await handleCallback() }
-            } else if !vault.isLocked {
+            } else if !vault.isLocked || url.isFileURL {
                 pending.url = url
             }
         }
@@ -89,12 +89,14 @@ struct AccountGate: View {
     private var welcome: some View {
         ScrollView {
             VStack(spacing: 20) {
-                IDECodeMarkVector(size: 88, showTileBackground: false)
-                Brand3012WordmarkView(height: 36)
+                IDECodeMarkVector(size: 68, showTileBackground: false)
+                Brand3012WordmarkView(height: 30)
                 Text(L10n.tr("Không gian lập trình của bạn", "Your coding workspace"))
-                    .font(.headline)
+                    .font(.title3.weight(.semibold))
                 if let message = coordinator.warning ?? account.errorMessage {
-                    Text(message).font(.callout).foregroundColor(.secondary)
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.callout).padding(14)
+                        .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
                 }
                 if coordinator.needsOwner {
                     Text(L10n.tr("Bạn đã đổi tài khoản. Chỉ tiếp tục nếu muốn dùng chung dự án, lịch sử và khóa cá nhân trên máy này.",
@@ -103,7 +105,7 @@ struct AccountGate: View {
                         Task { await coordinator.authorizeDevice() }
                     }.buttonStyle(.borderedProminent)
                 } else if account.isLoading || account.isAuthenticating || account.isSigningOut {
-                    ProgressView()
+                    ProgressView(L10n.tr("Đang kết nối…", "Connecting…"))
                 } else if !CloudAccountCore.isSameCloudOrigin(account.currentBaseURL, CloudBootstrapCore.defaultBaseURL) {
                     Button(L10n.tr("Dùng máy chủ chính thức 3012", "Use the official 3012 server")) {
                         UserDefaults.standard.removeObject(forKey: CloudBootstrapCore.customBaseURLDefaultsKey)
@@ -135,7 +137,7 @@ struct AccountGate: View {
             }
             .multilineTextAlignment(.center)
             .frame(maxWidth: 360)
-            .padding(.horizontal, 28).padding(.top, 96)
+            .padding(.horizontal, 28).padding(.vertical, 56)
             .frame(maxWidth: .infinity)
         }
     }

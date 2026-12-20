@@ -36,13 +36,13 @@ enum CodexAccountAlert: Identifiable {
     func message(hostLabel: String) -> String {
         switch self {
         case .install:
-            return "Tải Codex 0.177.3 từ npm OpenAI, kiểm tra SHA512, lưu trong thư mục riêng trên \(hostLabel). Không sửa bản Codex có sẵn. Credential và hội thoại của kết nối này nằm trên VPS bạn chọn."
+            return L10n.tr("Tải Codex 0.177.3 từ npm OpenAI, kiểm tra SHA512, lưu trong thư mục riêng trên \(hostLabel). Không sửa bản Codex có sẵn. Credential và hội thoại của kết nối này nằm trên VPS bạn chọn.", "Download Codex 0.177.3 from OpenAI on npm, verify SHA512 and store it separately on {0}. Existing installations are unchanged. Credentials and chats for this connection stay on the selected VPS.", values: ["\(hostLabel)"])
         case .logout:
-            return "Dừng phản hồi đang chạy và đăng xuất Codex của kết nối 3012 này. Không đăng xuất ChatGPT trong Safari hoặc trên các thiết bị khác."
+            return L10n.tr("Dừng phản hồi đang chạy và đăng xuất Codex của kết nối 3012 này. Không đăng xuất ChatGPT trong Safari hoặc trên các thiết bị khác.", "Stop the current response and sign out of this Codex connection only. ChatGPT in Safari and other devices will stay signed in.")
         case .switchWorkspace(let target):
-            return "Chuyển sang \(target.label). Bắt đầu chat mới, giữ lịch sử cũ ở local và tải lại model. Ngữ cảnh project bạn chọn vẫn được gửi theo yêu cầu."
+            return L10n.tr("Chuyển sang \(target.label). Bắt đầu chat mới, giữ lịch sử cũ ở local và tải lại model. Ngữ cảnh project bạn chọn vẫn được gửi theo yêu cầu.", "Switch to {0} and start a new chat. History stays on this device and models are reloaded. Selected project context will still be sent with requests.", values: ["\(target.label)"])
         case .relogin:
-            return "Đăng xuất phiên Codex trên VPS và bắt đầu mã thiết bị mới. Chọn tài khoản/workspace mong muốn trên trang OpenAI. Bắt đầu chat mới; lịch sử cũ vẫn lưu local."
+            return L10n.tr("Đăng xuất phiên Codex trên VPS và bắt đầu mã thiết bị mới. Chọn tài khoản/workspace mong muốn trên trang OpenAI. Bắt đầu chat mới; lịch sử cũ vẫn lưu local.", "Sign out of Codex on the VPS and request a new device code. Select an account or workspace on OpenAI. A new chat will start and existing history stays on this device.")
         case .notice(_, let message):
             return message
         }
@@ -136,10 +136,10 @@ struct CodexAccountSection: View {
             } header: {
                 HStack {
                     AIProviderLogo(brand: .codex)
-                    Text("ChatGPT / Codex account (VPS SSH)")
+                    Text(L10n.tr("Tài khoản ChatGPT / Codex (SSH trên VPS)", "ChatGPT / Codex account (VPS SSH)"))
                 }
             } footer: {
-                Text("Cần VPS Linux x64/arm64, Python 3.10+, còn ít nhất 1 GB đĩa. Runtime riêng ~420 MB, không yêu cầu root/Node/npm. Dùng tài khoản SSH riêng trên VPS tin cậy. Chat dùng ngữ cảnh bạn gửi và đề xuất diff để duyệt; quyền Agent chạy lệnh là tính năng riêng.")
+                Text(L10n.tr("Cần VPS Linux x64/arm64, Python 3.10+, còn ít nhất 1 GB đĩa. Runtime riêng ~420 MB, không yêu cầu root/Node/npm. Dùng tài khoản SSH riêng trên VPS tin cậy. Chat dùng ngữ cảnh bạn gửi và đề xuất diff để duyệt; quyền Agent chạy lệnh là tính năng riêng.", "Requires a Linux x64 or arm64 VPS, Python 3.10+ and 1 GB of free disk space. The private runtime takes about 420 MB without root, Node or npm. Use a dedicated SSH account on a trusted VPS. Chat proposes changes for review. Command execution requires separate permission."))
             }
         }
     }
@@ -155,7 +155,7 @@ struct CodexAccountSection: View {
                     await service.refresh()
                 }
             }
-        Text("Tuỳ chọn nâng cao: chạy Codex CLI trên VPS qua SSH. (Để đăng nhập ChatGPT trực tiếp trên iPhone không cần VPS, dùng mục Tài khoản AI trên iPhone ở trên cùng.)")
+        Text(L10n.tr("Tuỳ chọn nâng cao: chạy Codex CLI trên VPS qua SSH. (Để đăng nhập ChatGPT trực tiếp trên iPhone không cần VPS, dùng mục Tài khoản AI trên iPhone ở trên cùng.)", "Advanced option to run Codex CLI over SSH on a VPS. To sign in to ChatGPT directly without a VPS, use AI accounts on this iPhone above."))
             .font(.caption)
             .foregroundColor(.secondary)
 
@@ -165,16 +165,16 @@ struct CodexAccountSection: View {
                 .foregroundColor(.orange)
         }
         if let install = service.status?.install {
-            Text("Runtime: \(install.state)" + (install.bytes.map { " • \($0 / 1024 / 1024) MB" } ?? ""))
+            Text(L10n.tr("Môi trường chạy: \(install.state)", "Runtime: {0}", values: ["\(install.state)"]) + (install.bytes.map { " • \($0 / 1024 / 1024) MB" } ?? ""))
                 .font(.caption)
         }
 
         if let account = service.status?.account, account.isChatGPT {
             Label(account.email ?? "ChatGPT account", systemImage: "checkmark.circle.fill")
                 .foregroundColor(.green)
-            Text("Gói hiện tại: \(account.planLabel)").font(.caption)
-            Text("Workspace: \(account.workspaceName ?? "Chưa được Codex cung cấp tên")").font(.caption)
-            Text("Quyền/model/hạn mức theo workspace và seat đã cấp. Đổi workspace trên Safari không tự đổi phiên Codex này.")
+            Text(L10n.tr("Gói hiện tại: \(account.planLabel)", "Current plan: {0}", values: ["\(account.planLabel)"])).font(.caption)
+            Text(L10n.tr("Không gian làm việc: \(account.workspaceName ?? L10n.tr("Chưa được Codex cung cấp tên", "Name unavailable"))", "Workspace: {0}", values: ["\(account.workspaceName ?? L10n.tr("Chưa được Codex cung cấp tên", "Name unavailable"))"])).font(.caption)
+            Text(L10n.tr("Quyền/model/hạn mức theo workspace và seat đã cấp. Đổi workspace trên Safari không tự đổi phiên Codex này.", "Access, models and quotas depend on your workspace and seat. Switching in Safari does not change this Codex session."))
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -198,7 +198,7 @@ struct CodexAccountSection: View {
                     }
                     .disabled(workspace.id == catalog.selectedWorkspaceId || mutatingRPCDisabled)
                 }
-                Text("Chuyển workspace qua API thử nghiệm của Codex. Nếu tổ chức yêu cầu SSO/đăng nhập mới, dùng nút Đăng nhập lại bên dưới.")
+                Text(L10n.tr("Chuyển workspace qua API thử nghiệm của Codex. Nếu tổ chức yêu cầu SSO/đăng nhập mới, dùng nút Đăng nhập lại bên dưới.", "Switch with the experimental Codex API. Sign in again below if your organization requires SSO or a new login."))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

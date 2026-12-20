@@ -54,13 +54,13 @@ extension ProductivityAndTourSheet {
         let folderName = OnboardingTourCore.demoFolderName
 
         guard !ProductivityFileSafetyHelper.hasSymlinkInRelativeChain(folderName, under: capturedRoot) else {
-            errorNotice = L10n.tr("Thư mục \(folderName) chứa symlink không an toàn.", "\(folderName) contains an unsafe symlink.")
+            errorNotice = L10n.tr("Thư mục \(folderName) chứa symlink không an toàn.", "{0} contains an unsafe symlink.", values: ["\(folderName)"])
             return
         }
         let folderURL = capturedRoot.appendingPathComponent(folderName)
         if FileManager.default.fileExists(atPath: folderURL.path)
             && !ProductivityFileSafetyHelper.isNonSymlinkDirectory(atPath: folderURL.path) {
-            errorNotice = L10n.tr("\(folderName) đã tồn tại dưới dạng tệp tin.", "\(folderName) already exists as a non-directory file.")
+            errorNotice = L10n.tr("\(folderName) đã tồn tại dưới dạng tệp tin.", "{0} already exists as a non-directory file.", values: ["\(folderName)"])
             return
         }
 
@@ -73,15 +73,14 @@ extension ProductivityAndTourSheet {
             guard AgentFilePatchEngine.isSafeRelativePath(file.relativePath),
                   !AgentContextSecretGuard.isSensitivePath(file.relativePath),
                   !ProductivityFileSafetyHelper.hasSymlinkInRelativeChain(file.relativePath, under: capturedRoot) else {
-                errorNotice = L10n.tr("Đường dẫn sandbox không an toàn: \(file.relativePath)", "Unsafe sandbox path: \(file.relativePath)")
+                errorNotice = L10n.tr("Đường dẫn sandbox không an toàn: \(file.relativePath)", "Unsafe sandbox path: {0}", values: ["\(file.relativePath)"])
                 return
             }
             let targetURL = capturedRoot.appendingPathComponent(file.relativePath)
             if blockedTabCanons.contains(WorkspaceManager.canonicalPath(targetURL).lowercased()) {
                 errorNotice = L10n.tr(
                     "Tệp \(file.relativePath) đang ở chế độ chỉ đọc hoặc chờ duyệt đĩa.",
-                    "\(file.relativePath) is open in read-only or pending disk review mode."
-                )
+                    "{0} is open in read-only or pending disk review mode.", values: ["\(file.relativePath)"])
                 return
             }
         }
@@ -91,11 +90,6 @@ extension ProductivityAndTourSheet {
                 "Hãy giải quyết xung đột đĩa ở tab đang mở trước khi tạo sandbox.",
                 "Resolve pending disk review in open tabs before creating the sandbox."
             )
-            return
-        }
-
-        guard workspace.saveAllTabs() else {
-            errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi tạo sandbox.", "Could not save open tabs before creating sandbox.")
             return
         }
 
@@ -112,6 +106,10 @@ extension ProductivityAndTourSheet {
                     isCreatingSandbox = false
                     sandboxCreateTask = nil
                 }
+            }
+            guard await workspace.saveAllTabsAsync(), workspace.rootURL == capturedRoot else {
+                errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi tạo sandbox.", "Could not save open tabs before creating sandbox.")
+                return
             }
 
             let detached = Task.detached(priority: .userInitiated) { () -> Result<[ProjectFileChange], Error> in
@@ -167,8 +165,7 @@ extension ProductivityAndTourSheet {
                     completedTourStepIDs.insert("tour-step-1")
                     actionNotice = L10n.tr(
                         "Sandbox \(folderName) đã có đầy đủ 4 tệp mẫu.",
-                        "\(folderName) sandbox is already up to date with all 4 starter files."
-                    )
+                        "{0} sandbox is already up to date with all 4 starter files.", values: ["\(folderName)"])
                     return
                 }
                 do {
@@ -186,8 +183,7 @@ extension ProductivityAndTourSheet {
                     completedTourStepIDs.insert("tour-step-1")
                     actionNotice = L10n.tr(
                         "Đã tạo thành công \(changes.count) tệp trong \(folderName)/ qua Checkpoint!",
-                        "Created \(changes.count) sandbox file(s) in \(folderName)/ via atomic Checkpoint!"
-                    )
+                        "Created {0} sandbox file(s) in {1}/ via atomic Checkpoint!", values: ["\(changes.count)", "\(folderName)"])
                 } catch {
                     if !Task.isCancelled && sandboxCreateRunID == runID {
                         errorNotice = error.localizedDescription
@@ -205,8 +201,7 @@ extension ProductivityAndTourSheet {
             } else {
                 errorNotice = L10n.tr(
                     "Hãy bấm \"Tạo Sandbox \(OnboardingTourCore.demoFolderName)\" trước khi mở tệp.",
-                    "Tap \"Create \(OnboardingTourCore.demoFolderName) Sandbox\" first to generate the starter files."
-                )
+                    "Tap \"Create {0} Sandbox\" first to generate the starter files.", values: ["\(OnboardingTourCore.demoFolderName)"])
             }
         case 2:
             if safeOpenWorkspaceFile(relativePath: step.targetRelativePath, line: 1, afterOpen: {
@@ -216,8 +211,7 @@ extension ProductivityAndTourSheet {
             } else {
                 errorNotice = L10n.tr(
                     "Chưa tìm thấy \(step.targetRelativePath). Hãy tạo Sandbox trước.",
-                    "\(step.targetRelativePath) not found yet. Create the sandbox first."
-                )
+                    "{0} not found yet. Create the sandbox first.", values: ["\(step.targetRelativePath)"])
             }
         case 3:
             if safeOpenWorkspaceFile(relativePath: step.targetRelativePath, line: 1, afterOpen: {
@@ -227,8 +221,7 @@ extension ProductivityAndTourSheet {
             } else {
                 errorNotice = L10n.tr(
                     "Chưa tìm thấy \(step.targetRelativePath). Hãy tạo Sandbox trước.",
-                    "\(step.targetRelativePath) not found yet. Create the sandbox first."
-                )
+                    "{0} not found yet. Create the sandbox first.", values: ["\(step.targetRelativePath)"])
             }
         case 4:
             if safeOpenWorkspaceFile(relativePath: step.targetRelativePath, line: 1) {
@@ -236,8 +229,7 @@ extension ProductivityAndTourSheet {
             } else {
                 errorNotice = L10n.tr(
                     "Chưa tìm thấy \(step.targetRelativePath). Hãy tạo Sandbox trước.",
-                    "\(step.targetRelativePath) not found yet. Create the sandbox first."
-                )
+                    "{0} not found yet. Create the sandbox first.", values: ["\(step.targetRelativePath)"])
             }
         case 5:
             isTourCompleted = true

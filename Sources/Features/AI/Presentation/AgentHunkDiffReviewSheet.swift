@@ -65,7 +65,7 @@ public struct AgentHunkDiffReviewSheet: View {
     }
 
     private func tr(_ vi: String, _ en: String) -> String {
-        isVietnamese ? vi : en
+        L10n.tr(vi, en)
     }
 
     private var activeEdit: AgentProposedEdit? {
@@ -106,23 +106,25 @@ public struct AgentHunkDiffReviewSheet: View {
 
                 if let edit = activeEdit {
                     let hunks = hunksByEditID[edit.id] ?? []
-                    fileHeaderBar(edit: edit, hunks: hunks)
-                    Divider().overlay(subtleHairlineColor)
-                    bulkActionBar(edit: edit, hunks: hunks)
-                    Divider().overlay(subtleHairlineColor)
-
-                    if hunks.isEmpty {
-                        emptyHunksView(edit: edit)
-                    } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                ForEach(hunks) { hunk in
-                                    hunkCard(hunk: hunk, editID: edit.id)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            fileHeaderBar(edit: edit, hunks: hunks)
+                            Divider().overlay(subtleHairlineColor)
+                            bulkActionBar(edit: edit, hunks: hunks)
+                            Divider().overlay(subtleHairlineColor)
+                            if hunks.isEmpty {
+                                emptyHunksView(edit: edit).padding(.vertical, 24)
+                            } else {
+                                LazyVStack(alignment: .leading, spacing: 10) {
+                                    ForEach(hunks) { hunk in
+                                        hunkCard(hunk: hunk, editID: edit.id)
+                                    }
                                 }
+                                .padding(10)
                             }
-                            .padding(10)
                         }
                     }
+                    .id(edit.id)
                 } else {
                     Spacer()
                     Text(tr("Không có thay đổi để duyệt.", "No proposed edits to review."))
@@ -207,12 +209,12 @@ public struct AgentHunkDiffReviewSheet: View {
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: edit.existedBeforeEdit ? "doc.text.fill" : "doc.badge.plus")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                             Text(fileName)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .lineLimit(1)
                             Text("\(acceptedCount)/\(fileHunks.count)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(
@@ -239,12 +241,15 @@ public struct AgentHunkDiffReviewSheet: View {
                                 )
                         )
                         .cornerRadius(7)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 2)
         }
         .background(Color(hex: palette.headerBackground))
     }
@@ -268,7 +273,7 @@ public struct AgentHunkDiffReviewSheet: View {
                 Spacer()
                 if !edit.existedBeforeEdit {
                     Text(tr("File mới", "New"))
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.green.opacity(0.2))
@@ -280,26 +285,26 @@ public struct AgentHunkDiffReviewSheet: View {
             HStack(spacing: 10) {
                 HStack(spacing: 4) {
                     Text("+\(edit.addedCount)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.green)
                     Text("-\(edit.removedCount)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.red)
                 }
                 Text("•")
                     .foregroundColor(Color(hex: palette.gutterForeground))
                 Text("\(hunks.count) \(tr("hunk", hunks.count == 1 ? "hunk" : "hunks"))")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(Color(hex: palette.gutterForeground))
 
                 if accepted > 0 {
                     Text("✓ \(accepted)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.green)
                 }
                 if rejected > 0 {
                     Text("✕ \(rejected)")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(.red)
                 }
                 Spacer()
@@ -319,9 +324,10 @@ public struct AgentHunkDiffReviewSheet: View {
                     tr("Duyệt tất cả Hunk", "Accept All Hunks"),
                     systemImage: "checkmark.circle.fill"
                 )
-                .font(.system(size: 11, weight: .bold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
+                .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .padding(5)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(Color.green.opacity(0.20))
                 .foregroundColor(.green)
                 .cornerRadius(7)
@@ -336,9 +342,10 @@ public struct AgentHunkDiffReviewSheet: View {
                     tr("Từ chối tất cả Hunk", "Reject All Hunks"),
                     systemImage: "xmark.circle.fill"
                 )
-                .font(.system(size: 11, weight: .bold))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
+                .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .padding(5)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(Color.red.opacity(0.18))
                 .foregroundColor(.red)
                 .cornerRadius(7)
@@ -419,7 +426,7 @@ public struct AgentHunkDiffReviewSheet: View {
             // Hunk Header Row
             HStack(spacing: 6) {
                 Text("#\(hunk.index + 1)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(Color(hex: palette.accent).opacity(0.20))
@@ -427,7 +434,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     .cornerRadius(4)
 
                 Text(hunk.header)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundColor(Color(hex: palette.gutterForeground))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -435,10 +442,10 @@ public struct AgentHunkDiffReviewSheet: View {
                 Spacer(minLength: 4)
 
                 Text("+\(hunk.addedCount)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundColor(.green)
                 Text("-\(hunk.removedCount)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .foregroundColor(.red)
             }
             .padding(.horizontal, 10)
@@ -451,24 +458,24 @@ public struct AgentHunkDiffReviewSheet: View {
                     ForEach(lines) { line in
                         HStack(spacing: 0) {
                             Text(line.oldNumber.map(String.init) ?? "")
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(Color(hex: palette.gutterForeground).opacity(0.75))
-                                .frame(width: 34, alignment: .trailing)
+                                .frame(minWidth: 38, alignment: .trailing)
                                 .padding(.trailing, 4)
 
                             Text(line.newNumber.map(String.init) ?? "")
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(Color(hex: palette.gutterForeground).opacity(0.75))
-                                .frame(width: 34, alignment: .trailing)
+                                .frame(minWidth: 38, alignment: .trailing)
                                 .padding(.trailing, 6)
 
                             Text(String(line.prefix))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
                                 .foregroundColor(lineTextColor(prefix: line.prefix))
                                 .frame(width: 14, alignment: .center)
 
                             Text(line.body.isEmpty ? " " : line.body)
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(lineTextColor(prefix: line.prefix))
                                 .textSelection(.enabled)
 
@@ -496,14 +503,16 @@ public struct AgentHunkDiffReviewSheet: View {
                         tr("Duyệt Hunk", "Accept Hunk"),
                         systemImage: "checkmark.circle.fill"
                     )
-                    .font(.system(size: 11, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .padding(5)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(isAccepted ? Color.green : Color.green.opacity(0.16))
                     .foregroundColor(isAccepted ? .white : .green)
                     .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isAccepted ? .isSelected : [])
 
                 Button {
                     toggleHunkDecision(editID: editID, hunkID: hunk.id, target: .rejected)
@@ -512,14 +521,16 @@ public struct AgentHunkDiffReviewSheet: View {
                         tr("Từ chối Hunk", "Reject Hunk"),
                         systemImage: "xmark.circle.fill"
                     )
-                    .font(.system(size: 11, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .padding(5)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .background(isRejected ? Color.red : Color.red.opacity(0.16))
                     .foregroundColor(isRejected ? .white : .red)
                     .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isRejected ? .isSelected : [])
             }
             .padding(8)
             .background(Color(hex: palette.currentLineBackground).opacity(0.65))
@@ -553,10 +564,7 @@ public struct AgentHunkDiffReviewSheet: View {
             Image(systemName: "doc.text.magnifyingglass")
                 .font(.system(size: 28))
                 .foregroundColor(Color(hex: palette.gutterForeground))
-            Text(tr(
-                "Không tìm thấy khác biệt theo dòng cho \(edit.relativePath).",
-                "No line-level hunks found for \(edit.relativePath)."
-            ))
+            Text(tr("Không có thay đổi theo dòng", "No line changes") + " · \(edit.relativePath)")
             .font(.system(size: 12.5))
             .foregroundColor(Color(hex: palette.gutterForeground))
             .multilineTextAlignment(.center)
@@ -571,15 +579,12 @@ public struct AgentHunkDiffReviewSheet: View {
     private var bottomApplyBar: some View {
         VStack(spacing: 6) {
             HStack {
-                Text(tr(
-                    "Đã chọn \(totalAcceptedHunkCount)/\(totalHunkCount) hunk (\(filesWithAcceptedHunksCount) file)",
-                    "Selected \(totalAcceptedHunkCount)/\(totalHunkCount) hunk(s) (\(filesWithAcceptedHunksCount) file(s))"
-                ))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Text(tr("Đã chọn", "Selected") + " \(totalAcceptedHunkCount)/\(totalHunkCount) · " + tr("Tệp", "Files") + " \(filesWithAcceptedHunksCount)")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundColor(totalAcceptedHunkCount > 0 ? .green : Color(hex: palette.gutterForeground))
                 Spacer()
                 Text(tr("Lưu kèm Checkpoint", "Checkpointed Apply"))
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(Color(hex: palette.gutterForeground))
             }
 
@@ -590,15 +595,11 @@ public struct AgentHunkDiffReviewSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 13, weight: .bold))
-                    Text(tr(
-                        "Áp dụng Hunk đã chọn (\(totalAcceptedHunkCount))",
-                        "Apply Selected Hunks (\(totalAcceptedHunkCount))"
-                    ))
+                    Text(tr("Áp dụng phần đã chọn", "Apply Selected Hunks") + " (\(totalAcceptedHunkCount))")
                     .font(.system(size: 13, weight: .bold))
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background(canApply ? Color.green : Color.secondary.opacity(0.22))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(canApply ? Color(hex: palette.accent) : Color.secondary.opacity(0.22))
                 .foregroundColor(canApply ? .white : .secondary)
                 .cornerRadius(9)
             }

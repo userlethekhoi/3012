@@ -165,11 +165,11 @@ extension EcosystemMarketplaceSheet {
                         .buttonStyle(.borderedProminent)
                     }
 
-                    Picker("Style", selection: $selectedShowcaseStyle) {
+                    Picker(L10n.tr("Kiểu", "Style"), selection: $selectedShowcaseStyle) {
                         Text("README").tag(ShowcasePostStyle.githubReadme)
                         Text("LinkedIn").tag(ShowcasePostStyle.linkedIn)
-                        Text("X Thread").tag(ShowcasePostStyle.xThread)
-                        Text("Changelog").tag(ShowcasePostStyle.releaseChangelog)
+                        Text(L10n.tr("Chuỗi bài viết X", "X Thread")).tag(ShowcasePostStyle.xThread)
+                        Text(L10n.tr("Lịch sử thay đổi", "Changelog")).tag(ShowcasePostStyle.releaseChangelog)
                     }
                     .pickerStyle(.segmented)
 

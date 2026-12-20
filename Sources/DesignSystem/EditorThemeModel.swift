@@ -829,6 +829,10 @@ public final class EditorPreferences: ObservableObject {
         loadCustomThemes()
     }
 
+    public func tr(_ vi: String, _ en: String, values: [String]) -> String {
+        appLanguage.tr(vi, en, values: values)
+    }
+
     public func tr(
         _ vi: String,
         _ en: String,

@@ -73,6 +73,7 @@ public struct LocalDaemonManagerSheet: View {
 
                 // MARK: - 2. Background Keep-Alive Controls
                 Section {
+                    DaemonAlertSwitch()
                     Toggle(
                         preferences.tr(
                             "Hỗ trợ Terminal & Bot chạy nền",
@@ -150,13 +151,14 @@ public struct LocalDaemonManagerSheet: View {
 
                     if let active = workspace.activeTab {
                         Button {
-                            guard workspace.saveActiveTab() else { return }
-                            daemonService.keepTerminalAliveInBackground = true
-                            let job = daemonService.startJob(fileURL: active.fileURL, workspaceRoot: workspace.rootURL)
-                            selectedLogPID = job.pid
+                            workspace.requestEditorSave(active, completed: { _ in
+                                daemonService.keepTerminalAliveInBackground = true
+                                let job = daemonService.startJob(fileURL: active.fileURL, workspaceRoot: workspace.rootURL)
+                                selectedLogPID = job.pid
+                            })
                         } label: {
                             Label(
-                                preferences.tr("Chạy Ngầm File Đang Mở (\(active.title))", "Run Active File as Background Daemon (\(active.title))"),
+                                preferences.tr("Chạy Ngầm File Đang Mở (\(active.title))", "Run Active File as Background Daemon ({0})", values: ["\(active.title)"]),
                                 systemImage: "play.circle.fill"
                             )
                             .font(.body.weight(.semibold))
@@ -241,7 +243,7 @@ public struct LocalDaemonManagerSheet: View {
                         }
                         .font(.caption.weight(.semibold))
                     } header: {
-                        Text("Logs — PID \(selectedJob.pid) (\(selectedJob.name))")
+                        Text(L10n.tr("Nhật ký — PID \(selectedJob.pid) (\(selectedJob.name))", "Logs — PID {0} ({1})", values: ["\(selectedJob.pid)", "\(selectedJob.name)"]))
                     }
                 }
             }

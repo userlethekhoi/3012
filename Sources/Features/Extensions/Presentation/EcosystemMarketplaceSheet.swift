@@ -167,15 +167,12 @@ public struct EcosystemMarketplaceSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
-                Picker("Ecosystem Tab", selection: $selectedTab) {
-                    Text(L10n.tr("AI Gateway", "AI Gateway")).tag(EcosystemTab.aiGateway)
-                    Text(L10n.tr("Cloud Linux", "Cloud Linux")).tag(EcosystemTab.cloudLinux)
-                    Text(L10n.tr("Chợ cộng đồng", "Marketplace")).tag(EcosystemTab.marketplace)
-                    Text(L10n.tr("Showcase", "Showcase")).tag(EcosystemTab.showcase)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                IDESectionTabs(selection: $selectedTab, items: [
+                    (EcosystemTab.aiGateway, "network", L10n.tr("AI Gateway", "AI Gateway")),
+                    (EcosystemTab.cloudLinux, "terminal", L10n.tr("Cloud Linux", "Cloud Linux")),
+                    (EcosystemTab.marketplace, "shippingbox", L10n.tr("Chợ cộng đồng", "Marketplace")),
+                    (EcosystemTab.showcase, "photo", L10n.tr("Showcase", "Showcase"))
+                ])
 
                 if let notice = actionNotice {
                     bannerRow(text: notice, isError: false) {

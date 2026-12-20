@@ -75,7 +75,7 @@ extension AIAgentSidePanel {
             }
 
             HStack {
-                Text("Files: \(cachedRelativeFilePaths.count) · Memory: \(memLen)c · @problems: \(diagCount) · @git: \(gitCount)")
+                Text(L10n.tr("Tệp: \(cachedRelativeFilePaths.count) · Bộ nhớ: \(memLen) ký tự · @problems: \(diagCount) · @git: \(gitCount)", "Files: {0} · Memory: {1}c · @problems: {2} · @git: {3}", values: ["\(cachedRelativeFilePaths.count)", "\(memLen)", "\(diagCount)", "\(gitCount)"]))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(theme.textSecondary)
                     .lineLimit(1)
@@ -106,7 +106,7 @@ extension AIAgentSidePanel {
         CompatibleNavigationContainer {
             Form {
                 Section(preferences.tr("Tạo '/' Skill mới", "Create New '/' Skill")) {
-                    TextField("/command (vd: /api, /clean)", text: $newSkillCmd)
+                    TextField(L10n.tr("/command (vd: /api, /clean)", "Command (e.g. /api, /clean)"), text: $newSkillCmd)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     TextField(preferences.tr("Tên ngắn gọn", "Short Title"), text: $newSkillTitle)

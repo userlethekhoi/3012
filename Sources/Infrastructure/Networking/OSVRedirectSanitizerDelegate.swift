@@ -377,13 +377,11 @@ enum OSVBoundedFetchError: LocalizedError {
             let kb = max(1, limit / 1024)
             return L10n.tr(
                 "Phản hồi OSV.dev vượt quá giới hạn \(kb) KiB.",
-                "OSV.dev response exceeded \(kb) KiB safety limit."
-            )
+                "OSV.dev response exceeded {0} KiB safety limit.", values: ["\(kb)"])
         case .unsafeRemoteHost(let target):
             return L10n.tr(
                 "Đã chặn kết nối OSV.dev tới máy chủ/IP không hợp lệ (\(target)).",
-                "Blocked OSV.dev connection to invalid or non-public host/IP (\(target))."
-            )
+                "Blocked OSV.dev connection to invalid or non-public host/IP ({0}).", values: ["\(target)"])
         }
     }
 }

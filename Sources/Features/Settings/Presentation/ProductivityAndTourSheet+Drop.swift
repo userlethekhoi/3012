@@ -41,9 +41,9 @@ extension ProductivityAndTourSheet {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            readinessBadge(icon: "rectangle.on.rectangle", title: "Split View", active: true)
+                            readinessBadge(icon: "rectangle.on.rectangle", title: L10n.tr("Chia màn hình", "Split View"), active: true)
                             readinessBadge(icon: "keyboard", title: "Magic Keyboard", active: true)
-                            readinessBadge(icon: "tray.and.arrow.down.fill", title: "Drag & Drop", active: true)
+                            readinessBadge(icon: "tray.and.arrow.down.fill", title: L10n.tr("Kéo và thả", "Drag & Drop"), active: true)
                             readinessBadge(icon: "airplayvideo", title: "AirPlay", active: true)
                         }
                     }
@@ -60,7 +60,7 @@ extension ProductivityAndTourSheet {
                         Text(L10n.tr("Kéo & Thả tệp vào Workspace", "Drag & Drop File Import Zone"))
                             .font(.system(size: 13, weight: .bold))
                         Spacer()
-                        Text("≤ 2 MiB • Max \(WorkspaceDropImportPolicy.maxBatchDropFiles)")
+                        Text(L10n.tr("≤ 2 MiB • Tối đa \(WorkspaceDropImportPolicy.maxBatchDropFiles)", "≤ 2 MiB • Max {0}", values: ["\(WorkspaceDropImportPolicy.maxBatchDropFiles)"]))
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
@@ -121,7 +121,7 @@ extension ProductivityAndTourSheet {
 
                     if !lastImportedPaths.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(L10n.tr("Đã nhập thành công (\(lastImportedPaths.count)):", "Imported (\(lastImportedPaths.count)):"))
+                            Text(L10n.tr("Đã nhập thành công (\(lastImportedPaths.count)):", "Imported ({0}):", values: ["\(lastImportedPaths.count)"]))
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundColor(.green)
                             ForEach(lastImportedPaths, id: \.self) { relPath in
@@ -145,7 +145,7 @@ extension ProductivityAndTourSheet {
 
                     if !lastSkippedReasons.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.tr("Bỏ qua / Chặn (\(lastSkippedReasons.count)):", "Skipped / Blocked (\(lastSkippedReasons.count)):"))
+                            Text(L10n.tr("Bỏ qua / Chặn (\(lastSkippedReasons.count)):", "Skipped / Blocked ({0}):", values: ["\(lastSkippedReasons.count)"]))
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundColor(.orange)
                             ForEach(Array(lastSkippedReasons.enumerated()), id: \.offset) { _, reason in

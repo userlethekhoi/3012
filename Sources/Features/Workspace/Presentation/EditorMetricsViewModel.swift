@@ -39,6 +39,7 @@ final class EditorMetricsViewModel: ObservableObject {
     func update(
         input: Input?,
         immediate: Bool,
+        onCursorLine: @escaping @MainActor (Int) -> Void,
         isCurrent: @escaping @MainActor (URL) -> Bool
     ) {
         cancel()
@@ -59,6 +60,7 @@ final class EditorMetricsViewModel: ObservableObject {
                 isReadOnlyLargeFile: isReadOnlyLarge
             )
             publish(computed)
+            onCursorLine(computed.cursorLine)
             return
         }
 
@@ -89,6 +91,7 @@ final class EditorMetricsViewModel: ObservableObject {
                   editorMetricsRunID == runID,
                   isCurrent(tabID) else { return }
             publish(computed)
+            onCursorLine(computed.cursorLine)
         }
     }
 }

@@ -32,7 +32,7 @@ public final class AIAgentService: ObservableObject {
     /// How often the remote `nejib1/Free-LLM` daily directory is refreshed.
     static let freeLLMDirectoryRefreshInterval: TimeInterval = 12 * 3600
     /// How often the 3012 Cloud bootstrap (remote AI catalog + app updates) is polled automatically.
-    static let cloudBootstrapRefreshInterval: TimeInterval = 4 * 3600
+    static let cloudBootstrapRefreshInterval: TimeInterval = 15 * 60
 
     @Published public internal(set) var profiles: [AIProviderProfile] = []
     @Published public var activeProfileID: UUID? {

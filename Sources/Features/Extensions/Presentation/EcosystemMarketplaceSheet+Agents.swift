@@ -24,7 +24,7 @@ extension EcosystemMarketplaceSheet {
 
                     labeledTextField(
                         title: L10n.tr("Tên hiển thị", "Display Name"),
-                        placeholder: "Custom AI Gateway",
+                        placeholder: L10n.tr("Cổng AI tùy chỉnh", "Custom AI Gateway"),
                         text: $gatewayDisplayName
                     )
 
@@ -219,7 +219,7 @@ extension EcosystemMarketplaceSheet {
 
     private var gatewayModelsCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionHeader(L10n.tr("Models khả dụng (\(gatewayModels.count))", "Available Models (\(gatewayModels.count))"), icon: "square.stack.3d.up")
+            sectionHeader(L10n.tr("Models khả dụng (\(gatewayModels.count))", "Available Models ({0})", values: ["\(gatewayModels.count)"]), icon: "square.stack.3d.up")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -228,7 +228,7 @@ extension EcosystemMarketplaceSheet {
                         Button {
                             gatewayDefaultModel = modelID
                             persistGatewayNonSecretConfig()
-                            actionNotice = L10n.tr("Đã chọn model \(modelID).", "Selected model \(modelID).")
+                            actionNotice = L10n.tr("Đã chọn model \(modelID).", "Selected model {0}.", values: ["\(modelID)"])
                         } label: {
                             Text(modelID)
                                 .font(.system(size: 11.5, weight: isSelected ? .bold : .medium, design: .monospaced))

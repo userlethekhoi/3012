@@ -256,16 +256,14 @@ public struct GitProStudioSheet: View {
     private var mainStudioStack: some View {
         let palette = preferences.activePalette
         return VStack(spacing: 0) {
-            Picker("Git Pro Tab", selection: $selectedTab) {
-                Text(preferences.tr("Đồ thị", "Graph")).tag(StudioTab.graph)
-                Text("Blame").tag(StudioTab.blameDiff)
-                Text("Stash").tag(StudioTab.stashIgnore)
-                Text("Pair").tag(StudioTab.livePair)
-                Text("Gist").tag(StudioTab.gists)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            IDESectionTabs(selection: $selectedTab, items: [
+                (.graph, "arrow.triangle.branch", preferences.tr("Đồ thị", "Graph")),
+                (.blameDiff, "person.text.rectangle", L10n.tr("Tác giả", "Blame")),
+                (.stashIgnore, "tray", L10n.tr("Cất tạm", "Stash")),
+                (.livePair, "person.2", L10n.tr("Ghép đôi", "Pair")),
+                (.gists, "doc.text", "Gist")
+            ])
+            Divider()
 
             if let conflictTab = openTabWithMergeConflicts {
                 mergeConflictBannerRow(for: conflictTab)
@@ -313,8 +311,7 @@ public struct GitProStudioSheet: View {
                 .foregroundColor(.orange)
             Text(preferences.tr(
                 "Phát hiện xung đột Git Merge trong \(conflictTab.title)",
-                "Merge conflicts detected in \(conflictTab.title)"
-            ))
+                "Merge conflicts detected in {0}", values: ["\(conflictTab.title)"]))
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundColor(.primary)
             .lineLimit(1)
@@ -406,13 +403,11 @@ public struct GitProStudioSheet: View {
         case .commitMutation(let pending):
             Text(preferences.tr(
                 "Thực thi `git \(pending.action.rawValue) \(pending.shortSHA)` trên VPS SSH?\n\(pending.subject)",
-                "Run `git \(pending.action.rawValue) \(pending.shortSHA)` on mounted SSH VPS?\n\(pending.subject)"
-            ))
+                "Run `git {0} {1}` on mounted SSH VPS?\n{2}", values: ["\(pending.action.rawValue)", "\(pending.shortSHA)", "\(pending.subject)"]))
         case .dropStash(let pending):
             Text(preferences.tr(
                 "Xóa \(pending.entry.ref) (\(pending.entry.message))? Thao tác này không thể hoàn tác.",
-                "Permanently drop \(pending.entry.ref) (\(pending.entry.message))? This cannot be undone."
-            ))
+                "Permanently drop {0} ({1})? This cannot be undone.", values: ["\(pending.entry.ref)", "\(pending.entry.message)"]))
         }
     }
 

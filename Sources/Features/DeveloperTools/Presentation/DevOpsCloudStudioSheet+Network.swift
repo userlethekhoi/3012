@@ -39,7 +39,7 @@ extension DevOpsCloudStudioSheet {
                             Button {
                                 startTCPProbe()
                             } label: {
-                                Text("Probe")
+                                Text(L10n.tr("Thăm dò", "Probe"))
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             .buttonStyle(.borderedProminent)
@@ -61,7 +61,7 @@ extension DevOpsCloudStudioSheet {
 
                 // 2. JWT Inspector
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("JWT Inspector", systemImage: "key.fill")
+                    Label(L10n.tr("Kiểm tra JWT", "JWT Inspector"), systemImage: "key.fill")
                         .font(.system(size: 13.5, weight: .bold))
 
                     TextEditor(text: $jwtInput)
@@ -116,7 +116,7 @@ extension DevOpsCloudStudioSheet {
                                 Spacer()
                             }
 
-                            Text("Header")
+                            Text(L10n.tr("Tiêu đề", "Header"))
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundColor(.secondary)
                             Text(parts.headerJSON)
@@ -127,7 +127,7 @@ extension DevOpsCloudStudioSheet {
                                 .cornerRadius(8)
 
                             HStack {
-                                Text("Payload")
+                                Text(L10n.tr("Dữ liệu", "Payload"))
                                     .font(.system(size: 11.5, weight: .bold))
                                     .foregroundColor(.secondary)
                                 Spacer()
@@ -153,7 +153,7 @@ extension DevOpsCloudStudioSheet {
 
                 // 3. Cron Expression Humanizer
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Cron Humanizer (5-field)", systemImage: "clock.fill")
+                    Label(L10n.tr("Diễn giải lịch Cron (5 trường)", "Cron Humanizer (5-field)"), systemImage: "clock.fill")
                         .font(.system(size: 13.5, weight: .bold))
 
                     TextField("*/15 * * * *", text: $cronInput)
@@ -209,7 +209,7 @@ extension DevOpsCloudStudioSheet {
                         }
                     }
 
-                    TextField("Input text...", text: $cryptoInput)
+                    TextField(L10n.tr("Nhập văn bản…", "Input text..."), text: $cryptoInput)
                         .font(.system(size: 12.5, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
@@ -254,7 +254,7 @@ extension DevOpsCloudStudioSheet {
                         .font(.system(size: 13.5, weight: .bold))
 
                     HStack(spacing: 8) {
-                        TextField("URL or payload...", text: $qrInputText)
+                        TextField(L10n.tr("URL hoặc dữ liệu…", "URL or payload..."), text: $qrInputText)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)

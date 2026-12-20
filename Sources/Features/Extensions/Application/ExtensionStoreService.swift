@@ -248,7 +248,8 @@ public final class ExtensionStoreService: ObservableObject {
     @Published public var snippets: [CodeSnippetItem] = ExtensionStoreService.builtInSnippets
     @Published public private(set) var isSearching: Bool = false
     @Published public private(set) var installingID: String?
-    @Published public var storeMessage: String = "Kho Open VSX sẵn sàng — tải trực tiếp gói .vsix (Themes & Snippets) chuẩn VS Code."
+    @Published public private(set) var searchFailed = false
+    @Published public var storeMessage: String = ""
 
     private var searchGeneration: UInt64 = 0
 
@@ -669,6 +670,7 @@ public final class ExtensionStoreService: ObservableObject {
         searchGeneration &+= 1
         let gen = searchGeneration
 
+        searchFailed = false
         isSearching = true
         defer {
             if self.searchGeneration == gen {
@@ -680,7 +682,7 @@ public final class ExtensionStoreService: ObservableObject {
             let (data, _) = try await Self.fetchBoundedData(from: url, maxBytes: Self.maxSearchResponseBytes)
             guard self.searchGeneration == gen else { return }
             guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let exts = root["extensions"] as? [[String: Any]] else { return }
+                  let exts = root["extensions"] as? [[String: Any]] else { throw URLError(.cannotParseResponse) }
 
             var items: [OpenVSXExtensionItem] = []
             for entry in exts {
@@ -706,7 +708,7 @@ public final class ExtensionStoreService: ObservableObject {
             self.searchResults = items
         } catch {
             guard self.searchGeneration == gen else { return }
-            self.storeMessage = "Không kết nối được Open VSX: \(error.localizedDescription)"
+            self.searchFailed = true
         }
     }
 
@@ -722,11 +724,11 @@ public final class ExtensionStoreService: ObservableObject {
         guard let dlString = item.downloadVSIXURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               let dlURL = URL(string: dlString),
               OnDeviceAgentPolicyEvaluator.isSafePublicHTTPSURL(dlURL.absoluteString) else {
-            storeMessage = "Gói \(item.displayName) không có link tải .vsix HTTPS công khai hợp lệ."
+            storeMessage = item.displayName + " · " + L10n.tr("Liên kết .vsix không hợp lệ", "Invalid .vsix link", zh: ".vsix 链接无效", ja: "無効な .vsix リンク", ko: "잘못된 .vsix 링크", ru: "Недопустимая ссылка .vsix", es: "Enlace .vsix no válido")
             return
         }
         installingID = item.id
-        storeMessage = "Đang tải và giải nén \(item.displayName).vsix..."
+        storeMessage = L10n.tr("Đang cài", "Installing", zh: "安装中", ja: "インストール中", ko: "설치 중", ru: "Установка", es: "Instalando") + " · " + item.displayName
         defer {
             if installingID == item.id {
                 installingID = nil
@@ -762,7 +764,7 @@ public final class ExtensionStoreService: ObservableObject {
             }
 
             guard !payload.missingPackageJSON else {
-                storeMessage = "Không tìm thấy extension/package.json trong gói .vsix."
+                storeMessage = L10n.tr("Thiếu extension/package.json", "Missing extension/package.json", zh: "缺少 extension/package.json", ja: "extension/package.json がありません", ko: "extension/package.json 누락", ru: "Нет extension/package.json", es: "Falta extension/package.json")
                 return
             }
 
@@ -805,18 +807,18 @@ public final class ExtensionStoreService: ObservableObject {
             UserDefaults.standard.set(Array(installedExtensionIDs), forKey: "3012.installedExts")
 
             if importedThemesCount > 0 || importedSnippetsCount > 0 {
-                storeMessage = "Đã cài \(item.displayName): +\(importedThemesCount) Theme, +\(importedSnippetsCount) Snippets."
+                storeMessage = L10n.tr("Đã cài", "Installed") + " · \(item.displayName) · +\(importedThemesCount) Theme · +\(importedSnippetsCount) Snippets"
             } else {
-                storeMessage = "Đã cài \(item.displayName) (Gói này không chứa Theme/Snippet tĩnh; các tính năng LSP chạy qua VPS SSH)."
+                storeMessage = L10n.tr("Đã cài", "Installed") + " · " + item.displayName + " · " + L10n.tr("Không có theme hay snippet tĩnh. LSP chạy qua SSH.", "No static themes or snippets. LSP runs over SSH.", zh: "无静态主题或代码片段。LSP 通过 SSH 运行。", ja: "静的テーマとスニペットなし。LSP は SSH で実行。", ko: "정적 테마와 스니펫 없음. LSP는 SSH에서 실행됩니다.", ru: "Нет статических тем или сниппетов. LSP работает через SSH.", es: "Sin temas ni fragmentos estáticos. LSP funciona por SSH.")
             }
         } catch let netErr as ExtensionStoreNetworkError {
             if case .httpError(let code) = netErr {
-                storeMessage = "Không tải được \(item.displayName).vsix (HTTP \(code))."
+                storeMessage = "\(item.displayName).vsix · HTTP \(code)"
             } else {
-                storeMessage = "Lỗi cài .vsix: \(netErr.localizedDescription)"
+                storeMessage = ".vsix · \(netErr.localizedDescription)"
             }
         } catch {
-            storeMessage = "Lỗi cài .vsix: \(error.localizedDescription)"
+            storeMessage = ".vsix · \(error.localizedDescription)"
         }
     }
 
@@ -901,7 +903,7 @@ public final class ExtensionStoreService: ObservableObject {
         if language == .json {
             do {
                 _ = try JSONSerialization.jsonObject(with: Data(code.utf8))
-                return "[OK] JSON hợp lệ 100% — không có lỗi cú pháp."
+                return L10n.tr("[OK] JSON hợp lệ 100% — không có lỗi cú pháp.", "[OK] Valid JSON. No syntax errors.")
             } catch {
                 return "[Syntax Error] JSON: \(error.localizedDescription)"
             }
@@ -936,7 +938,7 @@ public final class ExtensionStoreService: ObservableObject {
                 }
                 let trimmed = outputLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if exitCode == 0 && trimmed.isEmpty {
-                    return "[OK] LSP / Compiler Check trên VPS: 0 lỗi, 0 cảnh báo."
+                    return L10n.tr("[OK] LSP / Compiler Check trên VPS: 0 lỗi, 0 cảnh báo.", "[OK] Compiler check on VPS: no errors or warnings.")
                 }
                 return trimmed.isEmpty ? "[Diagnostics] Compiler exit code \(exitCode)." : "[Diagnostics]\n\(trimmed)"
             }
@@ -988,7 +990,7 @@ public final class ExtensionStoreService: ObservableObject {
                     if stack.last == expected {
                         stack.removeLast()
                     } else {
-                        return "[Syntax Warning] Lệch dấu ngoặc '\(ch)' tại dòng \(lineIdx + 1)."
+                        return L10n.tr("[Syntax Warning] Lệch dấu ngoặc '\(ch)' tại dòng \(lineIdx + 1).", "Unmatched bracket {0} on line {1}.", values: ["\(ch)", "\(lineIdx + 1)"])
                     }
                 }
                 idx += 1

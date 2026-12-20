@@ -458,8 +458,7 @@ public struct BiometricLockOverlayView: View {
                         .font(.system(size: 20, weight: .bold))
                     Text(L10n.tr(
                         "Xác thực bằng \(vaultService.biometryDisplayName) để tiếp tục truy cập mã nguồn.",
-                        "Authenticate with \(vaultService.biometryDisplayName) to unlock your workspace."
-                    ))
+                        "Authenticate with {0} to unlock your workspace.", values: ["\(vaultService.biometryDisplayName)"]))
                     .font(.system(size: 13))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -501,8 +500,7 @@ public struct BiometricLockOverlayView: View {
                     }
                     Text(L10n.tr(
                         "Mở khóa bằng \(vaultService.biometryDisplayName)",
-                        "Unlock with \(vaultService.biometryDisplayName)"
-                    ))
+                        "Unlock with {0}", values: ["\(vaultService.biometryDisplayName)"]))
                 }
                 .disabled(vaultService.isAuthenticating)
             }

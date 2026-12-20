@@ -20,7 +20,7 @@ extension DebugTestOpsSheet {
                             Label(L10n.tr("Luồng Nhật ký Cấu trúc", "Live Structured Log Tail"), systemImage: "terminal")
                                 .font(.system(size: 13.5, weight: .semibold))
                             Spacer()
-                            Picker("Source", selection: $logMode) {
+                            Picker(L10n.tr("Mã nguồn", "Source"), selection: $logMode) {
                                 ForEach(LogInputMode.allCases) { mode in
                                     Text(mode.displayName).tag(mode)
                                 }
@@ -36,7 +36,7 @@ extension DebugTestOpsSheet {
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled(true)
 
-                                Picker("Lines", selection: $logTailLines) {
+                                Picker(L10n.tr("Dòng", "Lines"), selection: $logTailLines) {
                                     ForEach(Self.tailLineChoices, id: \.self) { count in
                                         Text("\(count)L").tag(count)
                                     }
@@ -93,8 +93,7 @@ extension DebugTestOpsSheet {
                                 errorNotice = nil
                                 actionNotice = L10n.tr(
                                     "Đã phân tích \(allLogEntries.count) dòng nhật ký.",
-                                    "Parsed \(allLogEntries.count) structured log entries."
-                                )
+                                    "Parsed {0} structured log entries.", values: ["\(allLogEntries.count)"])
                             } label: {
                                 Label(L10n.tr("Phân tích Log", "Parse Logs"), systemImage: "magnifyingglass")
                                     .font(.system(size: 12, weight: .semibold))
@@ -450,8 +449,7 @@ extension DebugTestOpsSheet {
         if !silentNotice {
             actionNotice = L10n.tr(
                 "Đã tải \(allLogEntries.count) dòng log từ \(logMode.displayName).",
-                "Fetched \(allLogEntries.count) log lines from \(logMode.displayName)."
-            )
+                "Fetched {0} log lines from {1}.", values: ["\(allLogEntries.count)", "\(logMode.displayName)"])
         }
     }
 }

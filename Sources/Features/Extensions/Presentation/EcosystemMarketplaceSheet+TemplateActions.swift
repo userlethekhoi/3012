@@ -112,7 +112,7 @@ extension EcosystemMarketplaceSheet {
                 if selectedSandboxID == nil || !sessions.contains(where: { $0.id == selectedSandboxID }) {
                     selectedSandboxID = sessions.first?.id
                 }
-                actionNotice = L10n.tr("Đã tải \(sessions.count) phiên Cloud Sandbox.", "Loaded \(sessions.count) active Cloud Sandbox session(s).")
+                actionNotice = L10n.tr("Đã tải \(sessions.count) phiên Cloud Sandbox.", "Loaded {0} active Cloud Sandbox session(s).", values: ["\(sessions.count)"])
             } catch {
                 if !Task.isCancelled && sandboxOpRunID == runID {
                     errorNotice = error.localizedDescription
@@ -171,7 +171,7 @@ extension EcosystemMarketplaceSheet {
                     sandboxSessions.removeAll { $0.id == created.id }
                     sandboxSessions.insert(created, at: 0)
                     selectedSandboxID = created.id
-                    actionNotice = L10n.tr("Đã khởi tạo Sandbox \(created.id)!", "Provisioned Sandbox \(created.id)!")
+                    actionNotice = L10n.tr("Đã khởi tạo Sandbox \(created.id)!", "Provisioned Sandbox {0}!", values: ["\(created.id)"])
                 } else {
                     errorNotice = L10n.tr("Broker trả dữ liệu phiên Sandbox không hợp lệ.", "Broker returned an invalid sandbox payload.")
                 }
@@ -239,7 +239,7 @@ extension EcosystemMarketplaceSheet {
                 guard !Task.isCancelled, sandboxOpRunID == runID else { return }
                 if let parsed = CloudSandboxConnectorCore.parseExecResult(data) {
                     lastExecResult = parsed
-                    actionNotice = L10n.tr("Lệnh hoàn tất (exit \(parsed.exitCode), \(parsed.durationMs)ms).", "Command finished (exit \(parsed.exitCode), \(parsed.durationMs)ms).")
+                    actionNotice = L10n.tr("Lệnh hoàn tất (exit \(parsed.exitCode), \(parsed.durationMs)ms).", "Command finished (exit {0}, {1}ms).", values: ["\(parsed.exitCode)", "\(parsed.durationMs)"])
                 } else {
                     errorNotice = L10n.tr("Không đọc được kết quả /exec từ broker.", "Could not parse /exec response payload.")
                 }
@@ -291,7 +291,7 @@ extension EcosystemMarketplaceSheet {
                 if selectedSandboxID == session.id {
                     selectedSandboxID = sandboxSessions.first?.id
                 }
-                actionNotice = L10n.tr("Đã hủy phiên Sandbox \(session.id).", "Destroyed Sandbox \(session.id).")
+                actionNotice = L10n.tr("Đã hủy phiên Sandbox \(session.id).", "Destroyed Sandbox {0}.", values: ["\(session.id)"])
             } catch {
                 if !Task.isCancelled && sandboxOpRunID == runID {
                     errorNotice = error.localizedDescription

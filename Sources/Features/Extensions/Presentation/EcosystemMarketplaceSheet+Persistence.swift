@@ -218,8 +218,7 @@ extension EcosystemMarketplaceSheet {
             if fetchedQuota != nil || !fetchedModels.isEmpty {
                 actionNotice = L10n.tr(
                     "Kết nối Gateway thành công (\(fetchedModels.count) model).",
-                    "Gateway verified (\(fetchedModels.count) model(s) discovered)."
-                )
+                    "Gateway verified ({0} model(s) discovered).", values: ["\(fetchedModels.count)"])
             } else if let err = firstError {
                 errorNotice = err.localizedDescription
             } else {
@@ -307,7 +306,6 @@ extension EcosystemMarketplaceSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã cấu hình & kích hoạt '\(profileName)' làm AI Agent chính (\(openAIBase)).",
-            "Configured & activated '\(profileName)' as active AI Agent (\(openAIBase))."
-        )
+            "Configured & activated '{0}' as active AI Agent ({1}).", values: ["\(profileName)", "\(openAIBase)"])
     }
 }

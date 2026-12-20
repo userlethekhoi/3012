@@ -29,6 +29,9 @@ public struct LeftExplorerDrawer: View {
     @ObservedObject var vaultService = BiometricVaultService.shared
 
     @State private var activeActivity: SidebarActivityTab = .explorer
+    @State var pendingHostRemoval: VPSHostProfile?
+    @State private var extractionJob:ArchiveWork?
+    @State var showProjectFiles = false
     @State var showNewFileAlert: Bool = false
     @State var showNewFolderAlert: Bool = false
     @State var showNewProjectAlert: Bool = false
@@ -141,13 +144,19 @@ public struct LeftExplorerDrawer: View {
                         for extra in resources.dropFirst() where extra.hasSecurityScope {
                             extra.url.stopAccessingSecurityScopedResource()
                         }
-                        workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope)
-                        liveServer.updateRootDirectory(workspace.rootURL)
+                        workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope,
+                                                        canOpen: { !vaultService.isLocked }) {
+                            liveServer.updateRootDirectory(workspace.rootURL)
+                        }
                     }
                 case .zip:
                     if let first = resources.first {
                         for extra in resources.dropFirst() where extra.hasSecurityScope {
                             extra.url.stopAccessingSecurityScopedResource()
+                        }
+                        guard first.url.pathExtension.lowercased() == "zip" else {
+                            workspace.openExternalSingleFiles(from: [first])
+                            return
                         }
                         let zipURL = first.url
                         let scoped = first.hasSecurityScope
@@ -162,8 +171,7 @@ public struct LeftExplorerDrawer: View {
                                 liveServer.updateRootDirectory(workspace.rootURL)
                                 workspace.statusBannerMessage = preferences.tr(
                                     "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)",
-                                    "Extracted & opened project: \(importedDir.lastPathComponent)"
-                                )
+                                    "Extracted & opened project: {0}", values: ["\(importedDir.lastPathComponent)"])
                             } else if !timelineService.archiveStatusMessage.isEmpty {
                                 workspace.statusBannerMessage = timelineService.archiveStatusMessage
                             }
@@ -180,29 +188,35 @@ public struct LeftExplorerDrawer: View {
 
     func extractZipAsync(at url: URL) {
         guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
+        guard extractionJob == nil, let path = workspace.lexicalRelativePathIfUnderRoot(url),
+              (try? ProjectFileCatalog.resolve(path,root:workspace.rootURL)) != nil else { return }
         let root = workspace.rootURL
+        let job = ArchiveWork()
+        extractionJob = job
         Task {
-            if let extractedDir = await timelineService.extractZipInPlaceAsync(from: url) {
+            defer { extractionJob = nil }
+            if let extractedDir = await timelineService.extractZipInPlaceAsync(from:url,work:job) {
                 guard !vaultService.isLocked, workspace.rootURL == root else { return }
                 workspace.reloadTree()
+                guard await workspace.waitForTree(), !vaultService.isLocked, workspace.rootURL == root else { return }
                 let extractedPrefix = WorkspaceManager.canonicalPath(extractedDir) + "/"
                 let skippedBinaryExts: Set<String> = [
                     "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib",
                     "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "mp3", "mp4", "sqlite", "db"
                 ]
-                let flatInExtracted = workspace.flattenFiles(in: workspace.fileTree).filter { fileURL in
-                    WorkspaceManager.canonicalPath(fileURL).hasPrefix(extractedPrefix)
-                        && !skippedBinaryExts.contains(fileURL.pathExtension.lowercased())
+                let candidate = workspace.flattenFiles(in:workspace.fileTree).first { fileURL in
+                    !skippedBinaryExts.contains(fileURL.pathExtension.lowercased())
+                        && fileURL.path.hasPrefix(extractedDir.path + "/")
                 }
-                if let firstFile = flatInExtracted.first {
+                if let firstFile = candidate, WorkspaceManager.canonicalPath(firstFile).hasPrefix(extractedPrefix),
+                   let size = try? firstFile.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= 1_048_576 {
                     workspace.openFile(at: firstFile)
                 }
                 workspace.statusBannerMessage = preferences.tr(
                     "Đã giải nén \(url.lastPathComponent) -> \(extractedDir.lastPathComponent)/",
-                    "Extracted \(url.lastPathComponent) -> \(extractedDir.lastPathComponent)/"
-                )
+                    "Extracted {0} -> {1}/", values: ["\(url.lastPathComponent)", "\(extractedDir.lastPathComponent)"])
                 liveServer.notifyFileChanged()
-            } else if !timelineService.archiveStatusMessage.isEmpty {
+            } else if !job.snapshot.cancelled && !timelineService.archiveStatusMessage.isEmpty {
                 workspace.statusBannerMessage = timelineService.archiveStatusMessage
             }
         }
@@ -248,25 +262,25 @@ public struct LeftExplorerDrawer: View {
                 _ = workspace.scaffoldStarterTemplate(kind: .modernWebLanding)
                 liveServer.updateRootDirectory(workspace.rootURL)
             } label: {
-                Label("Web HTML/CSS/JS Live", systemImage: "globe")
+                Label(L10n.tr("Web trực tiếp HTML/CSS/JS", "Web HTML/CSS/JS Live"), systemImage: "globe")
             }
             Button {
                 _ = workspace.scaffoldStarterTemplate(kind: .cppCompetitive)
                 liveServer.updateRootDirectory(workspace.rootURL)
             } label: {
-                Label("C++20 Competitive", systemImage: "terminal")
+                Label(L10n.tr("Thi đấu C++20", "C++20 Competitive"), systemImage: "terminal")
             }
             Button {
                 _ = workspace.scaffoldStarterTemplate(kind: .pythonAutomation)
                 liveServer.updateRootDirectory(workspace.rootURL)
             } label: {
-                Label("Python 3.12 Automation", systemImage: "terminal")
+                Label(L10n.tr("Tự động hóa Python 3.12", "Python 3.12 Automation"), systemImage: "terminal")
             }
             Button {
                 _ = workspace.scaffoldStarterTemplate(kind: .markdownDocs)
                 liveServer.updateRootDirectory(workspace.rootURL)
             } label: {
-                Label("Markdown + Mermaid Docs", systemImage: "doc.richtext")
+                Label(L10n.tr("Tài liệu Markdown + Mermaid", "Markdown + Mermaid Docs"), systemImage: "doc.richtext")
             }
         } label: {
             Label(preferences.tr("Tạo từ Mẫu (Starter Templates)", "Starter Templates"), systemImage: "rectangle.stack.badge.plus")
@@ -278,7 +292,8 @@ public struct LeftExplorerDrawer: View {
 
         HStack(spacing: 0) {
             // VS Code Slim Activity Bar (42pt)
-            VStack(spacing: 12) {
+            ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 6) {
                 Button {
                     onOpenSettings()
                 } label: {
@@ -316,9 +331,9 @@ public struct LeftExplorerDrawer: View {
                             ZStack(alignment: .topTrailing) {
                                 Image(systemName: tab.icon)
                                     .symbolRenderingMode(.hierarchical)
-                                    .font(.system(size: 15.5, weight: activeActivity == tab ? .semibold : .regular))
+                                    .font(.system(size: 18, weight: activeActivity == tab ? .semibold : .regular))
                                     .foregroundColor(activeActivity == tab ? Color(hex: palette.foreground) : Color(hex: palette.gutterForeground))
-                                    .frame(width: 40, height: 34)
+                                    .frame(width: 48, height: 44)
 
                                 if tab == .ssh && sshService.isConnected {
                                     Circle().fill(Color.green).frame(width: 7, height: 7).offset(x: -5, y: 3)
@@ -328,6 +343,8 @@ public struct LeftExplorerDrawer: View {
                             }
                         }
                     }
+                    .accessibilityLabel(tab.title)
+                    .accessibilityAddTraits(activeActivity == tab ? .isSelected : [])
                 }
 
                 Spacer()
@@ -339,11 +356,13 @@ public struct LeftExplorerDrawer: View {
                         .symbolRenderingMode(.hierarchical)
                         .font(.system(size: 16))
                         .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel(L10n.tr("Cài đặt", "Settings"))
                 .padding(.bottom, 10)
             }
-            .frame(width: 42)
+            }
+            .frame(width: 52)
             .background(Color(hex: palette.headerBackground))
 
             Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
@@ -352,19 +371,21 @@ public struct LeftExplorerDrawer: View {
             VStack(spacing: 0) {
                 HStack {
                     Text(activeActivity.title)
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(Color(hex: palette.foreground))
                     Spacer()
                     Button {
                         onCloseDrawer()
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: "xmark")
                             .font(.system(size: 15))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
+                    .accessibilityLabel(L10n.tr("Đóng", "Close"))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
+                .padding(.leading, 12)
                 .background(Color(hex: palette.headerBackground))
 
                 Group {
@@ -409,12 +430,13 @@ public struct LeftExplorerDrawer: View {
                         starterTemplatesSubmenu()
                         Button {
                             guard !vaultService.isLocked, !isExportingZip, !workspace.isApplyingAgentCheckpoint else { return }
-                            guard workspace.saveAllTabs() else { return }
                             let root = workspace.rootURL
                             let displayName = workspace.workspaceDisplayName
                             isExportingZip = true
                             Task {
                                 defer { isExportingZip = false }
+                                guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                      workspace.rootURL == root else { return }
                                 let zipURL = await timelineService.exportProjectZipAsync(
                                     workspaceRoot: root,
                                     preferredArchiveName: displayName
@@ -424,8 +446,7 @@ public struct LeftExplorerDrawer: View {
                                 if let zipURL {
                                     workspace.statusBannerMessage = preferences.tr(
                                         "Đã đóng gói \(zipURL.lastPathComponent) — bấm Chia sẻ bên dưới.",
-                                        "Exported \(zipURL.lastPathComponent) — tap Share below."
-                                    )
+                                        "Exported {0} — tap Share below.", values: ["\(zipURL.lastPathComponent)"])
                                 } else if !timelineService.archiveStatusMessage.isEmpty {
                                     workspace.statusBannerMessage = timelineService.archiveStatusMessage
                                 }
@@ -502,14 +523,16 @@ public struct LeftExplorerDrawer: View {
             isPresented: $showNewFileAlert,
             text: $newItemName,
             placeholder: preferences.tr("Ví dụ: main.cpp, index.html, app.py", "e.g. main.cpp, index.html, app.py"),
-            confirmTitle: preferences.tr("Tạo", "Create"),
+            confirmTitle: preferences.tr(L10n.tr("Tạo", "Create"), "Create"),
             cancelTitle: preferences.tr("Hủy", "Cancel")
         ) {
-            let created = workspace.createFile(named: newItemName, in: targetParentDir)
+            let name = newItemName
+            let directory = targetParentDir
             newItemName = ""
             targetParentDir = nil
-            if created != nil {
-                onCloseDrawer()
+            workspace.afterBaseline {
+                guard !vaultService.isLocked else { return }
+                if workspace.createFile(named: name, in: directory) != nil { onCloseDrawer() }
             }
         }
         .compatibleTextInputAlert(
@@ -517,7 +540,7 @@ public struct LeftExplorerDrawer: View {
             isPresented: $showNewFolderAlert,
             text: $newItemName,
             placeholder: preferences.tr("Tên thư mục", "Folder name"),
-            confirmTitle: preferences.tr("Tạo", "Create"),
+            confirmTitle: preferences.tr(L10n.tr("Tạo", "Create"), "Create"),
             cancelTitle: preferences.tr("Hủy", "Cancel")
         ) {
             workspace.createFolder(named: newItemName, in: targetParentDir)
@@ -533,7 +556,11 @@ public struct LeftExplorerDrawer: View {
             cancelTitle: preferences.tr("Hủy", "Cancel")
         ) {
             if let url = renameTargetURL {
-                workspace.renameItem(at: url, to: renameText)
+                let name = renameText
+                workspace.afterBaseline {
+                    guard !vaultService.isLocked else { return }
+                    workspace.renameItem(at: url, to: name)
+                }
             }
             renameTargetURL = nil
             showRenameAlert = false
@@ -549,8 +576,8 @@ public struct LeftExplorerDrawer: View {
             "Tạo File Trên VPS (SFTP)",
             isPresented: $showNewRemoteFileAlert,
             text: $remoteNewName,
-            placeholder: "Ví dụ: server.cpp, app.py",
-            confirmTitle: "Tạo & Mở",
+            placeholder: L10n.tr("Ví dụ: server.cpp, app.py", "Example: server.cpp, app.py"),
+            confirmTitle: L10n.tr("Tạo & Mở", "Create and open"),
             cancelTitle: "Hủy"
         ) {
             let name = remoteNewName
@@ -570,8 +597,8 @@ public struct LeftExplorerDrawer: View {
             "Tạo Thư Mục Trên VPS",
             isPresented: $showNewRemoteFolderAlert,
             text: $remoteNewName,
-            placeholder: "Tên thư mục trên VPS",
-            confirmTitle: "Tạo",
+            placeholder: L10n.tr("Tên thư mục trên VPS", "Folder name on VPS"),
+            confirmTitle: L10n.tr("Tạo", "Create"),
             cancelTitle: "Hủy"
         ) {
             let name = remoteNewName
@@ -588,7 +615,7 @@ public struct LeftExplorerDrawer: View {
             isPresented: $showNewProjectAlert,
             text: $newProjectName,
             placeholder: preferences.tr("Tên dự án (ví dụ: MyWebApp)", "Project name (e.g. MyWebApp)"),
-            confirmTitle: preferences.tr("Tạo & Mở", "Create & Open"),
+            confirmTitle: preferences.tr(L10n.tr("Tạo & Mở", "Create and open"), "Create & Open"),
             cancelTitle: preferences.tr("Hủy", "Cancel")
         ) {
             workspace.createNewProjectWorkspace(named: newProjectName)
@@ -612,6 +639,18 @@ public struct LeftExplorerDrawer: View {
                 defer { isRunningGitAction = false }
                 _ = await gitService.createAndCheckoutBranch(name: branch, workspaceRoot: root)
             }
+        }
+        .disabled(extractionJob != nil)
+        .overlay {
+            if let job = extractionJob { ArchiveProgressPanel(job:job,preferences:preferences) }
+        }
+        .onChange(of:workspace.projectEpoch) { _ in extractionJob?.cancel() }
+        .onChange(of:vaultService.isLocked) { if $0 { extractionJob?.cancel() } }
+        .onDisappear { extractionJob?.cancel() }
+        .fullScreenCover(isPresented: $showProjectFiles) {
+            ProjectFileWindows(workspace: workspace, preferences: preferences, vault: vaultService,
+                             timeline: timelineService, ssh: sshService, root: workspace.rootURL,
+                             epoch: workspace.projectEpoch, openEditor: onCloseDrawer, pickFolder: triggerOpenFolder)
         }
         .sheet(isPresented: $showAddVPSSheet) {
             vpsEditorSheet()

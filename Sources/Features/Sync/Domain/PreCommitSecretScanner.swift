@@ -309,6 +309,11 @@ public enum PreCommitSecretScanner {
                             continue
                         }
                         let secret = nsLine.substring(with: secretRange)
+                        // A localization entry translating its own label is not a credential.
+                        // Provider-specific rules and other values still undergo full checks.
+                        if relativePath.lowercased().hasSuffix(".strings"),
+                           trimmedLine.hasPrefix("\""), trimmedLine.hasSuffix(";"),
+                           secret == keyName { continue }
                         if isLikelyPlaceholder(secret) {
                             continue
                         }

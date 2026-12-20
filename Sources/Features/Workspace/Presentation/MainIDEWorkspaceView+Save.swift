@@ -18,8 +18,6 @@ extension MainIDEWorkspaceView {
               active.id == workspace.activeTabID,
               !active.isReadOnlyLargeFile,
               !active.requiresDiskReview else { return }
-        let tabID = active.id
-        let fileURL = active.fileURL
         let original = active.content
         let formatted = CodeFormatterService.formatOfflineSynchronously(
             original,
@@ -40,11 +38,18 @@ extension MainIDEWorkspaceView {
             workspace.updateActiveContent(formatted, autoSave: false)
             scheduleActiveTabMetricsUpdate(immediate: false, textOverride: formatted, cursorOverride: cursorTarget)
         }
+        scheduleRemoteFormat(active: active, formatted: formatted)
+    }
+
+    private func scheduleRemoteFormat(active: OpenTab, formatted: String) {
+        let tabID = active.id
+        let fileURL = active.fileURL
         if sshService.isConnected && !isSensitiveFileURL(fileURL) {
             let lang = active.language
             let width = preferences.tabWidth
             let baselineText = formatted
             let targetFilePath = fileURL.path
+            let epoch = workspace.projectEpoch
             let expectedRootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
             Task { @MainActor () -> Void in
                 let remoteFormatted = await CodeFormatterService.format(
@@ -57,7 +62,8 @@ extension MainIDEWorkspaceView {
                 guard !vaultService.isLocked,
                       !workspace.isApplyingAgentCheckpoint,
                       WorkspaceManager.canonicalPath(workspace.rootURL) == expectedRootCanon,
-                      let idx = workspace.openTabs.firstIndex(where: { $0.id == tabID }),
+                      workspace.projectEpoch == epoch,
+                      let idx = workspace.openTabs.firstIndex(where: { $0.editorSessionID == active.editorSessionID }),
                       !workspace.openTabs[idx].isReadOnlyLargeFile,
                       !workspace.openTabs[idx].requiresDiskReview,
                       workspace.openTabs[idx].content == baselineText,
@@ -75,7 +81,7 @@ extension MainIDEWorkspaceView {
                 workspace.openTabs[idx].content = remoteFormatted
                 workspace.openTabs[idx].selectedRangeLocation = cursorTarget
                 workspace.openTabs[idx].selectedRangeLength = 0
-                _ = workspace.saveTab(tabID)
+                workspace.requestEditorSave(workspace.openTabs[idx], allowed: { !vaultService.isLocked })
                 if workspace.activeTabID == tabID {
                     scheduleActiveTabMetricsUpdate(immediate: false, textOverride: remoteFormatted, cursorOverride: cursorTarget)
                 }
@@ -85,14 +91,15 @@ extension MainIDEWorkspaceView {
 
     func saveActiveTabWithCheckpoint() {
         guard !vaultService.isLocked, !workspace.isApplyingAgentCheckpoint else { return }
-        guard DocumentSave.perform(
-            flush: flushPendingSaveSideEffects,
-            format: applyFormatOnSaveIfEnabled,
-            persist: { workspace.saveActiveTab() }
-        ) else { return }
-        if let active = workspace.activeTab {
-            timelineService.recordSnapshot(for: active.fileURL, content: active.content, label: "Saved")
+        guard let active = workspace.activeTab else { return }
+        flushPendingSaveSideEffects()
+        let width = preferences.formatOnSave ? preferences.tabWidth : nil
+        workspace.requestEditorSave(active, formatWidth: width, allowed: { !vaultService.isLocked }) { saved in
+            timelineService.recordSnapshot(for: active.fileURL, content: saved, label: "Saved")
+            if width != nil { scheduleRemoteFormat(active: active, formatted: saved) }
+            if workspace.activeTab?.editorSessionID == active.editorSessionID {
+                refreshIntelligenceForActiveTab()
+            }
         }
-        refreshIntelligenceForActiveTab()
     }
 }

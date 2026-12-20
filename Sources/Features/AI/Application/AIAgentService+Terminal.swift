@@ -362,11 +362,13 @@ extension AIAgentService {
                 let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 if vals?.isSymbolicLink == true { continue }
                 if vals?.isDirectory != true { urls.append(u) }
+                if urls.count == 12 { break }
             }
         }
         if urls.count < 8 {
             for u in workspace.flattenFiles(in: workspace.fileTree) where !urls.contains(u) {
                 urls.append(u)
+                if urls.count == 12 { break }
             }
         }
         var budget = 22_000

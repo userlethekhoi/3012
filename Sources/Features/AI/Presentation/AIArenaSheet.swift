@@ -66,8 +66,7 @@ public struct AIArenaSheet: View {
                         .multilineTextAlignment(.center)
                         Text(preferences.tr(
                             "Bạn đang ở Workspace Business/Edu (\(aiService.activeProfile?.localWorkspaceName ?? aiService.activeProfile?.name ?? "Business")). Để bảo mật dữ liệu tổ chức, chế độ cách ly chặn chạy so sánh song song nhiều model bên ngoài. Hãy chuyển sang profile cá nhân để dùng AI Model Arena.",
-                            "You are currently on a Business/Edu-isolated workspace (\(aiService.activeProfile?.localWorkspaceName ?? aiService.activeProfile?.name ?? "Business")). To protect organization data, workspace isolation blocks simultaneous cross-model Arena runs. Switch to a personal profile to use AI Model Arena."
-                        ))
+                            "You are currently on a Business/Edu-isolated workspace ({0}). To protect organization data, workspace isolation blocks simultaneous cross-model Arena runs. Switch to a personal profile to use AI Model Arena.", values: ["\(aiService.activeProfile?.localWorkspaceName ?? aiService.activeProfile?.name ?? "Business")"]))
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -133,7 +132,7 @@ public struct AIArenaSheet: View {
 
                         HStack {
                             if let tab = workspace.activeTab {
-                                Toggle(preferences.tr("Đính kèm file \(tab.title)", "Attach \(tab.title)"), isOn: $includeActiveFile)
+                                Toggle(preferences.tr("Đính kèm file \(tab.title)", "Attach {0}", values: ["\(tab.title)"]), isOn: $includeActiveFile)
                                     .font(.caption)
                             }
                             Spacer()
@@ -154,21 +153,21 @@ public struct AIArenaSheet: View {
                     GeometryReader { geo in
                         if geo.size.width >= 620 {
                             HStack(spacing: 10) {
-                                arenaCard(title: "Model A", accent: .blue, meta: leftMeta, text: leftText, running: leftRunning, palette: palette)
-                                arenaCard(title: "Model B", accent: .purple, meta: rightMeta, text: rightText, running: rightRunning, palette: palette)
+                                arenaCard(title: L10n.tr("Mô hình A", "Model A"), accent: .blue, meta: leftMeta, text: leftText, running: leftRunning, palette: palette)
+                                arenaCard(title: L10n.tr("Mô hình B", "Model B"), accent: .purple, meta: rightMeta, text: rightText, running: rightRunning, palette: palette)
                             }
                             .padding(10)
                         } else {
                             VStack(spacing: 10) {
-                                arenaCard(title: "Model A", accent: .blue, meta: leftMeta, text: leftText, running: leftRunning, palette: palette)
-                                arenaCard(title: "Model B", accent: .purple, meta: rightMeta, text: rightText, running: rightRunning, palette: palette)
+                                arenaCard(title: L10n.tr("Mô hình A", "Model A"), accent: .blue, meta: leftMeta, text: leftText, running: leftRunning, palette: palette)
+                                arenaCard(title: L10n.tr("Mô hình B", "Model B"), accent: .purple, meta: rightMeta, text: rightText, running: rightRunning, palette: palette)
                             }
                             .padding(10)
                         }
                     }
                 }
             }
-            .navigationTitle("AI Model Arena")
+            .navigationTitle(L10n.tr("AI Model Arena", "AI model comparison"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -255,7 +254,7 @@ public struct AIArenaSheet: View {
                 if !text.isEmpty && !running {
                     Button {
                         UIPasteboard.general.string = text
-                        noticeBanner = preferences.tr("Đã chọn & chép kết quả \(title)!", "Copied \(title) winner response!")
+                        noticeBanner = preferences.tr("Đã chọn & chép kết quả \(title)!", "Copied {0} winner response!", values: ["\(title)"])
                     } label: {
                         Text(preferences.tr("Chọn & Chép", "Pick & Copy"))
                             .font(.system(size: 10, weight: .bold))

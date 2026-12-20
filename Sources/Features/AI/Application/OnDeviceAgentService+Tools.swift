@@ -22,39 +22,52 @@ extension OnDeviceAgentService {
         diagnosticsSummary: String,
         aiService: AIAgentService
     ) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
+        if workspace.isScanningTree {
+            guard await workspace.waitForTree(), activeRunID == runID else { return (false, "Workspace changed.", []) }
+        }
         switch invocation.tool {
         case .listFiles:
             let subDir = Self.normalizeRelativePath(invocation.arguments["directory"] ?? "")
             if !subDir.isEmpty && subDir != "." && AgentContextSecretGuard.isSensitivePath(subDir) {
                 return (false, "Sensitive directory blocked by SecretGuard.", [])
             }
-            let all = workspace.flattenFiles(in: workspace.fileTree).map { workspace.relativePath(for: $0) }
-            let filtered = all.filter { rel in
-                !AgentContextSecretGuard.isSensitivePath(rel)
-                    && !Self.hasSymlinkInRelativeChain(rel, under: workspace.rootURL)
-                    && (subDir.isEmpty || subDir == "." || rel.hasPrefix(subDir + "/") || rel == subDir)
+            let urls = workspace.flattenFiles(in: workspace.fileTree)
+            let root = workspace.rootURL
+            let offset = max(0, Int(invocation.arguments["offset"] ?? "") ?? 0)
+            let limit = min(200, max(1, Int(invocation.arguments["limit"] ?? "") ?? 200))
+            let listing = Task.detached(priority: .userInitiated) {
+                var page: [String] = []
+                var skipped = 0
+                let all = WorkspaceManager.relativePaths(for: urls, under: root)
+                for path in all.sorted() {
+                    if Task.isCancelled { break }
+                    guard subDir.isEmpty || subDir == "." || path.hasPrefix(subDir + "/") || path == subDir,
+                          !AgentContextSecretGuard.isSensitivePath(path),
+                          !Self.hasSymlinkInRelativeChain(path, under: root) else { continue }
+                    if skipped < offset {
+                        skipped += 1
+                    } else if page.count == limit {
+                        page.append("... (next_offset=\(skipped + page.count))")
+                        break
+                    } else {
+                        page.append(path)
+                    }
+                }
+                return page
             }
-            let capped = Array(filtered.prefix(200))
-            let suffix = filtered.count > 200 ? "\n... (\(filtered.count - 200) more files)" : ""
-            return (true, capped.isEmpty ? "(no files found)" : capped.joined(separator: "\n") + suffix, [])
+            let page = await withTaskCancellationHandler(operation: {
+                await listing.value
+            }, onCancel: { listing.cancel() })
+            guard !Task.isCancelled, workspace.rootURL == root else { return (false, "Listing cancelled.", []) }
+            return (true, page.isEmpty ? "(no files found)" : page.joined(separator: "\n"), [])
 
         case .readFile:
             guard let rawPath = invocation.arguments["path"], let target = resolveSafeFile(rawPath, workspace: workspace) else {
                 return (false, "Invalid or restricted file path.", [])
             }
-            guard let text = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
-                return (false, "Could not read UTF-8 text file (missing, binary, or >512 KiB): \(target.rel)", [])
-            }
-            let allLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            let total = allLines.count
-            let start = max(1, Int(invocation.arguments["start_line"] ?? "1") ?? 1)
-            guard total > 0, start <= total else {
-                return (true, "File: \(target.rel) — reached EOF (requested line \(start), file has \(total) line(s)).", [])
-            }
-            let requestedEnd = Int(invocation.arguments["end_line"] ?? "") ?? min(total, start + 199)
-            let end = min(total, max(start, min(requestedEnd, start + 249)))
-            let slice = (start...end).map { ln in "\(ln): \(allLines[ln - 1])" }.joined(separator: "\n")
-            return (true, "File: \(target.rel) (lines \(start)-\(end) of \(total))\n\(slice)", [])
+            let start = Int(invocation.arguments["start_line"] ?? "") ?? 1
+            let result = await readAgentWindow(target, workspace, start, Int(invocation.arguments["end_line"] ?? ""), 200)
+            return (result.0, result.1, [])
 
         case .searchCode:
             let query = (invocation.arguments["query"] ?? invocation.arguments["pattern"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -68,67 +81,10 @@ extension OnDeviceAgentService {
             let contextLines = max(0, min(3, Int(invocation.arguments["context_lines"] ?? "0") ?? 0))
             let maxMatches = max(1, min(100, Int(invocation.arguments["max_matches"] ?? "60") ?? 60))
 
-            if useRegex || effectiveGlob != nil || contextLines > 0 {
-                let files = workspace.flattenFiles(in: workspace.fileTree)
-                var collected: [(path: String, content: String)] = []
-                collected.reserveCapacity(min(files.count, 250))
-                for fileURL in files {
-                    if Task.isCancelled || collected.count >= 250 { break }
-                    let rel = workspace.relativePath(for: fileURL)
-                    if !subDir.isEmpty && subDir != "." && !rel.hasPrefix(subDir + "/") && rel != subDir { continue }
-                    if let g = effectiveGlob, !AgentToolkitV3Core.matchGlob(rel, pattern: g) { continue }
-                    guard let safe = resolveSafeFile(rel, workspace: workspace),
-                          let text = readLiveText(url: safe.url, workspace: workspace, maxBytes: 256 * 1024) else {
-                        continue
-                    }
-                    collected.append((path: safe.rel, content: text))
-                }
-                let effectivePattern = useRegex ? query : NSRegularExpression.escapedPattern(for: query)
-                do {
-                    let hits = try AgentToolkitV3Core.grepRegex(
-                        files: collected,
-                        pattern: effectivePattern,
-                        glob: effectiveGlob,
-                        caseSensitive: caseSensitive,
-                        contextLines: contextLines,
-                        maxMatches: maxMatches
-                    )
-                    guard !hits.isEmpty else {
-                        return (true, "No matches for '\(query)' across \(collected.count) file(s).", [])
-                    }
-                    let formatted = hits.map { hit -> String in
-                        if contextLines > 0 && !hit.contextLines.isEmpty {
-                            let ctx = hit.contextLines.map { "  \(String($0.prefix(160)))" }.joined(separator: "\n")
-                            return "• \(hit.path):\(hit.line)\n\(ctx)"
-                        }
-                        return "\(hit.path):\(hit.line): \(String(hit.matchedLine.trimmingCharacters(in: .whitespaces).prefix(160)))"
-                    }.joined(separator: "\n")
-                    return (true, "Matched \(hits.count) hit(s) for '\(query)':\n\(formatted)", [])
-                } catch {
-                    return (false, "Invalid regex pattern '\(query)': \(error.localizedDescription)", [])
-                }
-            }
-
-            let needle = caseSensitive ? query : query.lowercased()
-            let files = workspace.flattenFiles(in: workspace.fileTree)
-            var hits: [String] = []
-            for fileURL in files {
-                let rel = workspace.relativePath(for: fileURL)
-                if AgentContextSecretGuard.isSensitivePath(rel) { continue }
-                if Self.hasSymlinkInRelativeChain(rel, under: workspace.rootURL) { continue }
-                if !subDir.isEmpty && subDir != "." && !rel.hasPrefix(subDir + "/") && rel != subDir { continue }
-                guard let content = readLiveText(url: fileURL, workspace: workspace, maxBytes: 256 * 1024) else { continue }
-                let lines = content.components(separatedBy: "\n")
-                for (idx, line) in lines.enumerated() {
-                    let haystack = caseSensitive ? line : line.lowercased()
-                    if haystack.contains(needle) {
-                        hits.append("\(rel):\(idx + 1): \(line.trimmingCharacters(in: .whitespaces).prefix(140))")
-                        if hits.count >= maxMatches { break }
-                    }
-                }
-                if hits.count >= maxMatches { break }
-            }
-            return (true, hits.isEmpty ? "No matches for '\(query)'." : hits.joined(separator: "\n"), [])
+            return await searchInBatches(workspace: workspace, runID: runID, query: query,
+                                         subDir: subDir, useRegex: useRegex, glob: effectiveGlob,
+                                         caseSensitive: caseSensitive, contextLines: contextLines,
+                                         maxMatches: maxMatches)
 
         case .semanticSearch:
             let query = (invocation.arguments["query"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -166,6 +122,18 @@ extension OnDeviceAgentService {
                 sections.append("Callers / References (\(callers.count)):\n" + callers.prefix(30).map { "- \($0)" }.joined(separator: "\n"))
             } else {
                 sections.append("Callers / References: none found.")
+            }
+            if !["false", "0"].contains(invocation.arguments["include_references"]?.lowercased() ?? "") {
+                let limit = min(24, max(1, Int(invocation.arguments["max_references"] ?? "") ?? 12))
+                let search = Task.detached(priority: .userInitiated) {
+                    index.referenceLocations(for: sym, limit: limit)
+                }
+                let locations = await withTaskCancellationHandler(operation: {
+                    await search.value
+                }, onCancel: { search.cancel() })
+                guard !Task.isCancelled else { return (false, "Search cancelled.", []) }
+                sections.append("Lexical sample across \(index.indexedFileCount) indexed files (case-sensitive, not verified calls):\n"
+                    + (locations.isEmpty ? "No matches in sample." : locations.joined(separator: "\n")))
             }
             return (true, sections.joined(separator: "\n\n"), [])
 
@@ -213,7 +181,7 @@ extension OnDeviceAgentService {
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
                 return (false, "Cannot edit read-only large file: \(target.rel)", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before patching \(target.rel).", [])
             }
             guard let original = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024) else {
@@ -245,7 +213,7 @@ extension OnDeviceAgentService {
                   !items.isEmpty else {
                 return (false, "Invalid 'edits' JSON array for multi_edit.", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before multi_edit.", [])
             }
             var originalByPath: [String: String?] = [:]
@@ -325,7 +293,7 @@ extension OnDeviceAgentService {
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
                 return (false, "Cannot overwrite read-only large file: \(target.rel)", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before writing \(target.rel).", [])
             }
             let newContent = invocation.arguments["content"] ?? invocation.rawBody
@@ -367,7 +335,7 @@ extension OnDeviceAgentService {
             guard !FileManager.default.fileExists(atPath: dst.url.path) else {
                 return (false, "Destination already exists: \(dst.rel)", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open tabs before moving \(src.rel).", [])
             }
             guard let existingText = TextFileTransaction.readSnapshot(at: src.url, maxBytes: 1024 * 1024) else {
@@ -399,7 +367,7 @@ extension OnDeviceAgentService {
             guard preType == UInt32(S_IFREG) else {
                 return (false, "Cannot delete non-regular file (symlink/special file): \(target.rel)", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before deleting \(target.rel).", [])
             }
             let inspection = Self.inspectExistingTextSnapshotForCheckpoint(
@@ -511,7 +479,7 @@ extension OnDeviceAgentService {
             guard theosService.isTheosWorkspace(projectRoot) else {
                 return (false, "Current workspace does not appear to be a Theos tweak project (missing Makefile / control / .x/.xm).", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open tabs before starting Theos build.", [])
             }
             let prevClean = theosService.cleanBuildOnServer
@@ -725,22 +693,8 @@ extension OnDeviceAgentService {
                     sections.append("=== \(parsed.path) ===\n[Error: Invalid or restricted file path]")
                     continue
                 }
-                guard let text = readLiveText(url: target.url, workspace: workspace, maxBytes: 512 * 1024) else {
-                    sections.append("=== \(target.rel) ===\n[Error: Could not read UTF-8 text file (missing, binary, or >512 KiB)]")
-                    continue
-                }
-                let allLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-                let total = allLines.count
-                let start = max(1, parsed.startLine ?? 1)
-                guard total > 0, start <= total else {
-                    sections.append("=== \(target.rel) ===\n(EOF: requested line \(start), file has \(total) line(s))")
-                    continue
-                }
-                let defaultEnd = min(total, start + maxLinesPerFile - 1)
-                let requestedEnd = parsed.endLine ?? defaultEnd
-                let end = min(total, max(start, min(requestedEnd, start + 249)))
-                let slice = (start...end).map { ln in "\(ln): \(allLines[ln - 1])" }.joined(separator: "\n")
-                sections.append("=== \(target.rel) (lines \(start)-\(end) of \(total)) ===\n\(slice)")
+                let result = await readAgentWindow(target, workspace, parsed.startLine ?? 1, parsed.endLine, maxLinesPerFile)
+                sections.append(result.1)
             }
             if specs.count > 5 {
                 sections.append("(Capped at 5 files per call; \(specs.count - 5) additional path(s) omitted.)")
@@ -755,7 +709,7 @@ extension OnDeviceAgentService {
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
                 return (false, "Cannot edit read-only large file: \(target.rel)", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before applying diff to \(target.rel).", [])
             }
             let diffText = invocation.arguments["diff"] ?? invocation.rawBody
@@ -795,7 +749,7 @@ extension OnDeviceAgentService {
             let effectiveGlob = (globArg?.isEmpty == false) ? globArg : nil
 
             if !dryRun {
-                guard workspace.saveAllTabs() else {
+                guard await workspace.saveAllTabsAsync() else {
                     return (false, "Could not save open editor tabs before batch_replace_in_project.", [])
                 }
             }
@@ -864,7 +818,7 @@ extension OnDeviceAgentService {
             guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else {
                 return (false, "Checkpoint rollback skipped: another workspace checkpoint operation is currently in progress.", [])
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Checkpoint rollback failed: could not save open editor tabs before restoring '\(targetCP.label)'.", [])
             }
             projectAgent.errorMessage = nil
@@ -1029,7 +983,7 @@ extension OnDeviceAgentService {
                 return (false, "Choice 'custom' requires a 'custom_content' argument.", [])
             }
 
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before resolving conflict in \(target.rel).", [])
             }
             guard let diskText = TextFileTransaction.readSnapshot(at: target.url, maxBytes: 1024 * 1024) else {
@@ -1149,6 +1103,12 @@ extension OnDeviceAgentService {
                 }
             }
 
+            if !explicitPath.isEmpty {
+                return (false, "Unsupported local test path. Use a standalone JS/SQL test or request the project command separately.", [])
+            }
+            if !explicitCmd.isEmpty && !sshService.isConnected {
+                return (false, "SSH unavailable. The requested command did not run. Do not substitute an unrelated local test.", [])
+            }
             // 2. SSH VPS test suite execution (pytest / npm test / swift test / cargo test / go test)
             let detectedCmd: String = {
                 if !explicitCmd.isEmpty { return explicitCmd }
@@ -1281,5 +1241,110 @@ extension OnDeviceAgentService {
                 return (false, "MCP tool '\(qName)' failed: \(error.localizedDescription)", [])
             }
         }
+    }
+
+    private func searchInBatches(
+        workspace: WorkspaceManager, runID: UUID, query: String, subDir: String,
+        useRegex: Bool, glob: String?, caseSensitive: Bool, contextLines: Int, maxMatches: Int
+    ) async -> (ok: Bool, output: String, mutatedPaths: [String]) {
+        let root = workspace.rootURL
+        let files = workspace.flattenFiles(in: workspace.fileTree)
+        let advanced = useRegex || glob != nil || contextLines > 0
+        let pattern = useRegex ? query : NSRegularExpression.escapedPattern(for: query)
+        let needle = caseSensitive ? query : query.lowercased()
+        let cancelled = (false, "Search cancelled.", [String]())
+        var index = 0
+        var scanned = 0
+        var hits: [String] = []
+        let limit = advanced ? 250 : files.count
+        repeat {
+            guard !Task.isCancelled, activeRunID == runID, workspace.rootURL == root else { return cancelled }
+            var candidates: [(path: String, url: URL, live: String?)] = []
+            let stop = min(files.count, index + 4)
+            while index < stop, scanned < limit {
+                let url = files[index]
+                index += 1
+                let rel = workspace.relativePath(for: url)
+                if !subDir.isEmpty && subDir != "." && !rel.hasPrefix(subDir + "/") && rel != subDir { continue }
+                if let glob, !AgentToolkitV3Core.matchGlob(rel, pattern: glob) { continue }
+                guard let safe = resolveSafeFile(rel, workspace: workspace) else { continue }
+                let tab = workspace.openTabs.first { $0.fileURL.standardizedFileURL == safe.url.standardizedFileURL }
+                candidates.append((safe.rel, safe.url, tab?.isReadOnlyLargeFile == true ? nil : tab?.content))
+                scanned += 1
+            }
+            let remaining = maxMatches - hits.count
+            let worker = Task.detached(priority: .userInitiated) { [candidates] () throws -> [String] in
+                var batch: [(path: String, content: String)] = []
+                var streamed = [String]()
+                for candidate in candidates {
+                    try Task.checkCancellation()
+                    guard let text = candidate.live ?? TextFileTransaction.readSnapshot(at: candidate.url, maxBytes: 2 * 1024 * 1024),
+                          text.utf8.count <= 2 * 1024 * 1024 else {
+                        let extra = try LargeSourceIndex.search(candidate.url, live: candidate.live, path: candidate.path,
+                                                               pattern: useRegex ? pattern : query, regex: useRegex,
+                                                               sensitive: caseSensitive, limit: remaining - streamed.count)
+                        streamed += extra
+                        if streamed.count >= remaining { return streamed }
+                        continue
+                    }
+                    batch.append((candidate.path, text))
+                }
+                if advanced {
+                    let matches = try AgentToolkitV3Core.grepRegex(
+                        files: batch, pattern: pattern, glob: glob, caseSensitive: caseSensitive,
+                        contextLines: contextLines, maxMatches: remaining - streamed.count)
+                    return streamed + matches.map { hit -> String in
+                        if contextLines > 0 && !hit.contextLines.isEmpty {
+                            let ctx = hit.contextLines.map { "  \(String($0.prefix(160)))" }.joined(separator: "\n")
+                            return "• \(hit.path):\(hit.line)\n\(ctx)"
+                        }
+                        return "\(hit.path):\(hit.line): \(String(hit.matchedLine.trimmingCharacters(in: .whitespaces).prefix(160)))"
+                    }
+                }
+                var lines = streamed
+                for file in batch {
+                    try Task.checkCancellation()
+                    for (idx, line) in file.content.components(separatedBy: "\n").enumerated() {
+                        if (caseSensitive ? line : line.lowercased()).contains(needle) {
+                            lines.append("\(file.path):\(idx + 1): \(line.trimmingCharacters(in: .whitespaces).prefix(140))")
+                            if lines.count == remaining { return lines }
+                        }
+                    }
+                }
+                return lines
+            }
+            do {
+                let result = try await withTaskCancellationHandler(operation: {
+                    try await worker.value
+                }, onCancel: { worker.cancel() })
+                guard !Task.isCancelled, activeRunID == runID, workspace.rootURL == root else { return cancelled }
+                hits.append(contentsOf: result)
+            } catch is CancellationError { return cancelled }
+            catch { return (false, "Invalid regex pattern '\(query)': \(error.localizedDescription)", []) }
+        } while index < files.count && scanned < limit && hits.count < maxMatches
+        if !advanced { return (true, hits.isEmpty ? "No matches for '\(query)'." : hits.joined(separator: "\n"), []) }
+        guard !hits.isEmpty else { return (true, "No matches for '\(query)' across \(scanned) file(s).", []) }
+        return (true, "Matched \(hits.count) hit(s) for '\(query)':\n\(hits.joined(separator: "\n"))", [])
+    }
+}
+
+
+extension OnDeviceAgentService {
+    private func readAgentWindow(_ target: (rel: String, url: URL), _ workspace: WorkspaceManager,
+                                 _ first: Int, _ last: Int?, _ count: Int) async -> (Bool, String) {
+        let root = workspace.rootURL
+        let tab = workspace.openTabs.first { WorkspaceManager.canonicalPath($0.fileURL) == WorkspaceManager.canonicalPath(target.url) }
+        let buffer = tab?.isReadOnlyLargeFile == true ? nil : tab?.content
+        let job = Task.detached(priority: .userInitiated) { () -> (Bool, String) in
+            do {
+                let body = try AgentLineWindow.read(target.url, buffer, first, last, count)
+                return (true, "File: \(target.rel)\n\(body)")
+            } catch {
+                return (false, "\(target.rel): \(error.localizedDescription)")
+            }
+        }
+        let result = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+        guard !Task.isCancelled, workspace.rootURL == root else { return (false, "Workspace changed or cancelled.") }
+        return result
     }
 }

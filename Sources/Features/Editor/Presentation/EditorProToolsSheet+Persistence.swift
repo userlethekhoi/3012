@@ -33,7 +33,7 @@ extension EditorProToolsSheet {
         bookmarks.insert(item, at: 0)
         newBookmarkLabel = ""
         saveBookmarksForCurrentWorkspace()
-        actionNotice = preferences.tr("Đã ghim dấu trang tại \(filePath):\(line)", "Pinned bookmark at \(filePath):\(line)")
+        actionNotice = preferences.tr("Đã ghim dấu trang tại \(filePath):\(line)", "Pinned bookmark at {0}:{1}", values: ["\(filePath)", "\(line)"])
     }
 
     func removeBookmark(id: UUID) {
@@ -49,7 +49,7 @@ extension EditorProToolsSheet {
             !appInteractions.isLocked() && WorkspaceManager.canonicalPath(workspace.rootURL) == source.root
         }) { count in
             if showNotice {
-                actionNotice = preferences.tr("Đã quét lại \(count) mục TODO/FIXME.", "Rescanned \(count) annotations.")
+                actionNotice = preferences.tr("Đã quét lại \(count) mục TODO/FIXME.", "Rescanned {0} annotations.", values: ["\(count)"])
             }
         }
     }
@@ -75,7 +75,8 @@ extension EditorProToolsSheet {
         }
         let ns = currentTab.content as NSString
         guard literal.utf16Range.location >= 0,
-              literal.utf16Range.location + literal.utf16Range.length <= ns.length else {
+              literal.utf16Range.location <= ns.length, literal.utf16Range.length >= 0,
+              literal.utf16Range.length <= ns.length - literal.utf16Range.location else {
             return
         }
         let currentSlice = ns.substring(with: literal.utf16Range)
@@ -89,8 +90,7 @@ extension EditorProToolsSheet {
         }
         actionNotice = preferences.tr(
             "Đã đổi \(literal.rawText) → \(newHex) (L\(literal.lineNumber))",
-            "Updated \(literal.rawText) → \(newHex) (L\(literal.lineNumber))"
-        )
+            "Updated {0} → {1} (L{2})", values: ["\(literal.rawText)", "\(newHex)", "\(literal.lineNumber)"])
     }
 
     private func resolveInlineImageURL(
@@ -241,10 +241,10 @@ extension EditorProToolsSheet {
         }
 
         if outcome.requestedSave {
-            if workspace.saveActiveTab() {
-                actionNotice = preferences.tr("Vim :w — Đã lưu file đang mở.", "Vim :w — Saved active file.")
-            } else {
-                errorNotice = workspace.saveErrorMessage ?? preferences.tr("Không thể lưu file.", "Could not save file.")
+            if let target = workspace.activeTab {
+                workspace.requestEditorSave(target, completed: { _ in
+                    actionNotice = preferences.tr("Vim :w — Đã lưu file đang mở.", "Vim :w — Saved active file.")
+                })
             }
         }
     }

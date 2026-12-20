@@ -11,12 +11,12 @@ extension DevOpsCloudStudioSheet {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("Cloud Provider", selection: $cloudProvider) {
+                    Picker(L10n.tr("Nhà cung cấp đám mây", "Cloud Provider"), selection: $cloudProvider) {
                         ForEach(CloudDeployProvider.allCases) { provider in
                             Text(provider == .cloudflarePages ? "Cloudflare" : provider.displayName).tag(provider)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
 
                     Text("HTTPS API: \(cloudProvider.allowedAPIHost)")
                         .font(.system(size: 11.5, design: .monospaced))
@@ -244,8 +244,7 @@ extension DevOpsCloudStudioSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã lưu thông tin bảo mật \(cloudProvider.displayName) trong Keychain.",
-            "Saved \(cloudProvider.displayName) secrets in Keychain."
-        )
+            "Saved {0} secrets in Keychain.", values: ["\(cloudProvider.displayName)"])
     }
 
     private func clearCloudSecretsFromKeychain() {
@@ -287,8 +286,7 @@ extension DevOpsCloudStudioSheet {
                 userInfo: [
                     NSLocalizedDescriptionKey: L10n.tr(
                         "Tên miền '\(initialHost)' phân giải về IP không công khai (bị chặn bởi SSRF DNS Guard).",
-                        "Host '\(initialHost)' resolved to a non-public IP address (blocked by SSRF DNS Guard)."
-                    )
+                        "Host '{0}' resolved to a non-public IP address (blocked by SSRF DNS Guard).", values: ["\(initialHost)"])
                 ]
             )
         }
@@ -370,8 +368,7 @@ extension DevOpsCloudStudioSheet {
                 userInfo: [
                     NSLocalizedDescriptionKey: L10n.tr(
                         "Đã chặn kết nối tới địa chỉ IP không công khai hoặc chưa xác minh (\(blockedTarget)).",
-                        "Blocked connection to non-public or unverified peer IP (\(blockedTarget))."
-                    )
+                        "Blocked connection to non-public or unverified peer IP ({0}).", values: ["\(blockedTarget)"])
                 ]
             )
         }
@@ -394,8 +391,7 @@ extension DevOpsCloudStudioSheet {
         ) else {
             errorNotice = L10n.tr(
                 "Thiếu hoặc sai định dạng Token / Project ID\(provider.requiresAccountID ? " / Account ID" : "").",
-                "Missing or invalid Token / Project ID\(provider.requiresAccountID ? " / Account ID" : "")."
-            )
+                "Missing or invalid Token / Project ID{0}.", values: ["\(provider.requiresAccountID ? " / Account ID" : "")"])
             return
         }
 
@@ -421,8 +417,7 @@ extension DevOpsCloudStudioSheet {
                 cloudDeployments = records
                 actionNotice = L10n.tr(
                     "Đã tải \(records.count) bản deploy từ \(provider.displayName).",
-                    "Loaded \(records.count) deployment(s) from \(provider.displayName)."
-                )
+                    "Loaded {0} deployment(s) from {1}.", values: ["\(records.count)", "\(provider.displayName)"])
             } catch {
                 guard !Task.isCancelled, runID == cloudRunID, capturedRoot == workspace.rootURL.standardizedFileURL else { return }
                 cloudTask = nil
@@ -454,8 +449,7 @@ extension DevOpsCloudStudioSheet {
                 if (200...299).contains(status) {
                     actionNotice = L10n.tr(
                         "Đã kích hoạt deploy \(provider.displayName) (HTTP \(status)).",
-                        "Triggered \(provider.displayName) deploy (HTTP \(status))."
-                    )
+                        "Triggered {0} deploy (HTTP {1}).", values: ["\(provider.displayName)", "\(status)"])
                 } else {
                     errorNotice = "Deploy trigger failed: HTTP \(status)"
                 }

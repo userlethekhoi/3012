@@ -94,7 +94,8 @@ public final class GitService: ObservableObject {
 
     nonisolated func performBoundedGitHubDownloadToTempFile(
         _ request: URLRequest,
-        maxBytes: Int64 = 150 * 1024 * 1024
+        maxBytes: Int64 = 150 * 1024 * 1024,
+        progress: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> (URL?, URLResponse) {
         let session = archiveSessionBox.getOrCreate()
         let taskDelegate = GitHubRedirectSanitizerDelegate()
@@ -151,6 +152,11 @@ public final class GitService: ObservableObject {
                 }
                 chunk.append(byte)
                 totalWritten += 1
+                if totalWritten % 1048576 == 0, let progress {
+                    let total = response.expectedContentLength
+                    let suffix = total > 0 ? " (\(min(100, totalWritten * 100 / total))%)" : ""
+                    await progress("↓ \(totalWritten / 1048576) MiB\(suffix)")
+                }
                 if chunk.count >= 65_536 {
                     try Task.checkCancellation()
                     try handle.write(contentsOf: chunk)
@@ -474,8 +480,7 @@ public final class GitService: ObservableObject {
         let overflow = findings.count > 5 ? " (+\(findings.count - 5))" : ""
         return L10n.tr(
             "Đã chặn \(actionVi) vì phát hiện \(findings.count) secret tiềm ẩn: \(preview)\(overflow)",
-            "\(actionEn) blocked — detected \(findings.count) potential secret(s): \(preview)\(overflow)"
-        )
+            "{0} blocked — detected {1} potential secret(s): {2}{3}", values: ["\(actionEn)", "\(findings.count)", "\(preview)", "\(overflow)"])
     }
 
     @discardableResult

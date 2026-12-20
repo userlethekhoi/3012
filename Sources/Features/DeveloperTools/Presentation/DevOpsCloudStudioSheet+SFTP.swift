@@ -16,13 +16,13 @@ extension DevOpsCloudStudioSheet {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label(
-                            L10n.tr("Workspace cục bộ (\(localWorkspaceFiles.count))", "Local Workspace (\(localWorkspaceFiles.count))"),
+                            L10n.tr("Workspace cục bộ (\(localWorkspaceFiles.count))", "Local Workspace ({0})", values: ["\(localWorkspaceFiles.count)"]),
                             systemImage: "folder.fill"
                         )
                         .font(.system(size: 13, weight: .bold))
                         Spacer()
                         if excludedSecretCount > 0 {
-                            Label("\(excludedSecretCount) hidden", systemImage: "lock.shield.fill")
+                            Label(L10n.tr("Đã ẩn \(excludedSecretCount)", "{0} hidden", values: ["\(excludedSecretCount)"]), systemImage: "lock.shield.fill")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(.orange)
                         }
@@ -125,7 +125,7 @@ extension DevOpsCloudStudioSheet {
                 // Visual 3x3 chmod Editor
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("Visual chmod", systemImage: "lock.shield.fill")
+                        Label(L10n.tr("Chỉnh quyền chmod", "Visual chmod"), systemImage: "lock.shield.fill")
                             .font(.system(size: 13.5, weight: .bold))
                         Spacer()
                         Text("\(chmodPerms.octalString)  (\(chmodPerms.symbolicString))")
@@ -140,9 +140,9 @@ extension DevOpsCloudStudioSheet {
                         .textFieldStyle(.roundedBorder)
 
                     VStack(spacing: 6) {
-                        chmodMatrixRow(title: "Owner", r: $chmodPerms.ownerR, w: $chmodPerms.ownerW, x: $chmodPerms.ownerX)
-                        chmodMatrixRow(title: "Group", r: $chmodPerms.groupR, w: $chmodPerms.groupW, x: $chmodPerms.groupX)
-                        chmodMatrixRow(title: "Other", r: $chmodPerms.otherR, w: $chmodPerms.otherW, x: $chmodPerms.otherX)
+                        chmodMatrixRow(title: L10n.tr("Chủ sở hữu", "Owner"), r: $chmodPerms.ownerR, w: $chmodPerms.ownerW, x: $chmodPerms.ownerX)
+                        chmodMatrixRow(title: L10n.tr("Nhóm", "Group"), r: $chmodPerms.groupR, w: $chmodPerms.groupW, x: $chmodPerms.groupX)
+                        chmodMatrixRow(title: L10n.tr("Khác", "Other"), r: $chmodPerms.otherR, w: $chmodPerms.otherW, x: $chmodPerms.otherX)
                     }
 
                     HStack {
@@ -158,7 +158,7 @@ extension DevOpsCloudStudioSheet {
                             }
                             requestConfirmation(.sftpChmod(remotePath: target, octal: chmodPerms.octalString))
                         } label: {
-                            Label(L10n.tr("Áp dụng chmod \(chmodPerms.octalString)", "Apply chmod \(chmodPerms.octalString)"), systemImage: "checkmark.circle.fill")
+                            Label(L10n.tr("Áp dụng chmod \(chmodPerms.octalString)", "Apply chmod {0}", values: ["\(chmodPerms.octalString)"]), systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -175,12 +175,12 @@ extension DevOpsCloudStudioSheet {
                         .font(.system(size: 13.5, weight: .bold))
 
                     HStack(spacing: 8) {
-                        TextField("Alias", text: $pjAlias)
+                        TextField(L10n.tr("Bí danh", "Alias"), text: $pjAlias)
                             .font(.system(size: 12, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                             .textFieldStyle(.roundedBorder)
-                        TextField("Target User", text: $pjUser)
+                        TextField(L10n.tr("Người dùng đích", "Target User"), text: $pjUser)
                             .font(.system(size: 12, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
@@ -188,7 +188,7 @@ extension DevOpsCloudStudioSheet {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("Target Host", text: $pjHost)
+                        TextField(L10n.tr("Máy đích", "Target Host"), text: $pjHost)
                             .font(.system(size: 12, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
@@ -201,12 +201,12 @@ extension DevOpsCloudStudioSheet {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("Jump User", text: $pjJumpUser)
+                        TextField(L10n.tr("Người dùng trung gian", "Jump User"), text: $pjJumpUser)
                             .font(.system(size: 12, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                             .textFieldStyle(.roundedBorder)
-                        TextField("Jump Host", text: $pjJumpHost)
+                        TextField(L10n.tr("Máy trung gian", "Jump Host"), text: $pjJumpHost)
                             .font(.system(size: 12, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
@@ -218,7 +218,7 @@ extension DevOpsCloudStudioSheet {
                             .frame(width: 64)
                     }
 
-                    TextField("IdentityFile (optional, e.g. ~/.ssh/id_ed25519)", text: $pjIdentityFile)
+                    TextField(L10n.tr("Tệp khóa (tùy chọn, ví dụ ~/.ssh/id_ed25519)", "IdentityFile (optional, e.g. ~/.ssh/id_ed25519)"), text: $pjIdentityFile)
                         .font(.system(size: 12, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
@@ -391,8 +391,7 @@ extension DevOpsCloudStudioSheet {
             sftpEntries = SFTPDualPaneCore.parseLsLongOutput(output)
             actionNotice = L10n.tr(
                 "Đã tải \(sftpEntries.count) mục trong \(normalized).",
-                "Loaded \(sftpEntries.count) item(s) in \(normalized)."
-            )
+                "Loaded {0} item(s) in {1}.", values: ["\(sftpEntries.count)", "\(normalized)"])
         }
     }
 
@@ -424,7 +423,7 @@ extension DevOpsCloudStudioSheet {
                 errorNotice = output
                 return
             }
-            actionNotice = L10n.tr("Đã áp dụng chmod \(octal) cho \(remotePath).", "Applied chmod \(octal) to \(remotePath).")
+            actionNotice = L10n.tr("Đã áp dụng chmod \(octal) cho \(remotePath).", "Applied chmod {0} to {1}.", values: ["\(octal)", "\(remotePath)"])
             listRemoteSFTPDirectory(at: sftpLoadedPath)
         }
     }

@@ -49,11 +49,22 @@ extension SwiftTermTerminalContainer.Coordinator {
     }
 
     @MainActor
+    func isAllowedLocalPath(_ url: URL, allowRoot: Bool) -> Bool {
+        if isWithinWorkspace(url, allowRoot: allowRoot) {
+            return true
+        }
+        return mountedFolderStore.containingMount(for: url, allowRoot: allowRoot) != nil
+    }
+
+    @MainActor
     func resolvePath(_ raw: String, cwd: URL) -> URL {
         let clean = TerminalCommandParser.stripQuotes(raw).replacingOccurrences(of: "\\", with: "/")
         if clean == "~" { return parent.workspace.rootURL }
         if clean.hasPrefix("~/") {
             return parent.workspace.rootURL.appendingPathComponent(String(clean.dropFirst(2))).standardizedFileURL
+        }
+        if clean.hasPrefix("@"), let mounted = mountedFolderStore.resolveAlias(clean) {
+            return mounted
         }
         if clean.hasPrefix("/") {
             return URL(fileURLWithPath: clean).standardizedFileURL
@@ -63,6 +74,20 @@ extension SwiftTermTerminalContainer.Coordinator {
 
     @MainActor
     func workspaceRelativeLabel(_ url: URL) -> String {
+        if let mount = mountedFolderStore.containingMount(for: url, allowRoot: true),
+           let mountRoot = mountedFolderStore.resolvedURL(for: mount.id) {
+            let canonURL = WorkspaceManager.canonicalPath(url)
+            let canonMount = WorkspaceManager.canonicalPath(mountRoot)
+            if canonURL == canonMount {
+                return "@\(mount.alias)"
+            }
+            let prefix = canonMount.hasSuffix("/") ? canonMount : (canonMount + "/")
+            if canonURL.hasPrefix(prefix) {
+                let rel = String(canonURL.dropFirst(prefix.count))
+                return "@\(mount.alias)/\(rel)"
+            }
+            return "@\(mount.alias)"
+        }
         if WorkspaceManager.canonicalPath(url) == WorkspaceManager.canonicalPath(parent.workspace.rootURL) {
             return "Workspace"
         }

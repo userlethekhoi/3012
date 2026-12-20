@@ -252,7 +252,16 @@ public struct BottomConsolePreviewPanel: View {
     var onClose: () -> Void
 
     @State private var selectedPreviewPort: UInt16? = nil
+    @Environment(\.accessibilityReduceMotion) private var reducePanelMotion
+    @State private var editingStandardInput = false
     @State private var viewportPreset: WebViewportPreset = .auto
+    @State private var showPythonPackages = false
+    @State private var packagePrompt = false
+    @State private var packageRunning = false
+    @State private var packageMessage = ""
+    @State private var packageEpoch: UInt64 = 0
+    @State private var packageRoot: URL?
+    @State private var packageHost = ""
     @State private var showWebConsoleDrawer: Bool = false
     @State private var webDevToolsTab: WebDevToolsTab = .console
     @State private var webConsoleLogs: [WebDevToolsLogEntry] = []
@@ -311,7 +320,7 @@ public struct BottomConsolePreviewPanel: View {
         case .livePreview, .terminal:
             return true
         case .output:
-            return runner.canStopExecution || !runner.consoleOutput.isEmpty
+            return true
         case .problems:
             return false
         }
@@ -324,36 +333,45 @@ public struct BottomConsolePreviewPanel: View {
         VStack(spacing: 0) {
             // Row 1: Full-width scrollable tab strip + fixed right resize & close buttons
             HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(BottomPanelTab.allCases) { tab in
-                            Button {
-                                selectedTab = tab
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if tab == .livePreview && liveServer.isRunning {
-                                        Circle().fill(Color.green).frame(width: 6, height: 6)
-                                    } else if tab == .terminal && sshService.isConnected {
-                                        Circle().fill(palette.isDark ? Color.cyan : Color.blue).frame(width: 6, height: 6)
-                                    } else if tab == .problems && !intelligence.diagnostics.isEmpty {
-                                        Circle()
-                                            .fill(intelligence.errorCount > 0 ? Color.red : Color.orange)
-                                            .frame(width: 6, height: 6)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(BottomPanelTab.allCases) { tab in
+                                Button {
+                                    selectedTab = tab
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if tab == .livePreview && liveServer.isRunning {
+                                            Circle().fill(Color.green).frame(width: 6, height: 6)
+                                        } else if tab == .terminal && sshService.isConnected {
+                                            Circle().fill(palette.isDark ? Color.cyan : Color.blue).frame(width: 6, height: 6)
+                                        } else if tab == .problems && !intelligence.diagnostics.isEmpty {
+                                            Circle()
+                                                .fill(intelligence.errorCount > 0 ? Color.red : Color.orange)
+                                                .frame(width: 6, height: 6)
+                                        }
+                                        Text(tabLabel(tab))
+                                            .font(.system(size: 14, weight: selectedTab == tab ? .semibold : .regular))
+                                            .lineLimit(1)
                                     }
-                                    Text(tabLabel(tab))
-                                        .font(.system(size: 11.5, weight: selectedTab == tab ? .bold : .medium))
-                                        .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 44).contentShape(Rectangle())
+                                    .foregroundColor(Color(hex: palette.foreground).opacity(selectedTab == tab ? 1 : 0.68))
+                                    .overlay(alignment: .bottom) {
+                                        if selectedTab == tab {
+                                            Capsule().fill(Color(hex: palette.accent)).frame(height: 2)
+                                        }
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(selectedTab == tab ? Color(hex: palette.currentLineBackground) : Color.clear)
-                                .foregroundColor(selectedTab == tab ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
-                                .cornerRadius(6)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .buttonStyle(.plain)
+                                .id(tab)
+                                .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
                         }
                     }
+                    .onAppear { proxy.scrollTo(selectedTab, anchor: .center) }
+                    .onChange(of: selectedTab) { value in proxy.scrollTo(value, anchor: .center) }
                 }
 
                 // Cycle 3 Detent Sizes (Compact -> Half -> Full)
@@ -365,9 +383,10 @@ public struct BottomConsolePreviewPanel: View {
                     Image(systemName: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("Đổi chiều cao bảng", "Resize panel", zh: "调整面板高度", ja: "パネルの高さを変更", ko: "패널 높이 변경", ru: "Изменить высоту панели", es: "Cambiar altura del panel"))
 
                 Button {
                     onClose()
@@ -375,12 +394,12 @@ public struct BottomConsolePreviewPanel: View {
                     Image(systemName: "chevron.down.circle.fill")
                         .font(.system(size: 15))
                         .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("Đóng", "Close"))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
             .background(Color(hex: palette.headerBackground))
 
             // Row 2: Compact horizontally scrollable contextual toolbar for the active tab
@@ -392,49 +411,50 @@ public struct BottomConsolePreviewPanel: View {
                         if selectedTab == .livePreview {
                             // Web F12 Console Toggle
                             Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
+                                withAnimation(reducePanelMotion ? nil : .easeInOut(duration: 0.18)) {
+                                    if !showWebConsoleDrawer && detent == .compact { detent = .half }
                                     showWebConsoleDrawer.toggle()
                                 }
                             } label: {
                                 HStack(spacing: 3) {
-                                    Image(systemName: "ladybug")
-                                        .font(.system(size: 11, weight: .semibold))
+                                    Image(systemName: "ant")
+                                        .font(.system(size: 13, weight: .semibold))
                                     Text("F12")
-                                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                                     if hasWebDevToolsErrors {
                                         Circle().fill(Color.red).frame(width: 5, height: 5)
                                     }
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(showWebConsoleDrawer ? Color(hex: palette.accent) : Color(hex: palette.currentLineBackground))
-                                .foregroundColor(showWebConsoleDrawer ? .white : Color(hex: palette.foreground))
-                                .cornerRadius(6)
+                                .frame(minHeight: 40).contentShape(Rectangle())
+                                .background(showWebConsoleDrawer ? Color(hex: palette.foreground) : Color.clear)
+                                .foregroundColor(Color(hex: showWebConsoleDrawer ? palette.editorBackground : palette.foreground))
+                                .cornerRadius(10)
                             }
                             .buttonStyle(.plain)
 
                             if !sshService.activeTunnels.isEmpty {
                                 Menu {
-                                    Button("Local Live Server (:\(liveServer.port))") {
+                                    Button(L10n.tr("Live Server trên máy (:\(liveServer.port))", "Local Live Server (:{0})", values: ["\(liveServer.port)"])) {
                                         selectedPreviewPort = nil
                                     }
                                     ForEach(sshService.activeTunnels) { t in
-                                        Button("SSH Tunnel localhost:\(t.localPort)") {
+                                        Button(L10n.tr("Đường hầm SSH localhost:\(t.localPort)", "SSH Tunnel localhost:{0}", values: ["\(t.localPort)"])) {
                                             selectedPreviewPort = t.localPort
                                         }
                                     }
                                 } label: {
                                     HStack(spacing: 3) {
                                         Image(systemName: "network")
-                                            .font(.system(size: 11, weight: .bold))
+                                            .font(.system(size: 13, weight: .bold))
                                         Text(selectedPreviewPort.map { ":\($0)" } ?? "Tunnels")
-                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     }
                                     .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
+                                    .frame(minHeight: 40).contentShape(Rectangle())
                                     .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(palette.isDark ? .cyan : .blue)
-                                    .cornerRadius(6)
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(10)
                                 }
                             }
 
@@ -452,17 +472,17 @@ public struct BottomConsolePreviewPanel: View {
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: liveServer.isShareLinkEnabled ? "dot.radiowaves.left.and.right" : "link.badge.plus")
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: 13, weight: .semibold))
                                     Text(liveServer.isShareLinkEnabled
-                                         ? (preferences.tr("Share", "Share") + " (\(liveServer.sharedViewerCount))")
-                                         : preferences.tr("Share", "Share"))
-                                        .font(.system(size: 10.5, weight: .bold))
+                                         ? (L10n.tr("Chia sẻ", "Share", zh: "共享", ja: "共有", ko: "공유", ru: "Поделиться", es: "Compartir") + " (\(liveServer.sharedViewerCount))")
+                                         : L10n.tr("Chia sẻ", "Share", zh: "共享", ja: "共有", ko: "공유", ru: "Поделиться", es: "Compartir"))
+                                        .font(.system(size: 13, weight: .bold))
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(liveServer.isShareLinkEnabled ? Color.green.opacity(0.85) : Color(hex: palette.currentLineBackground))
-                                .foregroundColor(liveServer.isShareLinkEnabled ? .black : Color(hex: palette.foreground))
-                                .cornerRadius(6)
+                                .frame(minHeight: 40).contentShape(Rectangle())
+                                .background(liveServer.isShareLinkEnabled ? Color(hex: palette.currentLineBackground) : Color.clear)
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .cornerRadius(10)
                             }
                             .buttonStyle(.plain)
 
@@ -470,12 +490,11 @@ public struct BottomConsolePreviewPanel: View {
                                 openCurrentPreviewInSafari()
                             } label: {
                                 Label("Safari", systemImage: "safari.fill")
-                                    .font(.system(size: 11, weight: .bold))
+                                    .font(.system(size: 13, weight: .bold))
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.blue.opacity(0.85))
-                                    .foregroundColor(.white)
-                                    .cornerRadius(6)
+                                    .frame(minHeight: 40).contentShape(Rectangle())
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(10)
                             }
                             .buttonStyle(.plain)
                         } else if selectedTab == .terminal {
@@ -489,14 +508,12 @@ public struct BottomConsolePreviewPanel: View {
                                     Text(sshService.isConnected
                                          ? "VPS: \(sshService.connectedProfile?.host ?? "SSH")"
                                          : preferences.tr("Gắn VPS SSH", "Attach VPS SSH"))
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .lineLimit(1)
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                        .lineLimit(1).truncationMode(.middle).frame(maxWidth: 190)
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(sshService.isConnected ? Color.green.opacity(0.18) : Color.orange.opacity(0.16))
-                                .foregroundColor(sshService.isConnected ? .green : .orange)
-                                .cornerRadius(6)
+                                .frame(minHeight: 36).contentShape(Rectangle())
+                                .foregroundColor(Color(hex: palette.foreground))
                             }
                             .buttonStyle(.plain)
 
@@ -551,15 +568,13 @@ public struct BottomConsolePreviewPanel: View {
                                 } label: {
                                     HStack(spacing: 3) {
                                         Image(systemName: "hammer.fill")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 13, weight: .semibold))
                                         Text("make")
-                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .font(.system(size: 13, weight: .bold, design: .monospaced))
                                     }
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.green.opacity(0.16))
-                                    .foregroundColor(.green)
-                                    .cornerRadius(6)
+                                    .frame(minHeight: 36).contentShape(Rectangle())
+                                .foregroundColor(Color(hex: palette.foreground))
                                 }
                             }
 
@@ -573,13 +588,11 @@ public struct BottomConsolePreviewPanel: View {
                                     Text(daemonService.keepTerminalAliveInBackground
                                          ? preferences.tr("Keep-Alive: ON", "Keep-Alive: ON")
                                          : preferences.tr("Keep-Alive: OFF", "Keep-Alive: OFF"))
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(daemonService.isKeepAliveActive ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                                .foregroundColor(daemonService.isKeepAliveActive ? .green : Color(hex: palette.gutterForeground))
-                                .cornerRadius(6)
+                                .frame(minHeight: 36).contentShape(Rectangle())
+                                .foregroundColor(Color(hex: palette.foreground))
                             }
                             .buttonStyle(.plain)
 
@@ -588,28 +601,44 @@ public struct BottomConsolePreviewPanel: View {
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "paperplane.circle.fill")
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: 13, weight: .semibold))
                                     Text(preferences.tr("Treo Bot", "Daemons") + " (\(daemonService.runningJobsCount))")
-                                        .font(.system(size: 10, weight: .bold))
+                                        .font(.system(size: 13, weight: .bold))
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color(hex: palette.accent).opacity(0.2))
-                                .foregroundColor(Color(hex: palette.accent))
-                                .cornerRadius(6)
+                                .frame(minHeight: 36).contentShape(Rectangle())
+                                .foregroundColor(Color(hex: palette.foreground))
                             }
                             .buttonStyle(.plain)
                         } else if selectedTab == .output {
+                            if !runner.isRunning && workspace.activeTab?.language == .python {
+                                Button {
+                                    if sshService.isConnected { showPythonPackages = true }
+                                    else { onOpenSSHQuickSheet() }
+                                } label: {
+                                    Label("pip", systemImage: "shippingbox").font(.subheadline.weight(.medium)).frame(minHeight: 44)
+                                }
+                            }
+                            if runner.isRunning {
+                                ProgressView().scaleEffect(0.8)
+                            }
+                            Button { editingStandardInput = true } label: {
+                                Label("stdin", systemImage: runner.stdinInput.isEmpty ? "keyboard" : "keyboard.badge.ellipsis")
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .frame(minHeight: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(L10n.tr("Dữ liệu đầu vào", "Standard input", zh: "标准输入", ja: "標準入力", ko: "표준 입력", ru: "Стандартный ввод", es: "Entrada estándar"))
                             if runner.canStopExecution {
                                 Button { runner.stopExecution() } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "stop.fill")
-                                            .font(.system(size: 10, weight: .bold))
-                                        Text(runner.isStopping ? "Stopping…" : runner.stopActionTitle)
-                                            .font(.system(size: 10.5, weight: .bold))
+                                            .font(.system(size: 13, weight: .bold))
+                                        Text(runner.isStopping ? L10n.tr("Đang dừng…", "Stopping…", zh: "正在停止…", ja: "停止中…", ko: "중지 중…", ru: "Остановка…", es: "Deteniendo…") : runner.stopActionTitle)
+                                            .font(.system(size: 13, weight: .bold))
                                     }
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
+                                    .frame(minHeight: 36)
                                     .background(Color.red.opacity(0.18))
                                     .foregroundColor(.red)
                                     .cornerRadius(6)
@@ -622,12 +651,12 @@ public struct BottomConsolePreviewPanel: View {
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "trash")
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .font(.system(size: 13, weight: .semibold))
                                         Text(preferences.tr("Xóa log", "Clear"))
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .font(.system(size: 13, weight: .semibold))
                                     }
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
+                                    .frame(minHeight: 36)
                                     .background(Color(hex: palette.currentLineBackground))
                                     .foregroundColor(Color(hex: palette.gutterForeground))
                                     .cornerRadius(6)
@@ -636,8 +665,8 @@ public struct BottomConsolePreviewPanel: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 0)
                 }
                 .background(Color(hex: palette.sidebarBackground))
             }
@@ -669,6 +698,13 @@ public struct BottomConsolePreviewPanel: View {
             }
         }
         .background(Color(hex: palette.sidebarBackground))
+        .sheet(isPresented: $showPythonPackages) {
+            PythonEnvironmentSheet(ssh: sshService, root: workspace.rootURL, epoch: sshService.connectionEpoch)
+                .id(workspace.rootURL)
+        }
+        .sheet(isPresented: $editingStandardInput) {
+            StandardInputEditor(input: $runner.stdinInput)
+        }
         .onAppear {
             LivePreviewTelemetryStore.installProvider()
             syncLivePreviewTelemetry()
@@ -808,7 +844,7 @@ public struct BottomConsolePreviewPanel: View {
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundColor(Color(hex: palette.foreground))
                                         .multilineTextAlignment(.leading)
-                                    Text("Dòng \(diag.line), Cột \(diag.column) — Chạm để nhảy tới dòng lỗi")
+                                    Text(L10n.tr("Dòng \(diag.line), Cột \(diag.column) — Chạm để nhảy tới dòng lỗi", "Line {0}, column {1} — Tap to go to the error", values: ["\(diag.line)", "\(diag.column)"]))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundColor(Color(hex: palette.gutterForeground))
                                 }
@@ -846,22 +882,61 @@ public struct BottomConsolePreviewPanel: View {
     private func outputView(palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
             ScrollView {
-                Text(runner.consoleOutput)
-                    .font(.system(size: 12, design: .monospaced))
+                if runner.consoleOutput.isEmpty {
+                    Label(runner.isRunning
+                          ? L10n.tr("Đang chạy…", "Running…", zh: "运行中…", ja: "実行中…", ko: "실행 중…", ru: "Выполнение…", es: "En ejecución…")
+                          : L10n.tr("Chưa có kết quả", "No output yet", zh: "暂无输出", ja: "まだ出力はありません", ko: "출력 없음", ru: "Нет вывода", es: "Sin salida todavía"),
+                          systemImage: "terminal").font(.callout).foregroundColor(Color(hex: palette.gutterForeground)).padding()
+                }
+                Text(verbatim: runner.consoleOutput)
+                    .font(.system(.callout, design: .monospaced))
                     .foregroundColor(Color(hex: palette.foreground))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .textSelection(.enabled)
             }
 
-            if consoleOutputHasError && !runner.isRunning {
+            if !runner.isRunning && runner.consoleOutput.contains("No module named 'telebot'") {
+                HStack {
+                    if packageRunning { ProgressView() }
+                    Button("pyTelegramBotAPI · SSH") {
+                        guard sshService.isConnected else { onOpenSSHQuickSheet(); return }
+                        packageRoot = workspace.rootURL
+                        packageEpoch = sshService.connectionEpoch
+                        packageHost = sshService.connectedProfile?.host ?? "SSH"
+                        packagePrompt = true
+                    }
+                    .disabled(packageRunning)
+                    .confirmationDialog("pyTelegramBotAPI · " + packageHost, isPresented: $packagePrompt, titleVisibility: .visible) {
+                        Button(L10n.tr("Cài qua SSH", "Install via SSH")) {
+                            guard let root = packageRoot, root == workspace.rootURL else { return }
+                            let epoch = packageEpoch
+                            packageRunning = true
+                            packageMessage = ""
+                            Task { @MainActor in
+                                defer { packageRunning = false }
+                                do {
+                                    try await sshService.installTelebot(root: root, epoch: epoch)
+                                    packageMessage = L10n.tr("Đã cài. Chạy lại qua SSH.", "Installed. Run again over SSH.")
+                                } catch { packageMessage = error.localizedDescription }
+                            }
+                        }
+                    } message: {
+                        Text(L10n.tr("Tải gói và các thư viện phụ thuộc bằng pip vào môi trường riêng của dự án trên máy SSH.", "Use pip to install this package and dependencies in a project environment on the SSH host."))
+                    }
+                    Text(packageMessage).font(.caption)
+                }
+                .onChange(of: workspace.rootURL) { _ in packageMessage = ""; packagePrompt = false }
+                .onChange(of: sshService.connectionEpoch) { _ in packageMessage = ""; packagePrompt = false }
+            }
+            if !runner.isRunning && !runner.consoleOutput.isEmpty && consoleOutputHasError {
                 Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.octagon.fill")
-                        .font(.system(size: 12))
+                        .font(.system(size: 15))
                         .foregroundColor(.red)
                     Text(consoleErrorPreviewLine)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundColor(Color(hex: palette.foreground))
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -870,9 +945,9 @@ public struct BottomConsolePreviewPanel: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "wrench.and.screwdriver.fill")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 13, weight: .bold))
                             Text(preferences.tr("Fix with AI", "Fix with AI"))
-                                .font(.system(size: 10.5, weight: .bold))
+                                .font(.system(size: 13, weight: .bold))
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
@@ -884,24 +959,11 @@ public struct BottomConsolePreviewPanel: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.red.opacity(0.12))
+                .background(Color(hex: palette.currentLineBackground))
             }
 
             Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
 
-            DisclosureGroup("stdin • Nhập trước khi Run / Input before Run") {
-                TextEditor(text: $runner.stdinInput)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(.primary)
-                    .frame(height: 80)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                Text("Mỗi lần input() có thể đọc một dòng. Nhập đủ dữ liệu rồi Run lại; dùng terminal SSH nếu cần nhập tương tác khi chương trình đang chạy.")
-                    .font(.caption2).foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(hex: palette.headerBackground))
         }
     }
 
@@ -909,271 +971,302 @@ public struct BottomConsolePreviewPanel: View {
     @ViewBuilder
     private func liveWebPreviewBody(palette: IDEColorPalette) -> some View {
         if let activeURL = resolvedPreviewURL() {
-            VStack(spacing: 0) {
-                // Sub-toolbar: URL + Viewport Responsive Presets (Auto / 390px / 768px / 1280px)
-                HStack(spacing: 6) {
-                    Image(systemName: selectedPreviewPort != nil ? "network" : (liveServer.isBackgroundKeepAliveActive ? "antenna.radiowaves.left.and.right" : "globe"))
-                        .font(.system(size: 10))
-                        .foregroundColor(selectedPreviewPort != nil ? (palette.isDark ? .cyan : .blue) : .green)
-
-                    Text(activeURL.absoluteString)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    ForEach(WebViewportPreset.allCases) { preset in
-                        Button {
-                            viewportPreset = preset
-                        } label: {
-                            Text(preset.rawValue)
-                                .font(.system(size: 9.5, weight: viewportPreset == preset ? .bold : .regular, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(viewportPreset == preset ? Color(hex: palette.accent).opacity(0.24) : Color.clear)
-                                .foregroundColor(viewportPreset == preset ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
-                                .cornerRadius(4)
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color(hex: palette.editorBackground))
-
-                GeometryReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: viewportPreset != .auto) {
-                        LiveServerWebView(
-                            url: activeURL,
-                            reloadToken: liveServer.reloadVersion,
-                            jsEvalTrigger: jsEvalTrigger,
-                            domSnapshotToken: domSnapshotToken,
-                            onConsoleLog: { entry in
-                                webConsoleLogs.append(entry)
-                                if webConsoleLogs.count > 120 {
-                                    webConsoleLogs.removeFirst(webConsoleLogs.count - 120)
-                                }
-                            },
-                            onNetworkEvent: { netEntry in
-                                webNetworkLogs.insert(netEntry, at: 0)
-                                if webNetworkLogs.count > 80 {
-                                    webNetworkLogs.removeLast(webNetworkLogs.count - 80)
-                                }
-                            },
-                            onDOMSnapshot: { snap in
-                                webDOMSnapshot = snap
-                            }
-                        )
-                        .frame(
-                            width: viewportPreset.targetWidth ?? proxy.size.width,
-                            height: proxy.size.height
-                        )
-                    }
-                }
-
-                // F12 Web DevTools Pro Drawer (Console + Network + DOM & Storage)
-                if showWebConsoleDrawer {
-                    Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
-                    VStack(spacing: 0) {
+            GeometryReader { bounds in
+                let layout = WebPreviewLayout(height: bounds.size.height, toolsOpen: showWebConsoleDrawer)
+                VStack(spacing: 0) {
+                    if !layout.inspectorOnly {
+                        // Sub-toolbar: URL + Viewport Responsive Presets (Auto / 390px / 768px / 1280px)
                         HStack(spacing: 6) {
-                            ForEach(WebDevToolsTab.allCases) { tab in
-                                Button {
-                                    webDevToolsTab = tab
-                                    if tab == .domStorage {
-                                        domSnapshotToken += 1
+                            Image(systemName: selectedPreviewPort != nil ? "network" : (liveServer.isBackgroundKeepAliveActive ? "antenna.radiowaves.left.and.right" : "globe"))
+                                .font(.system(size: 10))
+                                .foregroundColor(selectedPreviewPort != nil ? (palette.isDark ? .cyan : .blue) : .green)
+
+                            Text(activeURL.absoluteString)
+                                .font(.system(.footnote, design: .monospaced))
+                                .truncationMode(.middle)
+                                .contextMenu {
+                                    Button {
+                                        UIPasteboard.general.string = activeURL.absoluteString
+                                    } label: {
+                                        Label(preferences.tr("Copy", "Copy"), systemImage: "doc.on.doc")
                                     }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text(tab.rawValue)
-                                            .font(.system(size: 10, weight: webDevToolsTab == tab ? .bold : .medium))
-                                        if tab == .console && !webJSErrors.isEmpty {
-                                            Circle().fill(Color.red).frame(width: 5, height: 5)
-                                        }
-                                        if tab == .network && !webNetworkLogs.isEmpty {
-                                            Text("\(webNetworkLogs.count)")
-                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                            if !webNetworkErrors.isEmpty {
-                                                Circle().fill(Color.red).frame(width: 5, height: 5)
-                                            }
-                                        }
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(webDevToolsTab == tab ? Color(hex: palette.accent).opacity(0.22) : Color.clear)
-                                    .foregroundColor(webDevToolsTab == tab ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
-                                    .cornerRadius(4)
                                 }
-                                .buttonStyle(.plain)
-                            }
+                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                .lineLimit(1)
+
                             Spacer()
-                            if (webDevToolsTab == .console || webDevToolsTab == .network) && hasWebDevToolsErrors {
-                                Button {
-                                    triggerWebF12FixWithAI()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "wrench.and.screwdriver.fill")
-                                            .font(.system(size: 10, weight: .bold))
-                                        Text(preferences.tr("Fix with AI", "Fix with AI"))
-                                            .font(.system(size: 10, weight: .bold))
+
+                            Menu {
+                                ForEach(WebViewportPreset.allCases) { preset in
+                                    Button { viewportPreset = preset } label: {
+                                        if preset == viewportPreset {
+                                            Label(preset.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(preset.rawValue)
+                                        }
                                     }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(Color.red.opacity(0.22))
-                                    .foregroundColor(.red)
-                                    .cornerRadius(5)
-                                }
-                                .buttonStyle(.plain)
-                            } else if webDevToolsTab == .domStorage {
-                                Button {
-                                    domSnapshotToken += 1
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11))
-                                        .foregroundColor(Color(hex: palette.accent))
-                                }
-                            }
-                            Button {
-                                switch webDevToolsTab {
-                                case .console: webConsoleLogs.removeAll()
-                                case .network: webNetworkLogs.removeAll()
-                                case .domStorage: webDOMSnapshot = ""
                                 }
                             } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                                HStack(spacing: 5) {
+                                    Image(systemName: "rectangle")
+                                    Text(viewportPreset.rawValue).monospacedDigit()
+                                    Image(systemName: "chevron.down").font(.caption2)
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .frame(minHeight: 44).contentShape(Rectangle())
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color(hex: palette.headerBackground))
+                        .padding(.horizontal, 12)
+                        .background(Color(hex: palette.editorBackground))
 
-                        if webDevToolsTab == .console {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 3) {
-                                    if webConsoleLogs.isEmpty {
-                                        Text("Chưa có log từ console.log / console.error hoặc chạy thử lệnh JS bên dưới...")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundColor(Color(hex: palette.gutterForeground))
-                                    } else {
-                                        ForEach(webConsoleLogs) { item in
-                                            HStack(alignment: .top, spacing: 6) {
-                                                Image(systemName: iconForWebLevel(item.level))
-                                                    .font(.system(size: 10))
-                                                    .foregroundColor(colorForWebLevel(item.level, palette: palette))
-                                                    .padding(.top, 2)
-                                                Text(item.message)
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundColor(colorForWebLevel(item.level, palette: palette))
-                                                    .textSelection(.enabled)
+                    }
+                    GeometryReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: viewportPreset != .auto) {
+                            LiveServerWebView(
+                                url: activeURL,
+                                reloadToken: liveServer.reloadVersion,
+                                jsEvalTrigger: jsEvalTrigger,
+                                domSnapshotToken: domSnapshotToken,
+                                onConsoleLog: { entry in
+                                    webConsoleLogs.append(entry)
+                                    if webConsoleLogs.count > 120 {
+                                        webConsoleLogs.removeFirst(webConsoleLogs.count - 120)
+                                    }
+                                },
+                                onNetworkEvent: { netEntry in
+                                    webNetworkLogs.insert(netEntry, at: 0)
+                                    if webNetworkLogs.count > 80 {
+                                        webNetworkLogs.removeLast(webNetworkLogs.count - 80)
+                                    }
+                                },
+                                onDOMSnapshot: { snap in
+                                    webDOMSnapshot = snap
+                                }
+                            )
+                            .frame(
+                                width: viewportPreset.targetWidth ?? proxy.size.width,
+                                height: proxy.size.height
+                            )
+                        }
+                    }
+
+                    .frame(height: layout.inspectorOnly ? 0 : nil)
+                    .clipped()
+                    .accessibilityHidden(layout.inspectorOnly)
+
+                    // F12 Web DevTools Pro Drawer (Console + Network + DOM & Storage)
+                    if showWebConsoleDrawer {
+                        Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
+                        VStack(spacing: 0) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(WebDevToolsTab.allCases) { tab in
+                                        Button {
+                                            webDevToolsTab = tab
+                                            if tab == .domStorage {
+                                                domSnapshotToken += 1
                                             }
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                            }
-                            .frame(height: 86)
-                            .background(Color(hex: palette.editorBackground))
-
-                            Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
-
-                            HStack(spacing: 6) {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.accent))
-                                TextField("Chạy JS trên trang (vd: document.title)...", text: $jsEvalInput)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
-                                    .onSubmit {
-                                        triggerJSEval()
-                                    }
-                                Button("Eval") {
-                                    triggerJSEval()
-                                }
-                                .font(.system(size: 10.5, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(5)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.headerBackground))
-                        } else if webDevToolsTab == .network {
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 4) {
-                                    if webNetworkLogs.isEmpty {
-                                        Text(preferences.tr("Chưa có request fetch() / XHR nào từ trang xem trước.", "No fetch() / XHR requests recorded yet."))
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundColor(Color(hex: palette.gutterForeground))
-                                    } else {
-                                        ForEach(webNetworkLogs) { net in
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                HStack(spacing: 6) {
-                                                    Text(net.method)
-                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                                        .foregroundColor(palette.isDark ? .cyan : .blue)
-                                                    Text(net.status > 0 ? "\(net.status)" : "ERR")
-                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                                        .padding(.horizontal, 4)
-                                                        .padding(.vertical, 1)
-                                                        .background((net.status >= 200 && net.status < 400 ? Color.green : Color.red).opacity(0.20))
-                                                        .foregroundColor(net.status >= 200 && net.status < 400 ? .green : .red)
-                                                        .cornerRadius(3)
-                                                    Text(net.url)
-                                                        .font(.system(size: 10.5, design: .monospaced))
-                                                        .foregroundColor(Color(hex: palette.foreground))
-                                                        .lineLimit(1)
-                                                    Spacer()
-                                                    Text("\(net.durationMs)ms")
-                                                        .font(.system(size: 9.5, design: .monospaced))
-                                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Text(tab.rawValue)
+                                                    .font(.system(size: 13, weight: webDevToolsTab == tab ? .bold : .medium))
+                                                if tab == .console && !webJSErrors.isEmpty {
+                                                    Circle().fill(Color.red).frame(width: 5, height: 5)
                                                 }
-                                                if !net.preview.isEmpty {
-                                                    Text(net.preview)
-                                                        .font(.system(size: 9.5, design: .monospaced))
-                                                        .foregroundColor(Color(hex: palette.gutterForeground))
-                                                        .lineLimit(2)
+                                                if tab == .network && !webNetworkLogs.isEmpty {
+                                                    Text("\(webNetworkLogs.count)")
+                                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                                    if !webNetworkErrors.isEmpty {
+                                                        Circle().fill(Color.red).frame(width: 5, height: 5)
+                                                    }
                                                 }
                                             }
-                                            .padding(4)
-                                            .background(Color(hex: palette.currentLineBackground).opacity(0.55))
+                                            .padding(.horizontal, 6)
+                                            .frame(minHeight: 40).contentShape(Rectangle())
+                                            .background(webDevToolsTab == tab ? Color(hex: palette.currentLineBackground) : Color.clear)
+                                            .foregroundColor(webDevToolsTab == tab ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
                                             .cornerRadius(4)
                                         }
+                                        .buttonStyle(.plain)
+                                        .accessibilityAddTraits(webDevToolsTab == tab ? .isSelected : [])
+                                    }
+                                    Spacer()
+                                    if (webDevToolsTab == .console || webDevToolsTab == .network) && hasWebDevToolsErrors {
+                                        Button {
+                                            triggerWebF12FixWithAI()
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "wrench.and.screwdriver.fill")
+                                                    .font(.system(size: 13, weight: .bold))
+                                                Text(preferences.tr("Fix with AI", "Fix with AI"))
+                                                    .font(.system(size: 13, weight: .bold))
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.red.opacity(0.22))
+                                            .foregroundColor(.red)
+                                            .cornerRadius(5)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else if webDevToolsTab == .domStorage {
+                                        Button {
+                                            domSnapshotToken += 1
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 13))
+                                                .foregroundColor(Color(hex: palette.accent))
+                                        }
+                                    }
+                                    Button {
+                                        switch webDevToolsTab {
+                                        case .console: webConsoleLogs.removeAll()
+                                        case .network: webNetworkLogs.removeAll()
+                                        case .domStorage: webDOMSnapshot = ""
+                                        }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 13))
+                                            .foregroundColor(Color(hex: palette.gutterForeground))
+                                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                                            .accessibilityLabel(preferences.tr("Xóa log", "Clear"))
                                     }
                                 }
-                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 40)
                             }
-                            .frame(height: 118)
-                            .background(Color(hex: palette.editorBackground))
-                        } else {
-                            ScrollView {
-                                Text(webDOMSnapshot.isEmpty
-                                     ? preferences.tr("Bấm nút làm mới (↻) để chụp nhanh DOM, Cookies & Storage...", "Tap refresh (↻) to inspect live DOM, Cookies & Storage...")
-                                     : webDOMSnapshot)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(Color(hex: palette.foreground))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background(Color(hex: palette.headerBackground))
+
+                            if webDevToolsTab == .console {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 3) {
+                                        if webConsoleLogs.isEmpty {
+                                            Text(L10n.tr("Chưa có log từ console.log / console.error hoặc chạy thử lệnh JS bên dưới...", "No console logs yet."))
+                                                .font(.system(size: 13, design: .monospaced))
+                                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                        } else {
+                                            ForEach(webConsoleLogs) { item in
+                                                HStack(alignment: .top, spacing: 6) {
+                                                    Image(systemName: iconForWebLevel(item.level))
+                                                        .font(.system(size: 13))
+                                                        .foregroundColor(colorForWebLevel(item.level, palette: palette))
+                                                        .padding(.top, 2)
+                                                    Text(item.message)
+                                                        .font(.system(size: 13, design: .monospaced))
+                                                        .foregroundColor(colorForWebLevel(item.level, palette: palette))
+                                                        .textSelection(.enabled)
+                                                }
+                                            }
+                                        }
+                                    }
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
+                                }
+                                .frame(maxHeight: .infinity)
+                                .background(Color(hex: palette.editorBackground))
+
+                                Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
+
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                        .foregroundColor(Color(hex: palette.accent))
+                                    TextField(L10n.tr("Chạy JS trên trang (vd: document.title)...", "Run JavaScript on this page"), text: $jsEvalInput)
+                                        .font(.system(size: 13, design: .monospaced))
+                                        .foregroundColor(Color(hex: palette.foreground))
+                                        .autocorrectionDisabled()
+                                        .textInputAutocapitalization(.never)
+                                        .onSubmit {
+                                            triggerJSEval()
+                                        }
+                                    Button(L10n.tr("Eval", "Evaluate")) {
+                                        triggerJSEval()
+                                    }
+                                    .font(.system(size: 13, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color(hex: palette.accent))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(5)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: palette.headerBackground))
+                            } else if webDevToolsTab == .network {
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 4) {
+                                        if webNetworkLogs.isEmpty {
+                                            Text(preferences.tr("Chưa có request fetch() / XHR nào từ trang xem trước.", "No fetch() / XHR requests recorded yet."))
+                                                .font(.system(size: 13, design: .monospaced))
+                                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                        } else {
+                                            ForEach(webNetworkLogs) { net in
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    HStack(spacing: 6) {
+                                                        Text(net.method)
+                                                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                                            .foregroundColor(palette.isDark ? .cyan : .blue)
+                                                        Text(net.status > 0 ? "\(net.status)" : "ERR")
+                                                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                                            .padding(.horizontal, 4)
+                                                            .padding(.vertical, 1)
+                                                            .background((net.status >= 200 && net.status < 400 ? Color.green : Color.red).opacity(0.20))
+                                                            .foregroundColor(net.status >= 200 && net.status < 400 ? .green : .red)
+                                                            .cornerRadius(3)
+                                                        Text(net.url)
+                                                            .font(.system(size: 13, design: .monospaced))
+                                                            .foregroundColor(Color(hex: palette.foreground))
+                                                            .lineLimit(1)
+                                                        Spacer()
+                                                        Text("\(net.durationMs)ms")
+                                                            .font(.system(size: 13, design: .monospaced))
+                                                            .foregroundColor(Color(hex: palette.gutterForeground))
+                                                    }
+                                                    if !net.preview.isEmpty {
+                                                        Text(net.preview)
+                                                            .font(.system(size: 13, design: .monospaced))
+                                                            .foregroundColor(Color(hex: palette.gutterForeground))
+                                                            .lineLimit(2)
+                                                    }
+                                                }
+                                                .padding(4)
+                                                .background(Color(hex: palette.currentLineBackground).opacity(0.55))
+                                                .cornerRadius(4)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                }
+                                .frame(maxHeight: .infinity)
+                                .background(Color(hex: palette.editorBackground))
+                            } else {
+                                ScrollView {
+                                    Text(webDOMSnapshot.isEmpty
+                                         ? preferences.tr("Bấm nút làm mới (↻) để chụp nhanh DOM, Cookies & Storage...", "Tap refresh (↻) to inspect live DOM, Cookies & Storage...")
+                                         : webDOMSnapshot)
+                                        .font(.system(size: 13, design: .monospaced))
+                                        .foregroundColor(Color(hex: palette.foreground))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                }
+                                .frame(maxHeight: .infinity)
+                                .background(Color(hex: palette.editorBackground))
                             }
-                            .frame(height: 118)
-                            .background(Color(hex: palette.editorBackground))
                         }
+                        .frame(height: layout.toolsHeight)
                     }
                 }
             }
         } else {
             VStack(spacing: 10) {
-                Text("Live Server chưa bật.")
+                Image(systemName: "globe").font(.title2).foregroundColor(Color(hex: palette.gutterForeground))
+                Text(L10n.tr("Live Server chưa bật.", "Live Server is off."))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Color(hex: palette.foreground))
                 Button {
@@ -1182,13 +1275,14 @@ public struct BottomConsolePreviewPanel: View {
                         keepAliveInBackground: preferences.keepServerInBackground
                     )
                 } label: {
-                    Label("Khởi động Live Server (:5500)", systemImage: "play.fill")
+                    Label(L10n.tr("Khởi động Live Server (:5500)", "Start Live Server"), systemImage: "play.fill")
                         .font(.system(size: 12, weight: .bold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.green)
-                        .foregroundColor(.black)
-                        .cornerRadius(8)
+                        .frame(minHeight: 44)
+                        .background(Color(hex: palette.foreground))
+                        .foregroundColor(Color(hex: palette.editorBackground))
+                        .cornerRadius(10)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1734,6 +1828,48 @@ private struct LiveServerWebView: UIViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+}
+
+// Keep the live web view mounted even when only the inspector fits.
+private struct WebPreviewLayout {
+    let inspectorOnly: Bool
+    let toolsHeight: CGFloat
+
+    init(height: CGFloat, toolsOpen: Bool) {
+        let available = max(0, height)
+        inspectorOnly = toolsOpen && available < 270
+        toolsHeight = toolsOpen ? (inspectorOnly ? available : min(300, available * 0.53)) : 0
+    }
+}
+
+private struct StandardInputEditor: View {
+    @Binding var input: String
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            VStack(alignment: .leading, spacing: 12) {
+                TextEditor(text: $input)
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($focused)
+                    .accessibilityLabel("stdin")
+                Divider()
+                Text(L10n.tr("Mỗi lần input() có thể đọc một dòng. Nhập đủ dữ liệu rồi Run lại; dùng terminal SSH nếu cần nhập tương tác khi chương trình đang chạy.", "Each input() can read a line. Enter all data and run again. Use an SSH terminal for interactive input."))
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 16).padding(.bottom, 12)
+            .navigationTitle("stdin").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.tr("Xong", "Done")) { dismiss() }
+                }
+            }
+            .onAppear { focused = true }
         }
     }
 }

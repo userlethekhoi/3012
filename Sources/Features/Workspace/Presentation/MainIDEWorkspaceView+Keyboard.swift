@@ -101,26 +101,62 @@ extension MainIDEWorkspaceView {
         .allowsHitTesting(false)
     }
 
-    @ViewBuilder
     func emptyEditorPlaceholder(palette: IDEColorPalette) -> some View {
-        GeometryReader { placeholderGeo in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 16) {
-                    IDECodeMarkVector(size: 76)
-                        .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 6)
-
-                    VStack(spacing: 8) {
-                        Brand3012WordmarkView(
-                            height: 28,
-                            inkColor: Color(hex: palette.foreground)
-                        )
-
-                        Text("NATIVE CODE EDITOR & REMOTE WORKSTATION")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .tracking(1.3)
-                            .foregroundColor(Color(hex: palette.gutterForeground))
+        let ink = Color(hex: palette.foreground)
+        let tint = Color(hex: palette.accent)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    IDECodeMarkVector(size: 46, showTileBackground: false)
+                    Brand3012WordmarkView(height: 24, inkColor: ink)
+                    Spacer()
+                    Menu {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Button {
+                                preferences.appLanguage = lang
+                            } label: {
+                                if preferences.appLanguage == lang {
+                                    Label(lang.nativeName, systemImage: "checkmark")
+                                } else {
+                                    Text(lang.nativeName)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(preferences.appLanguage.shortBadge, systemImage: "globe")
+                            .font(.callout).frame(minHeight: 44)
                     }
-
+                    .accessibilityLabel(preferences.appLanguage.nativeName)
+                }
+                VStack(spacing: 0) {
+                    if workspace.canReopenClosedTab {
+                        startRow("arrow.uturn.left", preferences.tr("Mở lại thẻ vừa đóng", "Reopen closed tab"), tint) {
+                            workspace.reopenLastClosedTab()
+                        }
+                    }
+                    startRow("folder", preferences.tr("Mở thư mục", "Open folder"), tint) {
+                        presentRootSheet(.openFolderHub)
+                    }
+                    startRow("doc", preferences.tr("Mở tệp", "Open file"), tint) {
+                        presentWorkspaceDocumentPicker(.singleFile)
+                    }
+                    startRow("doc.zipper", preferences.tr("Nhập và giải nén ZIP", "Import ZIP"), tint) {
+                        presentWorkspaceDocumentPicker(.zip)
+                    }
+                    startRow("arrow.triangle.branch", githubAuth.activeAccount.map { "GitHub · @\($0.login)" }
+                        ?? preferences.tr("Kết nối GitHub và sao chép kho", "Connect GitHub and clone"), tint) {
+                        presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
+                    }
+                }
+                .background(ink.opacity(0.045), in: RoundedRectangle(cornerRadius: 16))
+                VStack(spacing: 0) {
+                    startRow("sidebar.left", preferences.tr("Mở thanh bên", "Open sidebar"), tint) { showLeftExplorer = true }
+                    startRow("command", preferences.tr("Bảng lệnh", "Command palette"), tint) { presentRootSheet(.commandPalette) }
+                    startRow("desktopcomputer", preferences.tr("Đồng bộ với máy tính", "Sync with PC"), tint) { presentRootSheet(.pcSync) }
+                    startRow("wrench.and.screwdriver", preferences.tr("Công cụ lập trình", "Developer tools"), tint) { presentRootSheet(.powerTools) }
+                    startRow("slider.horizontal.3", preferences.tr("Cài đặt và thông tin", "Settings and info"), tint) { presentRootSheet(.settings) }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(ink.opacity(0.14), lineWidth: 1).allowsHitTesting(false))
                     Text(preferences.tr(
                         "Vuốt mép trái: Explorer • Git • SSH SFTP • OpenVSX\nVuốt mép phải: Coding Agent   |   Cmd+P: Command Palette",
                         "Swipe left edge: Explorer • Git • SSH SFTP • OpenVSX\nSwipe right edge: Coding Agent   |   Cmd+P: Command Palette",
@@ -130,191 +166,30 @@ extension MainIDEWorkspaceView {
                         ru: "Свайп слева: Explorer • Git • SSH SFTP • OpenVSX\nСвайп справа: Coding Agent   |   Cmd+P: Палитра команд",
                         es: "Deslizar izq.: Explorer • Git • SSH SFTP • OpenVSX\nDeslizar der.: Coding Agent   |   Cmd+P: Paleta de comandos"
                     ))
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-
-                    HStack(spacing: 12) {
-                        Button {
-                            showLeftExplorer = true
-                        } label: {
-                            Label(preferences.tr("Mở Sidebar", "Open Sidebar", zh: "打开侧边栏", ja: "サイドバー", ko: "사이드바 열기", ru: "Открыть панель", es: "Abrir barra"), systemImage: "sidebar.left")
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(8)
-                        }
-
-                        Button {
-                            presentRootSheet(.commandPalette)
-                        } label: {
-                            Label("Command Palette", systemImage: "command")
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                        }
-                    }
-
-                    VStack(spacing: 9) {
-                        Button {
-                            presentWorkspaceDocumentPicker(.singleFile)
-                        } label: {
-                            Label(preferences.tr("Mở File lẻ (File)", "Open Standalone File (File)"), systemImage: "arrow.up.doc")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.accent).opacity(0.18))
-                                .foregroundColor(Color(hex: palette.accent))
-                                .cornerRadius(7)
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                presentRootSheet(.openFolderHub)
-                            } label: {
-                                Label(preferences.tr("Mở Thư mục (Folder)", "Open Folder (Folder)"), systemImage: "folder")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .cornerRadius(7)
-                            }
-
-                            Button {
-                                presentWorkspaceDocumentPicker(.zip)
-                            } label: {
-                                Label(preferences.tr("Nhập & Giải nén .zip", "Import & Extract .zip"), systemImage: "doc.zipper")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .cornerRadius(7)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                presentRootSheet(.pcSync)
-                            } label: {
-                                Label(preferences.tr("Đồng bộ PC (Wi-Fi / 4G)", "PC Sync (Wi-Fi / 4G)"), systemImage: "desktopcomputer")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color.green.opacity(0.16))
-                                    .foregroundColor(.green)
-                                    .cornerRadius(7)
-                            }
-
-                            Button {
-                                presentRootSheet(.powerTools)
-                            } label: {
-                                Label(preferences.tr("Công cụ Dev", "Dev Tools"), systemImage: "wrench.and.screwdriver")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.accent))
-                                    .cornerRadius(7)
-                            }
-                        }
-
-                        Button {
-                            presentRootSheet(.github(initialTab: githubAuth.isSignedIn ? 1 : 0))
-                        } label: {
-                            Label(
-                                githubAuth.activeAccount.map { acc in
-                                    preferences.tr("GitHub: @\(acc.login) (Kho Repo)", "GitHub: @\(acc.login) (Repos)")
-                                } ?? preferences.tr("Kết nối GitHub & Clone Private Repo", "Connect GitHub & Clone Private Repos"),
-                                systemImage: "arrow.triangle.branch"
-                            )
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(Color.purple.opacity(0.18))
-                            .foregroundColor(.purple)
-                            .cornerRadius(7)
-                        }
-                    }
-
-                    if workspace.canReopenClosedTab {
-                        Button {
-                            workspace.reopenLastClosedTab()
-                        } label: {
-                            Label(preferences.tr("Mở lại Tab vừa đóng (Cmd+Shift+T)", "Reopen Last Closed Tab (Cmd+Shift+T)"), systemImage: "arrow.uturn.left.circle")
-                                .font(.system(size: 12, weight: .semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(7)
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Menu {
-                            ForEach(AppLanguage.allCases) { lang in
-                                Button {
-                                    preferences.appLanguage = lang
-                                } label: {
-                                    if preferences.appLanguage == lang {
-                                        Label("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))", systemImage: "checkmark")
-                                    } else {
-                                        Text("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))")
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "globe")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("\(preferences.appLanguage.shortBadge) • \(preferences.appLanguage.displayName(in: preferences.appLanguage))")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .cornerRadius(7)
-                        }
-
-                        Button {
-                            presentRootSheet(.settings)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(preferences.tr("Cài đặt & Thông tin", "Settings & Info", zh: "设置与信息", ja: "設定と情報", ko: "설정 및 정보", ru: "Настройки", es: "Ajustes"))
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(Color(hex: palette.accent))
-                            .cornerRadius(7)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(.vertical, 20)
-                .frame(minWidth: placeholderGeo.size.width, minHeight: placeholderGeo.size.height)
+                    .font(.footnote)
+                    .foregroundColor(ink.opacity(0.7))
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .foregroundColor(ink)
+            .frame(maxWidth: 490)
+            .padding(20)
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func startRow(_ icon: String, _ title: String, _ tint: Color,
+                          action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundColor(tint).frame(width: 22)
+                Text(title).multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.caption).opacity(0.5)
+            }
+            .font(.body)
+            .padding(.vertical, 8).padding(.horizontal, 14)
+            .frame(minHeight: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

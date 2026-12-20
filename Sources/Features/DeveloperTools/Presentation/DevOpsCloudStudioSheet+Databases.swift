@@ -14,12 +14,12 @@ extension DevOpsCloudStudioSheet {
 
                 // Connection Config
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("DB Engine", selection: $dbEngine) {
+                    Picker(L10n.tr("Hệ quản trị dữ liệu", "DB Engine"), selection: $dbEngine) {
                         ForEach(DBEngineKind.allCases) { engine in
                             Text(engine.displayName).tag(engine)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
 
                     HStack(spacing: 8) {
                         TextField("127.0.0.1", text: $dbHost)
@@ -27,7 +27,7 @@ extension DevOpsCloudStudioSheet {
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                             .textFieldStyle(.roundedBorder)
-                        TextField("Port", text: $dbPortText)
+                        TextField(L10n.tr("Cổng", "Port"), text: $dbPortText)
                             .font(.system(size: 12.5, design: .monospaced))
                             .keyboardType(.numberPad)
                             .textFieldStyle(.roundedBorder)
@@ -153,13 +153,13 @@ extension DevOpsCloudStudioSheet {
                 if let res = dbResult {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(L10n.tr("Kết quả (\(res.rowCount) dòng)", "Results (\(res.rowCount) rows)"))
+                            Text(L10n.tr("Kết quả (\(res.rowCount) dòng)", "Results ({0} rows)", values: ["\(res.rowCount)"]))
                                 .font(.system(size: 13, weight: .bold))
                             Spacer()
                             Button {
                                 copyToClipboard(res.toTSV(), label: "TSV")
                             } label: {
-                                Label("Copy TSV", systemImage: "doc.on.doc")
+                                Label(L10n.tr("Sao chép TSV", "Copy TSV"), systemImage: "doc.on.doc")
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
                             .buttonStyle(.bordered)
@@ -255,7 +255,7 @@ extension DevOpsCloudStudioSheet {
         } else {
             KeychainVault.saveString(dbPasswordInput, forKey: key)
             dbHasStoredPassword = true
-            actionNotice = L10n.tr("Đã lưu mật khẩu \(dbEngine.displayName) vào Keychain.", "Saved \(dbEngine.displayName) password in Keychain.")
+            actionNotice = L10n.tr("Đã lưu mật khẩu \(dbEngine.displayName) vào Keychain.", "Saved {0} password in Keychain.", values: ["\(dbEngine.displayName)"])
         }
     }
 
@@ -264,7 +264,7 @@ extension DevOpsCloudStudioSheet {
         KeychainVault.delete(forKey: key)
         dbPasswordInput = ""
         dbHasStoredPassword = false
-        actionNotice = L10n.tr("Đã xóa mật khẩu \(dbEngine.displayName) khỏi Keychain.", "Deleted \(dbEngine.displayName) password from Keychain.")
+        actionNotice = L10n.tr("Đã xóa mật khẩu \(dbEngine.displayName) khỏi Keychain.", "Deleted {0} password from Keychain.", values: ["\(dbEngine.displayName)"])
     }
 
     private func currentDBConfig() -> DBConnectionConfig? {
@@ -396,8 +396,7 @@ extension DevOpsCloudStudioSheet {
             } else {
                 actionNotice = L10n.tr(
                     "Hoàn tất \(engine.displayName): \(parsed.rowCount) dòng.",
-                    "\(engine.displayName) returned \(parsed.rowCount) row(s)."
-                )
+                    "{0} returned {1} row(s).", values: ["\(engine.displayName)", "\(parsed.rowCount)"])
             }
         }
     }

@@ -309,7 +309,7 @@ public struct CodeSnapPreviewSheet: View {
                                 config.wordWrap.toggle()
                                 fitTrigger += 1
                             } label: {
-                                Text("Wrap")
+                                Text(L10n.tr("Ngắt dòng", "Wrap"))
                                     .font(.system(size: 10, weight: .bold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
@@ -507,14 +507,14 @@ public struct CodeSnapPreviewSheet: View {
                                     Text(style.title).tag(style)
                                 }
                             }
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
 
                             Picker(preferences.tr("Tỉ lệ khung hình", "Aspect Ratio"), selection: $config.aspectRatio) {
                                 ForEach(CodeSnapAspectRatio.allCases) { ratio in
                                     Text(ratio.title).tag(ratio)
                                 }
                             }
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
                         }
 
                         // Code Window Width & Word Wrap
@@ -565,7 +565,7 @@ public struct CodeSnapPreviewSheet: View {
                                         }
                                         .font(.caption)
                                     } else {
-                                        Text("Auto (\(Int(layout.cardWidth)) pt)")
+                                        Text(L10n.tr("Tự động (\(Int(layout.cardWidth)) pt)", "Auto ({0} pt)", values: ["\(Int(layout.cardWidth))"]))
                                             .font(.caption.monospacedDigit())
                                             .foregroundColor(.secondary)
                                     }
@@ -655,7 +655,7 @@ public struct CodeSnapPreviewSheet: View {
 
                             if !useSelectionOnly || !hasSelection {
                                 Stepper(
-                                    preferences.tr("Từ dòng: \(fromLine)", "From Line: \(fromLine)"),
+                                    preferences.tr("Từ dòng: \(fromLine)", "From Line: {0}", values: ["\(fromLine)"]),
                                     value: Binding(
                                         get: { fromLine },
                                         set: { newVal in
@@ -667,7 +667,7 @@ public struct CodeSnapPreviewSheet: View {
                                     in: 1...totalFileLines
                                 )
                                 Stepper(
-                                    preferences.tr("Đến dòng: \(toLine) / \(totalFileLines)", "To Line: \(toLine) / \(totalFileLines)"),
+                                    preferences.tr("Đến dòng: \(toLine) / \(totalFileLines)", "To Line: {0} / {1}", values: ["\(toLine)", "\(totalFileLines)"]),
                                     value: Binding(
                                         get: { toLine },
                                         set: { newVal in
@@ -706,8 +706,7 @@ public struct CodeSnapPreviewSheet: View {
                                 Text(
                                     preferences.tr(
                                         "Đang làm nổi bật \(layout.highlightedLines.count) dòng (các dòng khác làm mờ 38%).",
-                                        "Focusing \(layout.highlightedLines.count) line(s) (other lines dimmed to 38%)."
-                                    )
+                                        "Focusing {0} line(s) (other lines dimmed to 38%).", values: ["\(layout.highlightedLines.count)"])
                                 )
                                 .font(.caption2)
                                 .foregroundColor(.accentColor)
@@ -766,7 +765,7 @@ public struct CodeSnapPreviewSheet: View {
                 }
                 .coordinateSpace(name: "SnapCodeRoot")
             }
-            .navigationTitle("SnapCode Preview")
+            .navigationTitle(L10n.tr("Xem trước SnapCode", "SnapCode Preview"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

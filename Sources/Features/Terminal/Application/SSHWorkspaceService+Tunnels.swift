@@ -11,7 +11,7 @@ extension SSHWorkspaceService {
     // MARK: - SSH Local Port Forwarding (Expose VPS port on iPhone localhost -> Safari!)
     public func startLocalPortForward(localPort: UInt16, remoteHost: String = "127.0.0.1", remotePort: UInt16) {
         guard let client = sshClient else {
-            statusMessage = "Hãy kết nối SSH trước khi bật Port Forwarding."
+            statusMessage = L10n.tr("Hãy kết nối SSH trước khi bật Port Forwarding.", "Connect via SSH before enabling port forwarding.")
             return
         }
         guard localPort >= 1024 else {
@@ -89,8 +89,7 @@ extension SSHWorkspaceService {
                         }
                         self.statusMessage = L10n.tr(
                             "Đã forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)",
-                            "Forwarded localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)"
-                        )
+                            "Forwarded localhost:{0} -> VPS {1}:{2}", values: ["\(localPort)", "\(remoteHost)", "\(remotePort)"])
                     }
                 case .waiting(let err):
                     if case .posix = err {
@@ -107,8 +106,7 @@ extension SSHWorkspaceService {
                             }
                             self.statusMessage = L10n.tr(
                                 "Cổng forward \(localPort) lỗi: \(message)",
-                                "Port forward \(localPort) failed: \(message)"
-                            )
+                                "Port forward {0} failed: {1}", values: ["\(localPort)", "\(message)"])
                         }
                     }
                 case .failed(let err):
@@ -122,8 +120,7 @@ extension SSHWorkspaceService {
                         }
                         self.statusMessage = L10n.tr(
                             "Cổng forward \(localPort) lỗi: \(message)",
-                            "Port forward \(localPort) failed: \(message)"
-                        )
+                            "Port forward {0} failed: {1}", values: ["\(localPort)", "\(message)"])
                     }
                 case .cancelled:
                     Task { @MainActor [weak self, weak listener] in
@@ -142,11 +139,10 @@ extension SSHWorkspaceService {
             runtimeHandles.setTunnelListener(listener, forPort: localPort)
             statusMessage = L10n.tr(
                 "Đang mở cổng forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)...",
-                "Starting port forward localhost:\(localPort) -> VPS \(remoteHost):\(remotePort)..."
-            )
+                "Starting port forward localhost:{0} -> VPS {1}:{2}...", values: ["\(localPort)", "\(remoteHost)", "\(remotePort)"])
             listener.start(queue: tunnelQueue)
         } catch {
-            statusMessage = "Không mở được cổng cục bộ \(localPort): \(error.localizedDescription)"
+            statusMessage = L10n.tr("Không mở được cổng cục bộ \(localPort): \(error.localizedDescription)", "Failed to open local port {0}: {1}", values: ["\(localPort)", "\(error.localizedDescription)"])
         }
     }
 

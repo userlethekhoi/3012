@@ -267,7 +267,7 @@ extension AIAgentService {
                hasActiveUserMessages {
                 messages.append(AIChatMessage(
                     role: .system,
-                    text: "\(latest.name) có model mới hơn: \(resolved) — đã tự động chuyển từ \(previousModel)."
+                    text: L10n.tr("\(latest.name) có model mới hơn: \(resolved) — đã tự động chuyển từ \(previousModel).", "{0} switched automatically to the newer model {1} from {2}.", values: ["\(latest.name)", "\(resolved)", "\(previousModel)"])
                 ))
             }
             return true

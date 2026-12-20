@@ -280,8 +280,7 @@ extension LocalAIAuthService {
             let title = targetWorkspace?.displayTitle ?? effectiveWorkspaceID ?? "Workspace"
             return LocalOAuthError.refreshFailed(L10n.tr(
                 "Workspace '\(title)' yêu cầu đăng nhập SSO riêng để giữ cách ly token (không dùng lại token tài khoản Personal). Hãy bấm 'Đăng nhập lại Workspace (SSO)' trong Cấu hình AI.",
-                "Workspace '\(title)' requires dedicated SSO sign-in to preserve token isolation (account-level Personal tokens cannot be reused). Please tap 'Re-authenticate Workspace (SSO)' in AI Settings."
-            ))
+                "Workspace '{0}' requires dedicated SSO sign-in to preserve token isolation (account-level Personal tokens cannot be reused). Please tap 'Re-authenticate Workspace (SSO)' in AI Settings.", values: ["\(title)"]))
         }
 
         let existingAccess = (wsAccess?.isEmpty == false ? wsAccess : nil)

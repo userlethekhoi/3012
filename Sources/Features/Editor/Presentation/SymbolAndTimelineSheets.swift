@@ -35,7 +35,7 @@ public struct SymbolOutlineSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(.secondary)
-                    TextField("Tìm hàm, class, struct, heading...", text: $query)
+                    TextField(L10n.tr("Tìm hàm, class, struct, heading...", "Find functions, classes and structures…"), text: $query)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
@@ -50,7 +50,7 @@ public struct SymbolOutlineSheet: View {
                         Image(systemName: "list.bullet.indent")
                             .font(.system(size: 32))
                             .foregroundColor(.secondary)
-                        Text(symbols.isEmpty ? "Chưa tìm thấy hàm hoặc class nào trong \(fileName)." : "Không có kết quả khớp từ khóa.")
+                        Text(symbols.isEmpty ? L10n.tr("Chưa tìm thấy hàm hoặc class nào trong \(fileName).", "No functions or classes found in {0}.", values: ["\(fileName)"]) : L10n.tr("Không có kết quả khớp từ khóa.", "No matching results."))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -91,11 +91,11 @@ public struct SymbolOutlineSheet: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("Outline — \(fileName)")
+            .navigationTitle(L10n.tr("Cấu trúc — \(fileName)", "Outline — {0}", values: ["\(fileName)"]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Đóng") { dismiss() }
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
                 }
             }
         }
@@ -135,7 +135,7 @@ public struct FileTimelineSheet: View {
         CompatibleNavigationContainer {
             VStack(spacing: 0) {
                 HStack {
-                    Text("Tự động lưu tối đa 20 mốc lịch sử cục bộ cho \(fileURL.lastPathComponent).")
+                    Text(L10n.tr("Tự động lưu tối đa 20 mốc lịch sử cục bộ cho \(fileURL.lastPathComponent).", "Save up to 20 local versions of {0} automatically.", values: ["\(fileURL.lastPathComponent)"]))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -143,7 +143,7 @@ public struct FileTimelineSheet: View {
                         guard !appInteractions.isLocked() else { return }
                         timelineService.recordSnapshot(for: fileURL, content: currentContent, label: "Manual Checkpoint")
                     } label: {
-                        Label("Tạo mốc ngay", systemImage: "plus.circle.fill")
+                        Label(L10n.tr("Tạo mốc ngay", "Save a version now"), systemImage: "plus.circle.fill")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .disabled(vault.isLocked)
@@ -157,7 +157,7 @@ public struct FileTimelineSheet: View {
                         Image(systemName: "clock.arrow.circlepath")
                             .font(.system(size: 32))
                             .foregroundColor(.secondary)
-                        Text("Chưa có mốc lịch sử nào cho file này.\nBấm \"Tạo mốc ngay\" hoặc sửa file để tự động lưu.")
+                        Text(L10n.tr("Chưa có mốc lịch sử nào cho file này.\nBấm \"Tạo mốc ngay\" hoặc sửa file để tự động lưu.", "No history yet. Save a version to begin."))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -176,7 +176,7 @@ public struct FileTimelineSheet: View {
                                     .foregroundColor(.secondary)
                             }
 
-                            Text("\(snap.lineCount) dòng • \(snap.content.count) ký tự")
+                            Text(L10n.tr("\(snap.lineCount) dòng • \(snap.content.count) ký tự", "{0} lines • {1} characters", values: ["\(snap.lineCount)", "\(snap.content.count)"]))
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
 
@@ -198,7 +198,7 @@ public struct FileTimelineSheet: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: "arrow.counterclockwise")
-                                        Text("Khôi phục bản này")
+                                        Text(L10n.tr("Khôi phục bản này", "Restore this version"))
                                     }
                                     .font(.system(size: 12, weight: .semibold))
                                 }
@@ -210,11 +210,11 @@ public struct FileTimelineSheet: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("Lịch sử File — \(fileURL.lastPathComponent)")
+            .navigationTitle(L10n.tr("Lịch sử File — \(fileURL.lastPathComponent)", "File history — {0}", values: ["\(fileURL.lastPathComponent)"]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Đóng") { dismiss() }
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
                 }
             }
             .onAppear {
@@ -244,38 +244,38 @@ public struct ThemeStudioEditorSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             Form {
-                Section("Xem Trước Trực Tiếp Màu Code & Giao Diện") {
+                Section(L10n.tr("Xem Trước Trực Tiếp Màu Code & Giao Diện", "Live color preview")) {
                     liveCodePreviewCard
                         .listRowInsets(EdgeInsets())
                 }
 
-                Section("Thông Tin Theme") {
-                    TextField("Tên Theme", text: $draft.name)
+                Section(L10n.tr("Thông Tin Theme", "Theme information")) {
+                    TextField(L10n.tr("Tên Theme", "Theme name"), text: $draft.name)
                         .autocorrectionDisabled()
-                    Toggle("Giao diện tối (Dark Mode)", isOn: $draft.isDark)
+                    Toggle(L10n.tr("Giao diện tối (Dark Mode)", "Dark mode"), isOn: $draft.isDark)
                 }
 
-                Section("Màu Nền & Khung Ứng Dụng (App Surfaces)") {
-                    hexColorRow("Nền vùng Code (Editor)", hex: $draft.editorBackground)
-                    hexColorRow("Nền Sidebar & Drawer", hex: $draft.sidebarBackground)
-                    hexColorRow("Nền Thanh Header", hex: $draft.headerBackground)
-                    hexColorRow("Dòng con trỏ hiện tại", hex: $draft.currentLineBackground)
-                    hexColorRow("Vùng bôi đen (Selection)", hex: $draft.selectionBackground)
-                    hexColorRow("Chữ mặc định (Foreground)", hex: $draft.foreground)
-                    hexColorRow("Số dòng (Line Numbers)", hex: $draft.gutterForeground)
-                    hexColorRow("Màu nhấn chủ đạo (Accent)", hex: $draft.accent)
+                Section(L10n.tr("Màu Nền & Khung Ứng Dụng (App Surfaces)", "Background and interface colors")) {
+                    hexColorRow(L10n.tr("Nền vùng Code (Editor)", "Editor background"), hex: $draft.editorBackground)
+                    hexColorRow(L10n.tr("Nền Sidebar & Drawer", "Sidebar background"), hex: $draft.sidebarBackground)
+                    hexColorRow(L10n.tr("Nền Thanh Header", "Header background"), hex: $draft.headerBackground)
+                    hexColorRow(L10n.tr("Dòng con trỏ hiện tại", "Current line"), hex: $draft.currentLineBackground)
+                    hexColorRow(L10n.tr("Vùng bôi đen (Selection)", "Text selection"), hex: $draft.selectionBackground)
+                    hexColorRow(L10n.tr("Chữ mặc định (Foreground)", "Foreground"), hex: $draft.foreground)
+                    hexColorRow(L10n.tr("Số dòng (Line Numbers)", "Line numbers"), hex: $draft.gutterForeground)
+                    hexColorRow(L10n.tr("Màu nhấn chủ đạo (Accent)", "Accent color"), hex: $draft.accent)
                 }
 
-                Section("Màu Cú Pháp Code (Syntax Highlighting)") {
-                    hexColorRow("Từ khóa (Keyword: if, return, struct)", hex: $draft.keyword)
-                    hexColorRow("Tên hàm (Function / Method)", hex: $draft.function)
-                    hexColorRow("Kiểu dữ liệu (Class / Struct / Type)", hex: $draft.typeName)
-                    hexColorRow("Chuỗi ký tự (String)", hex: $draft.string)
-                    hexColorRow("Số & Hằng số (Number / Constant)", hex: $draft.number)
-                    hexColorRow("Biến & Tham số (Variable)", hex: $draft.variable)
-                    hexColorRow("Thuộc tính (Property / Attribute)", hex: $draft.property)
+                Section(L10n.tr("Màu Cú Pháp Code (Syntax Highlighting)", "Syntax colors")) {
+                    hexColorRow(L10n.tr("Từ khóa (Keyword: if, return, struct)", "Keywords"), hex: $draft.keyword)
+                    hexColorRow(L10n.tr("Tên hàm (Function / Method)", "Function names"), hex: $draft.function)
+                    hexColorRow(L10n.tr("Kiểu dữ liệu (Class / Struct / Type)", "Data types"), hex: $draft.typeName)
+                    hexColorRow(L10n.tr("Chuỗi ký tự (String)", "Strings"), hex: $draft.string)
+                    hexColorRow(L10n.tr("Số & Hằng số (Number / Constant)", "Numbers and constants"), hex: $draft.number)
+                    hexColorRow(L10n.tr("Biến & Tham số (Variable)", "Variables and parameters"), hex: $draft.variable)
+                    hexColorRow(L10n.tr("Thuộc tính (Property / Attribute)", "Properties"), hex: $draft.property)
                     hexColorRow("Thẻ HTML / JSX (Tag)", hex: $draft.tag)
-                    hexColorRow("Toán tử (Operator)", hex: $draft.operatorToken)
+                    hexColorRow(L10n.tr("Toán tử (Operator)", "Operators"), hex: $draft.operatorToken)
                     hexColorRow("Chú thích (Comment)", hex: $draft.comment)
                 }
 
@@ -285,18 +285,18 @@ public struct ThemeStudioEditorSheet: View {
                             UIPasteboard.general.string = json
                         }
                     } label: {
-                        Label("Copy mã JSON của Theme vào Clipboard", systemImage: "doc.on.doc")
+                        Label(L10n.tr("Copy mã JSON của Theme vào Clipboard", "Copy theme JSON"), systemImage: "doc.on.doc")
                     }
                 }
             }
-            .navigationTitle("Theme Studio")
+            .navigationTitle(L10n.tr("Thiết kế giao diện", "Theme Studio"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Hủy") { dismiss() }
+                    Button(L10n.tr("Hủy", "Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Lưu & Áp dụng") {
+                    Button(L10n.tr("Lưu & Áp dụng", "Save and apply")) {
                         preferences.customAccentHex = ""
                         preferences.upsertCustomTheme(draft)
                         dismiss()
@@ -456,7 +456,7 @@ public struct LanguageModePickerSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(.secondary)
-                    TextField("Tìm ngôn ngữ lập trình (C++, Rust, Python, TSX, SQL...)", text: $query)
+                    TextField(L10n.tr("Tìm ngôn ngữ lập trình (C++, Rust, Python, TSX, SQL...)", "Search programming languages"), text: $query)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
@@ -467,7 +467,7 @@ public struct LanguageModePickerSheet: View {
                 .padding(.vertical, 8)
 
                 List {
-                    Section("Nhận diện thông minh (Auto-Detect)") {
+                    Section(L10n.tr("Nhận diện thông minh (Auto-Detect)", "Automatic detection")) {
                         Button {
                             onSelectOverride(nil)
                             dismiss()
@@ -477,10 +477,10 @@ public struct LanguageModePickerSheet: View {
                                     .frame(width: 22)
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Tự động nhận diện — \(autoDetectedLanguage.rawValue)")
+                                    Text(L10n.tr("Tự động nhận diện — \(autoDetectedLanguage.rawValue)", "Automatic detection — {0}", values: ["\(autoDetectedLanguage.rawValue)"]))
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundColor(.primary)
-                                    Text("Quét từ tên file (\(fileName)), đuôi mở rộng & nội dung shebang/cú pháp")
+                                    Text(L10n.tr("Quét từ tên file (\(fileName)), đuôi mở rộng & nội dung shebang/cú pháp", "Based on file name ({0}), extension, shebang and syntax", values: ["\(fileName)"]))
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
                                 }
@@ -496,7 +496,7 @@ public struct LanguageModePickerSheet: View {
                         }
                     }
 
-                    Section("Tất cả \(CodeLanguage.allCases.count) Ngôn ngữ hỗ trợ (\(filteredLanguages.count))") {
+                    Section(L10n.tr("Tất cả \(CodeLanguage.allCases.count) Ngôn ngữ hỗ trợ (\(filteredLanguages.count))", "All {0} supported languages ({1})", values: ["\(CodeLanguage.allCases.count)", "\(filteredLanguages.count)"])) {
                         ForEach(filteredLanguages) { lang in
                             let isSelected = (currentOverride == lang)
                             Button {
@@ -530,11 +530,11 @@ public struct LanguageModePickerSheet: View {
                 }
                 .listStyle(.insetGrouped)
             }
-            .navigationTitle("Chọn Ngôn Ngữ — \(fileName)")
+            .navigationTitle(L10n.tr("Chọn Ngôn Ngữ — \(fileName)", "Choose language — {0}", values: ["\(fileName)"]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Đóng") { dismiss() }
+                    Button(L10n.tr("Đóng", "Close")) { dismiss() }
                 }
             }
         }

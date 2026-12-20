@@ -139,8 +139,7 @@ final class LiveWebSocketTesterController: ObservableObject {
                         isError: true,
                         message: L10n.tr(
                             "Đã chặn kết nối WebSocket: tên miền '\(hostToResolve)' phân giải về IP không công khai (SSRF DNS Guard).",
-                            "Blocked WebSocket connection: host '\(hostToResolve)' resolved to a non-public IP address (SSRF DNS Guard)."
-                        )
+                            "Blocked WebSocket connection: host '{0}' resolved to a non-public IP address (SSRF DNS Guard).", values: ["\(hostToResolve)"])
                     )
                     return
                 }
@@ -218,7 +217,7 @@ final class LiveWebSocketTesterController: ObservableObject {
                             message: "\(prefix): \(errorDescription)"
                         )
                     } else {
-                        self.handleDisconnect(generation: completeGen, isError: false, message: "Disconnected")
+                        self.handleDisconnect(generation: completeGen, isError: false, message: L10n.tr("Đã ngắt kết nối", "Disconnected"))
                     }
                 }
             },
@@ -230,8 +229,7 @@ final class LiveWebSocketTesterController: ObservableObject {
                         isError: true,
                         message: L10n.tr(
                             "Đã ngắt kết nối WebSocket: máy chủ phản hồi từ IP không công khai (\(blockedIP)).",
-                            "Disconnected WebSocket: remote peer resolved to a non-public IP address (\(blockedIP))."
-                        )
+                            "Disconnected WebSocket: remote peer resolved to a non-public IP address ({0}).", values: ["\(blockedIP)"])
                     )
                 }
             }

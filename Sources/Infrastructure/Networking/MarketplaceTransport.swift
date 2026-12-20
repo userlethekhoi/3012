@@ -16,7 +16,7 @@ private enum EcosystemHTTPError: LocalizedError {
             return L10n.tr("URL HTTPS công khai không hợp lệ hoặc bị chặn (SSRF).", "Invalid or blocked non-public HTTPS URL.")
         case .responseTooLarge(let limit):
             let kb = max(1, limit / 1024)
-            return L10n.tr("Phản hồi vượt quá giới hạn \(kb) KB.", "Response exceeded \(kb) KB safety limit.")
+            return L10n.tr("Phản hồi vượt quá giới hạn \(kb) KB.", "Response exceeded {0} KB safety limit.", values: ["\(kb)"])
         case .httpStatus(let code, let snippet):
             if snippet.isEmpty {
                 return "HTTP \(code)"
@@ -27,8 +27,7 @@ private enum EcosystemHTTPError: LocalizedError {
         case .blockedNonPublicPeer(let target):
             return L10n.tr(
                 "Đã chặn kết nối tới địa chỉ IP không công khai hoặc chưa xác minh (\(target)).",
-                "Blocked connection to non-public or unverified peer IP (\(target))."
-            )
+                "Blocked connection to non-public or unverified peer IP ({0}).", values: ["\(target)"])
         }
     }
 }

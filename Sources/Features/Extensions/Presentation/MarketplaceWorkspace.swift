@@ -509,25 +509,22 @@ enum EcosystemConfirmAlert: Equatable {
             let host = URL(string: bound.brokerURL)?.host ?? bound.brokerURL
             return L10n.tr(
                 "Gửi yêu cầu tạo phiên \(bound.template.displayName) tại vùng \(bound.region) (TTL \(bound.ttlMinutes) phút) tới broker \(host).",
-                "Send a request to provision a \(bound.template.displayName) sandbox in region \(bound.region) (TTL \(bound.ttlMinutes)m) on broker \(host)."
-            )
+                "Send a request to provision a {0} sandbox in region {1} (TTL {2}m) on broker {3}.", values: ["\(bound.template.displayName)", "\(bound.region)", "\(bound.ttlMinutes)", "\(host)"])
         case .destroySandbox(let bound):
             let host = URL(string: bound.brokerURL)?.host ?? bound.brokerURL
             return L10n.tr(
                 "Phiên \(bound.session.id) sẽ bị chấm dứt và giải phóng trên máy chủ broker \(host).",
-                "Sandbox \(bound.session.id) will be terminated on broker \(host)."
-            )
+                "Sandbox {0} will be terminated on broker {1}.", values: ["\(bound.session.id)", "\(host)"])
         case .overwriteMarketplaceFiles(let pending):
             let previewLimit = 5
             let listed = pending.collidingPaths.prefix(previewLimit).joined(separator: "\n")
             let extraCount = pending.collidingPaths.count - previewLimit
             let suffix = extraCount > 0
-                ? "\n" + L10n.tr("... và \(extraCount) tệp khác.", "... and \(extraCount) more file(s).")
+                ? "\n" + L10n.tr("... và \(extraCount) tệp khác.", "... and {0} more file(s).", values: ["\(extraCount)"])
                 : ""
             return L10n.tr(
                 "Cài đặt '\(pending.itemName)' sẽ ghi đè \(pending.collidingPaths.count) tệp hiện có trong workspace (có tạo Checkpoint để hoàn tác):\n\(listed)\(suffix)",
-                "Installing '\(pending.itemName)' will overwrite \(pending.collidingPaths.count) existing workspace file(s) (an atomic Checkpoint will be created for undo):\n\(listed)\(suffix)"
-            )
+                "Installing '{0}' will overwrite {1} existing workspace file(s) (an atomic Checkpoint will be created for undo):\n{2}{3}", values: ["\(pending.itemName)", "\(pending.collidingPaths.count)", "\(listed)", "\(suffix)"])
         }
     }
 }

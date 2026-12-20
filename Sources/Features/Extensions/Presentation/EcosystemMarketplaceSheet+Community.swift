@@ -105,7 +105,7 @@ extension EcosystemMarketplaceSheet {
                     }
                     if !remoteCatalogItems.isEmpty {
                         HStack {
-                            Text(L10n.tr("Đã nạp thêm \(remoteCatalogItems.count) mục cộng đồng.", "Loaded \(remoteCatalogItems.count) remote item(s)."))
+                            Text(L10n.tr("Đã nạp thêm \(remoteCatalogItems.count) mục cộng đồng.", "Loaded {0} remote item(s).", values: ["\(remoteCatalogItems.count)"]))
                                 .font(.system(size: 11))
                                 .foregroundColor(.green)
                             Spacer()

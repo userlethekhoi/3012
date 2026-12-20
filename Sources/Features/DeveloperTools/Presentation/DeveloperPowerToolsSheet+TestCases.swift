@@ -40,7 +40,7 @@ extension DeveloperPowerToolsSheet {
                     } label: {
                         HStack(spacing: 6) {
                             if isJudging { ProgressView().scaleEffect(0.75) }
-                            Text(preferences.tr("Chấm toàn bộ (\(testCases.count))", "Run All Tests (\(testCases.count))"))
+                            Text(preferences.tr("Chấm toàn bộ (\(testCases.count))", "Run All Tests ({0})", values: ["\(testCases.count)"]))
                                 .font(.system(size: 12.5, weight: .bold))
                         }
                     }
@@ -52,7 +52,7 @@ extension DeveloperPowerToolsSheet {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Test #\(idx + 1)")
+                            Text(L10n.tr("Kiểm thử số \(idx + 1)", "Test #{0}", values: ["\(idx + 1)"]))
                                 .font(.system(size: 13, weight: .bold))
                             Spacer()
                             if let ms = tc.durationMs {
@@ -78,7 +78,7 @@ extension DeveloperPowerToolsSheet {
                             .buttonStyle(.borderless)
                         }
 
-                        Text("Input (stdin):")
+                        Text(L10n.tr("Đầu vào (stdin):", "Input (stdin):"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         TextEditor(text: bindingForTestCaseInput(id: tc.id))
@@ -86,7 +86,7 @@ extension DeveloperPowerToolsSheet {
                             .frame(minHeight: 54)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
 
-                        Text("Expected Output:")
+                        Text(L10n.tr("Kết quả mong đợi:", "Expected Output:"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         TextEditor(text: bindingForTestCaseExpected(id: tc.id))
@@ -95,7 +95,7 @@ extension DeveloperPowerToolsSheet {
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
 
                         if !tc.actualOutput.isEmpty {
-                            Text("Actual Output:")
+                            Text(L10n.tr("Kết quả thực tế:", "Actual Output:"))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                             Text(tc.actualOutput)
@@ -145,7 +145,10 @@ extension DeveloperPowerToolsSheet {
     }
 
     private func runAllTests(runID: UInt64) async {
-        guard let tab = workspace.activeTab, workspace.saveAllTabs() else {
+        guard let initialTab = workspace.activeTab,
+              await workspace.saveAllTabsAsync(),
+              let tab = workspace.activeTab,
+              tab.editorSessionID == initialTab.editorSessionID else {
             if cpJudgeRunID == runID {
                 cpJudgeTask = nil
             }

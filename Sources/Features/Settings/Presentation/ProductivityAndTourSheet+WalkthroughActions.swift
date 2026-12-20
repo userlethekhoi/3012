@@ -48,8 +48,7 @@ extension ProductivityAndTourSheet {
                 if !silentIfMissing {
                     actionNotice = L10n.tr(
                         "Đã tải \(loadedDeck.slides.count) slide từ \(CodeWalkthroughCore.deckRelativePath).",
-                        "Loaded \(loadedDeck.slides.count) slide(s) from \(CodeWalkthroughCore.deckRelativePath)."
-                    )
+                        "Loaded {0} slide(s) from {1}.", values: ["\(loadedDeck.slides.count)", "\(CodeWalkthroughCore.deckRelativePath)"])
                 }
             } else {
                 if deck.title.isEmpty || deck.title == "Code Walkthrough" {
@@ -58,8 +57,7 @@ extension ProductivityAndTourSheet {
                 if !silentIfMissing {
                     errorNotice = L10n.tr(
                         "Chưa có tệp \(CodeWalkthroughCore.deckRelativePath) hợp lệ. Hãy bấm \"Tự tạo Deck\".",
-                        "No valid \(CodeWalkthroughCore.deckRelativePath) found. Tap \"Auto-Generate\" to create one."
-                    )
+                        "No valid {0} found. Tap \"Auto-Generate\" to create one.", values: ["\(CodeWalkthroughCore.deckRelativePath)"])
                 }
             }
         }
@@ -120,8 +118,7 @@ extension ProductivityAndTourSheet {
             } else {
                 actionNotice = L10n.tr(
                     "Đã tự tạo \(builtDeck.slides.count) slide walkthrough. Bấm \"Lưu Deck\" để lưu vào .3012/walkthrough.json.",
-                    "Auto-generated \(builtDeck.slides.count) walkthrough slide(s). Tap \"Save Deck\" to persist."
-                )
+                    "Auto-generated {0} walkthrough slide(s). Tap \"Save Deck\" to persist.", values: ["\(builtDeck.slides.count)"])
             }
         }
     }
@@ -206,11 +203,6 @@ extension ProductivityAndTourSheet {
             return
         }
 
-        guard workspace.saveAllTabs() else {
-            errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi ghi Deck.", "Could not save open tabs before writing deck.")
-            return
-        }
-
         saveDeckTask?.cancel()
         saveDeckRunID &+= 1
         let runID = saveDeckRunID
@@ -224,6 +216,10 @@ extension ProductivityAndTourSheet {
                     isSavingDeck = false
                     saveDeckTask = nil
                 }
+            }
+            guard await workspace.saveAllTabsAsync(), workspace.rootURL == capturedRoot else {
+                errorNotice = L10n.tr("Không thể lưu các tab đang mở trước khi ghi Deck.", "Could not save open tabs before writing deck.")
+                return
             }
             let detached = Task.detached(priority: .userInitiated) { () -> Result<String?, Error> in
                 do {
@@ -260,7 +256,7 @@ extension ProductivityAndTourSheet {
                 errorNotice = err.localizedDescription
             case .success(let beforeContent):
                 if beforeContent == encodedJSON {
-                    actionNotice = L10n.tr("Bộ slide đã được lưu sẵn tại \(deckRel).", "Walkthrough deck is already up to date at \(deckRel).")
+                    actionNotice = L10n.tr("Bộ slide đã được lưu sẵn tại \(deckRel).", "Walkthrough deck is already up to date at {0}.", values: ["\(deckRel)"])
                     return
                 }
                 let change = ProjectFileChange(path: deckRel, before: beforeContent, after: encodedJSON)
@@ -271,7 +267,7 @@ extension ProductivityAndTourSheet {
                           WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon else {
                         return
                     }
-                    actionNotice = L10n.tr("Đã lưu bộ slide nguyên tử tại \(deckRel).", "Saved walkthrough deck atomically to \(deckRel).")
+                    actionNotice = L10n.tr("Đã lưu bộ slide nguyên tử tại \(deckRel).", "Saved walkthrough deck atomically to {0}.", values: ["\(deckRel)"])
                 } catch {
                     if !Task.isCancelled && saveDeckRunID == runID {
                         errorNotice = error.localizedDescription
@@ -329,8 +325,7 @@ extension ProductivityAndTourSheet {
             guard CodeWalkthroughCore.isAllowedSlideRelativePath(rawRel) else {
                 errorNotice = L10n.tr(
                     "Đường dẫn không hợp lệ hoặc bị chặn bởi Secret Guard: \(rawRel)",
-                    "Invalid or sensitive file path rejected: \(rawRel)"
-                )
+                    "Invalid or sensitive file path rejected: {0}", values: ["\(rawRel)"])
                 return
             }
         }

@@ -540,8 +540,7 @@ public final class AISpeechService: NSObject, ObservableObject, AVSpeechSynthesi
 
         configureAudioSessionForSpeech()
 
-        let useVietnamese = isVietnamese || Self.containsVietnameseDiacritics(spokenText)
-        let preferredLanguage = useVietnamese ? "vi-VN" : "en-US"
+        let preferredLanguage = AppLanguage.current.speechIdentifier
         let voice = AVSpeechSynthesisVoice(language: preferredLanguage)
             ?? AVSpeechSynthesisVoice(language: "en-US")
 

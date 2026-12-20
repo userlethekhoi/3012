@@ -13,7 +13,64 @@ extension WorkspaceManager {
         return String(format: "%08llx", hash & 0xFFFF_FFFF)
     }
 
-    public func switchWorkspaceFolder(to externalURL: URL, hasSecurityScope: Bool = false) {
+    nonisolated private static let mirrorQueue = DispatchQueue(label: "3012.files.mirror", qos: .userInitiated)
+
+    public func switchWorkspaceFolder(to externalURL: URL, hasSecurityScope: Bool = false,
+                                      canOpen: @escaping @MainActor () -> Bool = { true },
+                                      completion: (@MainActor () -> Void)? = nil) {
+        folderRequest &+= 1
+        let request = folderRequest
+        isPreparingFolder = false
+        if baselineLoad != nil && openTabs.contains(where: { $0.isDirty }) {
+            let epoch = projectEpoch
+            Task { @MainActor [weak self] in
+                guard let self, await self.awaitBaseline(epoch), self.folderRequest == request, canOpen() else {
+                    if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                self.switchWorkspaceFolder(to: externalURL, hasSecurityScope: hasSecurityScope,
+                                           canOpen: canOpen, completion: completion)
+            }
+            return
+        }
+        let target = canonicalPath(externalURL)
+        let docs = canonicalPath(documentsDirectory)
+        if externalURL.pathExtension.lowercased() == "zip" || target == docs || target.hasPrefix(docs == "/" ? "/" : docs + "/") {
+            finishFolderSwitch(to: externalURL, hasSecurityScope: hasSecurityScope, mirror: nil)
+            completion?()
+            return
+        }
+        guard !isApplyingAgentCheckpoint, canOpen() else {
+            if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
+            return
+        }
+
+        // Keep the old project usable while Files/iCloud downloads or copies the new one.
+        let scoped = hasSecurityScope || externalURL.startAccessingSecurityScopedResource()
+        let name = externalURL.lastPathComponent.isEmpty ? "ExternalProject" : externalURL.lastPathComponent
+        let mirror = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
+            .appendingPathComponent("\(name)-\(stableShortHash(target))", isDirectory: true)
+        isPreparingFolder = true
+        Self.mirrorQueue.async { [weak self] in
+            let result = Self.mirrorExternalDirectory(from: externalURL, to: mirror)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.folderRequest == request else {
+                    if scoped { externalURL.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                self.isPreparingFolder = false
+                guard canOpen(), !self.isApplyingAgentCheckpoint else {
+                    if scoped { externalURL.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                self.finishFolderSwitch(to: externalURL, hasSecurityScope: scoped, mirror: (mirror, result.success, result.errorDetail))
+                completion?()
+            }
+        }
+    }
+
+    private func finishFolderSwitch(to externalURL: URL, hasSecurityScope: Bool,
+                                    mirror: (url: URL, success: Bool, errorDetail: String?)?) {
         guard !isApplyingAgentCheckpoint else {
             if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
             return
@@ -63,15 +120,16 @@ extension WorkspaceManager {
             self.directRootHasSecurityScope = false
         } else {
             // External folder picked from Files.app / iCloud Drive / Downloads:
-            let acquiredScope = hasSecurityScope ? true : externalURL.startAccessingSecurityScopedResource()
+            guard let mirrorResult = mirror else {
+                if hasSecurityScope { externalURL.stopAccessingSecurityScopedResource() }
+                return
+            }
+            let acquiredScope = hasSecurityScope
             if let bookmark = try? externalURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
                 UserDefaults.standard.set(bookmark, forKey: "3012.lastExternalFolderBookmark")
             }
 
-            let mirrorContainer = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
-            try? fm.createDirectory(at: mirrorContainer, withIntermediateDirectories: true)
-            let localMirror = mirrorContainer.appendingPathComponent("\(safeFolderName)-\(stableShortHash(targetCanonical))", isDirectory: true)
-            let mirrorResult = mirrorExternalDirectory(from: externalURL, to: localMirror)
+            let localMirror = mirrorResult.url
             if mirrorResult.success {
                 releaseActiveFolderSecurityScopes()
                 releaseExternalSingleFileScopes()
@@ -91,8 +149,7 @@ extension WorkspaceManager {
                 let detail = mirrorResult.errorDetail ?? "Permission denied (Code=257)"
                 let msg = L10n.tr(
                     "iOS (.p12 sideload) từ chối quyền mở trực tiếp thư mục \"\(safeFolderName)\" qua Files.app (\(detail)). Hãy dùng \"Chọn các File trong thư mục\" hoặc nhập file \".zip\" để mở 100% thành công.",
-                    "iOS (.p12 sideload) blocked direct Files.app folder access for \"\(safeFolderName)\" (\(detail)). Use \"Pick Folder Files\" or import a .zip archive instead."
-                )
+                    "iOS (.p12 sideload) blocked direct Files.app folder access for \"{0}\" ({1}). Use \"Pick Folder Files\" or import a .zip archive instead.", values: ["\(safeFolderName)", "\(detail)"])
                 lastFolderOpenError = msg
                 lastFolderOpenSucceeded = false
                 statusBannerMessage = msg
@@ -108,12 +165,13 @@ extension WorkspaceManager {
         self.continuityExternalReconnect = false
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
-        loadOrInitializeBaseline(at: self.rootURL)
-        reloadTree()
         refreshAvailableWorkspaces()
         if let previous = try? continuityStore.load(key: editorSessionKey) {
             _ = restoreEditorSession(previous, reopenRoot: false)
-        } else { openPreferredEntryFile() }
+        } else {
+            loadOrInitializeBaseline(at: rootURL)
+            reloadTree(openEntry: true)
+        }
         if !targetCanonical.hasPrefix(docsPrefix), targetCanonical != docsCanonical {
             registerFileProviderLink(local: rootURL, source: externalURL, folder: true)
         }
@@ -230,9 +288,35 @@ extension WorkspaceManager {
         switchWorkspaceFolder(to: target, hasSecurityScope: false)
         statusBannerMessage = L10n.tr(
             "Đã nhập \(importedCount) file vào thư mục \(target.lastPathComponent)/",
-            "Imported \(importedCount) file(s) into \(target.lastPathComponent)/"
-        )
+            "Imported {0} file(s) into {1}/", values: ["\(importedCount)", "\(target.lastPathComponent)"])
         return target
+    }
+
+    @discardableResult
+    public func importAndOpenZipAsync(
+        from zipURL: URL,
+        hasSecurityScope: Bool = false,
+        canOpen: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        defer {
+            if hasSecurityScope {
+                zipURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard canOpen(), !isApplyingAgentCheckpoint else { return false }
+        guard await saveAllTabsAsync(allowed: canOpen) else { return false }
+        guard let importedDir = await FileTimelineAndArchiveService.shared.importProjectZipAsync(from: zipURL, into: documentsDirectory) else {
+            let msg = FileTimelineAndArchiveService.shared.archiveStatusMessage
+            lastFolderOpenError = msg
+            lastFolderOpenSucceeded = false
+            statusBannerMessage = msg
+            return false
+        }
+        guard canOpen(), !isApplyingAgentCheckpoint else { return false }
+        switchWorkspaceFolder(to: importedDir, hasSecurityScope: false, canOpen: canOpen)
+        guard lastFolderOpenSucceeded else { return false }
+        statusBannerMessage = "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)"
+        return true
     }
 
     @discardableResult
@@ -267,9 +351,8 @@ extension WorkspaceManager {
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
         loadOrInitializeBaseline(at: importedDir)
-        reloadTree()
+        reloadTree(openEntry: true)
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = true
         statusBannerMessage = "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)"
@@ -280,10 +363,16 @@ extension WorkspaceManager {
     public func extractZipAtURL(_ zipURL: URL) {
         if let extractedDir = FileTimelineAndArchiveService.shared.extractZipInPlace(from: zipURL) {
             reloadTree()
-            let flatInExtracted = flattenFiles(in: buildNodes(at: extractedDir))
-                .filter { !isArchiveOrBinaryExtension($0.pathExtension.lowercased()) }
-            if let firstFile = flatInExtracted.first {
-                openFile(at: firstFile)
+            let epoch = projectEpoch
+            let previous = activeTabID
+            Task { [weak self] in
+                let nodes = await Task.detached(priority: .userInitiated) {
+                    Self.buildNodes(at: extractedDir, rootURL: extractedDir, baselineSnapshots: [:], deletedGhostContents: [:])
+                }.value
+                guard let self, self.projectEpoch == epoch, self.activeTabID == previous else { return }
+                if let first = self.flattenFiles(in: nodes).first(where: { !Self.isArchiveOrBinaryExtension($0.pathExtension.lowercased()) }) {
+                    self.openFile(at: first)
+                }
             }
             statusBannerMessage = "Đã giải nén \(zipURL.lastPathComponent) -> \(extractedDir.lastPathComponent)/"
             onFileSavedOrChanged?()
@@ -341,7 +430,7 @@ extension WorkspaceManager {
         // External standalone file (or Inbox copy) from Files.app / iCloud Drive / Downloads:
         // Copy into active workspace so Live Server, 1-Tap Run, Terminal & AI Agent work immediately,
         // and retain security scope (when not temporary) so edits sync back to the original external file on save.
-        var dest = rootURL.appendingPathComponent(externalURL.lastPathComponent)
+        let dest = rootURL.appendingPathComponent(externalURL.lastPathComponent)
         if canonicalPath(externalURL) == canonicalPath(dest) {
             if actualScope { externalURL.stopAccessingSecurityScopedResource() }
             reloadTree()
@@ -351,83 +440,97 @@ extension WorkspaceManager {
             return
         }
 
-        var readResult = Self.readBoundedExternalFileData(at: externalURL)
-        if readResult.data == nil && !readResult.exceededLimit {
-            let coordinator = NSFileCoordinator(filePresenter: nil)
-            var coordErr: NSError?
-            coordinator.coordinate(readingItemAt: externalURL, options: .withoutChanges, error: &coordErr) { coordURL in
-                readResult = Self.readBoundedExternalFileData(at: coordURL)
+        let initial = dest
+        let epoch = projectEpoch
+        let destinationRoot = rootURL
+        let temporary = isTemporaryCopy || isInboxURL
+        statusBannerMessage = L10n.tr("Đang mở tệp…","Opening file…")
+        Task { @MainActor in
+            var retained = false
+            defer { if actualScope && !retained { externalURL.stopAccessingSecurityScopedResource() } }
+            do {
+                let staged = try await Task.detached(priority:.userInitiated) {
+                    try Self.stageExternalFile(externalURL)
+                }.value
+                defer { try? FileManager.default.removeItem(at:staged) }
+                guard await self.awaitBaseline(epoch), rootURL == destinationRoot,
+                      !isApplyingAgentCheckpoint, !Task.isCancelled else { throw CocoaError(.userCancelled) }
+                var dest = initial
+                if FileManager.default.fileExists(atPath:dest.path) ||
+                    openTabs.contains(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(dest) }) {
+                    let ext = initial.pathExtension
+                    dest = destinationRoot.appendingPathComponent(initial.deletingPathExtension().lastPathComponent
+                        + "-import-" + UUID().uuidString + (ext.isEmpty ? "" : "." + ext))
+                }
+                guard relativePathIfInsideRoot(dest) != nil else { throw CocoaError(.fileWriteNoPermission) }
+                try TextFileTransaction.moveWithoutReplacing(from:staged,to:dest)
+                if !temporary {
+                    externalSingleFileURLs[Self.canonicalPath(dest)] = (url:externalURL,hasScope:actualScope)
+                    retained = true
+                    registerFileProviderLink(local:dest,source:externalURL)
+                }
+                reloadTree()
+                statusBannerMessage = nil
+                openFile(at:dest)
+                onFileSavedOrChanged?()
+            } catch {
+                if projectEpoch == epoch { statusBannerMessage = externalURL.lastPathComponent + " · " + error.localizedDescription }
             }
         }
+    }
 
-        if readResult.exceededLimit {
-            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
-            statusBannerMessage = L10n.tr(
-                "File \(externalURL.lastPathComponent) vượt giới hạn nhập 8 MiB.",
-                "File \(externalURL.lastPathComponent) exceeds the 8 MiB import limit."
-            )
-            return
+    nonisolated private static func stageExternalFile(_ url: URL) throws -> URL {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        func copy(_ source: URL) throws {
+            let original = try ProjectFileCatalog.entry(source,path:url.lastPathComponent)
+            guard !original.folder, original.bytes <= 512 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+            let reader = try FileHandle(forReadingFrom:source)
+            defer { try? reader.close() }
+            guard fm.createFile(atPath:tmp.path,contents:nil) else { throw CocoaError(.fileWriteUnknown) }
+            let writer = try FileHandle(forWritingTo:tmp)
+            defer { try? writer.close() }
+            var bytesLeft = original.bytes
+            while bytesLeft > 0 {
+                try Task.checkCancellation()
+                guard let part = try reader.read(upToCount:Int(min(bytesLeft,256 * 1024))), !part.isEmpty else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                try writer.write(contentsOf:part)
+                bytesLeft -= Int64(part.count)
+            }
+            try writer.synchronize()
+            let staged = try ProjectFileCatalog.entry(tmp,path:url.lastPathComponent)
+            guard !staged.folder, staged.bytes == original.bytes,
+                  try ProjectFileCatalog.entry(source,path:url.lastPathComponent) == original else {
+                throw CocoaError(.fileReadUnknown)
+            }
         }
-
-        guard let data = readResult.data else {
-            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
-            statusBannerMessage = "Không đọc được file: \(externalURL.lastPathComponent)"
-            return
-        }
-
-        // Import never replaces a same-named project file or its unsaved buffer.
-        if FileManager.default.fileExists(atPath: dest.path) || openTabs.contains(where: { Self.canonicalPath($0.fileURL) == Self.canonicalPath(dest) }) {
-            let stem = dest.deletingPathExtension().lastPathComponent
-            let suffix = dest.pathExtension
-            let name = stem + "-import-" + UUID().uuidString + (suffix.isEmpty ? "" : "." + suffix)
-            dest = rootURL.appendingPathComponent(name)
-        }
-
         do {
-            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: dest, options: .atomic)
-        } catch {
-            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
-            statusBannerMessage = "Không thể lưu bản sao file \(externalURL.lastPathComponent): \(error.localizedDescription)"
-            return
-        }
-
-        if isInboxURL {
-            try? FileManager.default.removeItem(at: externalURL)
-        }
-
-        let destCanon = Self.canonicalPath(dest)
-        if isTemporaryCopy || isInboxURL {
-            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
-        } else {
-            let destKey = destCanon
-            if let oldEntry = externalSingleFileURLs[destKey],
-               oldEntry.hasScope,
-               Self.canonicalPath(oldEntry.url) != targetCanonical {
-                oldEntry.url.stopAccessingSecurityScopedResource()
+            do { try copy(url) }
+            catch {
+                try? fm.removeItem(at:tmp)
+                var failure: NSError?
+                var result: Result<Void,Error>?
+                NSFileCoordinator().coordinate(readingItemAt:url,options:.withoutChanges,error:&failure) { source in
+                    result = Result { try copy(source) }
+                }
+                if let failure { throw failure }
+                guard let result else { throw CocoaError(.fileReadUnknown) }
+                try result.get()
             }
-            externalSingleFileURLs[destKey] = (url: externalURL, hasScope: actualScope)
-            registerFileProviderLink(local: dest, source: externalURL)
+            return tmp
+        } catch {
+            try? fm.removeItem(at:tmp)
+            throw error
         }
-
-        reloadTree()
-        if let existingIdx = openTabs.firstIndex(where: { Self.canonicalPath($0.fileURL) == destCanon }) {
-            let refreshed = readTextWithEncodingFallback(from: dest) ?? openTabs[existingIdx].content
-            openTabs[existingIdx].content = refreshed
-            openTabs[existingIdx].savedContent = refreshed
-            activeTabID = openTabs[existingIdx].id
-        } else {
-            openFile(at: dest)
-        }
-        statusBannerMessage = "Đã mở file lẻ: \(dest.lastPathComponent)"
-        onFileSavedOrChanged?()
     }
 
     public func handleIncomingURL(_ url: URL) {
         openExternalSingleFile(from: url)
     }
 
-    private func mirrorExternalDirectory(from externalURL: URL, to localMirror: URL) -> (success: Bool, errorDetail: String?) {
+    nonisolated private static func mirrorExternalDirectory(from externalURL: URL, to localMirror: URL) -> (success: Bool, errorDetail: String?) {
         let fm = FileManager.default
         let tempCopy = fm.temporaryDirectory.appendingPathComponent("mirror_\(UUID().uuidString)", isDirectory: true)
 
@@ -484,12 +587,12 @@ extension WorkspaceManager {
         var totalBytes: Int64 = 0
     }
 
-    private func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL, preserveExisting: Bool = false) throws {
+    nonisolated private static func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL, preserveExisting: Bool = false) throws {
         var budget = MirrorCopyBudget()
         try copyDirectoryContentsRecursively(from: srcDir, to: dstDir, preserveExisting: preserveExisting, budget: &budget)
     }
 
-    private func copyDirectoryContentsRecursively(
+    nonisolated private static func copyDirectoryContentsRecursively(
         from srcDir: URL,
         to dstDir: URL,
         preserveExisting: Bool,

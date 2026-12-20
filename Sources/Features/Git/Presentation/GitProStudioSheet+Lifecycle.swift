@@ -148,14 +148,14 @@ extension GitProStudioSheet {
         guard !GitHubGistAndCollabService.isLeafSymbolicLink(tab.fileURL) else {
             errorNotice = preferences.tr(
                 "Từ chối ghi đè liên kết tượng trưng (symlink): \(tab.title)",
-                "Refused to apply merge resolution to symbolic link: \(tab.title)"
-            )
+                "Refused to apply merge resolution to symbolic link: {0}", values: ["\(tab.title)"])
             return
         }
 
         let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
         if let validated = GitHubGistAndCollabService.validatedWorkspaceFile(tab.fileURL, in: workspace) {
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync(),
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
                 errorNotice = preferences.tr(
                     "Không thể lưu các tab đang mở trước khi tạo Checkpoint giải quyết xung đột.",
                     "Could not save open tabs before creating a merge conflict checkpoint."
@@ -193,8 +193,7 @@ extension GitProStudioSheet {
                 errorNotice = nil
                 actionNotice = preferences.tr(
                     "Đã giải quyết xung đột 3-Way cho \(tab.title) kèm Checkpoint an toàn.",
-                    "Resolved 3-way merge conflicts in \(tab.title) with a safe checkpoint."
-                )
+                    "Resolved 3-way merge conflicts in {0} with a safe checkpoint.", values: ["\(tab.title)"])
                 return
             } catch {
                 errorNotice = error.localizedDescription
@@ -206,11 +205,11 @@ extension GitProStudioSheet {
             guard (try? ProjectFileAccess.target(insideRel, root: workspace.rootURL)) != nil else {
                 errorNotice = preferences.tr(
                     "Từ chối ghi qua đường dẫn không an toàn hoặc chứa symlink: \(tab.title)",
-                    "Refused to write through an unsafe path or symlink chain: \(tab.title)"
-                )
+                    "Refused to write through an unsafe path or symlink chain: {0}", values: ["\(tab.title)"])
                 return
             }
-            guard workspace.saveAllTabs() else {
+            guard await workspace.saveAllTabsAsync(),
+                  WorkspaceManager.canonicalPath(workspace.rootURL) == rootCanon else {
                 errorNotice = preferences.tr(
                     "Không thể lưu các tab đang mở trước khi áp dụng kết quả giải quyết xung đột.",
                     "Could not save open tabs before applying merge resolution."
@@ -225,8 +224,7 @@ extension GitProStudioSheet {
         errorNotice = nil
         actionNotice = preferences.tr(
             "Đã cập nhật kết quả giải quyết xung đột cho \(tab.title).",
-            "Updated \(tab.title) with resolved merge content."
-        )
+            "Updated {0} with resolved merge content.", values: ["\(tab.title)"])
     }
 
     func handleAskAIMerge(fileName: String, block: GitMergeConflictBlock) {

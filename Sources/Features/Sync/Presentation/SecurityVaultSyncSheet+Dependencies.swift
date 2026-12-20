@@ -72,7 +72,7 @@ extension SecurityVaultSyncSheet {
 
                     if showOfflinePasteArea {
                         VStack(alignment: .leading, spacing: 8) {
-                            Picker("Manifest Type", selection: $offlineManifestKind) {
+                            Picker(L10n.tr("Loại tệp kê khai", "Manifest Type"), selection: $offlineManifestKind) {
                                 ForEach(OfflineManifestKind.allCases) { kind in
                                     Text(kind.rawValue).tag(kind)
                                 }
@@ -121,12 +121,11 @@ extension SecurityVaultSyncSheet {
                         HStack {
                             Text(L10n.tr(
                                 "Thư viện đã phân tích (\(parsedDependencies.count))",
-                                "Parsed Dependencies (\(parsedDependencies.count))"
-                            ))
+                                "Parsed Dependencies ({0})", values: ["\(parsedDependencies.count)"]))
                             .font(.system(size: 12.5, weight: .bold))
                             Spacer()
                             if !discoveredManifestPaths.isEmpty {
-                                Text("\(discoveredManifestPaths.count) manifest\(discoveredManifestPaths.count == 1 ? "" : "s")")
+                                Text(L10n.tr("\(discoveredManifestPaths.count) tệp kê khai", "Manifests: {0}", values: ["\(discoveredManifestPaths.count)"]))
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundColor(.secondary)
                             }
@@ -169,8 +168,7 @@ extension SecurityVaultSyncSheet {
                         if parsedDependencies.count > 25 {
                             Text(L10n.tr(
                                 "... và \(parsedDependencies.count - 25) thư viện khác (tối đa 250 gói mỗi batch).",
-                                "... and \(parsedDependencies.count - 25) more dependencies (up to 250 queried per batch)."
-                            ))
+                                "... and {0} more dependencies (up to 250 queried per batch).", values: ["\(parsedDependencies.count - 25)"]))
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
                         }
@@ -189,8 +187,7 @@ extension SecurityVaultSyncSheet {
                                 .foregroundColor(.green)
                             Text(L10n.tr(
                                 "Không tìm thấy CVE nào cho \(min(parsedDependencies.count, 250)) gói đã kiểm tra trên OSV.dev.",
-                                "No known vulnerabilities found across \(min(parsedDependencies.count, 250)) audited dependencies on OSV.dev."
-                            ))
+                                "No known vulnerabilities found across {0} audited dependencies on OSV.dev.", values: ["\(min(parsedDependencies.count, 250))"]))
                             .font(.system(size: 12.5, weight: .semibold))
                             .multilineTextAlignment(.center)
                         }
@@ -201,8 +198,7 @@ extension SecurityVaultSyncSheet {
                     } else {
                         Text(L10n.tr(
                             "Phát hiện \(cveVulnerabilities.count) lỗ hổng bảo mật",
-                            "Detected \(cveVulnerabilities.count) Vulnerability Advisories"
-                        ))
+                            "Detected {0} Vulnerability Advisories", values: ["\(cveVulnerabilities.count)"]))
                         .font(.system(size: 12.5, weight: .bold))
                         .foregroundColor(.red)
 
@@ -237,7 +233,7 @@ extension SecurityVaultSyncSheet {
                 Spacer()
 
                 if let fixed = vuln.fixedVersion, !fixed.isEmpty {
-                    Text("Fix: \(fixed)")
+                    Text(L10n.tr("Sửa: \(fixed)", "Fix: {0}", values: ["\(fixed)"]))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
@@ -256,8 +252,7 @@ extension SecurityVaultSyncSheet {
             Text(vuln.summary.isEmpty
                  ? L10n.tr(
                      "Tư vấn \(vuln.advisoryID) ảnh hưởng \(vuln.packageName) \(vuln.installedVersion).",
-                     "Advisory \(vuln.advisoryID) affects \(vuln.packageName) \(vuln.installedVersion)."
-                 )
+                     "Advisory {0} affects {1} {2}.", values: ["\(vuln.advisoryID)", "\(vuln.packageName)", "\(vuln.installedVersion)"])
                  : vuln.summary)
                 .font(.system(size: 12))
                 .foregroundColor(.primary)

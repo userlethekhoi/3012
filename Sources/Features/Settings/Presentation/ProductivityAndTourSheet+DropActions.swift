@@ -30,7 +30,8 @@ extension ProductivityAndTourSheet {
                 providers,
                 into: workspace,
                 projectAgent: projectAgent,
-                targetSubfolder: targetSub.isEmpty ? nil : targetSub
+                targetSubfolder: targetSub.isEmpty ? nil : targetSub,
+                canImport: { !dropInteractions.isLocked() && dropImportRunID == runID }
             )
             guard !Task.isCancelled,
                   dropImportRunID == runID,
@@ -42,8 +43,7 @@ extension ProductivityAndTourSheet {
             if !result.importedPaths.isEmpty {
                 actionNotice = L10n.tr(
                     "Đã nhập an toàn \(result.importedPaths.count) tệp qua Checkpoint.",
-                    "Safely imported \(result.importedPaths.count) file(s) via atomic Checkpoint."
-                )
+                    "Safely imported {0} file(s) via atomic Checkpoint.", values: ["\(result.importedPaths.count)"])
             } else if let firstReason = result.skippedReasons.first {
                 errorNotice = firstReason
             }
@@ -90,8 +90,7 @@ extension ProductivityAndTourSheet {
         if ProductivityFileSafetyHelper.binaryFileExtensions.contains(ext) {
             errorNotice = L10n.tr(
                 "Không thể mở tệp nhị phân hoặc tệp nén (.\(ext)) trong trình soạn thảo.",
-                "Cannot open binary or archive file (.\(ext)) in the text editor."
-            )
+                "Cannot open binary or archive file (.{0}) in the text editor.", values: ["\(ext)"])
             return false
         }
         let rootURL = workspace.rootURL

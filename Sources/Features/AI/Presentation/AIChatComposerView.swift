@@ -52,8 +52,12 @@ struct AIChatComposerView: View {
     let onAnnotateImage: (AIAttachmentImage) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var composerHeightClass
     @FocusState private var isPromptFocused: Bool
 
+    @State private var showAllowance = false
+    @AppStorage("3012.agent.allowance") private var allowanceOn = false
+    @State private var extendedBudget: Int?
     @State private var promptInput: String = ""
     @State private var voiceBasePrompt: String = ""
     @StateObject private var voiceDictation = VoiceDictationService()
@@ -192,24 +196,21 @@ struct AIChatComposerView: View {
 
     private var placeholderText: String {
         if isBusy {
-            return isVietnamese ? "Gõ tiếp để xếp hàng đợi…" : "Type next message to queue…"
+            return L10n.tr("Gõ tiếp để xếp hàng đợi…", "Type next message to queue…")
         }
         switch activeChatMode {
         case .ask:
-            return isVietnamese ? "Nhắn tin, /skill hoặc @file…" : "Message, /skill, or @file…"
+            return L10n.tr("Nhắn tin, /skill hoặc @file…", "Message, /skill, or @file…")
         case .plan:
-            return isVietnamese ? "Mô tả tính năng cần lập kế hoạch…" : "Describe feature to architect & plan…"
+            return L10n.tr("Mô tả tính năng cần lập kế hoạch…", "Describe feature to architect & plan…")
         case .agent:
-            return isVietnamese ? "Giao việc lập trình (/fix, @file, ảnh)…" : "Describe a coding task (/fix, @file, image)…"
+            return L10n.tr("Giao việc lập trình (/fix, @file, ảnh)…", "Describe a coding task (/fix, @file, image)…")
         }
     }
 
     private var pillBorderColor: Color {
         if voiceDictation.isRecording {
             return theme.destructive.opacity(0.70)
-        }
-        if isBusy {
-            return theme.accent.opacity(theme.isDark ? 0.58 : 0.48)
         }
         return theme.border
     }
@@ -260,7 +261,7 @@ struct AIChatComposerView: View {
             if hasClipboardImage && (pendingImages.count + inFlightImageAttachments) < Self.maxPendingImages {
                 HStack(spacing: 6) {
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Dán ảnh Clipboard" : "Paste Image",
+                        title: L10n.tr("Dán ảnh Clipboard", "Paste Image"),
                         icon: "doc.on.clipboard",
                         tone: .accent,
                         theme: theme,
@@ -269,14 +270,14 @@ struct AIChatComposerView: View {
                     ) {
                         pasteClipboardImage()
                     }
-                    .accessibilityLabel(isVietnamese ? "Dán ảnh từ Clipboard" : "Paste Image from Clipboard")
+                    .accessibilityLabel(L10n.tr("Dán ảnh từ Clipboard", "Paste Image from Clipboard"))
 
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 14)
             }
 
-            // Studio AI Floating Pill Composer (cornerRadius: 22, 0.5pt hairline + busy glow)
+            // Adaptive composer
             VStack(alignment: .leading, spacing: 8) {
                 if !pendingImages.isEmpty || inFlightImageAttachments > 0 || isCapturingLivePreview {
                     pendingImagesStrip
@@ -288,7 +289,7 @@ struct AIChatComposerView: View {
                 Group {
                     if #available(iOS 16.0, *) {
                         TextField(placeholderText, text: $promptInput, axis: .vertical)
-                            .lineLimit(1...5)
+                            .lineLimit(1...(composerHeightClass == .compact ? 2 : 5))
                             .focused($isPromptFocused)
                     } else {
                         TextField(placeholderText, text: $promptInput)
@@ -299,24 +300,23 @@ struct AIChatComposerView: View {
                             }
                     }
                 }
-                .font(.system(size: 14.5))
+                .font(.body)
                 .foregroundColor(theme.textPrimary)
                 .padding(.horizontal, 5)
                 .padding(.top, 2)
 
-                // Compact 28pt Bottom Toolbar
-                HStack(spacing: 6) {
+                // Keep submit/queue/stop outside the scrolling secondary actions.
+                HStack(spacing: 2) {
                     attachmentPlusMenu
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 5) {
                             modeSelectorMenu
-                            reasoningEffortMenu
                             if activeChatMode == .agent {
                                 permissionBadgeMenu
                                 if autonomousFixLoopEnabled {
                                     StudioMicroPillButton(
-                                        title: "Fix Loop",
+                                        title: L10n.tr("Vòng lặp sửa lỗi", "Fix Loop"),
                                         icon: "arrow.triangle.2.circlepath",
                                         tone: .positive,
                                         theme: theme,
@@ -326,8 +326,12 @@ struct AIChatComposerView: View {
                                         appInteractions.lightHaptic()
                                         onToggleAutonomousFixLoop()
                                     }
-                                    .accessibilityLabel(isVietnamese ? "Tắt vòng lặp tự sửa" : "Disable Autonomous Fix Loop")
+                                    .accessibilityLabel(L10n.tr("Tắt vòng lặp tự sửa", "Disable Autonomous Fix Loop"))
                                 }
+                            }
+                            reasoningEffortMenu
+                            if isPromptFocused && !voiceDictation.isRecording {
+                                voiceDictationButton
                             }
                             if handsFreeAutoSpeak {
                                 StudioIconChipButton(
@@ -338,7 +342,7 @@ struct AIChatComposerView: View {
                                     tint: theme.accent,
                                     fill: theme.accent.opacity(theme.isDark ? 0.16 : 0.11),
                                     borderColor: theme.accent.opacity(0.30),
-                                    accessibilityLabel: isVietnamese ? "Tắt tự đọc phản hồi" : "Disable Auto-Speak Replies"
+                                    accessibilityLabel: L10n.tr("Tắt tự đọc phản hồi", "Disable Auto-Speak Replies")
                                 ) {
                                     appInteractions.lightHaptic()
                                     onToggleHandsFreeAutoSpeak()
@@ -346,7 +350,7 @@ struct AIChatComposerView: View {
                             }
                         }
                     }
-                    .frame(height: 28)
+                    .frame(minHeight: 44).fixedSize(horizontal: false, vertical: true)
 
                     if isPromptFocused {
                         Button {
@@ -356,28 +360,28 @@ struct AIChatComposerView: View {
                             Image(systemName: "keyboard.chevron.compact.down")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundColor(theme.textSecondary)
-                                .frame(width: 28, height: 28)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Ẩn bàn phím" : "Dismiss Keyboard")
+                        .accessibilityLabel(L10n.tr("Ẩn bàn phím", "Dismiss Keyboard"))
                     }
 
-                    voiceDictationButton
+                    if !isPromptFocused || voiceDictation.isRecording {
+                        voiceDictationButton
+                    }
 
                     if isBusy {
                         if canQueueText {
-                            StudioMicroPillButton(
-                                title: isVietnamese ? "Xếp" : "Queue",
-                                icon: "text.badge.plus",
-                                tone: .warning,
-                                theme: theme,
-                                height: 26,
-                                horizontalPadding: 8
-                            ) {
+                            Button {
                                 enqueueCurrentPrompt()
+                            } label: {
+                                Image(systemName: "text.badge.plus")
+                                    .font(.body).foregroundColor(theme.textPrimary)
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
                             }
-                            .accessibilityLabel(isVietnamese ? "Xếp vào hàng đợi" : "Enqueue Prompt")
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("Xếp vào hàng đợi", "Enqueue Prompt"))
                         }
 
                         Button {
@@ -387,17 +391,18 @@ struct AIChatComposerView: View {
                         } label: {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 30, height: 30)
-                                .background(theme.destructive)
+                                .foregroundColor(theme.canvas)
+                                .frame(width: 38, height: 38)
+                                .background(theme.textPrimary)
                                 .clipShape(Circle())
                                 .overlay(
                                     Circle()
                                         .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                                 )
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Dừng tạo phản hồi" : "Stop Generation")
+                        .accessibilityLabel(L10n.tr("Dừng tạo phản hồi", "Stop Generation"))
                     } else {
                         let sendEnabled = canSend && !isSubmittingPrompt
                         Button {
@@ -405,26 +410,27 @@ struct AIChatComposerView: View {
                         } label: {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(sendEnabled ? .white : theme.textSecondary.opacity(0.65))
-                                .frame(width: 30, height: 30)
-                                .background(sendEnabled ? theme.accent : theme.elevatedChip)
+                                .foregroundColor(sendEnabled ? theme.canvas : theme.textSecondary.opacity(0.65))
+                                .frame(width: 38, height: 38)
+                                .background(sendEnabled ? theme.textPrimary : theme.elevatedChip)
                                 .clipShape(Circle())
                                 .overlay(
                                     Circle()
                                         .stroke(
-                                            sendEnabled ? theme.accent.opacity(0.45) : theme.border,
+                                            sendEnabled ? theme.textPrimary : theme.border,
                                             lineWidth: 0.5
                                         )
                                 )
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!sendEnabled)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .accessibilityLabel(isVietnamese ? "Gửi tin nhắn" : "Send Message")
+                        .accessibilityLabel(L10n.tr("Gửi tin nhắn", "Send Message"))
                     }
                 }
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 8)
             .padding(.top, 9)
             .padding(.bottom, 8)
             .background(theme.surface)
@@ -433,16 +439,15 @@ struct AIChatComposerView: View {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .stroke(pillBorderColor, lineWidth: pillBorderWidth)
             )
-            .shadow(
-                color: isBusy
-                    ? theme.accent.opacity(theme.isDark ? 0.24 : 0.14)
-                    : theme.shadow,
-                radius: isBusy ? 10 : 8,
-                x: 0,
-                y: isBusy ? 0 : 2
-            )
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+        }
+        .sheet(isPresented: $showAllowance) { AgentAllowanceForm() }
+        .alert(L10n.tr("Tăng giới hạn Agent?", "Increase Agent budget?"), isPresented: Binding(get: { extendedBudget != nil }, set: { if !$0 { extendedBudget = nil } }), presenting: extendedBudget) { limit in
+            Button("\(limit) " + L10n.tr("lượt", "turns")) { allowanceOn = false; onChangeMaxSteps(limit) }
+            Button(L10n.tr("Hủy", "Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L10n.tr("Mỗi vòng có thể dùng thêm quota hoặc credit. Giới hạn này áp dụng cho những lần chạy Agent tiếp theo.", "Each turn can use quota or credits. This limit applies to future Agent runs."))
         }
         .onAppear {
             trackedSessionID = sessionID
@@ -563,7 +568,7 @@ struct AIChatComposerView: View {
                                 .overlay(Circle().stroke(Color.black.opacity(0.45), lineWidth: 0.5))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Chú thích ảnh" : "Annotate Image")
+                        .accessibilityLabel(L10n.tr("Chú thích ảnh", "Annotate Image"))
                         .offset(x: -3, y: 3),
                         alignment: .bottomLeading
                     )
@@ -577,7 +582,7 @@ struct AIChatComposerView: View {
                                 .background(Color.black.opacity(0.75).clipShape(Circle()))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isVietnamese ? "Xoá ảnh" : "Remove Image")
+                        .accessibilityLabel(L10n.tr("Xoá ảnh", "Remove Image"))
                         .offset(x: 4, y: -4),
                         alignment: .topTrailing
                     )
@@ -591,8 +596,8 @@ struct AIChatComposerView: View {
                     HStack(spacing: 6) {
                         StudioThinkingRingView(size: 13, lineWidth: 1.6)
                         Text(isCapturingLivePreview
-                             ? (isVietnamese ? "Đang chụp…" : "Capturing…")
-                             : (isVietnamese ? "Đang xử lý…" : "Processing…"))
+                             ? (L10n.tr("Đang chụp…", "Capturing…"))
+                             : (L10n.tr("Đang xử lý…", "Processing…")))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(theme.textSecondary)
                     }
@@ -635,15 +640,9 @@ struct AIChatComposerView: View {
     // MARK: - Leading '+' Attachment & Context Menu (28x28pt)
 
     private var attachmentPlusMenu: some View {
-        let imageSectionTitle: String = isAtImageCapacity
-            ? (isVietnamese
-                ? "Hình ảnh (Đã đạt tối đa \(Self.maxPendingImages)/\(Self.maxPendingImages))"
-                : "Images (Limit reached \(Self.maxPendingImages)/\(Self.maxPendingImages))")
-            : (!pendingImages.isEmpty
-                ? (isVietnamese
-                    ? "Hình ảnh (\(pendingImages.count)/\(Self.maxPendingImages))"
-                    : "Images (\(pendingImages.count)/\(Self.maxPendingImages))")
-                : (isVietnamese ? "Hình ảnh & Giao diện" : "Images & Visuals"))
+        let imageSectionTitle = pendingImages.isEmpty
+            ? L10n.tr("Hình ảnh và giao diện", "Images & Visuals")
+            : L10n.tr("Hình ảnh", "Images") + " · \(pendingImages.count)/\(Self.maxPendingImages)"
 
         return Menu {
             Section(imageSectionTitle) {
@@ -651,9 +650,7 @@ struct AIChatComposerView: View {
                     dismissKeyboard()
                     let remaining = remainingImageSlots
                     guard pendingImages.count < Self.maxPendingImages, remaining > 0 else {
-                        attachmentNotice = isVietnamese
-                            ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                            : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                        attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
                         return
                     }
                     let originSession = trackedSessionID ?? sessionID
@@ -665,27 +662,21 @@ struct AIChatComposerView: View {
                         }
                         let available = max(0, Self.maxPendingImages - (pendingImages.count + inFlightImageAttachments))
                         guard pendingImages.count < Self.maxPendingImages, available > 0 else {
-                            attachmentNotice = isVietnamese
-                                ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                                : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                            attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
                             return
                         }
                         for image in images.prefix(available) {
                             attachUIImage(image)
                         }
                         if images.count > available {
-                            attachmentNotice = isVietnamese
-                                ? "Chỉ đính kèm thêm \(available) ảnh (tối đa \(Self.maxPendingImages) ảnh/tin nhắn)."
-                                : "Attached \(available) image(s) (maximum \(Self.maxPendingImages) per message)."
+                            attachmentNotice = L10n.tr("Ảnh đã đính kèm", "Attached images") + " · \(available)/\(Self.maxPendingImages)"
                         }
                     }
                 } label: {
                     Label(
                         isAtImageCapacity
-                            ? (isVietnamese
-                                ? "Thư viện ảnh (\(Self.maxPendingImages)/\(Self.maxPendingImages))"
-                                : "Photo Library (\(Self.maxPendingImages)/\(Self.maxPendingImages))")
-                            : (isVietnamese ? "Thư viện ảnh" : "Photo Library"),
+                            ? (L10n.tr("Thư viện ảnh", "Photo Library") + " · \(Self.maxPendingImages)/\(Self.maxPendingImages)")
+                            : (L10n.tr("Thư viện ảnh", "Photo Library")),
                         systemImage: "photo.on.rectangle"
                     )
                 }
@@ -694,9 +685,7 @@ struct AIChatComposerView: View {
                 Button {
                     dismissKeyboard()
                     guard !isAtImageCapacity else {
-                        attachmentNotice = isVietnamese
-                            ? "Đã đạt giới hạn tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                            : "Maximum \(Self.maxPendingImages) attached images per message reached."
+                        attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
                         return
                     }
                     let originSession = trackedSessionID ?? sessionID
@@ -709,14 +698,14 @@ struct AIChatComposerView: View {
                         attachUIImage(image)
                     }
                 } label: {
-                    Label(isVietnamese ? "Chụp ảnh" : "Take Photo", systemImage: "camera")
+                    Label(L10n.tr("Chụp ảnh", "Take Photo"), systemImage: "camera")
                 }
                 .disabled(isAtImageCapacity)
 
                 Button {
                     pasteClipboardImage()
                 } label: {
-                    Label(isVietnamese ? "Dán ảnh Clipboard" : "Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+                    Label(L10n.tr("Dán ảnh Clipboard", "Paste Image from Clipboard"), systemImage: "doc.on.clipboard")
                 }
                 .disabled(isAtImageCapacity)
 
@@ -726,7 +715,7 @@ struct AIChatComposerView: View {
                         captureLivePreviewImage()
                     } label: {
                         Label(
-                            isVietnamese ? "Chụp Live Web Preview" : "Capture Live Web Preview",
+                            L10n.tr("Chụp Live Web Preview", "Capture Live Web Preview"),
                             systemImage: "macwindow"
                         )
                     }
@@ -734,7 +723,7 @@ struct AIChatComposerView: View {
                 }
             }
 
-            Section(isVietnamese ? "Ngữ cảnh mã nguồn" : "Code Context") {
+            Section(L10n.tr("Ngữ cảnh mã nguồn", "Code Context")) {
                 if let activePath = activeTabRelativePath,
                    let activeTitle = activeTabTitle,
                    !AgentContextSecretGuard.isSensitivePath(activePath) {
@@ -742,7 +731,7 @@ struct AIChatComposerView: View {
                         insertAtEnd("@\(activePath) ")
                     } label: {
                         Label(
-                            isVietnamese ? "File đang mở (\(activeTitle))" : "Active File (\(activeTitle))",
+                            L10n.tr("Tệp đang mở", "Active File") + " (\(activeTitle))",
                             systemImage: "doc.text"
                         )
                     }
@@ -751,49 +740,49 @@ struct AIChatComposerView: View {
                 Button {
                     insertAtEnd("@")
                 } label: {
-                    Label(isVietnamese ? "Gắn file (@file)" : "Attach File (@file)", systemImage: "at")
+                    Label(L10n.tr("Gắn file (@file)", "Attach File (@file)"), systemImage: "at")
                 }
 
                 if hasSelectionSnippet {
                     Button {
                         insertAtEnd("@selection ")
                     } label: {
-                        Label(isVietnamese ? "Đoạn đang chọn (@selection)" : "Selected Code (@selection)", systemImage: "selection.pin.in.out")
+                        Label(L10n.tr("Đoạn đang chọn (@selection)", "Selected Code (@selection)"), systemImage: "selection.pin.in.out")
                     }
                 }
 
                 Button {
                     insertAtEnd("@problems ")
                 } label: {
-                    Label(isVietnamese ? "Lỗi chẩn đoán (@problems)" : "Diagnostics (@problems)", systemImage: "exclamationmark.triangle")
+                    Label(L10n.tr("Lỗi chẩn đoán (@problems)", "Diagnostics (@problems)"), systemImage: "exclamationmark.triangle")
                 }
 
                 Button {
                     insertAtEnd("@terminal ")
                 } label: {
-                    Label(isVietnamese ? "Log Terminal (@terminal)" : "Terminal Output (@terminal)", systemImage: "terminal")
+                    Label(L10n.tr("Log Terminal (@terminal)", "Terminal Output (@terminal)"), systemImage: "terminal")
                 }
 
                 Button {
                     insertAtEnd("@git ")
                 } label: {
-                    Label(isVietnamese ? "Thay đổi Git (@git)" : "Git Diff (@git)", systemImage: "arrow.triangle.branch")
+                    Label(L10n.tr("Thay đổi Git (@git)", "Git Diff (@git)"), systemImage: "arrow.triangle.branch")
                 }
 
                 Button {
                     insertAtEnd("/")
                 } label: {
-                    Label(isVietnamese ? "Lệnh & Skills (/)" : "Commands & Skills (/)", systemImage: "slash.circle")
+                    Label(L10n.tr("Lệnh & Skills (/)", "Commands & Skills (/)"), systemImage: "slash.circle")
                 }
             }
 
-            Section(isVietnamese ? "Tự động & Giọng nói" : "Automation & Voice") {
+            Section(L10n.tr("Tự động & Giọng nói", "Automation & Voice")) {
                 Button {
                     dismissKeyboard()
                     appInteractions.lightHaptic()
                     onToggleAutonomousFixLoop()
                 } label: {
-                    let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
+                    let label = L10n.tr("Vòng lặp tự sửa đến khi xanh", "Autonomous Fix Loop")
                     if autonomousFixLoopEnabled {
                         Label(label, systemImage: "checkmark")
                     } else {
@@ -806,7 +795,7 @@ struct AIChatComposerView: View {
                     appInteractions.lightHaptic()
                     onToggleHandsFreeAutoSpeak()
                 } label: {
-                    let label = isVietnamese ? "Tự đọc phản hồi (TTS)" : "Auto-Speak Replies (TTS)"
+                    let label = L10n.tr("Tự đọc phản hồi (TTS)", "Auto-Speak Replies (TTS)")
                     if handsFreeAutoSpeak {
                         Label(label, systemImage: "checkmark")
                     } else {
@@ -822,7 +811,7 @@ struct AIChatComposerView: View {
                 onCompact()
             } label: {
                 Label(
-                    isVietnamese ? "Nén ngữ cảnh (/compact)" : "Compact Context (/compact)",
+                    L10n.tr("Nén ngữ cảnh (/compact)", "Compact Context (/compact)"),
                     systemImage: "arrow.down.right.and.arrow.up.left"
                 )
             }
@@ -831,18 +820,18 @@ struct AIChatComposerView: View {
             Image(systemName: "plus")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundColor(theme.textPrimary)
-                .frame(width: 28, height: 28)
+                .frame(width: 44, height: 44)
                 .background(theme.elevatedChip)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(theme.border, lineWidth: 0.5))
         }
-        .accessibilityLabel(isVietnamese ? "Đính kèm ảnh hoặc ngữ cảnh" : "Attach Image or Context")
+        .accessibilityLabel(L10n.tr("Đính kèm ảnh hoặc ngữ cảnh", "Attach Image or Context"))
     }
 
     // MARK: - Mode Selector Micro-Pill (26pt: Chat / Plan / Agent)
 
     private var modeSelectorMenu: some View {
-        let accent = AIChatBrandingHelper.modeAccentColor(activeChatMode, theme: theme)
+
 
         return Menu {
             ForEach(AgentChatMode.allCases) { mode in
@@ -851,7 +840,7 @@ struct AIChatComposerView: View {
                     appInteractions.lightHaptic()
                     onChangeMode(mode)
                 } label: {
-                    let title = "\(AIChatBrandingHelper.modeShortPillTitle(mode)) — \(mode.detail(isVietnamese: isVietnamese))"
+                    let title = "\(AIChatBrandingHelper.modeShortPillTitle(mode)) — \(L10n.tr(mode.detail(isVietnamese: true), mode.detail(isVietnamese: false)))"
                     if activeChatMode == mode {
                         Label(title, systemImage: "checkmark")
                     } else {
@@ -863,41 +852,29 @@ struct AIChatComposerView: View {
             HStack(spacing: 4) {
                 Image(systemName: activeChatMode.symbol)
                     .font(.system(size: 10, weight: .semibold))
-                Text(AIChatBrandingHelper.modeShortPillTitle(activeChatMode))
+                Text(AIChatBrandingHelper.modeShortPillTitle(activeChatMode)).fixedSize()
                     .font(.system(size: 11.5, weight: .semibold))
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .bold))
             }
-            .foregroundColor(accent)
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(accent.opacity(theme.isDark ? 0.16 : 0.11))
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(accent.opacity(0.30), lineWidth: 0.5))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 4).frame(minHeight: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel(isVietnamese ? "Chọn chế độ Chat, Plan hoặc Agent" : "Select Chat, Plan, or Agent Mode")
+        .accessibilityLabel(L10n.tr("Chọn chế độ Chat, Plan hoặc Agent", "Select Chat, Plan, or Agent Mode"))
     }
 
     // MARK: - Reasoning Effort Micro-Pill (26pt: Nhanh / Cân bằng / Sâu)
 
     private var reasoningEffortMenu: some View {
-        let effortColor: Color = {
-            switch reasoningEffort {
-            case .fast: return theme.positive
-            case .balanced: return theme.accent
-            case .deep: return theme.accentSecondary
-            }
-        }()
-
         return Menu {
-            Section(isVietnamese ? "Mức suy luận (Reasoning Effort)" : "Reasoning Effort") {
+            Section(L10n.tr("Mức suy luận (Reasoning Effort)", "Reasoning Effort")) {
                 ForEach(AIReasoningEffort.allCases) { effort in
                     Button {
                         dismissKeyboard()
                         appInteractions.lightHaptic()
                         onChangeReasoningEffort(effort)
                     } label: {
-                        let label = effort.localizedLabel(isVietnamese: isVietnamese)
+                        let label = L10n.tr(effort.localizedLabel(isVietnamese: true), effort.localizedLabel(isVietnamese: false))
                         if reasoningEffort == effort {
                             Label(label, systemImage: "checkmark")
                         } else {
@@ -907,30 +884,27 @@ struct AIChatComposerView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: reasoningEffort.symbolName)
-                    .font(.system(size: 10, weight: .semibold))
-                Text(reasoningEffort.localizedLabel(isVietnamese: isVietnamese))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(effortColor)
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(effortColor.opacity(theme.isDark ? 0.14 : 0.10))
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(effortColor.opacity(0.28), lineWidth: 0.5))
+            Image(systemName: "slider.horizontal.3")
+                .font(.body).foregroundColor(theme.textSecondary)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel(isVietnamese ? "Chọn mức độ suy luận AI" : "Select AI Reasoning Effort")
+        .accessibilityValue(L10n.tr(reasoningEffort.localizedLabel(isVietnamese: true), reasoningEffort.localizedLabel(isVietnamese: false)))
+        .accessibilityLabel(L10n.tr("Chọn mức độ suy luận AI", "Select AI Reasoning Effort"))
     }
 
     // MARK: - Permission Micro-Pill (26pt, Shown ONLY in Agent Mode)
 
     private var permissionBadgeMenu: some View {
-        let permColor = AIChatBrandingHelper.permissionColor(permissionLevel)
+        let permission: String
+        switch permissionLevel {
+        case .readOnly: permission = L10n.tr("Chỉ đọc", "Read only", zh: "只读", ja: "読み取り専用", ko: "읽기 전용", ru: "Чтение", es: "Lectura")
+        case .askEveryAction: permission = L10n.tr("Hỏi trước", "Ask first", zh: "先询问", ja: "確認", ko: "확인", ru: "Спросить", es: "Preguntar")
+        case .workspaceSafeAuto: permission = L10n.tr("Tự sửa", "Auto-edit", zh: "自动编辑", ja: "自動編集", ko: "자동 편집", ru: "Автоправки", es: "Autoeditar")
+        case .fullAutoGuardrailed: permission = L10n.tr("Tự động", "Auto", zh: "自动", ja: "自動", ko: "자동", ru: "Авто", es: "Auto")
+        }
 
         return Menu {
-            Section(isVietnamese ? "Cấp quyền thao tác (L0–L3)" : "Action Permissions (L0–L3)") {
+            Section(L10n.tr("Cấp quyền thao tác (L0–L3)", "Action Permissions (L0–L3)")) {
                 ForEach(AgentPermissionLevel.allCases) { level in
                     Button {
                         dismissKeyboard()
@@ -938,21 +912,25 @@ struct AIChatComposerView: View {
                         onChangePermission(level)
                     } label: {
                         if permissionLevel == level {
-                            Label(level.title(isVietnamese: isVietnamese), systemImage: "checkmark")
+                            Label(L10n.tr(level.title(isVietnamese: true), level.title(isVietnamese: false)), systemImage: "checkmark")
                         } else {
-                            Text(level.title(isVietnamese: isVietnamese))
+                            Text(L10n.tr(level.title(isVietnamese: true), level.title(isVietnamese: false)))
                         }
                     }
                 }
             }
 
-            Section(isVietnamese ? "Giới hạn lượt tự động" : "Max Autonomous Turns") {
-                ForEach([4, 8, 12, 16, 24, 32], id: \.self) { limit in
+            Section(L10n.tr("Giới hạn lượt tự động", "Max Autonomous Turns")) {
+                Button { showAllowance = true } label: {
+                    Label("Auto · Tokens / USD", systemImage: allowanceOn ? "checkmark" : "slider.horizontal.3")
+                }
+                ForEach([4, 8, 12, 16, 24, 32, 64, 128], id: \.self) { limit in
                     Button {
-                        onChangeMaxSteps(limit)
+                        if limit > 32 { extendedBudget = limit }
+                        else { allowanceOn = false; onChangeMaxSteps(limit) }
                     } label: {
-                        let unit = isVietnamese ? "lượt" : "turns"
-                        if maxSteps == limit {
+                        let unit = L10n.tr("lượt", "turns")
+                        if !allowanceOn && maxSteps == limit {
                             Label("\(limit) \(unit)", systemImage: "checkmark")
                         } else {
                             Text("\(limit) \(unit)")
@@ -961,11 +939,11 @@ struct AIChatComposerView: View {
                 }
             }
 
-            Section(isVietnamese ? "Kiểm chứng sau khi sửa" : "Post-Edit Verification") {
+            Section(L10n.tr("Kiểm chứng sau khi sửa", "Post-Edit Verification")) {
                 Button {
                     onToggleAutoVerify()
                 } label: {
-                    let label = isVietnamese ? "Tự kiểm tra & Tự sửa lỗi" : "Auto-Verify & Self-Heal"
+                    let label = L10n.tr("Tự kiểm tra & Tự sửa lỗi", "Auto-Verify & Self-Heal")
                     if autoVerifyAfterEdit {
                         Label(label, systemImage: "checkmark")
                     } else {
@@ -977,7 +955,7 @@ struct AIChatComposerView: View {
                     appInteractions.lightHaptic()
                     onToggleAutonomousFixLoop()
                 } label: {
-                    let label = isVietnamese ? "Vòng lặp tự sửa đến khi xanh" : "Autonomous Fix Loop"
+                    let label = L10n.tr("Vòng lặp tự sửa đến khi xanh", "Autonomous Fix Loop")
                     if autonomousFixLoopEnabled {
                         Label(label, systemImage: "checkmark")
                     } else {
@@ -992,7 +970,7 @@ struct AIChatComposerView: View {
                     onRevokeSessionGrants()
                 } label: {
                     Label(
-                        isVietnamese ? "Thu hồi quyền đã cấp phiên này" : "Revoke Session Tool Grants",
+                        L10n.tr("Thu hồi quyền đã cấp phiên này", "Revoke Session Tool Grants"),
                         systemImage: "lock.rotation"
                     )
                 }
@@ -1001,17 +979,13 @@ struct AIChatComposerView: View {
             HStack(spacing: 3) {
                 Image(systemName: permissionLevel.symbol)
                     .font(.system(size: 9.5, weight: .bold))
-                Text(AIChatBrandingHelper.permissionCompactCode(permissionLevel))
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                Text(permission).font(.caption.weight(.medium)).fixedSize()
             }
-            .foregroundColor(permColor)
-            .padding(.horizontal, 7.5)
-            .frame(height: 26)
-            .background(permColor.opacity(theme.isDark ? 0.16 : 0.11))
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(permColor.opacity(0.30), lineWidth: 0.5))
+            .foregroundColor(theme.textSecondary)
+            .padding(.horizontal, 4).frame(minHeight: 44).contentShape(Rectangle())
         }
-        .accessibilityLabel(isVietnamese ? "Cấp quyền Agent" : "Agent Permission Level")
+        .accessibilityValue(permission)
+        .accessibilityLabel(L10n.tr("Cấp quyền Agent", "Agent Permission Level"))
     }
 
     // MARK: - Voice Dictation Button (28x28pt)
@@ -1024,7 +998,7 @@ struct AIChatComposerView: View {
             } else {
                 dismissKeyboard()
                 voiceBasePrompt = promptInput
-                let localeID = isVietnamese ? "vi-VN" : "en-US"
+                let localeID = AppLanguage.current.speechIdentifier
                 voiceDictation.toggle(localeIdentifier: localeID) { spoken in
                     let prefix = voiceBasePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     promptInput = prefix.isEmpty ? spoken : "\(prefix) \(spoken)"
@@ -1032,9 +1006,9 @@ struct AIChatComposerView: View {
             }
         } label: {
             Image(systemName: voiceDictation.isRecording ? "mic.fill" : "mic")
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 17, weight: .medium))
                 .foregroundColor(voiceDictation.isRecording ? .white : theme.textSecondary)
-                .frame(width: 28, height: 28)
+                .frame(width: 44, height: 44)
                 .background(voiceDictation.isRecording ? theme.destructive : Color.clear)
                 .clipShape(Circle())
                 .overlay(
@@ -1045,7 +1019,7 @@ struct AIChatComposerView: View {
                 )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isVietnamese ? "Nhập lệnh bằng giọng nói" : "Voice Dictation")
+        .accessibilityLabel(L10n.tr("Nhập lệnh bằng giọng nói", "Voice Dictation"))
     }
 
     // MARK: - Live /Skill & @Mention Autocomplete Bar
@@ -1057,13 +1031,13 @@ struct AIChatComposerView: View {
                 switch trigger {
                 case .slash(let query):
                     let systemShortcuts: [(cmd: String, title: String)] = [
-                        ("/compact", isVietnamese ? "Nén ngữ cảnh" : "Compact Context"),
-                        ("/quota", isVietnamese ? "Token & Hạn mức" : "Tokens & Quotas"),
-                        ("/memory", isVietnamese ? "Bộ nhớ Dự án" : "Project Memory"),
-                        ("/checkpoints", isVietnamese ? "Checkpoints khôi phục" : "Checkpoints"),
-                        ("/sshtest", isVietnamese ? "SSH Test & VPS" : "SSH Test & VPS"),
-                        ("/config", isVietnamese ? "Cấu hình AI & MCP" : "AI & MCP Settings"),
-                        ("/model", isVietnamese ? "Đổi Model đang dùng" : "Switch Model")
+                        ("/compact", L10n.tr("Nén ngữ cảnh", "Compact Context")),
+                        ("/quota", L10n.tr("Token & Hạn mức", "Tokens & Quotas")),
+                        ("/memory", L10n.tr("Bộ nhớ Dự án", "Project Memory")),
+                        ("/checkpoints", L10n.tr("Checkpoints khôi phục", "Checkpoints")),
+                        ("/sshtest", L10n.tr("SSH Test & VPS", "SSH Test & VPS")),
+                        ("/config", L10n.tr("Cấu hình AI & MCP", "AI & MCP Settings")),
+                        ("/model", L10n.tr("Đổi Model đang dùng", "Switch Model"))
                     ].filter { query.isEmpty || $0.cmd.contains(query) || $0.title.lowercased().contains(query) }
 
                     ForEach(systemShortcuts, id: \.cmd) { item in
@@ -1080,7 +1054,7 @@ struct AIChatComposerView: View {
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 10)
-                            .frame(height: 28)
+                            .frame(minHeight: 32).fixedSize(horizontal: true, vertical: true)
                             .background(theme.surface)
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
@@ -1107,7 +1081,7 @@ struct AIChatComposerView: View {
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 10)
-                            .frame(height: 28)
+                            .frame(minHeight: 32).fixedSize(horizontal: true, vertical: true)
                             .background(theme.surface)
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(theme.border, lineWidth: 0.5))
@@ -1116,7 +1090,7 @@ struct AIChatComposerView: View {
                     }
 
                     StudioMicroPillButton(
-                        title: isVietnamese ? "Tạo Skill" : "New Skill",
+                        title: L10n.tr("Tạo Skill", "New Skill"),
                         icon: "plus.circle",
                         tone: .warning,
                         theme: theme,
@@ -1142,7 +1116,7 @@ struct AIChatComposerView: View {
                             Text(item)
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .padding(.horizontal, 10)
-                                .frame(height: 28)
+                                .frame(minHeight: 32).fixedSize(horizontal: true, vertical: true)
                                 .background(theme.surface)
                                 .foregroundColor(
                                     builtins.contains(item) ? theme.accent : theme.textPrimary
@@ -1182,9 +1156,7 @@ struct AIChatComposerView: View {
         guard let capture = onCaptureLivePreview, !isCapturingLivePreview else { return }
         let currentTotal = pendingImages.count + inFlightImageAttachments
         guard currentTotal < Self.maxPendingImages else {
-            attachmentNotice = isVietnamese
-                ? "Tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                : "Maximum \(Self.maxPendingImages) attached images per message."
+            attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
             return
         }
         let originSession = trackedSessionID ?? sessionID
@@ -1201,9 +1173,7 @@ struct AIChatComposerView: View {
             if let capturedData, let image = UIImage(data: capturedData) {
                 attachUIImage(image)
             } else {
-                attachmentNotice = isVietnamese
-                    ? "Không chụp được Live Web Preview — hãy mở xem trước web trước."
-                    : "Could not capture Live Web Preview — open web preview first."
+                attachmentNotice = L10n.tr("Không chụp được Live Web Preview — hãy mở xem trước web trước.", "Could not capture Live Web Preview — open web preview first.")
             }
         }
     }
@@ -1211,9 +1181,7 @@ struct AIChatComposerView: View {
     private func attachUIImage(_ image: UIImage) {
         let currentTotal = pendingImages.count + inFlightImageAttachments
         guard currentTotal < Self.maxPendingImages else {
-            attachmentNotice = isVietnamese
-                ? "Tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                : "Maximum \(Self.maxPendingImages) attached images per message."
+            attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
             return
         }
         let originSession = trackedSessionID ?? sessionID
@@ -1232,9 +1200,7 @@ struct AIChatComposerView: View {
             }
             guard let compressed else { return }
             guard pendingImages.count < Self.maxPendingImages else {
-                attachmentNotice = isVietnamese
-                    ? "Tối đa \(Self.maxPendingImages) ảnh đính kèm cho mỗi tin nhắn."
-                    : "Maximum \(Self.maxPendingImages) attached images per message."
+                attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
                 return
             }
             pendingImages.append(AIAttachmentImage(
@@ -1261,9 +1227,7 @@ struct AIChatComposerView: View {
             hasClipboardImage = false
         } else {
             hasClipboardImage = false
-            attachmentNotice = isVietnamese
-                ? "Clipboard hiện chưa có hình ảnh."
-                : "No image found in clipboard."
+            attachmentNotice = L10n.tr("Clipboard hiện chưa có hình ảnh.", "No image found in clipboard.")
         }
     }
 
@@ -1294,9 +1258,7 @@ struct AIChatComposerView: View {
         let trimmed = promptInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if !pendingImages.isEmpty || inFlightImageAttachments > 0 {
-            attachmentNotice = isVietnamese
-                ? "Hàng đợi chỉ hỗ trợ văn bản — hãy gỡ ảnh đính kèm để xếp hàng đợi, hoặc chờ lượt hiện tại xong để gửi kèm ảnh."
-                : "Queued prompts are text-only — remove attached images to queue now, or wait for the current turn to finish to send with images."
+            attachmentNotice = L10n.tr("Hàng đợi chỉ hỗ trợ văn bản — hãy gỡ ảnh đính kèm để xếp hàng đợi, hoặc chờ lượt hiện tại xong để gửi kèm ảnh.", "Queued prompts are text-only — remove attached images to queue now, or wait for the current turn to finish to send with images.")
             return
         }
         appInteractions.lightHaptic()

@@ -138,23 +138,23 @@ extension AIAgentService {
         let raw = error.localizedDescription
         switch (error as? AIProviderError)?.statusCode {
         case 401, 403:
-            return "Lỗi xác thực với \(profile.name): API Key không hợp lệ hoặc không có quyền dùng model `\(model)`.\n\n\(raw)"
+            return L10n.tr("Lỗi xác thực với \(profile.name): API Key không hợp lệ hoặc không có quyền dùng model `\(model)`.\n\n\(raw)", "Authentication failed for {0}. The API key is invalid or does not grant access to model {1}. {2}", values: ["\(profile.name)", "\(model)", "\(raw)"])
         case 404:
-            return "Model `\(model)` không tồn tại hoặc không hỗ trợ endpoint này. Hãy làm mới danh sách model hoặc chọn model khác.\n\n\(raw)"
+            return L10n.tr("Model `\(model)` không tồn tại hoặc không hỗ trợ endpoint này. Hãy làm mới danh sách model hoặc chọn model khác.\n\n\(raw)", "Model {0} is unavailable or unsupported by this endpoint. Refresh the model list or choose another model. {1}", values: ["\(model)", "\(raw)"])
         case 429:
-            return "\(profile.name) báo vượt hạn mức (rate limit / hết credit). Thử lại sau hoặc chuyển sang cấu hình khác.\n\n\(raw)"
+            return L10n.tr("\(profile.name) báo vượt hạn mức (rate limit / hết credit). Thử lại sau hoặc chuyển sang cấu hình khác.\n\n\(raw)", "{0} reached the rate or credit limit. Try again later or switch profiles. {1}", values: ["\(profile.name)", "\(raw)"])
         default:
             if let urlError = error as? URLError {
                 switch urlError.code {
                 case .notConnectedToInternet, .networkConnectionLost:
-                    return "Không có kết nối mạng. Bạn có thể chuyển sang Apple On-Device hoặc Ollama/LM Studio trong mạng LAN để dùng offline."
+                    return L10n.tr("Không có kết nối mạng. Bạn có thể chuyển sang Apple On-Device hoặc Ollama/LM Studio trong mạng LAN để dùng offline.", "No network connection. You can use Apple on this device or Ollama and LM Studio on your local network.")
                 case .cannotConnectToHost, .cannotFindHost, .timedOut:
-                    return "Không kết nối được tới \(profile.baseURL). Kiểm tra Base URL" + (profile.isLocal ? ", máy chủ local đang chạy và iPhone cùng mạng Wi-Fi." : ".")
+                    return L10n.tr("Không kết nối được tới \(profile.baseURL). Kiểm tra Base URL.", "Cannot connect to {0}. Check the base URL.", values: ["\(profile.baseURL)"]) + (profile.isLocal ? " " + L10n.tr("Kiểm tra máy chủ cục bộ đang chạy và iPhone cùng mạng Wi-Fi.", "Check that the local server is running and your iPhone is on the same Wi-Fi network.") : "")
                 default:
                     break
                 }
             }
-            return "Lỗi khi gọi \(profile.name): \(raw)"
+            return L10n.tr("Lỗi khi gọi \(profile.name): \(raw)", "Error calling {0}: {1}", values: ["\(profile.name)", "\(raw)"])
         }
     }
 
@@ -261,7 +261,7 @@ extension AIAgentService {
         if !savedMemory.isEmpty {
             sections.append(savedMemory)
         }
-        sections.append("Workspace context attached below. Reply in the user's language and keep explanations concise.")
+        sections.append("Workspace context attached below. \(AppLanguage.current.assistantInstruction) Keep explanations concise.")
 
         if ctx.allowCodeEdits {
             sections.append("""
@@ -338,7 +338,7 @@ extension AIAgentService {
         if !savedMemory.isEmpty {
             parts.append(String(savedMemory.prefix(1200)))
         }
-        parts.append("Workspace context attached below. Reply concisely in the user's language.")
+        parts.append("Workspace context attached below. \(AppLanguage.current.assistantInstruction) Be concise.")
         if ctx.allowCodeEdits {
             parts.append("""
             To edit a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.

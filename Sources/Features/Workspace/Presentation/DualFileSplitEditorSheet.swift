@@ -189,8 +189,7 @@ public struct DualFileSplitEditorSheet: View {
                 let currentPath = pending.isA ? paneA.relativePath : paneB.relativePath
                 Text(preferences.tr(
                     "\(paneLabel) đang có chỉnh sửa chưa lưu tại '\(currentPath)'. Bạn muốn lưu trước khi chuyển sang '\(pending.relativePath)' không?",
-                    "\(paneLabel) has unsaved edits in '\(currentPath)'. Save before switching to '\(pending.relativePath)'?"
-                ))
+                    "{0} has unsaved edits in '{1}'. Save before switching to '{2}'?", values: ["\(paneLabel)", "\(currentPath)", "\(pending.relativePath)"]))
             }
         }
     }
@@ -220,12 +219,11 @@ public struct DualFileSplitEditorSheet: View {
                 }
             }
 
-            Picker("Layout", selection: $layoutMode) {
-                Text(preferences.tr("Tự động", "Auto")).tag(LayoutMode.auto)
-                Text(preferences.tr("Ngang", "2-Col")).tag(LayoutMode.sideBySide)
-                Text(preferences.tr("Dọc", "Stack")).tag(LayoutMode.stacked)
-            }
-            .pickerStyle(.segmented)
+            IDESectionTabs(selection: $layoutMode, items: [
+                (LayoutMode.auto, "rectangle", preferences.tr("Tự động", "Auto")),
+                (LayoutMode.sideBySide, "rectangle.split.2x1", preferences.tr("Ngang", "2-Col")),
+                (LayoutMode.stacked, "rectangle.split.1x2", preferences.tr("Dọc", "Stack"))
+            ])
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -458,8 +456,7 @@ public struct DualFileSplitEditorSheet: View {
             if paneA.content != paneB.content {
                 errorBanner = preferences.tr(
                     "Xung đột: Cả Khung A và Khung B đều có sửa đổi khác nhau cho '\(paneA.relativePath)'. Hãy lưu từng khung để chọn phiên bản cần giữ.",
-                    "Conflict: Both Pane A and Pane B have different unsaved edits to '\(paneA.relativePath)'. Save one pane individually to choose which version to keep."
-                )
+                    "Conflict: Both Pane A and Pane B have different unsaved edits to '{0}'. Save one pane individually to choose which version to keep.", values: ["\(paneA.relativePath)"])
                 return
             }
             _ = savePane(isA: true)
@@ -554,7 +551,7 @@ public struct DualFileSplitEditorSheet: View {
             workspace.recomputeAllFileStatuses()
             workspace.onFileSavedOrChanged?()
             errorBanner = siblingPreservedWarning
-            statusBanner = preferences.tr("Đã lưu \(resolved.relativePath)", "Saved \(resolved.relativePath)")
+            statusBanner = preferences.tr("Đã lưu \(resolved.relativePath)", "Saved {0}", values: ["\(resolved.relativePath)"])
             return true
         } catch {
             errorBanner = error.localizedDescription

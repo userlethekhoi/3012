@@ -22,37 +22,37 @@ struct StudioAIChatTheme: Equatable {
 
     static let obsidian = StudioAIChatTheme(
         isDark: true,
-        canvas: Color(hex: "#0C0E13"),
-        surface: Color(hex: "#151822"),
-        elevatedChip: Color(hex: "#1D2230"),
-        userBubble: Color(hex: "#1D2538"),
+        canvas: Color(hex: "#111214"),
+        surface: Color(hex: "#1C1E21"),
+        elevatedChip: Color(hex: "#292B2E"),
+        userBubble: Color(hex: "#26282B"),
         border: Color.white.opacity(0.08),
         borderStrong: Color.white.opacity(0.14),
-        accent: Color(hex: "#638CFF"),
-        accentSecondary: Color(hex: "#8E7BFF"),
-        textPrimary: Color(hex: "#F3F5FA"),
-        textSecondary: Color(hex: "#949EB2"),
-        codeHeader: Color(hex: "#1A1E2B"),
-        codeBody: Color(hex: "#11141D"),
-        drawerBackground: Color(hex: "#10131B"),
+        accent: Color(hex: "#FF805F"),
+        accentSecondary: Color(hex: "#C4C6CA"),
+        textPrimary: Color(hex: "#F4F4F5"),
+        textSecondary: Color(hex: "#A6ABB3"),
+        codeHeader: Color(hex: "#242629"),
+        codeBody: Color(hex: "#151618"),
+        drawerBackground: Color(hex: "#161719"),
         shadow: Color.black.opacity(0.32)
     )
 
     static let alabaster = StudioAIChatTheme(
         isDark: false,
-        canvas: Color(hex: "#FFFFFF"),
-        surface: Color(hex: "#F3F5F9"),
-        elevatedChip: Color(hex: "#EAEFF7"),
-        userBubble: Color(hex: "#EAF1FF"),
+        canvas: Color(hex: "#FAFAF9"),
+        surface: Color(hex: "#FFFFFF"),
+        elevatedChip: Color(hex: "#EEEFED"),
+        userBubble: Color(hex: "#ECEDEB"),
         border: Color.black.opacity(0.08),
         borderStrong: Color.black.opacity(0.13),
-        accent: Color(hex: "#2563EB"),
-        accentSecondary: Color(hex: "#6D5EF5"),
-        textPrimary: Color(hex: "#111827"),
-        textSecondary: Color(hex: "#5E6778"),
-        codeHeader: Color(hex: "#E9EEF6"),
-        codeBody: Color(hex: "#F7F9FC"),
-        drawerBackground: Color(hex: "#F7F8FB"),
+        accent: Color(hex: "#B53619"),
+        accentSecondary: Color(hex: "#555961"),
+        textPrimary: Color(hex: "#191A1C"),
+        textSecondary: Color(hex: "#595E66"),
+        codeHeader: Color(hex: "#ECEDEA"),
+        codeBody: Color(hex: "#F4F5F3"),
+        drawerBackground: Color(hex: "#F5F5F3"),
         shadow: Color.black.opacity(0.07)
     )
 
@@ -119,7 +119,7 @@ struct StudioMicroPillButton: View {
         case .destructive:
             return theme.destructive
         case .solidAccent, .solidPositive:
-            return .white
+            return theme.isDark ? .black : .white
         case .custom(let color):
             return color
         }
@@ -129,14 +129,8 @@ struct StudioMicroPillButton: View {
         switch tone {
         case .neutral:
             return theme.elevatedChip
-        case .accent:
-            return theme.accent.opacity(theme.isDark ? 0.16 : 0.11)
-        case .positive:
-            return theme.positive.opacity(theme.isDark ? 0.16 : 0.11)
-        case .warning:
-            return theme.warning.opacity(theme.isDark ? 0.16 : 0.12)
-        case .destructive:
-            return theme.destructive.opacity(theme.isDark ? 0.16 : 0.11)
+        case .accent, .positive, .warning, .destructive:
+            return theme.elevatedChip
         case .solidAccent:
             return theme.accent
         case .solidPositive:
@@ -147,24 +141,7 @@ struct StudioMicroPillButton: View {
     }
 
     private var hairlineColor: Color {
-        switch tone {
-        case .neutral:
-            return theme.border
-        case .accent:
-            return theme.accent.opacity(theme.isDark ? 0.34 : 0.28)
-        case .positive:
-            return theme.positive.opacity(theme.isDark ? 0.34 : 0.28)
-        case .warning:
-            return theme.warning.opacity(theme.isDark ? 0.36 : 0.30)
-        case .destructive:
-            return theme.destructive.opacity(theme.isDark ? 0.36 : 0.28)
-        case .solidAccent:
-            return theme.accent.opacity(0.45)
-        case .solidPositive:
-            return theme.positive.opacity(0.45)
-        case .custom(let color):
-            return color.opacity(theme.isDark ? 0.34 : 0.28)
-        }
+        theme.border
     }
 
     var body: some View {
@@ -180,13 +157,14 @@ struct StudioMicroPillButton: View {
                     Text(title)
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.86)
+                        .minimumScaleFactor(0.9)
+                        .allowsTightening(true)
                 }
             }
             .foregroundColor(foregroundColor)
             .padding(.horizontal, horizontalPadding)
             .frame(maxWidth: fillsWidth ? .infinity : nil)
-            .frame(height: height)
+            .frame(minHeight: height)
             .background(fillColor)
             .clipShape(Capsule())
             .overlay(
@@ -241,45 +219,25 @@ struct StudioIconChipButton: View {
     }
 }
 
-// MARK: - Animated Gradient Thinking Ring (#5B8CFF -> #8B7CFF)
+// MARK: - Agent activity
 
 struct StudioThinkingRingView: View {
     var size: CGFloat = 13
     var lineWidth: CGFloat = 1.6
-
-    @State private var isSpinning: Bool = false
-
-    private static let ringGradient = AngularGradient(
-        gradient: Gradient(colors: [
-            Color(hex: "#5B8CFF").opacity(0.08),
-            Color(hex: "#5B8CFF"),
-            Color(hex: "#8B7CFF")
-        ]),
-        center: .center,
-        startAngle: .degrees(0),
-        endAngle: .degrees(300)
-    )
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            Circle()
-                .stroke(Color(hex: "#5B8CFF").opacity(0.18), lineWidth: lineWidth)
-
-            Circle()
-                .trim(from: 0.08, to: 0.80)
-                .stroke(
-                    Self.ringGradient,
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
-                .rotationEffect(.degrees(isSpinning ? 360 : 0))
-        }
-        .frame(width: size, height: size)
-        .onAppear {
-            guard !isSpinning else { return }
-            withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
-                isSpinning = true
+        Group {
+            if reduceMotion {
+                Circle().trim(from: 0.12, to: 0.88)
+                    .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            } else {
+                ProgressView().progressViewStyle(.circular).controlSize(.small)
+                    .scaleEffect(size / 16)
             }
         }
+        .foregroundColor(.secondary)
+        .frame(width: size, height: size)
     }
 }
 

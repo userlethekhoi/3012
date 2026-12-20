@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 import UIKit
 
@@ -11,6 +12,23 @@ public enum IDEAuthorInfo {
     public static let githubHandle = "@userlethekhoi"
     public static let githubRepoURL = URL(string: "https://github.com/userlethekhoi/3012")!
     public static let licenseName = "GNU AGPLv3"
+}
+
+// A view using L10n.tr directly must also refresh when switching between
+// two non-Vietnamese languages. Do not recreate the editor or its view state.
+@available(iOS 17.0, *)
+private final class LanguageChanges: Observable, Sendable {
+    static let shared = LanguageChanges()
+    private let registrar = ObservationRegistrar()
+    private var selection: AppLanguage { AppLanguage.current }
+
+    func track() {
+        registrar.access(self, keyPath: \.selection)
+    }
+
+    func update(_ change: () -> Void) {
+        registrar.withMutation(of: self, keyPath: \.selection, change)
+    }
 }
 
 public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -35,25 +53,39 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public static var current: AppLanguage {
         get {
+            if #available(iOS 17.0, *) { LanguageChanges.shared.track() }
             lock.lock()
             defer { lock.unlock() }
             return _cachedCurrent
         }
         set {
-            lock.lock()
-            _cachedCurrent = newValue
-            lock.unlock()
+            syncCachedCurrentFromDefaults(newValue)
             UserDefaults.standard.set(newValue.rawValue, forKey: storageKey)
         }
     }
 
     internal static func syncCachedCurrentFromDefaults(_ lang: AppLanguage) {
-        lock.lock()
-        _cachedCurrent = lang
-        lock.unlock()
+        let update = {
+            lock.lock()
+            _cachedCurrent = lang
+            lock.unlock()
+        }
+        if #available(iOS 17.0, *) {
+            LanguageChanges.shared.update(update)
+        } else {
+            update()
+        }
     }
 
     public var id: String { rawValue }
+
+    public var speechIdentifier: String {
+        self == .chineseSimplified ? "zh-CN" : localeIdentifier.replacingOccurrences(of: "_", with: "-")
+    }
+
+    public var assistantInstruction: String {
+        "Write all user-facing explanations, plans and summaries in \(nativeName) unless explicitly asked otherwise. Preserve code, identifiers, tool syntax, paths and verbatim diagnostics."
+    }
 
     public var shortBadge: String {
         switch self {
@@ -106,6 +138,13 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
         return nativeName
     }
 
+    /// Substitute only catalog placeholders. Inserted file names and diagnostics
+    /// are literal data, even when they contain braces or percent signs.
+    public func tr(_ vi: String, _ en: String, values: [String]) -> String {
+        if self == .vietnamese { return vi }
+        return InterfaceCopy.render(tr(vi, en), values: values)
+    }
+
     public func tr(
         _ vi: String,
         _ en: String,
@@ -118,16 +157,20 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .vietnamese: return vi
         case .english: return en
-        case .chineseSimplified: return zh ?? en
-        case .japanese: return ja ?? en
-        case .korean: return ko ?? en
-        case .russian: return ru ?? en
-        case .spanish: return es ?? en
+        case .chineseSimplified: return zh ?? InterfaceCopy.lookup(en, language: self) ?? en
+        case .japanese: return ja ?? InterfaceCopy.lookup(en, language: self) ?? en
+        case .korean: return ko ?? InterfaceCopy.lookup(en, language: self) ?? en
+        case .russian: return ru ?? InterfaceCopy.lookup(en, language: self) ?? en
+        case .spanish: return es ?? InterfaceCopy.lookup(en, language: self) ?? en
         }
     }
 }
 
 public enum L10n {
+    public static func tr(_ vi: String, _ en: String, values: [String]) -> String {
+        AppLanguage.current.tr(vi, en, values: values)
+    }
+
     public static func tr(
         _ vi: String,
         _ en: String,

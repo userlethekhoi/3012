@@ -90,7 +90,7 @@ extension DebugTestOpsSheet {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Label(
-                            L10n.tr("Điểm dừng (\(breakpoints.count))", "Breakpoints (\(breakpoints.count))"),
+                            L10n.tr("Điểm dừng (\(breakpoints.count))", "Breakpoints ({0})", values: ["\(breakpoints.count)"]),
                             systemImage: "circle.fill"
                         )
                         .font(.system(size: 13.5, weight: .semibold))
@@ -221,7 +221,7 @@ extension DebugTestOpsSheet {
                 // Call Stack Card
                 VStack(alignment: .leading, spacing: 8) {
                     Label(
-                        L10n.tr("Ngăn xếp lời gọi (\(debugFrames.count))", "Call Stack (\(debugFrames.count))"),
+                        L10n.tr("Ngăn xếp lời gọi (\(debugFrames.count))", "Call Stack ({0})", values: ["\(debugFrames.count)"]),
                         systemImage: "list.bullet.rectangle"
                     )
                     .font(.system(size: 13.5, weight: .semibold))
@@ -275,7 +275,7 @@ extension DebugTestOpsSheet {
                 // Local Variables Card
                 VStack(alignment: .leading, spacing: 8) {
                     Label(
-                        L10n.tr("Biến cục bộ (\(debugVariables.count))", "Local Variables (\(debugVariables.count))"),
+                        L10n.tr("Biến cục bộ (\(debugVariables.count))", "Local Variables ({0})", values: ["\(debugVariables.count)"]),
                         systemImage: "slider.horizontal.3"
                     )
                     .font(.system(size: 13.5, weight: .semibold))
@@ -368,7 +368,7 @@ extension DebugTestOpsSheet {
         breakpoints = DAPProtocolCore.normalizeBreakpoints(next)
         newBreakpointCondition = ""
         errorNotice = nil
-        actionNotice = L10n.tr("Đã thêm breakpoint \(bp.relativePath):\(bp.line).", "Added breakpoint \(bp.relativePath):\(bp.line).")
+        actionNotice = L10n.tr("Đã thêm breakpoint \(bp.relativePath):\(bp.line).", "Added breakpoint {0}:{1}.", values: ["\(bp.relativePath)", "\(bp.line)"])
     }
 
     private func toggleBreakpoint(_ bp: DAPBreakpoint) {
@@ -459,8 +459,7 @@ extension DebugTestOpsSheet {
         debugVariables = parsed.variables
         actionNotice = L10n.tr(
             "Đã chụp \(parsed.frames.count) frame và \(parsed.variables.count) biến cục bộ.",
-            "Captured \(parsed.frames.count) stack frames and \(parsed.variables.count) local variables."
-        )
+            "Captured {0} stack frames and {1} local variables.", values: ["\(parsed.frames.count)", "\(parsed.variables.count)"])
     }
 
     private func parseOfflineDebugPaste() {
@@ -494,7 +493,6 @@ extension DebugTestOpsSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã phân tích offline: \(frames.count) frame, \(variables.count) biến.",
-            "Parsed offline snapshot: \(frames.count) frames, \(variables.count) variables."
-        )
+            "Parsed offline snapshot: {0} frames, {1} variables.", values: ["\(frames.count)", "\(variables.count)"])
     }
 }

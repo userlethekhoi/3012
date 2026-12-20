@@ -42,7 +42,8 @@ public enum SafeZipExtractor {
         to destinationRoot: URL,
         maxEntries: Int = 5_000,
         maxTotalUncompressedBytes: Int64 = 250 * 1024 * 1024,
-        maxSingleFileBytes: Int64 = 50 * 1024 * 1024
+        maxSingleFileBytes: Int64 = 50 * 1024 * 1024,
+        work: ArchiveWork? = nil
     ) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
@@ -56,10 +57,23 @@ public enum SafeZipExtractor {
             throw ExtractionError.invalidArchive
         }
 
+        var expected:Int64 = 0
+        if let work {
+            for (index,entry) in archive.enumerated() {
+                try work.check()
+                guard index < maxEntries, entry.uncompressedSize <= UInt64(maxTotalUncompressedBytes-expected) else {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                expected += Int64(entry.uncompressedSize)
+            }
+            try work.ensureSpace(expected)
+        }
         var entryCount = 0
         var totalExtractedBytes: Int64 = 0
 
         for entry in archive {
+            try work?.check()
+            work?.progress(Double(totalExtractedBytes)/Double(max(expected,1)),bytes:totalExtractedBytes,name:(entry.path as NSString).lastPathComponent)
             try Task.checkCancellation()
             entryCount += 1
             guard entryCount <= maxEntries else {
@@ -141,7 +155,7 @@ public enum SafeZipExtractor {
             var entryBytes: Int64 = 0
             do {
                 defer { try? handle.close() }
-                _ = try archive.extract(entry, skipCRC32: false) { chunk in
+                let checksum = try archive.extract(entry, skipCRC32: false) { chunk in
                     try Task.checkCancellation()
                     let chunkLen = Int64(chunk.count)
                     entryBytes += chunkLen
@@ -152,10 +166,13 @@ public enum SafeZipExtractor {
                     if totalExtractedBytes > maxTotalUncompressedBytes {
                         throw ExtractionError.archiveTooLarge(maxTotalUncompressedBytes)
                     }
+                    try work?.written(totalExtractedBytes,fraction:Double(totalExtractedBytes)/Double(max(expected,1)))
                     if !chunk.isEmpty {
                         try handle.write(contentsOf: chunk)
                     }
                 }
+                guard checksum == entry.checksum, entryBytes == Int64(entry.uncompressedSize) else { throw ExtractionError.invalidArchive }
+                try handle.close()
             } catch {
                 try? fm.removeItem(at: targetURL)
                 throw error
@@ -438,14 +455,14 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         return result.url
     }
 
-    public func extractZipInPlaceAsync(from zipURL: URL, into destinationParent: URL? = nil) async -> URL? {
+    public func extractZipInPlaceAsync(from zipURL: URL, into destinationParent: URL? = nil, work: ArchiveWork? = nil) async -> URL? {
         let parentDir = destinationParent ?? zipURL.deletingLastPathComponent()
         let result = await Task.detached(priority: .userInitiated) {
             FileTimelineAndArchiveService.performImportOrExtract(
                 from: zipURL,
                 into: parentDir,
                 defaultBaseName: "Extracted",
-                isProjectImport: false
+                isProjectImport: false, work:work
             )
         }.value
         archiveStatusMessage = result.statusMessage
@@ -465,9 +482,9 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .exportSizeLimitExceeded(let limit):
-                return "Dự án vượt giới hạn xuất \(limit / (1024 * 1024)) MiB."
+                return L10n.tr("Dự án vượt giới hạn xuất \(limit / (1024 * 1024)) MiB.", "Project exceeds the export limit of {0} MiB.", values: ["\(limit / (1024 * 1024))"])
             case .invalidWorkspace:
-                return "Không thể đọc thư mục dự án để nén."
+                return L10n.tr("Không thể đọc thư mục dự án để nén.", "Unable to read the project folder for compression.")
             }
         }
     }
@@ -600,7 +617,8 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         from zipURL: URL,
         into parentDir: URL,
         defaultBaseName: String,
-        isProjectImport: Bool
+        isProjectImport: Bool,
+        work: ArchiveWork? = nil
     ) -> (url: URL?, statusMessage: String) {
         let fm = FileManager.default
         let didAccess = zipURL.startAccessingSecurityScopedResource()
@@ -613,22 +631,31 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         let rawBase = zipURL.deletingPathExtension().lastPathComponent
         let baseName = sanitizeFolderName(rawBase, fallback: defaultBaseName)
 
-        // Copy archive to local temporary storage using bounded 512 KiB streaming (150 MiB cap)
         let localZipCopy = fm.temporaryDirectory.appendingPathComponent("zip_in_\(UUID().uuidString).zip")
         defer { try? fm.removeItem(at: localZipCopy) }
+        if let work {
+            do {
+                let item = try ProjectFileCatalog.entry(zipURL,path:zipURL.lastPathComponent)
+                guard !item.folder else { throw CocoaError(.fileReadNoPermission) }
+                try work.ensureSpace(item.bytes)
+                try work.copy(zipURL,to:localZipCopy,size:item.bytes,offset:0,total:item.bytes)
+                guard try ProjectFileCatalog.entry(zipURL,path:item.path) == item else { throw CocoaError(.fileReadUnknown) }
+            } catch { return (nil,error.localizedDescription) }
+        } else {
+            let copyOutcome = copyExternalFileToLocalTemp(
+                sourceURL: zipURL,
+                destinationURL: localZipCopy,
+                maxBytes: maxExternalZipCopyBytes
+            )
+            switch copyOutcome {
+            case .tooLarge:
+                return (nil, "Lỗi giải nén .zip: Tệp nén vượt giới hạn \(maxExternalZipCopyBytes / (1024 * 1024)) MiB.")
+            case .failed:
+                return (nil, "Lỗi giải nén .zip: Không thể đọc tệp lưu trữ nguồn.")
+            case .copied:
+                break
+            }
 
-        let copyOutcome = copyExternalFileToLocalTemp(
-            sourceURL: zipURL,
-            destinationURL: localZipCopy,
-            maxBytes: maxExternalZipCopyBytes
-        )
-        switch copyOutcome {
-        case .tooLarge:
-            return (nil, "Lỗi giải nén .zip: Tệp nén vượt giới hạn \(maxExternalZipCopyBytes / (1024 * 1024)) MiB.")
-        case .failed:
-            return (nil, "Lỗi giải nén .zip: Không thể đọc tệp lưu trữ nguồn.")
-        case .copied:
-            break
         }
 
         let tempExtract = fm.temporaryDirectory.appendingPathComponent("extract_\(UUID().uuidString)", isDirectory: true)
@@ -636,7 +663,13 @@ public final class FileTimelineAndArchiveService: ObservableObject {
         defer { try? fm.removeItem(at: tempExtract) }
 
         do {
-            try SafeZipExtractor.extract(from: localZipCopy, to: tempExtract)
+            if let work {
+                try SafeZipExtractor.extract(from:localZipCopy,to:tempExtract,maxEntries:10000,
+                                             maxTotalUncompressedBytes:ArchiveWork.limit,maxSingleFileBytes:ArchiveWork.limit,work:work)
+                try work.check()
+            } else {
+                try SafeZipExtractor.extract(from:localZipCopy,to:tempExtract)
+            }
             purgeMacOSArchiveJunk(in: tempExtract)
 
             let children = ((try? fm.contentsOfDirectory(
@@ -673,7 +706,12 @@ public final class FileTimelineAndArchiveService: ObservableObject {
                 throw SafeZipExtractor.ExtractionError.pathEscapesDestination(preferredFolderName)
             }
 
-            try copyRegularTreeWithoutSymlinks(from: sourceDir, to: targetFolder)
+            if let work {
+                try work.beginCommit()
+                try TextFileTransaction.moveWithoutReplacing(from:sourceDir,to:targetFolder)
+            } else {
+                try copyRegularTreeWithoutSymlinks(from: sourceDir, to: targetFolder)
+            }
             purgeMacOSArchiveJunk(in: targetFolder)
 
             let msg = isProjectImport

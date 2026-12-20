@@ -51,8 +51,7 @@ extension LocalAIAuthService {
             }
             throw LocalOAuthError.refreshFailed(L10n.tr(
                 "Không tìm thấy token trong Keychain cho \(record.displayName). Vui lòng đăng nhập lại.",
-                "No Keychain credentials found for \(record.displayName). Please sign in again."
-            ))
+                "No Keychain credentials found for {0}. Please sign in again.", values: ["\(record.displayName)"]))
         }
     }
 

@@ -364,15 +364,14 @@ extension AIAgentService {
             let wsLabel = active.localWorkspaceName ?? active.name
             return .failure(.unavailable(L10n.tr(
                 "Đã chặn kiểm duyệt chéo model để bảo vệ cách ly Workspace Business/Edu (\(wsLabel)).",
-                "Cross-model review is blocked by Business/Edu Workspace Isolation (\(wsLabel))."
-            )))
+                "Cross-model review is blocked by Business/Edu Workspace Isolation ({0}).", values: ["\(wsLabel)"])))
         }
         let target = resolvedProfileForIntent(.crossModelReview) ?? active
         let usedAlternate = (target.id != active.id)
         let system = """
         You are an independent Code & Security Reviewer.
         Audit the provided diff strictly for logic bugs, race conditions, nil/bounds crashes, security flaws, and missing edge cases.
-        Reply concisely in the user's language with severity tags ([CRITICAL], [WARN], [OK]).
+        \(AppLanguage.current.assistantInstruction) Be concise and use severity tags ([CRITICAL], [WARN], [OK]).
         """
         let user = """
         Workspace Tree:
@@ -452,7 +451,7 @@ extension AIAgentService {
         } else {
             let key = apiKey(for: hydrated)
             if hydrated.requiresAPIKey && key.isEmpty {
-                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile \(hydrated.name) is missing an API key.")))
+                return .failure(.unavailable(L10n.tr("Cấu hình \(hydrated.name) chưa có API Key.", "Profile {0} is missing an API key.", values: ["\(hydrated.name)"])))
             }
             if hydrated.presetID == "github_models" && key.isEmpty {
                 return .failure(.unavailable(L10n.tr("Hãy đăng nhập GitHub trong 3012 hoặc nhập GitHub Token cho GitHub Models.", "Sign in to GitHub in 3012 or enter a GitHub Token for GitHub Models.")))
@@ -469,7 +468,7 @@ extension AIAgentService {
         }
         let allowsEmptyModel = (hydrated.format == .customPost) && (hydrated.customPostConfig?.allowEmptyModel ?? true)
         guard !model.isEmpty || allowsEmptyModel else {
-            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for \(hydrated.name).")))
+            return .failure(.unavailable(L10n.tr("Chưa xác định được model cho \(hydrated.name).", "Could not resolve model ID for {0}.", values: ["\(hydrated.name)"])))
         }
         return .success((hydrated, resolvedAuth.apiKey, resolvedAuth.extraHeaders, model.isEmpty ? "custom-post" : model))
     }

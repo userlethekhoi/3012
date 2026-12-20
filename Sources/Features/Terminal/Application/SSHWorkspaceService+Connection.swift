@@ -66,14 +66,14 @@ extension SSHWorkspaceService {
 
     public func connect(to profile: VPSHostProfile, passwordOverride: String? = nil) async {
         guard !profile.host.trimmingCharacters(in: .whitespaces).isEmpty else {
-            statusMessage = "Vui lòng nhập IP / Hostname của VPS."
+            statusMessage = L10n.tr("Vui lòng nhập IP / Hostname của VPS.", "Enter the IP address or host name of the VPS.")
             return
         }
         await disconnect()
         connectGeneration &+= 1
         let gen = connectGeneration
         isConnecting = true
-        statusMessage = "Đang kết nối SSH tới \(profile.username)@\(profile.host):\(profile.port)..."
+        statusMessage = L10n.tr("Đang kết nối SSH tới \(profile.username)@\(profile.host):\(profile.port)...", "Connecting via SSH to {0}@{1}:{2}…", values: ["\(profile.username)", "\(profile.host)", "\(profile.port)"])
 
         do {
             let authMethod: SSHAuthenticationMethod
@@ -126,14 +126,14 @@ extension SSHWorkspaceService {
             self.connectedProfile = profile
             self.currentRemoteDirectory = resolvedStart
             self.isConnecting = false
-            self.statusMessage = "Đã kết nối \(profile.username)@\(profile.host)"
+            self.statusMessage = L10n.tr("Đã kết nối \(profile.username)@\(profile.host)", "Connected to {0}@{1}", values: ["\(profile.username)", "\(profile.host)"])
 
             await refreshRemoteDirectory()
             startInteractivePTYShell()
         } catch {
             if self.connectGeneration == gen {
                 self.isConnecting = false
-                self.statusMessage = "Lỗi kết nối SSH: \(error.localizedDescription)"
+                self.statusMessage = L10n.tr("Lỗi kết nối SSH: \(error.localizedDescription)", "SSH connection error: {0}", values: ["\(error.localizedDescription)"])
             }
         }
     }
@@ -177,7 +177,7 @@ extension SSHWorkspaceService {
         }
 
         if connectGeneration == gen {
-            statusMessage = "Đã ngắt kết nối VPS"
+            statusMessage = L10n.tr("Đã ngắt kết nối VPS", "Disconnected from VPS")
         }
     }
 

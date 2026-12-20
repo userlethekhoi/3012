@@ -68,7 +68,9 @@ extension MainIDEWorkspaceView {
                 cursor: cursorOverride ?? $0.selectedRangeLocation, readOnly: $0.isReadOnlyLargeFile
             )
         }
-        metrics.update(input: input, immediate: immediate) { [weak workspace, weak vaultService] id in
+        metrics.update(input: input, immediate: immediate, onCursorLine: { [weak intelligence] line in
+            intelligence?.updateActiveBreadcrumb(line: line)
+        }) { [weak workspace, weak vaultService] id in
             vaultService?.isLocked == false && workspace?.activeTabID == id
         }
     }

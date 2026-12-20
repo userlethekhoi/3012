@@ -815,7 +815,7 @@ public final class GitHubAccountService: ObservableObject {
                 guard !Task.isCancelled, self.deviceFlowGeneration == flowGen else { return }
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    let msg = L10n.tr("Không đọc được phản hồi từ GitHub (HTTP \(status)).", "Invalid GitHub response (HTTP \(status)).")
+                    let msg = L10n.tr("Không đọc được phản hồi từ GitHub (HTTP \(status)).", "Invalid GitHub response (HTTP {0}).", values: ["\(status)"])
                     self.deviceFlowState = .failed(msg)
                     self.errorMessage = msg
                     return
@@ -830,7 +830,7 @@ public final class GitHubAccountService: ObservableObject {
                       let deviceCode = json["device_code"] as? String,
                       let userCode = json["user_code"] as? String else {
                     let msg = (json["error_description"] as? String)
-                        ?? L10n.tr("GitHub từ chối tạo mã Device Flow (HTTP \(status)).", "GitHub refused Device Flow request (HTTP \(status)).")
+                        ?? L10n.tr("GitHub từ chối tạo mã Device Flow (HTTP \(status)).", "GitHub refused Device Flow request (HTTP {0}).", values: ["\(status)"])
                     self.deviceFlowState = .failed(msg)
                     self.errorMessage = msg
                     return
@@ -853,8 +853,7 @@ public final class GitHubAccountService: ObservableObject {
                 )
                 self.statusMessage = L10n.tr(
                     "Đã copy mã \(userCode). Hãy mở trình duyệt GitHub và dán mã để cấp quyền.",
-                    "Copied code \(userCode). Open GitHub in browser and authorize access."
-                )
+                    "Copied code {0}. Open GitHub in browser and authorize access.", values: ["\(userCode)"])
 
                 guard let tokenURL = URL(string: "https://github.com/login/oauth/access_token") else {
                     self.deviceFlowState = .failed("URL OAuth Token không hợp lệ.")
@@ -1007,7 +1006,7 @@ public final class GitHubAccountService: ObservableObject {
                     if http.statusCode == 401 {
                         errorMessage = L10n.tr("Token không hợp lệ hoặc đã bị thu hồi (HTTP 401).", "Invalid or revoked GitHub token (HTTP 401).")
                     } else {
-                        errorMessage = apiMsg ?? L10n.tr("Đăng nhập GitHub thất bại (HTTP \(http.statusCode)).", "GitHub sign-in failed (HTTP \(http.statusCode)).")
+                        errorMessage = apiMsg ?? L10n.tr("Đăng nhập GitHub thất bại (HTTP \(http.statusCode)).", "GitHub sign-in failed (HTTP {0}).", values: ["\(http.statusCode)"])
                     }
                 }
                 return false
@@ -1075,12 +1074,12 @@ public final class GitHubAccountService: ObservableObject {
             activeAccountID = idString
             persistAccounts()
 
-            statusMessage = L10n.tr("Đã kết nối @\(login) (\(hasPrivateAccess ? "Private & Public" : "Public")).", "Connected @\(login) (\(hasPrivateAccess ? "Private & Public" : "Public")).")
+            statusMessage = L10n.tr("Đã kết nối @\(login) (\(hasPrivateAccess ? "Private & Public" : "Public")).", "Connected @{0} ({1}).", values: ["\(login)", "\(hasPrivateAccess ? "Private & Public" : "Public")"])
             await refreshRepositories(reset: true)
             return true
         } catch {
             if !Task.isCancelled && self.authGeneration == currentAuthGen && !silentMigration {
-                errorMessage = L10n.tr("Lỗi kết nối GitHub: \(error.localizedDescription)", "GitHub connection error: \(error.localizedDescription)")
+                errorMessage = L10n.tr("Lỗi kết nối GitHub: \(error.localizedDescription)", "GitHub connection error: {0}", values: ["\(error.localizedDescription)"])
             }
             return false
         }
@@ -1136,7 +1135,7 @@ public final class GitHubAccountService: ObservableObject {
         hasMoreRepoPages = false
         errorMessage = nil
         if let login = activeAccount?.login {
-            statusMessage = L10n.tr("Đã chuyển sang tài khoản @\(login).", "Switched to @\(login).")
+            statusMessage = L10n.tr("Đã chuyển sang tài khoản @\(login).", "Switched to @{0}.", values: ["\(login)"])
         }
         Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
@@ -1159,7 +1158,7 @@ public final class GitHubAccountService: ObservableObject {
                 repositories = []
                 starredRepositories = []
                 hasMoreRepoPages = false
-                statusMessage = L10n.tr("Đã đăng xuất tài khoản cũ, đang dùng @\(active.login).", "Signed out account; active account is @\(active.login).")
+                statusMessage = L10n.tr("Đã đăng xuất tài khoản cũ, đang dùng @\(active.login).", "Signed out account; active account is @{0}.", values: ["\(active.login)"])
                 Task { @MainActor [weak self] () -> Void in
                     guard let self else { return }
                     await self.refreshRepositories(reset: true)
@@ -1270,7 +1269,7 @@ public final class GitHubAccountService: ObservableObject {
             guard (200...299).contains(http.statusCode),
                   let rawArray = try? JSONSerialization.jsonObject(with: repoData) as? [[String: Any]] else {
                 let msg = (try? JSONSerialization.jsonObject(with: repoData) as? [String: Any])?["message"] as? String
-                errorMessage = msg ?? L10n.tr("Không thể tải danh sách repo (HTTP \(http.statusCode)).", "Failed to load repositories (HTTP \(http.statusCode)).")
+                errorMessage = msg ?? L10n.tr("Không thể tải danh sách repo (HTTP \(http.statusCode)).", "Failed to load repositories (HTTP {0}).", values: ["\(http.statusCode)"])
                 return
             }
 
@@ -1302,11 +1301,10 @@ public final class GitHubAccountService: ObservableObject {
             let privateCount = repositories.filter(\.isPrivate).count
             statusMessage = L10n.tr(
                 "Đã tải \(repositories.count) repo (\(privateCount) Private).",
-                "Loaded \(repositories.count) repositories (\(privateCount) Private)."
-            )
+                "Loaded {0} repositories ({1} Private).", values: ["\(repositories.count)", "\(privateCount)"])
         } catch {
             guard self.repoFetchGeneration == fetchGen, self.activeAccountID == capturedAccountID else { return }
-            errorMessage = L10n.tr("Lỗi tải kho repo: \(error.localizedDescription)", "Error loading repositories: \(error.localizedDescription)")
+            errorMessage = L10n.tr("Lỗi tải kho repo: \(error.localizedDescription)", "Error loading repositories: {0}", values: ["\(error.localizedDescription)"])
         }
     }
 
@@ -1366,7 +1364,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...201).contains(http.statusCode),
               let dict = json,
               let createdItem = parseRepoJSON(dict) else {
-            let apiMsg = (json?["message"] as? String) ?? L10n.tr("Tạo repository thất bại (HTTP \(http.statusCode)).", "Failed to create repository (HTTP \(http.statusCode)).")
+            let apiMsg = (json?["message"] as? String) ?? L10n.tr("Tạo repository thất bại (HTTP \(http.statusCode)).", "Failed to create repository (HTTP {0}).", values: ["\(http.statusCode)"])
             throw NSError(domain: "GitHubAccountService", code: http.statusCode, userInfo: [
                 NSLocalizedDescriptionKey: apiMsg
             ])
@@ -1393,7 +1391,7 @@ public final class GitHubAccountService: ObservableObject {
               let arr = json["workflow_runs"] as? [[String: Any]] else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được GitHub Actions (HTTP \(status)).", "Could not load GitHub Actions (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được GitHub Actions (HTTP \(status)).", "Could not load GitHub Actions (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return arr.compactMap { item in
@@ -1441,7 +1439,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Chạy lại thất bại (HTTP \(status)).", "Re-run failed (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Chạy lại thất bại (HTTP \(status)).", "Re-run failed (HTTP {0}).", values: ["\(status)"])
             ])
         }
     }
@@ -1511,7 +1509,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Pull Requests (HTTP \(status)).", "Could not load Pull Requests (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Pull Requests (HTTP \(status)).", "Could not load Pull Requests (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return GitHubPRCore.parsePullRequests(from: data, owner: owner, repo: repo)
@@ -1529,7 +1527,7 @@ public final class GitHubAccountService: ObservableObject {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: L10n.tr("Không tải được file diff PR (HTTP \(status)).", "Could not load PR diff files (HTTP \(status)).")
+                NSLocalizedDescriptionKey: L10n.tr("Không tải được file diff PR (HTTP \(status)).", "Could not load PR diff files (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return GitHubPRCore.parsePRFiles(from: data)
@@ -1566,7 +1564,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Gửi review PR thất bại (HTTP \(status)).", "PR review failed (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Gửi review PR thất bại (HTTP \(status)).", "PR review failed (HTTP {0}).", values: ["\(status)"])
             ])
         }
     }
@@ -1600,7 +1598,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...299).contains(status) else {
             let apiMsg = json?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Merge PR thất bại (HTTP \(status)).", "PR merge failed (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Merge PR thất bại (HTTP \(status)).", "PR merge failed (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return (json?["message"] as? String) ?? "Pull Request #\(number) merged!"
@@ -1622,7 +1620,7 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...299).contains(status) else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Issues (HTTP \(status)).", "Could not load Issues (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Không tải được Issues (HTTP \(status)).", "Could not load Issues (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return GitHubPRCore.parseIssues(from: data, owner: owner, repo: repo)
@@ -1648,7 +1646,7 @@ public final class GitHubAccountService: ObservableObject {
               let parsed = GitHubPRCore.parseIssues(from: Data("[\(String(data: data, encoding: .utf8) ?? "{}")]".utf8), owner: owner, repo: repo).first else {
             let apiMsg = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
             throw NSError(domain: "GitHubAccountService", code: status, userInfo: [
-                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Tạo Issue thất bại (HTTP \(status)).", "Could not create Issue (HTTP \(status)).")
+                NSLocalizedDescriptionKey: apiMsg ?? L10n.tr("Tạo Issue thất bại (HTTP \(status)).", "Could not create Issue (HTTP {0}).", values: ["\(status)"])
             ])
         }
         return parsed

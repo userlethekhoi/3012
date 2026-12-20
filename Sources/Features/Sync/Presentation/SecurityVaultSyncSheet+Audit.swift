@@ -48,8 +48,7 @@ extension SecurityVaultSyncSheet {
             } else {
                 actionNotice = L10n.tr(
                     "Đã phân tích \(outcome.dependencies.count) thư viện từ \(outcome.manifestPaths.count) manifest.",
-                    "Parsed \(outcome.dependencies.count) dependencies from \(outcome.manifestPaths.count) manifest(s)."
-                )
+                    "Parsed {0} dependencies from {1} manifest(s).", values: ["\(outcome.dependencies.count)", "\(outcome.manifestPaths.count)"])
             }
         }
     }
@@ -71,8 +70,7 @@ extension SecurityVaultSyncSheet {
         errorNotice = nil
         actionNotice = L10n.tr(
             "Đã phân tích offline \(specs.count) thư viện từ \(kind.rawValue).",
-            "Parsed \(specs.count) dependencies offline from \(kind.rawValue)."
-        )
+            "Parsed {0} dependencies offline from {1}.", values: ["\(specs.count)", "\(kind.rawValue)"])
     }
 
     func runOSVCVEAudit() {
@@ -113,8 +111,7 @@ extension SecurityVaultSyncSheet {
                 case .httpError(let statusCode):
                     errorNotice = L10n.tr(
                         "OSV.dev trả về lỗi HTTP \(statusCode).",
-                        "OSV.dev returned HTTP \(statusCode)."
-                    )
+                        "OSV.dev returned HTTP {0}.", values: ["\(statusCode)"])
                 case .invalidPayload:
                     errorNotice = L10n.tr(
                         "Phản hồi từ OSV.dev không hợp lệ (có thể mạng đang bị chặn hoặc captive portal).",
@@ -123,21 +120,18 @@ extension SecurityVaultSyncSheet {
                 case .responseTooLarge(let limitBytes):
                     errorNotice = L10n.tr(
                         "Phản hồi từ OSV.dev vượt giới hạn an toàn (\(limitBytes / 1024) KiB).",
-                        "OSV.dev response exceeded safe size ceiling (\(limitBytes / 1024) KiB)."
-                    )
+                        "OSV.dev response exceeded safe size ceiling ({0} KiB).", values: ["\(limitBytes / 1024)"])
                 case .success(let vulns):
                     cveVulnerabilities = vulns
                     hasRunCVEAudit = true
                     if vulns.isEmpty {
                         actionNotice = L10n.tr(
                             "Kiểm toán OSV.dev hoàn tất — 0 CVE cho \(deps.count) thư viện.",
-                            "OSV.dev audit complete — 0 vulnerabilities across \(deps.count) dependencies."
-                        )
+                            "OSV.dev audit complete — 0 vulnerabilities across {0} dependencies.", values: ["\(deps.count)"])
                     } else {
                         errorNotice = L10n.tr(
                             "OSV.dev phát hiện \(vulns.count) lỗ hổng bảo mật!",
-                            "OSV.dev reported \(vulns.count) vulnerability advisories!"
-                        )
+                            "OSV.dev reported {0} vulnerability advisories!", values: ["\(vulns.count)"])
                     }
                 }
             } catch {
@@ -146,8 +140,7 @@ extension SecurityVaultSyncSheet {
                 cveAuditTask = nil
                 errorNotice = L10n.tr(
                     "Lỗi kết nối OSV.dev: \(error.localizedDescription)",
-                    "OSV.dev request failed: \(error.localizedDescription)"
-                )
+                    "OSV.dev request failed: {0}", values: ["\(error.localizedDescription)"])
             }
         }
     }

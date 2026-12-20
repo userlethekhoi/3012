@@ -55,7 +55,7 @@ extension SwiftTermTerminalContainer.Coordinator {
             if let mIdx = args.firstIndex(where: { $0 == "-m" || $0 == "-am" }), mIdx + 1 < args.count {
                 message = args[mIdx + 1]
             }
-            guard parent.workspace.saveAllTabs() else {
+            guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == root else {
                 emit("\u{001B}[31mgit commit: failed to save open tabs before committing.\u{001B}[0m\n")
                 return
             }
@@ -153,7 +153,7 @@ extension SwiftTermTerminalContainer.Coordinator {
                 emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
             }
         case "push":
-            guard parent.workspace.saveAllTabs() else { return }
+            guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == root else { return }
             let rest = Array(args.dropFirst())
             let force = rest.contains("-f") || rest.contains("--force")
             let ok = await parent.gitService.pushToGitHubREST(
@@ -199,7 +199,8 @@ extension SwiftTermTerminalContainer.Coordinator {
             if let dest = await parent.gitService.cloneGitHubRepository(
                 repoInput: repo,
                 into: parent.workspace.documentsDirectory,
-                branchOverride: branchArg
+                branchOverride: branchArg,
+                progress: { message in emit(message + "\n") }
             ) {
                 guard !Task.isCancelled else { return }
                 self.lastSyncedWorkspaceRoot = dest.standardizedFileURL
@@ -375,7 +376,8 @@ extension SwiftTermTerminalContainer.Coordinator {
                     desc = rest[dIdx + 1]
                 }
                 if rest.contains("--push") {
-                    guard parent.workspace.saveAllTabs() else { return }
+                    let publishRoot = parent.workspace.rootURL
+                    guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == publishRoot else { return }
                     let ok = await parent.gitService.publishWorkspaceToNewRepo(
                         name: name,
                         description: desc,

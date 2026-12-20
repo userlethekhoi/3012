@@ -134,7 +134,7 @@ extension AIAgentService {
         guard let profile = selectedProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
-                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn.",
+                text: L10n.tr("Chưa có nhà cung cấp AI. Chạm tên mô hình ở đầu khung trợ lý rồi mở cài đặt AI để thêm nhà cung cấp hoặc điểm cuối riêng.", "No AI provider configured. Tap the model name in the Agent header and open AI settings to add a provider or custom endpoint."),
                 isErrorReply: true
             ))
             return
@@ -147,7 +147,7 @@ extension AIAgentService {
             if !localAuth.hasCredentials(for: profile) {
                 messages.append(AIChatMessage(
                     role: .assistant,
-                    text: "Tài khoản **\(profile.name)** chưa được đăng nhập trên iPhone. Mở **Cấu hình AI** để đăng nhập trực tiếp (không cần VPS).",
+                    text: L10n.tr("Tài khoản \(profile.name) chưa đăng nhập trên iPhone này. Mở cài đặt AI để đăng nhập trực tiếp mà không cần VPS.", "Account {0} is not signed in on this iPhone. Open AI settings to sign in directly without a VPS.", values: ["\(profile.name)"]),
                     isErrorReply: true
                 ))
                 return

@@ -11,12 +11,13 @@ extension MainIDEWorkspaceView {
     func exportWorkspaceAsZipAndShare() {
         guard !vaultService.isLocked, !isExportingWorkspaceZip, !workspace.isApplyingAgentCheckpoint else { return }
         flushPendingSaveSideEffects()
-        guard workspace.saveAllTabs() else { return }
         let root = workspace.rootURL
         let displayName = workspace.workspaceDisplayName
         isExportingWorkspaceZip = true
         Task { @MainActor () -> Void in
             defer { isExportingWorkspaceZip = false }
+            guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                  workspace.rootURL == root else { return }
             let zipURL = await timelineService.exportProjectZipAsync(
                 workspaceRoot: root,
                 preferredArchiveName: displayName
@@ -52,12 +53,18 @@ extension MainIDEWorkspaceView {
                 liveServer.updateRootDirectory(workspace.rootURL)
             case .folder:
                 let first = resources[0]
-                workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope)
-                liveServer.updateRootDirectory(workspace.rootURL)
+                workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope,
+                                                canOpen: { !vaultService.isLocked }) {
+                    liveServer.updateRootDirectory(workspace.rootURL)
+                }
             case .zip:
                 let first = resources[0]
                 guard !workspace.isApplyingAgentCheckpoint else {
                     if first.hasSecurityScope { first.url.stopAccessingSecurityScopedResource() }
+                    return
+                }
+                guard first.url.pathExtension.lowercased() == "zip" else {
+                    workspace.openExternalSingleFiles(from: [first])
                     return
                 }
                 let zipURL = first.url
@@ -73,8 +80,7 @@ extension MainIDEWorkspaceView {
                         liveServer.updateRootDirectory(workspace.rootURL)
                         workspace.statusBannerMessage = preferences.tr(
                             "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)",
-                            "Extracted & opened project: \(importedDir.lastPathComponent)"
-                        )
+                            "Extracted & opened project: {0}", values: ["\(importedDir.lastPathComponent)"])
                     } else if !timelineService.archiveStatusMessage.isEmpty {
                         workspace.statusBannerMessage = timelineService.archiveStatusMessage
                     }
@@ -184,7 +190,7 @@ extension MainIDEWorkspaceView {
         guard !vaultService.isLocked, let active = workspace.activeTab else { return }
         guard !isSensitiveFileURL(active.fileURL) else { return }
         let relPath = workspace.relativePath(for: active.fileURL)
-        let prompt = "/fix Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\". Đề xuất bản sửa bằng <file_patch> hoặc <file_edit>."
+        let prompt = "/fix " + L10n.tr("Hãy sửa lỗi sau tại dòng \(diag.line) trong file \(relPath): \"\(diag.message)\".", "Fix this error on line {0} in {1}: {2}.", values: ["\(diag.line)", "\(relPath)", "\(diag.message)"]) + " <file_patch> / <file_edit>"
         dispatchFixWithAIPrompt(prompt)
     }
 
@@ -193,8 +199,8 @@ extension MainIDEWorkspaceView {
         let relPath: String? = active.flatMap { tab in
             isSensitiveFileURL(tab.fileURL) ? nil : workspace.relativePath(for: tab.fileURL)
         }
-        let targetNote = relPath.map { "File hiện tại: \($0)\n" } ?? ""
-        let prompt = "/fix \(targetNote)Hãy phân tích lỗi bên dưới, tìm nguyên nhân gốc rễ và sửa hoàn chỉnh bằng <file_patch> hoặc <file_edit>:\n```\n\(rawError)\n```"
+        let targetNote = relPath.map { L10n.tr("File hiện tại: \($0)", "Current file: {0}", values: ["\($0)"]) + "\n" } ?? ""
+        let prompt = "/fix \(targetNote)" + L10n.tr("Phân tích lỗi bên dưới, xác định nguyên nhân gốc và đề xuất bản sửa hoàn chỉnh.", "Analyze the error below, identify the root cause and propose a complete fix.") + " <file_patch> / <file_edit>:\n```\n\(rawError)\n```"
         dispatchFixWithAIPrompt(prompt)
     }
 
@@ -220,7 +226,7 @@ extension MainIDEWorkspaceView {
             isFullScreenZenMode = false
             showRightAIPanel = true
         }
-        let prompt = "\(slashCommand) @selection (trong \(relPath))\n\(instruction)"
+        let prompt = "\(slashCommand) @selection (\(relPath))\n\(instruction)"
         if aiService.isThinking || onDeviceAgent.isRunning {
             aiService.enqueuePrompt(prompt)
             return

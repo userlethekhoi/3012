@@ -9,6 +9,7 @@ import Runestone
 
 @main
 struct App3012Main: App {
+    @UIApplicationDelegateAdaptor(AppPushDelegate.self) private var pushDelegate
     @Environment(\.scenePhase) private var appScenePhase
     @StateObject private var preferences = EditorPreferences()
     @StateObject private var coordinator = WorkspaceAccessCoordinator()

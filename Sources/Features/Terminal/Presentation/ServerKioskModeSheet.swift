@@ -51,14 +51,11 @@ public struct ServerKioskModeSheet: View {
         ZStack {
             CompatibleNavigationContainer {
                 VStack(spacing: 0) {
-                    Picker("", selection: $selectedTab) {
-                        Text(preferences.tr("Kiosk Server", "Kiosk Server")).tag(0)
-                        Text("Webhooks (\(liveServer.capturedWebhooks.count))").tag(1)
-                        Text(preferences.tr("Linux / VM", "Linux / VM")).tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    IDESectionTabs(selection: $selectedTab, items: [
+                        (0, "server.rack", preferences.tr("Kiosk Server", "Kiosk Server")),
+                        (1, "link", "Webhooks (\(liveServer.capturedWebhooks.count))"),
+                        (2, "terminal", preferences.tr("Linux / VM", "Linux / VM"))
+                    ])
 
                     Divider()
 
@@ -108,25 +105,23 @@ public struct ServerKioskModeSheet: View {
     // MARK: - Tab 0: Spare iPhone Server Kiosk Dashboard
     private var kioskDashboardTab: some View {
         Form {
-            Section(preferences.tr("Tình trạng phần cứng iPhone", "Device Telemetry")) {
-                HStack {
+            Section(L10n.tr("Trạng thái thiết bị", "Device Telemetry", zh: "设备状态", ja: "デバイスの状態", ko: "기기 상태", ru: "Состояние устройства", es: "Estado del dispositivo")) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 12)], alignment: .leading, spacing: 16) {
                     telemetryPill(
                         icon: "battery.100",
                         title: preferences.tr("Pin", "Battery"),
                         value: batteryPercent >= 0 ? "\(batteryPercent)% (\(batteryStateLabel))" : "N/A",
                         color: batteryPercent > 25 ? .green : .orange
                     )
-                    Spacer()
                     telemetryPill(
                         icon: "thermometer",
                         title: preferences.tr("Nhiệt độ", "Thermal"),
                         value: thermalLabel(thermalState),
                         color: thermalColor(thermalState)
                     )
-                    Spacer()
                     telemetryPill(
                         icon: "memorychip",
-                        title: "RAM App",
+                        title: L10n.tr("RAM ứng dụng", "RAM App"),
                         value: String(format: "%.0f MB", memoryMB),
                         color: .blue
                     )
@@ -147,14 +142,14 @@ public struct ServerKioskModeSheet: View {
                 }
             }
 
-            Section(preferences.tr("Dịch vụ Máy chủ Cục bộ trên iPhone", "Local iPhone Server Services")) {
+            Section(L10n.tr("Dịch vụ cục bộ", "Local services", zh: "本地服务", ja: "ローカルサービス", ko: "로컬 서비스", ru: "Локальные службы", es: "Servicios locales")) {
                 // 1. LAN Static Web & API Server
                 HStack(spacing: 10) {
                     Circle()
                         .fill(liveServer.isRunning ? Color.green : Color.gray)
                         .frame(width: 9, height: 9)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(preferences.tr("LAN Web Server (:\(liveServer.port))", "LAN Web Server (:\(liveServer.port))"))
+                        Text(preferences.tr("LAN Web Server (:\(liveServer.port))", "LAN Web Server (:{0})", values: ["\(liveServer.port)"]))
                             .font(.system(size: 13.5, weight: .bold))
                         Text(liveServer.isRunning
                              ? (liveServer.isShareLinkEnabled ? (liveServer.shareableLANURLString ?? liveServer.serverBaseURLString) : "Localhost only (\(liveServer.serverBaseURLString))")
@@ -210,7 +205,7 @@ public struct ServerKioskModeSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(preferences.tr("Bot Telegram & Tác vụ JS QuickJS", "Telegram Bots & QuickJS Workers"))
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text(preferences.tr("\(runningCount)/\(daemonService.jobs.count) tác vụ đang chạy cục bộ", "\(runningCount)/\(daemonService.jobs.count) jobs active on-device"))
+                        Text(preferences.tr("\(runningCount)/\(daemonService.jobs.count) tác vụ đang chạy cục bộ", "{0}/{1} jobs active on-device", values: ["\(runningCount)", "\(daemonService.jobs.count)"]))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -297,7 +292,7 @@ public struct ServerKioskModeSheet: View {
                                 UIPasteboard.general.string = curlCmd
                                 copiedNotice = preferences.tr("Đã sao chép lệnh curl test!", "Copied curl test command!")
                             } label: {
-                                Text("Copy curl")
+                                Text(L10n.tr("Sao chép curl", "Copy curl"))
                                     .font(.caption.bold())
                             }
                             .buttonStyle(.bordered)
@@ -322,7 +317,7 @@ public struct ServerKioskModeSheet: View {
                 }
             }
 
-            Section(preferences.tr("Request đã bắt (\(liveServer.capturedWebhooks.count))", "Captured Requests (\(liveServer.capturedWebhooks.count))")) {
+            Section(preferences.tr("Request đã bắt (\(liveServer.capturedWebhooks.count))", "Captured Requests ({0})", values: ["\(liveServer.capturedWebhooks.count)"])) {
                 if liveServer.capturedWebhooks.isEmpty {
                     Text(preferences.tr(
                         "Chưa có webhook nào gửi tới. Bật LAN + Webhook rồi gửi thử bằng curl hoặc Stripe/Telegram/GitHub webhook.",
@@ -350,7 +345,7 @@ public struct ServerKioskModeSheet: View {
                                 .foregroundColor(.secondary)
                         }
 
-                        Text("From \(item.remoteHost) • \(item.bodyByteCount) B • \(item.headers.count) headers")
+                        Text(L10n.tr("Từ \(item.remoteHost) • \(item.bodyByteCount) B • \(item.headers.count) tiêu đề", "From {0} • {1} B • {2} headers", values: ["\(item.remoteHost)", "\(item.bodyByteCount)", "\(item.headers.count)"]))
                             .font(.caption2)
                             .foregroundColor(.secondary)
 
@@ -439,7 +434,7 @@ public struct ServerKioskModeSheet: View {
                     .font(.system(size: 56, weight: .ultraLight, design: .monospaced))
                     .foregroundColor(Color.white.opacity(0.65))
 
-                Text("3012 HOME SERVER KIOSK")
+                Text(L10n.tr("MÁY CHỦ TẠI NHÀ 3012", "3012 HOME SERVER KIOSK"))
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(Color.green.opacity(0.75))
 
@@ -451,7 +446,7 @@ public struct ServerKioskModeSheet: View {
                         .foregroundColor(Color.white.opacity(0.55))
 
                     let jobs = daemonService.jobs.filter(\.isRunning).count
-                    Text("Bots: \(jobs) active • Webhooks: \(liveServer.capturedWebhooks.count) • Battery: \(batteryPercent)% • \(thermalLabel(thermalState))")
+                    Text(L10n.tr("Bot đang chạy: \(jobs) • Webhook: \(liveServer.capturedWebhooks.count) • Pin: \(batteryPercent)% • \(thermalLabel(thermalState))", "Bots: {0} active • Webhooks: {1} • Battery: {2}% • {3}", values: ["\(jobs)", "\(liveServer.capturedWebhooks.count)", "\(batteryPercent)", "\(thermalLabel(thermalState))"]))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(Color.white.opacity(0.45))
                 }
@@ -478,17 +473,17 @@ public struct ServerKioskModeSheet: View {
 
     // MARK: - Helpers
     private func telemetryPill(icon: String, title: String, value: String, color: Color) -> some View {
-        VStack(spacing: 3) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(color)
-            Text(title)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-            Text(value)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
+        VStack(alignment: .leading, spacing: 6) {
+            Label {
+                Text(title).font(.subheadline).foregroundColor(.secondary)
+            } icon: {
+                Image(systemName: icon).foregroundColor(color)
+            }
+            Text(value).font(.body.weight(.medium)).monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func runtimeCapabilityRow(icon: String, color: Color, title: String, detail: String) -> some View {

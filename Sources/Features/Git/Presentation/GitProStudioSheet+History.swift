@@ -9,8 +9,8 @@ extension GitProStudioSheet {
     @ViewBuilder
     func blameAndTimelineTab(palette: IDEColorPalette) -> some View {
         VStack(spacing: 0) {
-            Picker("Blame Submode", selection: $blameSubMode) {
-                Text("Git Blame").tag(0)
+            Picker(L10n.tr("Chế độ truy tác giả", "Blame Submode"), selection: $blameSubMode) {
+                Text(L10n.tr("Truy tác giả Git", "Git Blame")).tag(0)
                 Text(preferences.tr("So sánh Timeline", "Timeline Compare")).tag(1)
             }
             .pickerStyle(.segmented)
@@ -90,7 +90,7 @@ extension GitProStudioSheet {
                         }
                         Button {
                             UIPasteboard.general.string = selected.shortSHA
-                            actionNotice = preferences.tr("Đã copy \(selected.shortSHA).", "Copied \(selected.shortSHA).")
+                            actionNotice = preferences.tr("Đã copy \(selected.shortSHA).", "Copied {0}.", values: ["\(selected.shortSHA)"])
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 11))
@@ -181,8 +181,7 @@ extension GitProStudioSheet {
                                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
                             Text(preferences.tr(
                                 "\(timelineService.activeFileSnapshots.count) bản snapshot đã lưu",
-                                "\(timelineService.activeFileSnapshots.count) local snapshots saved"
-                            ))
+                                "{0} local snapshots saved", values: ["\(timelineService.activeFileSnapshots.count)"]))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -195,7 +194,7 @@ extension GitProStudioSheet {
                             )
                             syncDefaultTimelineCompareSelection()
                             recomputeTimelineDiffCache()
-                            actionNotice = preferences.tr("Đã lưu mốc snapshot mới cho \(tab.title).", "Saved new snapshot for \(tab.title).")
+                            actionNotice = preferences.tr("Đã lưu mốc snapshot mới cho \(tab.title).", "Saved new snapshot for {0}.", values: ["\(tab.title)"])
                         } label: {
                             Label(preferences.tr("Chụp mốc", "Snapshot"), systemImage: "plus.circle.fill")
                                 .font(.system(size: 12, weight: .semibold))
@@ -213,7 +212,7 @@ extension GitProStudioSheet {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Spacer()
-                            Picker("Old Version", selection: $oldVersionID) {
+                            Picker(L10n.tr("Phiên bản cũ", "Old Version"), selection: $oldVersionID) {
                                 ForEach(choices) { choice in
                                     Text(choice.label).tag(choice.id)
                                 }
@@ -228,7 +227,7 @@ extension GitProStudioSheet {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Spacer()
-                            Picker("New Version", selection: $newVersionID) {
+                            Picker(L10n.tr("Phiên bản mới", "New Version"), selection: $newVersionID) {
                                 ForEach(choices) { choice in
                                     Text(choice.label).tag(choice.id)
                                 }

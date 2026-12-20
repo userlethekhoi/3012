@@ -103,11 +103,13 @@ struct CloudHubSheet: View {
         NavigationView {
             List {
                 if let link { Section("3012 Hub") { downloadButton(link, title: link.path) } }
-                Picker("3012 Hub", selection: $tab) {
-                    Text(L10n.tr("Khám phá", "Explore")).tag(0)
-                    Text(L10n.tr("Của tôi", "Mine")).tag(1)
-                    Text(L10n.tr("Đăng dự án", "Publish")).tag(2)
-                }.pickerStyle(.segmented)
+                IDESectionTabs(selection: $tab, items: [
+                    (0, "safari", L10n.tr("Khám phá", "Explore")),
+                    (1, "folder", L10n.tr("Của tôi", "Mine")),
+                    (2, "square.and.arrow.up", L10n.tr("Đăng dự án", "Publish")),
+                ])
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
                 if busy { ProgressView() }
                 if !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
                 if tab != 0 && !cloud.isSignedIn {
@@ -133,7 +135,7 @@ struct CloudHubSheet: View {
                     Button(L10n.tr("Đóng", "Close")) { dismiss() }.disabled(busy)
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button(action: reload) { Image(systemName: "arrow.clockwise") }.disabled(busy)
+                    Button(action: reload) { Label(L10n.tr("Làm mới", "Refresh"), systemImage: "arrow.clockwise") }.labelStyle(.iconOnly).disabled(busy)
                 }
             }
             .onAppear { reload() }
@@ -143,7 +145,7 @@ struct CloudHubSheet: View {
                 if let bundle = pending { review(bundle) }
             }
             .onDisappear { operation?.cancel() }
-            .confirmationDialog("\(visibility) · \(selected.count) files · \(cloud.currentBaseURL)", isPresented: $confirm, titleVisibility: .visible) {
+            .confirmationDialog(L10n.tr("\(visibility) · \(selected.count) tệp · \(cloud.currentBaseURL)", "{0} · {1} files · {2}", values: ["\(visibility)", "\(selected.count)", "\(cloud.currentBaseURL)"]), isPresented: $confirm, titleVisibility: .visible) {
                 Button(L10n.tr("Đăng bản đã lưu", "Publish saved files")) { publish() }
             } message: {
                 Text(L10n.tr("Chỉ gửi các tệp đã chọn. Kiểm tra và loại bỏ khóa bí mật trước khi đăng.", "Only selected files will be sent. Remove secrets before publishing."))
@@ -155,7 +157,7 @@ struct CloudHubSheet: View {
         Group {
             Section(workspace.workspaceDisplayName) {
                 TextField(L10n.tr("Tên dự án", "Project name"), text: $title)
-                TextField("Slug (my-project)", text: $slug).textInputAutocapitalization(.never).autocorrectionDisabled()
+                TextField(L10n.tr("Tên trên URL (my-project)", "Slug (my-project)"), text: $slug).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Picker(L10n.tr("Hiển thị", "Visibility"), selection: $visibility) {
                     ForEach(["private", "unlisted", "public"], id: \.self) { Text($0) }
                 }
@@ -216,7 +218,7 @@ struct CloudHubSheet: View {
                 if bundle.files.contains(where: \.affectsAgent) {
                     pending = bundle
                 } else {
-                    try openCopy(bundle)
+                    try await openCopy(bundle)
                 }
             }
         } label: {
@@ -227,8 +229,8 @@ struct CloudHubSheet: View {
         }
     }
 
-    private func openCopy(_ bundle: HubDownload) throws {
-        guard !workspace.isApplyingAgentCheckpoint, workspace.saveAllTabs() else { throw CocoaError(.fileWriteUnknown) }
+    private func openCopy(_ bundle: HubDownload) async throws {
+        guard !workspace.isApplyingAgentCheckpoint, await workspace.saveAllTabsAsync() else { throw CocoaError(.fileWriteUnknown) }
         let dest = try HubDisk.importCopy(bundle, into: workspace.documentsDirectory)
         workspace.refreshAvailableWorkspaces()
         workspace.switchWorkspaceFolder(to: dest)
@@ -248,7 +250,7 @@ struct CloudHubSheet: View {
                 }
                 Button(L10n.tr("Nhập dự án cùng quy tắc AI", "Import project with AI rules")) {
                     pending = nil
-                    run { try openCopy(bundle) }
+                    run { try await openCopy(bundle) }
                 }
             }
             .navigationTitle(L10n.tr("Xem quy tắc AI", "Review AI rules"))
@@ -262,7 +264,7 @@ struct CloudHubSheet: View {
 
     private func publish() {
         run {
-            guard let dir = root, dir == workspace.rootURL, workspace.saveAllTabs() else {
+            guard let dir = root, dir == workspace.rootURL, await workspace.saveAllTabsAsync(), dir == workspace.rootURL else {
                 throw CocoaError(.fileWriteUnknown)
             }
             let paths = selected.sorted()

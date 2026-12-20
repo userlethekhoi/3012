@@ -144,8 +144,7 @@ extension AIAgentSidePanel {
                     let fileLabel = editsToApply.map(\.relativePath).joined(separator: ", ")
                     statusNotice = preferences.tr(
                         "Đã áp dụng vào \(fileLabel) kèm Checkpoint hoàn tác.",
-                        "Applied changes to \(fileLabel) with rollback Checkpoint."
-                    )
+                        "Applied changes to {0} with rollback Checkpoint.", values: ["\(fileLabel)"])
                 }
             }
         }
@@ -162,8 +161,7 @@ extension AIAgentSidePanel {
             guard !tab.isReadOnlyLargeFile else {
                 statusNotice = preferences.tr(
                     "Từ chối Smart Apply: tệp \(tab.title) quá lớn và đang ở chế độ chỉ đọc.",
-                    "Refused Smart Apply: \(tab.title) is open in read-only large-file mode."
-                )
+                    "Refused Smart Apply: {0} is open in read-only large-file mode.", values: ["\(tab.title)"])
                 return
             }
 
@@ -178,8 +176,7 @@ extension AIAgentSidePanel {
             guard !WorkspaceManager.hasSymlinkInRelativeChain(activeRel, under: workspace.rootURL) else {
                 statusNotice = preferences.tr(
                     "Từ chối Smart Apply qua liên kết tượng trưng (symlink): \(activeRel).",
-                    "Refused Smart Apply through symbolic link path (\(activeRel))."
-                )
+                    "Refused Smart Apply through symbolic link path ({0}).", values: ["\(activeRel)"])
                 return
             }
 
@@ -188,16 +185,14 @@ extension AIAgentSidePanel {
                   !AgentContextSecretGuard.isSensitivePath(canonicalTarget) else {
                 statusNotice = preferences.tr(
                     "Từ chối áp dụng tự động vào file nhạy cảm (\(activeRel)).",
-                    "Refused Smart Apply on protected sensitive file (\(activeRel))."
-                )
+                    "Refused Smart Apply on protected sensitive file ({0}).", values: ["\(activeRel)"])
                 return
             }
 
             if tab.content == code {
                 statusNotice = preferences.tr(
                     "Nội dung đoạn mã đã giống file đang mở (\(activeRel)).",
-                    "Code snippet already matches the active file (\(activeRel))."
-                )
+                    "Code snippet already matches the active file ({0}).", values: ["\(activeRel)"])
                 return
             }
 
@@ -223,8 +218,7 @@ extension AIAgentSidePanel {
         let langTag = cleanLang.isEmpty ? "" : cleanLang
         let prompt = preferences.tr(
             "Hãy áp dụng an toàn đoạn mã dưới đây vào đúng file phù hợp trong dự án (dùng công cụ sửa file có Checkpoint):\n\n```\(langTag)\n\(code)\n```",
-            "Safely apply the following code snippet to the appropriate file in this workspace using checkpointed file edits:\n\n```\(langTag)\n\(code)\n```"
-        )
+            "Safely apply the following code snippet to the appropriate file in this workspace using checkpointed file edits:\n\n```{0}\n{1}\n```", values: ["\(langTag)", "\(code)"])
         aiService.activeChatMode = .agent
         executePrompt(prompt, mode: .agent, images: [])
     }
@@ -297,7 +291,7 @@ extension AIAgentSidePanel {
                     SQLiteRunnerCore.execute(sql: code, databasePath: ":memory:")
                 }.value
                 let cleanOut = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                let previewLine = cleanOut.components(separatedBy: .newlines).first ?? cleanOut
+                let previewLine = cleanOut.prefix(120).prefix { !$0.isNewline }
                 guard !appInteractions.isLocked() else { return }
                 statusNotice = "SQLite: \(String(previewLine.prefix(120)))"
                 activeAlert = .notice(
@@ -338,8 +332,7 @@ extension AIAgentSidePanel {
         isRunningCodeSnippet = true
         statusNotice = preferences.tr(
             "Đang chạy đoạn mã \(resolvedLang.shortBadgeName)…",
-            "Running \(resolvedLang.shortBadgeName) snippet…"
-        )
+            "Running {0} snippet…", values: ["\(resolvedLang.shortBadgeName)"])
 
         let rootSnapshot = workspace.rootURL
         Task {
@@ -358,7 +351,7 @@ extension AIAgentSidePanel {
             let displayOutput = cleanOut.isEmpty
                 ? preferences.tr("(Không có đầu ra)", "(No output)")
                 : cleanOut
-            let firstLine = displayOutput.components(separatedBy: .newlines).first ?? displayOutput
+            let firstLine = displayOutput.prefix(110).prefix { !$0.isNewline }
             guard !appInteractions.isLocked() else { return }
             statusNotice = "\(resolvedLang.shortBadgeName) (\(result.durationMs)ms): \(String(firstLine.prefix(110)))"
             activeAlert = .notice(

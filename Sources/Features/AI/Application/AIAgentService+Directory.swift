@@ -88,7 +88,8 @@ extension AIAgentService {
 
     func loadCachedCloudBootstrap() {
         let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: CloudBootstrapCore.cachedBootstrapSnapshotDefaultsKey),
+        guard defaults.bool(forKey: "3012.cachedBeta") == defaults.bool(forKey: "3012.beta"),
+              let data = defaults.data(forKey: CloudBootstrapCore.cachedBootstrapSnapshotDefaultsKey),
               let snapshot = try? JSONDecoder().decode(CloudBootstrapSnapshot.self, from: data) else {
             return
         }
@@ -134,7 +135,8 @@ extension AIAgentService {
             cloudUpdateRequired = true
         }
 
-        if let notice = snapshot.announcement {
+        if let notice = snapshot.announcement,
+           !notice.id.hasPrefix("maintenance-") || (Double(notice.id.split(separator: "-").last ?? "") ?? 0) > Date().timeIntervalSince1970 {
             let dismissedID = defaults.string(forKey: CloudBootstrapCore.dismissedAnnouncementIDDefaultsKey)
             if dismissedID == notice.id && notice.level != "critical" {
                 cloudAnnouncement = nil
@@ -322,11 +324,15 @@ extension AIAgentService {
     /// Syncs remote AI models, in-app update notices, announcements, and feature flags from 3012 Cloud.
     /// Returns `true` when 3012 Cloud responded cleanly (HTTP 200 or 304) and delivered providers.
     @discardableResult
-    public func refreshCloudBootstrap(force: Bool = false) async -> Bool {
+    public func refreshCloudBootstrap(force requested: Bool = false) async -> Bool {
         guard !isCheckingCloudBootstrap else { return false }
         let requestedBaseURL = cloudBootstrapBaseURL
         let defaults = UserDefaults.standard
-        if !force {
+        let pending = defaults.bool(forKey: "3012.pendingCheck")
+        if pending { defaults.set(false, forKey: "3012.pendingCheck") }
+        let force = requested || pending
+        let beta = defaults.bool(forKey: "3012.beta")
+        if !force && beta == defaults.bool(forKey: "3012.cachedBeta") {
             let lastFetched = defaults.double(forKey: CloudBootstrapCore.cachedBootstrapFetchedAtDefaultsKey)
             let isFresh = lastFetched > 0 && (Date().timeIntervalSince1970 - lastFetched) < Self.cloudBootstrapRefreshInterval
             if isFresh, let cached = cachedCloudBootstrapSnapshot {
@@ -354,7 +360,12 @@ extension AIAgentService {
         }
 
         isCheckingCloudBootstrap = true
-        defer { isCheckingCloudBootstrap = false }
+        defer {
+            isCheckingCloudBootstrap = false
+            if defaults.bool(forKey: "3012.pendingCheck") {
+                Task { _ = await self.refreshCloudBootstrap(force: true) }
+            }
+        }
 
         let hostIsPublic = await Task.detached(priority: .userInitiated) {
             FreeLLMDirectoryRedirectBlocker.resolveAndValidatePublicHost(host)
@@ -384,11 +395,17 @@ extension AIAgentService {
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url)
+        if requestedBaseURL == CloudBootstrapCore.defaultBaseURL {
+            var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            parts?.queryItems?.append(URLQueryItem(name: "channel", value: beta ? "beta" : "stable"))
+            parts?.queryItems?.append(URLQueryItem(name: "cohort", value: String(CloudDeviceUpdates.cohort)))
+            if let targeted = parts?.url { request.url = targeted }
+        }
         request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(AIProviderClient.defaultUserAgentString(), forHTTPHeaderField: "User-Agent")
-        if cachedCloudBootstrapSnapshot != nil,
+        if !force, defaults.bool(forKey: "3012.cachedBeta") == beta, cachedCloudBootstrapSnapshot != nil,
            let cachedETag = defaults.string(forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey),
            !cachedETag.isEmpty {
             request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
@@ -416,13 +433,11 @@ extension AIAgentService {
                         if let update = cloudAppUpdate {
                             cloudBootstrapStatusMessage = L10n.tr(
                                 "Có bản mới v\(update.version) (Build \(update.buildNumber)).",
-                                "New version v\(update.version) (Build \(update.buildNumber)) available."
-                            )
+                                "New version v{0} (Build {1}) available.", values: ["\(update.version)", "\(update.buildNumber)"])
                         } else {
                             cloudBootstrapStatusMessage = L10n.tr(
                                 "Bạn đang dùng bản mới nhất (v\(ver) • Build \(build)).",
-                                "You are up to date (v\(ver) • Build \(build))."
-                            )
+                                "You are up to date (v{0} • Build {1}).", values: ["\(ver)", "\(build)"])
                         }
                     }
                     return !cached.providers.isEmpty
@@ -434,8 +449,7 @@ extension AIAgentService {
                 if force, self.cloudBootstrapBaseURL == requestedBaseURL {
                     cloudBootstrapStatusMessage = L10n.tr(
                         "3012 Cloud tạm chưa phản hồi (HTTP \(http.statusCode)). Đang dùng nguồn dự phòng.",
-                        "3012 Cloud unavailable (HTTP \(http.statusCode)). Using fallback catalog."
-                    )
+                        "3012 Cloud unavailable (HTTP {0}). Using fallback catalog.", values: ["\(http.statusCode)"])
                 }
                 return false
             }
@@ -470,6 +484,12 @@ extension AIAgentService {
             }
 
             guard self.cloudBootstrapBaseURL == requestedBaseURL else { return false }
+            defaults.set(beta, forKey: "3012.cachedBeta")
+            if requestedBaseURL == CloudBootstrapCore.defaultBaseURL {
+                let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                CloudDeviceUpdates.shared.pushReady = config?["push_bundle"] as? String == Bundle.main.bundleIdentifier && Bundle.main.bundleIdentifier != nil
+                CloudDeviceUpdates.shared.activate()
+            }
             if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
                 defaults.set(etag, forKey: CloudBootstrapCore.cachedBootstrapETagDefaultsKey)
             }
@@ -488,13 +508,11 @@ extension AIAgentService {
                 if let update = cloudAppUpdate {
                     cloudBootstrapStatusMessage = L10n.tr(
                         "Có bản mới v\(update.version) (Build \(update.buildNumber)).",
-                        "New version v\(update.version) (Build \(update.buildNumber)) available."
-                    )
+                        "New version v{0} (Build {1}) available.", values: ["\(update.version)", "\(update.buildNumber)"])
                 } else {
                     cloudBootstrapStatusMessage = L10n.tr(
                         "Đã đồng bộ 3012 Cloud • Bản hiện tại v\(ver) (Build \(build)) là mới nhất.",
-                        "Synced 3012 Cloud • Current v\(ver) (Build \(build)) is up to date."
-                    )
+                        "Synced 3012 Cloud • Current v{0} (Build {1}) is up to date.", values: ["\(ver)", "\(build)"])
                 }
             }
             return !snapshot.providers.isEmpty
@@ -573,8 +591,7 @@ extension AIAgentService {
                 if !(200...299).contains(http.statusCode) {
                     freeLLMDirectoryError = L10n.tr(
                         "Không tải được danh mục Free-LLM (HTTP \(http.statusCode)). Đang dùng danh sách cục bộ.",
-                        "Could not refresh Free-LLM catalog (HTTP \(http.statusCode)). Using built-in list."
-                    )
+                        "Could not refresh Free-LLM catalog (HTTP {0}). Using built-in list.", values: ["\(http.statusCode)"])
                     return
                 }
                 if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
@@ -643,8 +660,7 @@ extension AIAgentService {
         } catch {
             freeLLMDirectoryError = L10n.tr(
                 "Không thể cập nhật Free-LLM lúc này: \(error.localizedDescription)",
-                "Unable to refresh Free-LLM right now: \(error.localizedDescription)"
-            )
+                "Unable to refresh Free-LLM right now: {0}", values: ["\(error.localizedDescription)"])
         }
     }
 }

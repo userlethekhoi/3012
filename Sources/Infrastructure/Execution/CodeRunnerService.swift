@@ -366,7 +366,14 @@ public final class CodeRunnerService: ObservableObject {
         let elapsed = max(res.durationMs, Int(Date().timeIntervalSince(startTime) * 1000))
         lastExecutionFailed = res.failed
         lastErrorSummary = res.failed ? String(res.output.prefix(600)) : ""
-        consoleOutput += res.output + "\n\n[Done in \(elapsed) ms — \(res.backend)]"
+        var hint = ""
+        if res.failed && language == .python && res.output.contains("ModuleNotFoundError") {
+            hint = "\n\n" + L10n.tr("Thiếu module Python. Kiểm tra requirements.txt, thư mục dự án và môi trường đã chọn. Dùng SSH với môi trường ảo nếu cần thư viện ngoài.", "Missing Python module. Check requirements.txt, project paths and the selected runtime. For third-party packages use an SSH virtual environment.")
+            if res.output.contains("No module named 'telebot'") { hint += "\ntelebot → pyTelegramBotAPI" }
+        } else if res.failed && language == .lua {
+            hint = "\n\n" + L10n.tr("Kiểm tra Lua, đường dẫn require và các module. Luau cần trình chạy riêng.", "Check Lua, require paths and modules. Luau requires a separate runtime.")
+        }
+        consoleOutput += res.output + hint + "\n\n[Done in \(elapsed) ms — \(res.backend)]"
     }
 
     public func executeCodeSnapshot(
@@ -439,6 +446,10 @@ public final class CodeRunnerService: ObservableObject {
             return (sqlResult.output, sqlResult.failed, elapsed, "Local SQLite3 (\(dbLabel))")
         }
 
+        if language == .lua && (entryPath ?? fileName).lowercased().hasSuffix(".luau") && vpsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (L10n.tr("Dùng máy SSH có Luau để chạy tệp này.", "Connect to an SSH host with Luau to run this file."), true, 0, "Luau")
+        }
+
         // 2. Private VPS Runner URL
         let trimmedVPS = vpsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedVPS.isEmpty {
@@ -468,7 +479,7 @@ public final class CodeRunnerService: ObservableObject {
             let result = await executeViaZeroConfigSandbox(compiler: compilerName, code: code, stdin: stdin)
             guard !Task.isCancelled else { return cancelled }
             let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
-            if !result.output.hasPrefix("[Network Error]") {
+            if !result.failed && !result.output.hasPrefix("[Network Error]") {
                 storeCache(key: cacheKey, output: result.output, backend: "Zero-Config: \(compilerName)", failed: result.failed)
             }
             return (result.output, result.failed, elapsed, "Zero-Config: \(compilerName)")

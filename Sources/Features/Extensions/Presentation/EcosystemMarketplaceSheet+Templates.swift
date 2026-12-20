@@ -188,7 +188,7 @@ extension EcosystemMarketplaceSheet {
                 // Active Sandboxes List
                 if !sandboxSessions.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
-                        sectionHeader(L10n.tr("Phiên đang hoạt động (\(sandboxSessions.count))", "Active Sandboxes (\(sandboxSessions.count))"), icon: "terminal")
+                        sectionHeader(L10n.tr("Phiên đang hoạt động (\(sandboxSessions.count))", "Active Sandboxes ({0})", values: ["\(sandboxSessions.count)"]), icon: "terminal")
                         ForEach(sandboxSessions) { session in
                             sandboxSessionCard(session)
                         }
@@ -314,7 +314,7 @@ extension EcosystemMarketplaceSheet {
     @ViewBuilder
     private func sandboxExecCard(sandboxID: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionHeader(L10n.tr("Chạy lệnh từ xa (/exec) • \(sandboxID)", "Remote Command (/exec) • \(sandboxID)"), icon: "play.fill")
+            sectionHeader(L10n.tr("Chạy lệnh từ xa (/exec) • \(sandboxID)", "Remote Command (/exec) • {0}", values: ["\(sandboxID)"]), icon: "play.fill")
 
             TextField(L10n.tr("Nhập lệnh shell Linux...", "Enter Linux shell command..."), text: $sandboxCommand)
                 .font(.system(size: 12.5, design: .monospaced))
@@ -326,7 +326,7 @@ extension EcosystemMarketplaceSheet {
 
             HStack {
                 Stepper(
-                    L10n.tr("Timeout: \(sandboxExecTimeout)s", "Timeout: \(sandboxExecTimeout)s"),
+                    L10n.tr("Timeout: \(sandboxExecTimeout)s", "Timeout: {0}s", values: ["\(sandboxExecTimeout)"]),
                     value: $sandboxExecTimeout,
                     in: 5...120,
                     step: 5

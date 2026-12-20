@@ -105,13 +105,11 @@ extension EditorProToolsSheet {
             if preview {
                 actionNotice = preferences.tr(
                     "Xem trước thay thế trên \(projectSearch.replacePreviews.count) file.",
-                    "Prepared replace preview for \(projectSearch.replacePreviews.count) files."
-                )
+                    "Prepared replace preview for {0} files.", values: ["\(projectSearch.replacePreviews.count)"])
             } else {
                 actionNotice = preferences.tr(
                     "Tìm thấy \(projectSearch.searchMatches.count) dòng khớp.",
-                    "Found \(projectSearch.searchMatches.count) matching lines."
-                )
+                    "Found {0} matching lines.", values: ["\(projectSearch.searchMatches.count)"])
             }
         }
     }
@@ -145,23 +143,23 @@ extension EditorProToolsSheet {
         for preview in selected {
             guard AgentFilePatchEngine.isSafeRelativePath(preview.filePath),
                   !AgentContextSecretGuard.isSensitivePath(preview.filePath) else {
-                errorNotice = preferences.tr("Từ chối đường dẫn không an toàn: \(preview.filePath)", "Rejected unsafe path: \(preview.filePath)")
+                errorNotice = preferences.tr("Từ chối đường dẫn không an toàn: \(preview.filePath)", "Rejected unsafe path: {0}", values: ["\(preview.filePath)"])
                 return
             }
             guard !WorkspaceManager.hasSymlinkInRelativeChain(preview.filePath, under: workspace.rootURL) else {
-                errorNotice = preferences.tr("Từ chối liên kết mềm (symlink): \(preview.filePath)", "Rejected symbolic link in path: \(preview.filePath)")
+                errorNotice = preferences.tr("Từ chối liên kết mềm (symlink): \(preview.filePath)", "Rejected symbolic link in path: {0}", values: ["\(preview.filePath)"])
                 return
             }
             let targetURL = workspace.rootURL.appendingPathComponent(preview.filePath)
             var st = Darwin.stat()
             guard Darwin.lstat(targetURL.path, &st) == 0,
                   (UInt32(st.st_mode) & UInt32(S_IFMT)) == UInt32(S_IFREG) else {
-                errorNotice = preferences.tr("Từ chối file không hợp lệ hoặc liên kết mềm: \(preview.filePath)", "Rejected non-regular file or symbolic link: \(preview.filePath)")
+                errorNotice = preferences.tr("Từ chối file không hợp lệ hoặc liên kết mềm: \(preview.filePath)", "Rejected non-regular file or symbolic link: {0}", values: ["\(preview.filePath)"])
                 return
             }
             let targetCanon = WorkspaceManager.canonicalPath(targetURL)
             guard targetCanon.hasPrefix(rootPrefix) else {
-                errorNotice = preferences.tr("Đường dẫn vượt ngoài thư mục gốc workspace: \(preview.filePath)", "Path escapes canonical workspace root: \(preview.filePath)")
+                errorNotice = preferences.tr("Đường dẫn vượt ngoài thư mục gốc workspace: \(preview.filePath)", "Path escapes canonical workspace root: {0}", values: ["\(preview.filePath)"])
                 return
             }
             let resolvedRel = String(targetCanon.dropFirst(rootPrefix.count))
@@ -169,7 +167,7 @@ extension EditorProToolsSheet {
                   !WorkspaceManager.hasSymlinkInRelativeChain(resolvedRel, under: workspace.rootURL),
                   !AgentContextSecretGuard.isSensitivePath(resolvedRel),
                   !AgentContextSecretGuard.isSensitivePath(targetCanon) else {
-                errorNotice = preferences.tr("Từ chối file nhạy cảm hoặc liên kết mềm: \(preview.filePath)", "Blocked sensitive file or symbolic link: \(preview.filePath)")
+                errorNotice = preferences.tr("Từ chối file nhạy cảm hoặc liên kết mềm: \(preview.filePath)", "Blocked sensitive file or symbolic link: {0}", values: ["\(preview.filePath)"])
                 return
             }
             guard seenResolvedPaths.insert(resolvedRel).inserted else { continue }
@@ -194,8 +192,7 @@ extension EditorProToolsSheet {
             errorNotice = nil
             actionNotice = preferences.tr(
                 "Đã áp dụng thay thế an toàn trên \(count) file kèm Checkpoint khôi phục.",
-                "Applied checkpointed replace across \(count) files."
-            )
+                "Applied checkpointed replace across {0} files.", values: ["\(count)"])
         } catch {
             errorNotice = error.localizedDescription
         }

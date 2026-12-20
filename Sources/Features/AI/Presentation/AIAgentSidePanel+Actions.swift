@@ -23,10 +23,29 @@ extension AIAgentSidePanel {
     }
 
     func refreshWorkspaceCache() {
-        cachedWorkspaceTree = workspace.workspaceSummaryTree()
-        cachedRelativeFilePaths = workspace.flattenFiles(in: workspace.fileTree)
-            .map { workspace.relativePath(for: $0) }
-            .filter { !AgentContextSecretGuard.isSensitivePath($0) }
+        workspaceCacheTask?.cancel()
+        cachedWorkspaceTree = ""
+        cachedRelativeFilePaths = []
+        let urls = workspace.flattenFiles(in: workspace.fileTree)
+        let root = workspace.rootURL
+        workspaceCacheTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .utility) {
+                let paths = WorkspaceManager.relativePaths(for: urls, under: root)
+                var lines = paths.prefix(300).map { "- \($0)" }
+                if paths.count > 300 { lines.append("- ... (+\(paths.count - 300) more files)") }
+                let tree = lines.isEmpty ? "(Empty workspace)" : lines.joined(separator: "\n")
+                return (tree, paths.filter { !AgentContextSecretGuard.isSensitivePath($0) })
+            }
+            let result = await withTaskCancellationHandler(operation: {
+                await worker.value
+            }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, workspace.rootURL == root else { return }
+            cachedWorkspaceTree = result.0
+            cachedRelativeFilePaths = result.1
+            workspaceCacheTask = nil
+            refreshContextBudget()
+        }
     }
 
     func stopActiveGeneration() {
@@ -223,8 +242,7 @@ extension AIAgentSidePanel {
                     }
                     statusNotice = preferences.tr(
                         "Không thể hoàn tác hoàn toàn: \(err)",
-                        "Rollback stopped due to error: \(err)"
-                    )
+                        "Rollback stopped due to error: {0}", values: ["\(err)"])
                     return
                 }
                 guard postState == .restored else {

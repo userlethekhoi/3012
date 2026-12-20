@@ -216,28 +216,28 @@ public enum LocalOAuthError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidCallbackURL:
-            return "Callback URL không hợp lệ / Invalid OAuth callback URL."
+            return localizedLocalAIAuthCore("Callback URL không hợp lệ", "Invalid OAuth callback URL.")
         case .unexpectedScheme(let expected, let actual):
-            return "Scheme callback không khớp (cần \(expected), nhận \(actual))."
+            return localizedLocalAIAuthCore("Scheme callback không khớp (cần \(expected), nhận \(actual)).", "Unexpected callback scheme. Expected {0}, received {1}.", values: ["\(expected)", "\(actual)"])
         case .unexpectedHostOrPath(let detail):
-            return "Callback host/path không hợp lệ: \(detail)"
+            return localizedLocalAIAuthCore("Callback host/path không hợp lệ: \(detail)", "Invalid callback host or path: {0}", values: ["\(detail)"])
         case .providerError(let code, let desc):
             if let desc, !desc.isEmpty {
-                return "Nhà cung cấp từ chối đăng nhập (\(code)): \(desc)"
+                return localizedLocalAIAuthCore("Nhà cung cấp từ chối đăng nhập (\(code)): \(desc)", "Sign-in denied by provider ({0}): {1}", values: ["\(code)", "\(desc)"])
             }
-            return "Nhà cung cấp từ chối đăng nhập: \(code)"
+            return localizedLocalAIAuthCore("Nhà cung cấp từ chối đăng nhập: \(code)", "Sign-in denied by provider: {0}", values: ["\(code)"])
         case .stateMismatch:
-            return "OAuth state không khớp (chặn CSRF). Vui lòng thử đăng nhập lại."
+            return localizedLocalAIAuthCore("OAuth state không khớp (chặn CSRF). Vui lòng thử đăng nhập lại.", "OAuth state mismatch. The request was blocked to prevent CSRF. Please sign in again.")
         case .missingAuthorizationCode:
-            return "Không nhận được mã xác thực (authorization code) từ nhà cung cấp."
+            return localizedLocalAIAuthCore("Không nhận được mã xác thực (authorization code) từ nhà cung cấp.", "The provider did not return an authorization code.")
         case .invalidJWT:
-            return "Token JWT không hợp lệ."
+            return localizedLocalAIAuthCore("Token JWT không hợp lệ.", "Invalid JWT.")
         case .tokenExchangeFailed(let detail):
-            return "Đổi OAuth token thất bại: \(detail)"
+            return localizedLocalAIAuthCore("Đổi OAuth token thất bại: \(detail)", "OAuth token exchange failed: {0}", values: ["\(detail)"])
         case .refreshFailed(let detail):
-            return "Làm mới phiên đăng nhập thất bại: \(detail)"
+            return localizedLocalAIAuthCore("Làm mới phiên đăng nhập thất bại: \(detail)", "Failed to refresh session: {0}", values: ["\(detail)"])
         case .cancelled:
-            return "Đã huỷ đăng nhập."
+            return localizedLocalAIAuthCore("Đã huỷ đăng nhập.", "Sign-in cancelled.")
         }
     }
 }
@@ -929,13 +929,13 @@ public enum WorkspaceIsolationError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .workspaceSelectionRequired(let count):
-            return "Tài khoản có \(count) workspace (Personal/Business). Hãy chọn đúng workspace trong Cài đặt AI trước khi gửi yêu cầu để tránh rò rỉ dữ liệu."
+            return localizedLocalAIAuthCore("Tài khoản có \(count) workspace (Personal/Business). Hãy chọn đúng workspace trong Cài đặt AI trước khi gửi yêu cầu để tránh rò rỉ dữ liệu.", "This account has {0} workspaces. Choose the correct one in AI settings before sending a request to avoid sharing data across workspaces.", values: ["\(count)"])
         case .mismatch(let expected, let actual):
-            return "Chặn gửi yêu cầu để bảo vệ cách ly Workspace: cấu hình đang gắn với '\(expected)' nhưng workspace hiện hoạt là '\(actual)'. Hãy chọn đúng hồ sơ hoặc chuyển workspace."
+            return localizedLocalAIAuthCore("Chặn gửi yêu cầu để bảo vệ cách ly Workspace: cấu hình đang gắn với '\(expected)' nhưng workspace hiện hoạt là '\(actual)'. Hãy chọn đúng hồ sơ hoặc chuyển workspace.", "Request blocked for workspace isolation. This profile requires {0} but {1} is active. Switch profiles or workspaces.", values: ["\(expected)", "\(actual)"])
         case .deactivatedWorkspace(let name):
-            return "Workspace '\(name)' đã bị vô hiệu hoá. Hãy chuyển sang workspace khác."
+            return localizedLocalAIAuthCore("Workspace '\(name)' đã bị vô hiệu hoá. Hãy chuyển sang workspace khác.", "Workspace {0} was disabled. Choose another workspace.", values: ["\(name)"])
         case .missingBoundAccount:
-            return "Không tìm thấy tài khoản AI nội bộ gắn với cấu hình này. Hãy đăng nhập lại trong Cấu hình AI."
+            return localizedLocalAIAuthCore("Không tìm thấy tài khoản AI nội bộ gắn với cấu hình này. Hãy đăng nhập lại trong Cấu hình AI.", "No AI account linked to this profile. Please sign in again.")
         }
     }
 }
@@ -1045,4 +1045,13 @@ public enum WorkspaceIsolationGuard {
             || (nextWS?.classification == .business)
         return (sourceLabel, targetLabel, crosses)
     }
+}
+
+// The standalone core test target compiles this file without the app's UI catalog.
+private func localizedLocalAIAuthCore(_ vi: String, _ en: String, values: [String] = []) -> String {
+    #if os(iOS)
+    return L10n.tr(vi, en, values: values)
+    #else
+    return vi
+    #endif
 }

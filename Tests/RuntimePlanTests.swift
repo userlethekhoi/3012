@@ -19,6 +19,10 @@ enum RuntimePlanTests {
         precondition(RuntimeRunPlan.unsupportedPythonDocument("notebook.IPYNB") != nil)
         precondition(RuntimeRunPlan.unsupportedPythonDocument("types.pyi") != nil)
         precondition(RuntimeRunPlan.unsupportedPythonDocument("main.py") == nil)
+        let luau = try RuntimeRunPlan.make(language: "Lua", entry: "src/demo.LUAU", code: "")
+        precondition(luau.command.contains("command -v 'luau'") && luau.command.contains("luau './src/demo.LUAU'"))
+        let lua = try RuntimeRunPlan.make(language: "Lua", entry: "demo.lua", code: "")
+        precondition(lua.command.contains("LUA_PATH=") && !lua.command.contains("luau"))
         for language in RuntimeRunPlan.supported {
             let plan = try RuntimeRunPlan.make(language: language, entry: "thư mục's folder/main", code: "")
             precondition(!plan.command.isEmpty)

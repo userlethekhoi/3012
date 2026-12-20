@@ -678,9 +678,9 @@ public enum AIModelSelectionMode: String, Codable, CaseIterable, Identifiable {
 
     public var title: String {
         switch self {
-        case .latestFlagship: return "Mới nhất"
-        case .latestFast: return "Mới nhất (nhanh)"
-        case .fixed: return "Cố định"
+        case .latestFlagship: return localizedAIProviderModels("Mới nhất", "Latest")
+        case .latestFast: return localizedAIProviderModels("Mới nhất (nhanh)", "Latest (fast)")
+        case .fixed: return localizedAIProviderModels("Cố định", "Fixed")
         }
     }
 }
@@ -1183,4 +1183,13 @@ public enum AIModelRanker {
             return ranked.first(where: { !isFast($0.id) }) ?? ranked.first
         }
     }
+}
+
+// The standalone core test target compiles this file without the app's UI catalog.
+private func localizedAIProviderModels(_ vi: String, _ en: String, values: [String] = []) -> String {
+    #if os(iOS)
+    return L10n.tr(vi, en, values: values)
+    #else
+    return vi
+    #endif
 }

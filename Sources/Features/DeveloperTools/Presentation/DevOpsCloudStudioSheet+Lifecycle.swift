@@ -5,36 +5,8 @@ import SwiftUI
 import UIKit
 
 extension DevOpsCloudStudioSheet {
-    // MARK: - Horizontal 6-Pill Tab Bar
-
     var tabBarView: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(StudioTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(tab.title)
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .foregroundColor(isSelected ? .white : .primary)
-                        .background(
-                            Capsule()
-                                .fill(isSelected ? Color.accentColor : Color(uiColor: .secondarySystemFill))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
+        IDESectionTabs(selection: $selectedTab, items: StudioTab.allCases.map { ($0, $0.icon, $0.title) })
     }
 
     // MARK: - Shared Banners & Helpers
@@ -174,7 +146,7 @@ extension DevOpsCloudStudioSheet {
     func copyToClipboard(_ text: String, label: String) {
         UIPasteboard.general.string = text
         errorNotice = nil
-        actionNotice = L10n.tr("Đã sao chép \(label).", "Copied \(label).")
+        actionNotice = L10n.tr("Đã sao chép \(label).", "Copied {0}.", values: ["\(label)"])
     }
 
     // MARK: - Lifecycle & State Sync

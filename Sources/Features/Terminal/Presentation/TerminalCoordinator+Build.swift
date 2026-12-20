@@ -31,7 +31,8 @@ extension SwiftTermTerminalContainer.Coordinator {
             }
 
         case "sync":
-            guard parent.workspace.saveAllTabs() else { return }
+            let root = parent.workspace.rootURL
+            guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == root else { return }
             let msg = service.syncXtoolManifests(
                 in: parent.workspace,
                 isEnglish: parent.preferences.appLanguage != .vietnamese
@@ -70,7 +71,8 @@ extension SwiftTermTerminalContainer.Coordinator {
             emit("BundleID : \(info.bundleID.isEmpty ? "(unset)" : info.bundleID)\n")
 
         case "build", "dev", "ds", "install":
-            guard parent.workspace.saveAllTabs() else { return }
+            let root = parent.workspace.rootURL
+            guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == root else { return }
             let ws = parent.workspace
             if !parent.sshService.isConnected && service.buildMode == .privateSSHVPS {
                 service.buildMode = .offlineGitHubActions

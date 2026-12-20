@@ -78,7 +78,7 @@ public struct OpenFolderHubSheet: View {
                                     Text(folderURL.lastPathComponent)
                                         .font(.system(size: 14, weight: isActive ? .semibold : .regular))
                                         .foregroundColor(.primary)
-                                    Text(L10n.tr("Trên iPhone -> 3012 -> \(folderURL.lastPathComponent)", "On My iPhone -> 3012 -> \(folderURL.lastPathComponent)"))
+                                    Text(L10n.tr("Trên iPhone -> 3012 -> \(folderURL.lastPathComponent)", "On My iPhone -> 3012 -> {0}", values: ["\(folderURL.lastPathComponent)"]))
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
                                 }
@@ -268,7 +268,17 @@ public struct OpenFolderHubSheet: View {
                 return
             }
             if let first = resources.first {
-                _ = workspace.importAndOpenZip(from: first.url, hasSecurityScope: first.hasSecurityScope)
+                guard first.url.pathExtension.lowercased() == "zip" else {
+                    workspace.openExternalSingleFiles(from: [first])
+                    return
+                }
+                Task { @MainActor in
+                    _ = await workspace.importAndOpenZipAsync(
+                        from: first.url,
+                        hasSecurityScope: first.hasSecurityScope,
+                        canOpen: { !appInteractions.isLocked() }
+                    )
+                }
             }
         }
     }
@@ -283,9 +293,9 @@ public struct OpenFolderHubSheet: View {
                 return
             }
             guard let first = resources.first else { return }
-            workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope)
-            if !workspace.lastFolderOpenSucceeded && workspace.lastFolderOpenError != nil {
-                reopen?()
+            workspace.switchWorkspaceFolder(to: first.url, hasSecurityScope: first.hasSecurityScope,
+                                            canOpen: { !appInteractions.isLocked() }) {
+                if !workspace.lastFolderOpenSucceeded && workspace.lastFolderOpenError != nil { reopen?() }
             }
         }
     }

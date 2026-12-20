@@ -11,6 +11,7 @@ public struct SSHQuickTerminalSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var pendingHostRemoval: VPSHostProfile?
     @State private var showAddForm: Bool = false
     @State private var draftProfile = VPSHostProfile(
         label: "Linux VPS",
@@ -61,6 +62,12 @@ public struct SSHQuickTerminalSheet: View {
                 savedProfilesSection
                 addNewVPSSection
             }
+            .alert(item: $pendingHostRemoval) { host in
+                hostRemovalAlert(host) {
+                    guard sshService.savedProfiles.contains(host) else { return }
+                    sshService.deleteProfile(host)
+                }
+            }
             .studioKeyboardDismissToolbar(isVietnamese: preferences.appLanguage == .vietnamese)
             .navigationTitle(preferences.tr("Terminal Linux VPS & SSH", "Linux VPS Terminal & SSH"))
             .navigationBarTitleDisplayMode(.inline)
@@ -93,13 +100,13 @@ public struct SSHQuickTerminalSheet: View {
                     Text(preferences.tr("Chưa gắn Linux VPS SSH", "No Linux VPS Connected"))
                         .font(.system(size: 14, weight: .bold))
                     Text(preferences.tr("Đăng nhập VPS một lần để mở shell Ubuntu/Debian ngay trong 3012 và chạy make trực tiếp không cần gửi lại zip.", "Sign in once to attach a live Ubuntu/Debian shell inside 3012 and run make without re-uploading zips."))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 13))
                         .foregroundColor(.secondary)
                 }
             }
             if !sshService.statusMessage.isEmpty {
                 Text(sshService.statusMessage)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(sshService.isConnecting ? .accentColor : .secondary)
             }
         }
@@ -122,7 +129,7 @@ public struct SSHQuickTerminalSheet: View {
                     Text(sshService.isPTYReady
                          ? preferences.tr("Shell Linux PTY đang hoạt động", "Interactive Linux PTY active")
                          : preferences.tr("Đang khởi tạo SSH PTY...", "Starting SSH PTY..."))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 13))
                         .foregroundColor(.secondary)
                 }
                 Spacer()
@@ -137,8 +144,8 @@ public struct SSHQuickTerminalSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "link")
                         .foregroundColor(.green)
-                    Text(preferences.tr("Dự án đang mở live trên VPS: \(mountedRemote) (0 KB zip upload)", "Project mounted live from VPS: \(mountedRemote) (0 KB zip upload)"))
-                        .font(.system(size: 11.5, design: .monospaced))
+                    Text(preferences.tr("Dự án đang mở live trên VPS: \(mountedRemote) (0 KB zip upload)", "Project mounted live from VPS: {0} (0 KB zip upload)", values: ["\(mountedRemote)"]))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundColor(.green)
                 }
             }
@@ -207,7 +214,7 @@ public struct SSHQuickTerminalSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text(sshService.currentRemoteDirectory)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.head)
                     Spacer()
@@ -253,8 +260,8 @@ public struct SSHQuickTerminalSheet: View {
 
             let subfolders = sshService.remoteEntries.filter(\.isDirectory)
             if subfolders.isEmpty {
-                Text(preferences.tr("Không có thư mục con nào tại đường dẫn này (\(sshService.remoteEntries.count) file).", "No subfolders here (\(sshService.remoteEntries.count) files)."))
-                    .font(.system(size: 11.5))
+                Text(preferences.tr("Không có thư mục con nào tại đường dẫn này (\(sshService.remoteEntries.count) file).", "No subfolders here ({0} files).", values: ["\(sshService.remoteEntries.count)"]))
+                    .font(.system(size: 13))
                     .foregroundColor(.secondary)
             } else {
                 ForEach(subfolders) { folder in
@@ -265,7 +272,7 @@ public struct SSHQuickTerminalSheet: View {
                             Image(systemName: "folder.fill")
                                 .foregroundColor(.accentColor)
                             Text(folder.name)
-                                .font(.system(size: 13, design: .monospaced))
+                                .font(.system(size: 15, design: .monospaced))
                                 .foregroundColor(.primary)
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -283,26 +290,26 @@ public struct SSHQuickTerminalSheet: View {
     }
 
     private var savedProfilesSection: some View {
-        Section(preferences.tr("VPS Đã Lưu (\(sshService.savedProfiles.count))", "Saved VPS Profiles (\(sshService.savedProfiles.count))")) {
+        Section(preferences.tr("VPS Đã Lưu (\(sshService.savedProfiles.count))", "Saved VPS Profiles ({0})", values: ["\(sshService.savedProfiles.count)"])) {
             if sshService.savedProfiles.isEmpty {
                 Text(preferences.tr("Chưa có hồ sơ VPS nào. Thêm VPS ở mục bên dưới.", "No saved VPS profiles yet. Add one below."))
-                    .font(.system(size: 12))
+                    .font(.system(size: 15))
                     .foregroundColor(.secondary)
             } else {
                 ForEach(sshService.savedProfiles) { profile in
                     let isCurrent = sshService.connectedProfile?.id == profile.id
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(profile.label.isEmpty ? profile.host : profile.label)
                                 .font(.system(size: 13.5, weight: .semibold))
                             Text("\(profile.username)@\(profile.host):\(profile.port)")
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(.system(size: 13, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
-                        Spacer()
+                        HStack(spacing: 8) {
                         if isCurrent {
                             Text(preferences.tr("Đang gắn", "Active"))
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.green)
                         } else {
                             let isProfileValid = !profile.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -319,13 +326,16 @@ public struct SSHQuickTerminalSheet: View {
                             }
                             .disabled(sshService.isConnecting || !isProfileValid)
                         }
+                        Spacer()
                         Button {
-                            sshService.deleteProfile(profile)
+                            pendingHostRemoval = profile
                         } label: {
                             Image(systemName: "trash")
-                                .foregroundColor(.red)
+                                .foregroundColor(.red).frame(width: 44, height: 44).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("Xóa VPS này", "Delete this VPS"))
+                        }
                     }
                 }
             }
@@ -394,7 +404,7 @@ public struct SSHQuickTerminalSheet: View {
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(cachedDevicePublicKey)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 13, design: .monospaced))
                             .lineLimit(3)
                         IDEActionButton(prominence: .secondary, tint: .accentColor, compact: true) {
                             if !cachedDevicePublicKey.isEmpty {
@@ -488,7 +498,7 @@ public struct SSHQuickTerminalSheet: View {
             if !provisionOutput.isEmpty {
                 ScrollView(.vertical) {
                     Text(provisionOutput)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundColor(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -496,4 +506,13 @@ public struct SSHQuickTerminalSheet: View {
             }
         }
     }
+}
+
+func hostRemovalAlert(_ host: VPSHostProfile, remove: @escaping () -> Void) -> Alert {
+    Alert(
+        title: Text(L10n.tr("Xóa cấu hình SSH đã lưu?", "Remove saved SSH profile?", zh: "删除保存的 SSH 配置？", ja: "保存した SSH 設定を削除しますか？", ko: "저장된 SSH 프로필을 삭제할까요?", ru: "Удалить профиль SSH?", es: "¿Eliminar el perfil SSH guardado?")),
+        message: Text("\(host.label)\n\(host.username)@\(host.host):\(host.port)"),
+        primaryButton: .destructive(Text(L10n.tr("Xóa", "Delete")), action: remove),
+        secondaryButton: .cancel(Text(L10n.tr("Hủy", "Cancel")))
+    )
 }
