@@ -2,7 +2,7 @@ import Foundation
 
 enum ProjectImport {
     static func copyTree(_ source: URL, to target: URL, path: String, remaining: inout Int64,
-                         entries: inout Int, depth: Int = 0) throws {
+                         entries: inout Int, depth: Int = 0, onProtected: (() -> Void)? = nil) throws {
         try Task.checkCancellation()
         guard depth <= 64, entries > 0 else { throw CocoaError(.fileReadTooLarge) }
         entries -= 1
@@ -14,8 +14,14 @@ enum ProjectImport {
             for child in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
                 if child.lastPathComponent == ".DS_Store" { continue }
                 let relative = try ProjectFileCatalog.child(child.lastPathComponent, in: path)
+                if let onProtected, !ProjectFileCatalog.allowed(relative) {
+                    guard entries > 0 else { throw CocoaError(.fileReadTooLarge) }
+                    entries -= 1
+                    onProtected()
+                    continue
+                }
                 try copyTree(child, to: target.appendingPathComponent(child.lastPathComponent),
-                             path: relative, remaining: &remaining, entries: &entries, depth: depth + 1)
+                             path: relative, remaining: &remaining, entries: &entries, depth: depth + 1, onProtected: onProtected)
             }
         } else {
             guard item.bytes >= 0, item.bytes <= remaining else { throw CocoaError(.fileReadTooLarge) }
@@ -47,15 +53,15 @@ enum ProjectImport {
         }
     }
 
-    static func availablePath(_ name: String, parent: String, root: URL, folder: Bool) throws -> String {
+    static func availablePath(_ name: String, parent: String, root: URL, folder: Bool, keepBoth: Bool = false) throws -> String {
         let stem = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         for index in 1...999 {
-            let candidate = index == 1 ? name : "\(stem) (\(index)).\(ext)"
+            let candidate = index == 1 ? name : "\(stem) (\(index))" + (ext.isEmpty ? "" : "." + ext)
             let path = try ProjectFileCatalog.child(candidate, in: parent)
             let target = try ProjectFileCatalog.resolve(path, root: root)
             if !FileManager.default.fileExists(atPath: target.path) { return path }
-            guard !folder, ext.lowercased() == "3105" else { break }
+            guard keepBoth || (!folder && ext.lowercased() == "3105") else { break }
         }
         throw CocoaError(.fileWriteFileExists)
     }

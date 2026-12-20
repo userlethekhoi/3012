@@ -92,7 +92,7 @@ enum TextFileTransaction {
 
     /// Stage outside the project. No partially written source is visible to the
     /// file tree, live server or sync clients. A superseded save only discards its own temp file.
-    struct PreparedSave: Sendable {
+    struct PreparedSave {
         let destination: URL
         let revision: Revision?
         private let temporary: URL
@@ -155,3 +155,11 @@ enum TextFileTransaction {
         }
     }
 }
+
+#if os(Linux) && compiler(<6.0)
+// Swift 5.10 corelibs Foundation lacks URL's Sendable declaration.
+// PreparedSave stores immutable file URLs and a value-type revision.
+extension TextFileTransaction.PreparedSave: @unchecked Sendable {}
+#else
+extension TextFileTransaction.PreparedSave: Sendable {}
+#endif

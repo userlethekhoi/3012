@@ -7,6 +7,7 @@ import UIKit
 final class DropCopy: @unchecked Sendable {
     let directory: URL
     let name: String
+    let skipped: Int
     init(url: URL, suggested: String?, folderOnly:Bool = false) throws {
         guard url.isFileURL else { throw CocoaError(.fileReadNoPermission) }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -31,7 +32,9 @@ final class DropCopy: @unchecked Sendable {
         do {
             var remaining:Int64 = 512 * 1024 * 1024
             var count = 20_000
-            try ProjectImport.copyTree(url,to:base.appendingPathComponent(candidate),path:candidate,remaining:&remaining,entries:&count)
+            var protectedCount = 0
+            try ProjectImport.copyTree(url,to:base.appendingPathComponent(candidate),path:candidate,remaining:&remaining,entries:&count, onProtected: { protectedCount += 1 })
+            skipped = protectedCount
             directory = base
         } catch {
             try? FileManager.default.removeItem(at:base)
@@ -85,10 +88,18 @@ struct DropOffer {
             DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+90) { output.finish() }
             if let folderType {
                 let progress = item.loadInPlaceFileRepresentation(forTypeIdentifier:folderType) { url,_,error in
-                    defer { output.finish() }
-                    guard error == nil, let url, url.isFileURL,
-                          let copy = try? Self.folderCopy(url,name:name) else { return }
-                    output.yield(copy)
+                    if error == nil, let url, url.isFileURL, let copy = try? Self.folderCopy(url,name:name) {
+                        output.yield(copy)
+                        output.finish()
+                        return
+                    }
+                    // Files may deny in-place access but supply a readable temporary directory.
+                    item.loadFileRepresentation(forTypeIdentifier:folderType) { temporary, failure in
+                        defer { output.finish() }
+                        guard failure == nil, let temporary,
+                              let copy = try? DropCopy(url:temporary,suggested:name,folderOnly:true) else { return }
+                        output.yield(copy)
+                    }
                 }
                 output.onTermination = { reason in
                     if case .cancelled = reason { progress.cancel() }

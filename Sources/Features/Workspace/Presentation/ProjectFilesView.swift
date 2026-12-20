@@ -342,7 +342,7 @@ struct ProjectFilesView: View {
                             }.accessibilityLabel(copy("Details"))
                         }
                     }.background(focus == item ? Color.accentColor.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-                    .background { if item.folder { FolderDropMarker(path:item.path) } }
+                    .background { if item.folder { FolderDropMarker(path:item.path).frame(maxWidth: .infinity, maxHeight: .infinity) } }
                     .overlay(RoundedRectangle(cornerRadius:10).stroke(item.folder && dropPath == item.path ? Color.accentColor : .clear,lineWidth:2).allowsHitTesting(false))
                     .contextMenu { actions(item) }
                 }
@@ -393,6 +393,7 @@ extension ProjectFilesView {
         let offers = providers.map(DropOffer.init)
         importedName = nil
         perform {
+            var skipped = 0
             for offer in offers {
                 guard current, !workspace.isApplyingAgentCheckpoint else { return }
                 var iterator = offer.copies.makeAsyncIterator()
@@ -411,9 +412,13 @@ extension ProjectFilesView {
                     throw error
                 }
                 workspace.onFileSavedOrChanged?()
+                skipped += copy?.skipped ?? 0
                 importedName = path
                 if query != "" { query = "" }
                 filter = .any
+            }
+            if skipped > 0 {
+                failure = L10n.tr("Đã nhập. Bỏ qua mục được bảo vệ", "Imported. Skipped protected items") + " (\(skipped))"
             }
         }
         return true

@@ -122,6 +122,9 @@ public enum WorkspaceFileDropImporter {
                                                    parent: effectiveSubfolder ?? "", root: capturedRoot, prepared:prepared) {
                         canImport() && workspace.projectEpoch == epoch && !workspace.isApplyingAgentCheckpoint && WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon
                     }
+                    if let skipped = prepared?.skipped, skipped > 0 {
+                        skippedReasons.append(L10n.tr("Bỏ qua mục được bảo vệ", "Skipped protected items") + " (\(skipped))")
+                    }
                     rawPaths.append(path)
                     workspace.reloadTree()
                     workspace.onFileSavedOrChanged?()
@@ -300,10 +303,11 @@ public enum WorkspaceFileDropImporter {
     static func importRaw(_ provider: NSItemProvider, url: URL? = nil, folder: Bool? = nil, parent: String,
                           root: URL, prepared: DropCopy? = nil, current: @MainActor () -> Bool) async throws -> String {
         if let prepared {
+            defer { withExtendedLifetime(prepared) {} }
             guard current(), !Task.isCancelled else { throw CocoaError(.userCancelled) }
             let source = prepared.directory.appendingPathComponent(prepared.name)
             let isFolder = try ProjectFileCatalog.entry(source,path:prepared.name).folder
-            let path = try ProjectImport.availablePath(prepared.name,parent:parent,root:root,folder:isFolder)
+            let path = try ProjectImport.availablePath(prepared.name,parent:parent,root:root,folder:isFolder,keepBoth:true)
             try TextFileTransaction.moveWithoutReplacing(from:source,to:ProjectFileCatalog.resolve(path,root:root))
             return path
         }
@@ -336,7 +340,7 @@ public enum WorkspaceFileDropImporter {
         guard let name = WorkspaceDropImportPolicy.sanitizedImportFileName(proposed), name == proposed else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
-        let path = try ProjectImport.availablePath(name, parent: parent, root: root, folder: isFolder)
+        let path = try ProjectImport.availablePath(name, parent: parent, root: root, folder: isFolder, keepBoth: true)
         let target = try ProjectFileCatalog.resolve(path, root: root)
         try TextFileTransaction.moveWithoutReplacing(from: source, to: target)
         return path

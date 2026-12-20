@@ -145,8 +145,9 @@ struct ReleasePreferences: View {
     @AppStorage("3012.reportHealth") private var metrics = false
     @AppStorage("3012.releasePush") private var push = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
             Toggle(L10n.tr("Nhận bản Beta", "Include beta releases"), isOn: $beta)
+                .frame(minHeight: 44)
                 .disabled(service.isCheckingCloudBootstrap)
                 .onChange(of: beta) { selected in
                     guard UserDefaults.standard.bool(forKey: "3012.cachedBeta") != selected else { return }
@@ -159,21 +160,30 @@ struct ReleasePreferences: View {
                         }
                     }
                 }
+            Divider()
             Toggle(L10n.tr("Thông báo bản mới", "Release notifications"), isOn: Binding(get: { push }, set: { enabled in
                 if enabled { Task { await device.requestPush() } }
                 else { push = false; device.activate() }
-            })).disabled(!device.pushReady && !push)
+            }))
+                .frame(minHeight: 44)
+                .disabled(!device.pushReady && !push)
             if !device.pushReady || device.unavailable {
                 Text(L10n.tr("Chưa thể nhận thông báo đẩy. Bạn vẫn có thể kiểm tra trong app.", "Push unavailable. In-app checks still work."))
                     .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Divider()
             Toggle(L10n.tr("Chia sẻ thống kê ổn định", "Share stability statistics"), isOn: $metrics)
+                .frame(minHeight: 44)
                 .onChange(of: metrics) { _ in Task { device.activate() } }
             Text(L10n.tr("Gửi mã cài đặt ngẫu nhiên, loại máy, phiên bản iOS, bản app và số lần gặp sự cố. Không gửi mã nguồn.", "Shares a random installation ID, device family, iOS, app version and crash counts. No source code."))
                 .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if device.failed {
                 Button(L10n.tr("Thử đồng bộ lại", "Retry device sync")) { device.sync() }
             }
         }.font(.subheadline)
+            .toggleStyle(.switch)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

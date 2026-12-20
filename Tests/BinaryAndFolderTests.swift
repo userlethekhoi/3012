@@ -32,11 +32,18 @@ struct BinaryAndFolderTests {
             try Data("let value = \(i)".utf8).write(to:url)
             try fm.setAttributes([.posixPermissions:0o444],ofItemAtPath:url.path)
         }
+        try fm.createDirectory(at:pack.appendingPathComponent(".git"),withIntermediateDirectories:false)
+        try Data("fixture".utf8).write(to:pack.appendingPathComponent("con/.env"))
         let tree = try DropCopy(url:pack,suggested:"helpers",folderOnly:true)
         let name = try ProjectImport.availablePath(tree.name,parent:"nested",root:base,folder:true)
         let dest = try ProjectFileCatalog.resolve(name,root:base)
         try fm.moveItem(at:tree.directory.appendingPathComponent(tree.name),to:dest)
         precondition(name == "nested/helpers")
+        precondition(tree.skipped == 2)
+        precondition(!fm.fileExists(atPath:dest.appendingPathComponent(".git").path))
+        precondition(!fm.fileExists(atPath:dest.appendingPathComponent("con/.env").path))
+        let sibling = try ProjectImport.availablePath(tree.name,parent:"nested",root:base,folder:true,keepBoth:true)
+        precondition(sibling == "nested/helpers (2)")
         precondition(fm.fileExists(atPath:dest.appendingPathComponent("con/rỗng").path))
         for i in 0..<43 {
             let location = "con/tệp-\(i).swift"

@@ -136,6 +136,12 @@ struct FileNodeRow: View {
                 .background(isSelected ? Color(hex: palette.currentLineBackground) : Color.clear)
                 .cornerRadius(6)
             }
+            .background {
+                if !node.isDirectory, !node.isDeletedGhost,
+                   let parent = workspace.relativePathIfInsideRoot(node.url.deletingLastPathComponent()) {
+                    FolderDropMarker(path: parent).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
             .modifier(FolderDropTarget(folder: node.isDirectory && !node.isDeletedGhost ? workspace.relativePathIfInsideRoot(node.url) : nil,
                                        accent: Color(hex: palette.accent)))
             .task(id:dropPath) {
