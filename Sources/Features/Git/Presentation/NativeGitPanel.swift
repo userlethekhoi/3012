@@ -19,6 +19,13 @@ struct NativeGitPanel: View {
     @State private var inspection: Inspection?
     @State private var running = false
     @State private var showDetail = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct RefreshKey: Equatable {
+        let root: URL
+        let revision: UInt
+        let active: Bool
+    }
 
     private struct Inspection {
         let title: String
@@ -83,9 +90,16 @@ struct NativeGitPanel: View {
         }
         .background(Color(hex: palette.sidebarBackground))
         .foregroundColor(Color(hex: palette.foreground))
-        .task(id: workspace.rootURL) {
-            guard !vault.isLocked else { return }
-            _ = await git.performNative(.status, root: workspace.rootURL)
+        .task(id: RefreshKey(root: workspace.rootURL, revision: workspace.diskChangeVersion,
+                             active: !vault.isLocked && scenePhase == .active)) {
+            guard !vault.isLocked, scenePhase == .active else { return }
+            let root = workspace.rootURL
+            do {
+                if git.nativeRoot == root { try await Task.sleep(nanoseconds: 250_000_000) }
+                while running || git.isBusy { try await Task.sleep(nanoseconds: 150_000_000) }
+            } catch { return }
+            guard !Task.isCancelled, root == workspace.rootURL, !vault.isLocked else { return }
+            _ = await git.performNative(.status, root: root)
         }
         .sheet(isPresented: $showDetail) {
             if !vault.isLocked { detail }
@@ -134,7 +148,8 @@ struct NativeGitPanel: View {
                 HStack(spacing: 6) {
                     action("Fetch", "arrow.down.circle") { run(.fetch) }
                     action("Pull", "arrow.down") { run(.pull) }
-                    action("Push", "arrow.up") { reviewPush = true }.disabled(state.head.isEmpty)
+                    action("Push", "arrow.up") { reviewPush = true }.disabled(!state.canPush)
+                        .opacity(state.canPush ? 1 : 0.45)
                 }
             }
         }
@@ -177,15 +192,27 @@ struct NativeGitPanel: View {
         }
         TextField(vi ? "Nội dung commit" : "Commit message", text: $draft)
             .textFieldStyle(.roundedBorder).padding(.top, 5)
+        let ready = (!staged.isEmpty || state.merging) && !working.contains { $0.working == "!" }
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         action("Commit · \(staged.count)", "checkmark") { run(.commit(draft)) }
-            .disabled((staged.isEmpty && !state.merging) || working.contains { $0.working == "!" } || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        if state.files.isEmpty && !state.merging {
+            .disabled(!ready)
+        if !state.origin.isEmpty && state.origin != "Unsupported origin" && ready && state.behind == 0 {
+            action("Commit & Push", "arrow.up.circle") { run(.commit(draft), pushAfterCommit: true) }
+        }
+        if state.behind > 0 && !state.merging {
+            Text(vi ? "Nhánh trên GitHub có commit mới. Pull hoặc hợp nhất trước khi Push." :
+                    "Pull or merge remote changes before pushing.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+        if workspace.openTabs.contains(where: { $0.isDirty }) {
+            Button(vi ? "Lưu tệp và làm mới" : "Save files and refresh") { run(.status) }
+                .font(.subheadline).frame(minHeight: 44)
+        } else if state.files.isEmpty && !state.merging {
             Label(vi ? "Không có thay đổi" : "Working tree clean", systemImage: "checkmark.circle")
                 .font(.subheadline).foregroundColor(.secondary).padding(.vertical)
-        } else {
-            fileGroup(staged, cached: true)
-            fileGroup(working, cached: false)
         }
+        fileGroup(staged, cached: true)
+        fileGroup(working, cached: false)
     }
 
     @ViewBuilder private func fileGroup(_ files: [NativeGitFile], cached: Bool) -> some View {
@@ -306,8 +333,9 @@ struct NativeGitPanel: View {
         }
     }
 
-    private func run(_ action: NativeGitAction) {
+    private func run(_ action: NativeGitAction, pushAfterCommit: Bool = false) {
         guard !inactive else { return }
+        let target = state
         running = true
         let root = workspace.rootURL
         Task { @MainActor in
@@ -319,7 +347,14 @@ struct NativeGitPanel: View {
             switch action {
             case .diff(let path, _): inspection = Inspection(title: path, content: result); showDetail = !wide
             case .show(let sha): inspection = Inspection(title: sha, content: result); showDetail = !wide
-            case .commit(let message): if message == draft { draft = "" }
+            case .commit(let message):
+                if message == draft { draft = "" }
+                guard pushAfterCommit, state.branch == target.branch, state.origin == target.origin,
+                      state.head == result, state.canPush else { return }
+                if await git.performNative(.push, root: root) == nil, workspace.rootURL == root, !vault.isLocked {
+                    let prefix = vi ? "Đã commit trên máy. Chưa xác nhận Push." : "Committed locally. Push unconfirmed."
+                    git.statusBanner = prefix + " " + git.statusBanner
+                }
             case .branch: branch = ""
             case .checkout, .pull, .stash, .restore, .merge, .track:
                 if case .merge(let source) = action, state.merging {

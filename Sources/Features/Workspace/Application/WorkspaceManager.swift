@@ -116,6 +116,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public var onFileSavedOrChanged: (() -> Void)?
+    @Published var diskChangeVersion: UInt = 0
     public var onAnyTabSavedWithURL: ((URL, String) -> Void)?
     public var onWorkspaceMutation: ((WorkspaceMutationEvent) -> Void)?
     public var suppressOutboundSyncEvents: Bool = false

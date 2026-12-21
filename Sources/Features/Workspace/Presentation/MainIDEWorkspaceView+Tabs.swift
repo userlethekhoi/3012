@@ -100,10 +100,17 @@ extension MainIDEWorkspaceView {
                                         Text(badge)
                                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                             .foregroundColor(tabStatusColor)
-                                    } else if tab.isDirty {
-                                        Circle()
-                                            .fill(Color(hex: palette.accent))
-                                            .frame(width: 5.5, height: 5.5)
+                                    }
+                                    if tab.isDirty || tab.requiresDiskReview {
+                                        Image(systemName: tab.requiresDiskReview ? "exclamationmark.triangle" : "circle.fill")
+                                            .font(.system(size: tab.requiresDiskReview ? 11 : 7))
+                                            .foregroundColor(.orange)
+                                            .accessibilityLabel(preferences.tr("Chưa lưu", "Unsaved"))
+                                    } else if isSelected && !tab.isReadOnlyLargeFile && !isRemoteSFTP {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundColor(.secondary)
+                                            .accessibilityLabel(preferences.tr("Đã lưu", "Saved"))
                                     }
 
                                     Button {

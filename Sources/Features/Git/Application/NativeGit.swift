@@ -30,6 +30,11 @@ struct NativeGitState: Sendable {
     var stashes: [String] = []
     var remoteBranches: [String] = []
     var merging = false
+
+    var canPush: Bool {
+        !origin.isEmpty && origin != "Unsupported origin" && !head.isEmpty && !merging &&
+            behind == 0 && (tracking.isEmpty || ahead > 0)
+    }
 }
 
 enum NativeGitAction: Sendable {
@@ -574,7 +579,8 @@ actor NativeGit {
         let expected = oidText(&id)
         try fetch(repo, token)
         if var upstream = try oid(repo, "refs/remotes/origin/" + branch) {
-            if oidText(&upstream) == expected { return expected }
+            // No transfer took place. Only return a SHA for a verified update.
+            if oidText(&upstream) == expected { return "" }
             guard git_graph_descendant_of(repo, &id, &upstream) == 1 else { throw NativeGitFailure("Non-fast-forward · Pull / merge") }
         }
         try scanOutgoing(repo)

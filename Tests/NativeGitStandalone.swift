@@ -60,9 +60,22 @@ import Foundation
         defer { try? FileManager.default.removeItem(at: bare) }
         _ = try git("init", "--bare", "-b", "main", bare.path)
         _ = try git("remote", "add", "origin", bare.absoluteString)
+        var candidate = try await run(.status).0
+        // The UI accepts GitHub URLs only. The actual test transfer stays local.
+        candidate.origin = "https://github.com/example/fixture.git"
+        precondition(candidate.canPush)
         let push = try await NativeGit.shared.run(.push, root: root, token: "fixture")
         let pushed = try git("--git-dir=" + bare.path, "rev-parse", "refs/heads/main")
         precondition(pushed == second.1 && push.1 == pushed && push.0.ahead == 0)
+        candidate = push.0
+        candidate.origin = "https://github.com/example/fixture.git"
+        precondition(!candidate.canPush)
+        candidate.ahead = 1
+        precondition(candidate.canPush)
+        candidate.behind = 1
+        precondition(!candidate.canPush)
+        let repeated = try await NativeGit.shared.run(.push, root: root, token: "fixture")
+        precondition(repeated.1.isEmpty && repeated.0.head == pushed && !repeated.0.canPush)
         _ = try await run(.stash)
         _ = try git("push", "origin", "feature/mobile:main")
         let pulled = try await NativeGit.shared.run(.pull, root: root, token: "fixture")

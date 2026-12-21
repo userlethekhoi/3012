@@ -56,6 +56,8 @@ Push not verified. Check the branch on GitHub.|推送未经验证，请在 GitHu
 Remote changed. Review the branch before pushing.|远端有变动，推送前请检查分支。|リモートに変更があります。プッシュ前にブランチを確認してください。|원격에 변경 사항이 있습니다. 푸시 전에 브랜치를 확인하세요.|На сервере есть изменения. Перед отправкой проверьте ветку.|Hay cambios remotos. Revisa la rama antes de enviar.
 Cannot safely push this file|无法安全推送此文件|このファイルは安全にプッシュできません|이 파일을 안전하게 푸시할 수 없습니다|Нельзя безопасно отправить файл|No se puede enviar este archivo de forma segura
 No changes to commit.|没有可提交的更改。|コミットする変更はありません。|커밋할 변경 사항이 없습니다.|Нет изменений для коммита.|No hay cambios para confirmar.
+Unsaved|未保存|未保存|저장되지 않음|Не сохранено|Sin guardar
+Up to date · No new commits|已同步 · 没有新提交|同期済み · 新しいコミットはありません|동기화됨 · 새 커밋 없음|Синхронизировано · Нет новых коммитов|Al día · Sin commits nuevos
 Commit selected files before pushing.|请先提交所选文件。|選択したファイルを先にコミットしてください。|선택한 파일을 먼저 커밋하세요.|Сначала создайте коммит выбранных файлов.|Confirma primero los archivos seleccionados.
 Import folder|导入文件夹|フォルダを読み込む|폴더 가져오기|Импорт папки|Importar carpeta
 Import folder here|将文件夹导入此处|ここにフォルダを読み込む|여기로 폴더 가져오기|Импортировать папку сюда|Importar carpeta aquí

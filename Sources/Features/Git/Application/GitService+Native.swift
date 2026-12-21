@@ -36,6 +36,10 @@ extension GitService {
             switch action {
             case .status, .diff, .show: break
             case .push:
+                if result.isEmpty {
+                    showGitSuccess(L10n.tr("Đã đồng bộ · Không có commit mới", "Up to date · No new commits"))
+                    break
+                }
                 let url = URL(string: String(state.origin.dropLast(4)) + "/commit/" + result)
                 showGitSuccess("✓ \(state.origin.dropFirst(19).dropLast(4)) · \(state.branch) · \(result.prefix(8))", commitURL: url)
             case .commit: showGitSuccess("✓ Commit · \(state.branch) · \(result.prefix(8))")
