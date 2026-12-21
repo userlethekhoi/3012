@@ -37,7 +37,7 @@ struct ProjectPlistEditor:View {
                 }
             } label: {
                 Text(copy("Save a copy")).frame(maxWidth:.infinity,minHeight:38)
-            }.buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }.buttonStyle(.bordered).disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
         }.padding().disabled(busy).navigationTitle(copy("Edit plist"))
             .navigationBarTitleDisplayMode(.inline)
     }

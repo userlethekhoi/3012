@@ -29,11 +29,7 @@ extension AIAgentSidePanel {
                 }
             }
 
-            Spacer(minLength: 4)
-
-            // Center: 30pt Translucent Model & Quota Pill
-            centeredModelSelectorPill(theme: theme)
-
+            modelSelector(theme: theme)
             Spacer(minLength: 4)
 
             // Right: New Chat + Optional iPad Split/Expand + 28pt Minimize/Close Chip
@@ -100,10 +96,13 @@ extension AIAgentSidePanel {
         }
     }
 
-    private func centeredModelSelectorPill(theme: StudioAIChatTheme) -> some View {
+    private func modelSelector(theme: StudioAIChatTheme) -> some View {
         Menu {
             if !aiService.modelName.isEmpty {
-                Section(activeProviderTitle) { Text(aiService.modelName) }
+                Section(activeProviderTitle) {
+                    Text(aiService.modelName)
+                    StudioActiveQuotaPill(profile: aiService.activeProfile, localAccounts: localAuth.accounts, theme: theme)
+                }
             }
             if !aiService.profiles.isEmpty {
                 Section(preferences.tr("Nhà cung cấp", "Providers")) {
@@ -300,34 +299,19 @@ extension AIAgentSidePanel {
             }
         } label: {
             HStack(spacing: 6) {
-                AIProviderLogo(
-                    brand: activeBrand,
-                    size: 19,
-                    tint: theme.accent
-                )
-
-                VStack(spacing: 1) {
-                    Text(activeModelShortLabel)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    StudioActiveQuotaPill(
-                        profile: aiService.activeProfile,
-                        localAccounts: localAuth.accounts,
-                        theme: theme
-                    )
-                }
+                Text(activeModelShortLabel)
+                    .font(.body.weight(.medium))
+                    .foregroundColor(theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(theme.textSecondary)
             }
-            .padding(.horizontal, 10)
             .frame(minHeight: 44)
-            .background(theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.borderStrong))
             .contentShape(Rectangle())
         }
+        .accessibilityValue(activeModelShortLabel)
         .accessibilityLabel(preferences.tr("Chọn nhà cung cấp, model và hạn mức", "Select Provider, Model, and Quotas"))
     }
 

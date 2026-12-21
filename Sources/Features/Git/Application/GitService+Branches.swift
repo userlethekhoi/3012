@@ -198,7 +198,6 @@ extension GitService {
             self.aheadCount = 0
             self.behindCount = 0
             self.pendingPushDeletePaths = []
-            self.lastPushRejectedNonFastForward = false
 
             let pulledTextFiles = collectWorkspaceTextFiles(at: extractedRoot)
             let pulledTextKeys = Set(pulledTextFiles.keys)
@@ -217,9 +216,9 @@ extension GitService {
             if commits.count > 30 { commits = Array(commits.prefix(30)) }
             saveLocalRepoMeta(workspaceRoot: workspaceRoot)
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-            statusBanner = L10n.tr(
+            showGitSuccess(L10n.tr(
                 "Đã Pull nhánh '\(targetBranch)' (+\(updatedCount) cập nhật, -\(removedCount) file xóa từ remote).",
-                "Pulled '{0}' ({1} updated, {2} deleted upstream).", values: ["\(targetBranch)", "\(updatedCount)", "\(removedCount)"])
+                "Pulled '{0}' ({1} updated, {2} deleted upstream).", values: ["\(targetBranch)", "\(updatedCount)", "\(removedCount)"]))
             return true
         } catch {
             statusBanner = L10n.tr("Lỗi Git Pull: \(error.localizedDescription)", "Git Pull error: {0}", values: ["\(error.localizedDescription)"])
@@ -228,6 +227,7 @@ extension GitService {
     }
 
     public func refreshRemoteDivergence(workspaceRoot: URL) async {
+        if NativeGit.exists(workspaceRoot) { return }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         guard !lastSyncedRemoteCommitSHA.isEmpty,
               let (owner, repo) = parseGitHubOwnerRepo(remoteOriginURL) else {
@@ -249,36 +249,55 @@ extension GitService {
     @discardableResult
     public func createAndCheckoutBranch(name: String, workspaceRoot: URL) async -> Bool {
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+        guard !isBusy, aheadCount == 0, pendingPushDeletePaths.isEmpty else {
+            statusBanner = L10n.tr("Hãy hoàn tất Push trước khi chuyển nhánh hoặc đổi remote.", "Finish pushing before switching branches or remotes.")
+            return false
+        }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidGitBranchName(clean) else {
             statusBanner = L10n.tr("Tên branch không hợp lệ (không chứa khoảng trắng hoặc '..').", "Invalid branch name.")
             return false
         }
 
-        if let (owner, repo) = parseGitHubOwnerRepo(remoteOriginURL), !resolvedGitHubToken.isEmpty {
+        isBusy = true
+        defer { isBusy = false }
+        if !remoteOriginURL.isEmpty {
             let pat = resolvedGitHubToken
-            if let baseSHA = await fetchRemoteBranchHeadSHA(owner: owner, repo: repo, branch: currentBranch, pat: pat),
-               let createRefsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "refs"]) {
-                var req = makeGitHubRequest(url: createRefsURL, method: "POST", pat: pat)
+            let origin = remoteOriginURL
+            let source = currentBranch
+            let root = WorkspaceManager.canonicalPath(workspaceRoot)
+            let failure = L10n.tr("Không thể xác minh nhánh trên GitHub.", "Could not verify the GitHub branch.")
+            guard let (owner, repo) = parseGitHubOwnerRepo(origin), !pat.isEmpty,
+                  let baseSHA = await fetchRemoteBranchHeadSHA(owner: owner, repo: repo, branch: source, pat: pat),
+                  let url = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "refs"]),
+                  lastLoadedMetaWorkspacePath == root, currentBranch == source, remoteOriginURL == origin else {
+                statusBanner = failure
+                return false
+            }
+            do {
+                var req = makeGitHubRequest(url: url, method: "POST", pat: pat)
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try? JSONSerialization.data(withJSONObject: [
-                    "ref": "refs/heads/\(clean)",
-                    "sha": baseSHA
-                ])
-                if let (data, resp) = try? await performBoundedGitHubRequest(req),
-                   let http = resp as? HTTPURLResponse {
-                    if !(200...201).contains(http.statusCode) && http.statusCode != 422 {
-                        statusBanner = L10n.tr("Tạo branch trên GitHub thất bại: \(githubErrorMessage(from: data, statusCode: http.statusCode))", "Failed creating remote branch: {0}", values: ["\(githubErrorMessage(from: data, statusCode: http.statusCode))"])
-                        return false
-                    }
-                    lastSyncedRemoteCommitSHA = baseSHA
+                req.httpBody = try JSONSerialization.data(withJSONObject: ["ref": "refs/heads/\(clean)", "sha": baseSHA])
+                let (data, resp) = try await performBoundedGitHubRequest(req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 201, GitPushReceipt.matches(data, branch: clean, sha: baseSHA),
+                      lastLoadedMetaWorkspacePath == root, currentBranch == source, remoteOriginURL == origin else {
+                    statusBanner = githubErrorMessage(from: data, statusCode: code)
+                    return false
                 }
+                lastSyncedRemoteCommitSHA = baseSHA
+            } catch {
+                statusBanner = error.localizedDescription
+                return false
             }
         }
 
         currentBranch = clean
-        saveLocalRepoMeta(workspaceRoot: workspaceRoot)
-        statusBanner = L10n.tr("Đã chuyển sang nhánh '\(clean)'.", "Switched to branch '{0}'.", values: ["\(clean)"])
+        guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else {
+            loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+            return false
+        }
+        showGitSuccess(L10n.tr("Đã chuyển sang nhánh '\(clean)'.", "Switched to branch '{0}'.", values: ["\(clean)"]))
         return true
     }
 
@@ -338,6 +357,14 @@ extension GitService {
         workspaceRoot: URL
     ) async -> Bool {
         guard !isBusy else { return false }
+        let native = NativeGit.exists(workspaceRoot)
+        if native {
+            guard await performNative(.status, root: workspaceRoot) != nil else { return false }
+            guard remoteOriginURL.isEmpty, nativeState?.head.isEmpty == false else {
+                statusBanner = "Git · Commit → origin → Push"
+                return false
+            }
+        }
         isBusy = true
         statusBanner = L10n.tr("Đang tạo Repository '\(name)' trên GitHub...", "Creating repository '{0}' on GitHub...", values: ["\(name)"])
         do {
@@ -346,6 +373,11 @@ extension GitService {
                 description: description,
                 isPrivate: isPrivate
             )
+            if native {
+                isBusy = false
+                guard await performNative(.remote(created.cloneURL), root: workspaceRoot) != nil else { return false }
+                return await performNative(.push, root: workspaceRoot) != nil
+            }
             remoteOriginURL = created.cloneURL
             currentBranch = created.defaultBranch
             lastSyncedRemoteCommitSHA = ""

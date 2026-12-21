@@ -119,7 +119,7 @@ struct StudioMicroPillButton: View {
         case .destructive:
             return theme.destructive
         case .solidAccent, .solidPositive:
-            return theme.isDark ? .black : .white
+            return theme.textPrimary
         case .custom(let color):
             return color
         }
@@ -132,9 +132,9 @@ struct StudioMicroPillButton: View {
         case .accent, .positive, .warning, .destructive:
             return theme.elevatedChip
         case .solidAccent:
-            return theme.accent
+            return theme.accent.opacity(0.14)
         case .solidPositive:
-            return theme.positive
+            return theme.positive.opacity(0.14)
         case .custom(let color):
             return color.opacity(theme.isDark ? 0.16 : 0.11)
         }
@@ -155,7 +155,7 @@ struct StudioMicroPillButton: View {
                 }
                 if !title.isEmpty {
                     Text(title)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.footnote.weight(.medium))
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
                         .allowsTightening(true)
@@ -164,14 +164,15 @@ struct StudioMicroPillButton: View {
             .foregroundColor(foregroundColor)
             .padding(.horizontal, horizontalPadding)
             .frame(maxWidth: fillsWidth ? .infinity : nil)
-            .frame(minHeight: height)
+            .frame(minHeight: max(28, height))
             .background(fillColor)
             .clipShape(Capsule())
             .overlay(
                 Capsule()
                     .stroke(hairlineColor, lineWidth: 0.5)
             )
-            .contentShape(Capsule())
+            .frame(minHeight: height >= 32 ? 44 : height)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled || isLoading)

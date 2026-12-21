@@ -198,17 +198,23 @@ struct AIChatComposerView: View {
         pendingImages.count >= Self.maxPendingImages || remainingImageSlots == 0
     }
 
+    private var showComposerTools: Bool {
+        isPromptFocused || !promptInput.isEmpty || isBusy || !pendingImages.isEmpty ||
+        isCapturingLivePreview || inFlightImageAttachments > 0 || handsFreeAutoSpeak ||
+        (activeChatMode == .agent && (autonomousFixLoopEnabled || permissionLevel != .askEveryAction))
+    }
+
     private var placeholderText: String {
         if isBusy {
             return L10n.tr("Gõ tiếp để xếp hàng đợi…", "Type next message to queue…")
         }
         switch activeChatMode {
         case .ask:
-            return L10n.tr("Nhắn tin, /skill hoặc @file…", "Message, /skill, or @file…")
+            return L10n.tr("Nhắn tin…", "Message…")
         case .plan:
-            return L10n.tr("Mô tả tính năng cần lập kế hoạch…", "Describe feature to architect & plan…")
+            return L10n.tr("Lên kế hoạch…", "Make a plan…")
         case .agent:
-            return L10n.tr("Giao việc lập trình (/fix, @file, ảnh)…", "Describe a coding task (/fix, @file, image)…")
+            return L10n.tr("Hỏi 3012…", "Ask 3012…")
         }
     }
 
@@ -287,161 +293,39 @@ struct AIChatComposerView: View {
                     pendingImagesStrip
                 }
 
-                // Auto-growing multi-line text input (1-5 lines on iOS 16+ with Return newline; single-line on iOS 15).
-                // Intentionally omits `ToolbarItemGroup(placement: .keyboard)` so iOS 26+ Liquid Glass floating
-                // keyboard capsules never collide with or add a dead gap beneath this floating composer pill.
-                Group {
-                    if #available(iOS 16.0, *) {
-                        TextField(placeholderText, text: $promptInput, axis: .vertical)
-                            .lineLimit(1...(composerHeightClass == .compact ? 2 : 5))
-                            .focused($isPromptFocused)
-                    } else {
-                        TextField(placeholderText, text: $promptInput)
-                            .focused($isPromptFocused)
-                            .submitLabel(.send)
-                            .onSubmit {
-                                handlePrimaryAction()
-                            }
-                    }
-                }
-                .font(.body)
-                .foregroundColor(theme.textPrimary)
-                .padding(.horizontal, 5)
-                .padding(.top, 5)
-                .frame(minHeight: 44)
-
-                // Keep submit/queue/stop outside the scrolling secondary actions.
                 HStack(spacing: 2) {
-                    attachmentPlusMenu
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            modeSelectorMenu
-                            if activeChatMode == .agent {
-                                permissionBadgeMenu
-                                if autonomousFixLoopEnabled {
-                                    StudioMicroPillButton(
-                                        title: L10n.tr("Vòng lặp sửa lỗi", "Fix Loop"),
-                                        icon: "arrow.triangle.2.circlepath",
-                                        tone: .positive,
-                                        theme: theme,
-                                        height: 26,
-                                        horizontalPadding: 8
-                                    ) {
-                                        appInteractions.lightHaptic()
-                                        onToggleAutonomousFixLoop()
-                                    }
-                                    .accessibilityLabel(L10n.tr("Tắt vòng lặp tự sửa", "Disable Autonomous Fix Loop"))
+                    if !showComposerTools { attachmentPlusMenu }
+                    Group {
+                        if #available(iOS 16.0, *) {
+                            TextField(placeholderText, text: $promptInput, axis: .vertical)
+                                .lineLimit(1...(composerHeightClass == .compact ? 2 : 5))
+                                .focused($isPromptFocused)
+                        } else {
+                            TextField(placeholderText, text: $promptInput)
+                                .focused($isPromptFocused)
+                                .submitLabel(.send)
+                                .onSubmit {
+                                    handlePrimaryAction()
                                 }
-                            }
-                            reasoningEffortMenu
-                            if isPromptFocused && !voiceDictation.isRecording {
-                                voiceDictationButton
-                            }
-                            if handsFreeAutoSpeak {
-                                StudioIconChipButton(
-                                    systemImage: "speaker.wave.2.fill",
-                                    theme: theme,
-                                    size: 26,
-                                    iconSize: 11,
-                                    tint: theme.accent,
-                                    fill: theme.accent.opacity(theme.isDark ? 0.16 : 0.11),
-                                    borderColor: theme.accent.opacity(0.30),
-                                    accessibilityLabel: L10n.tr("Tắt tự đọc phản hồi", "Disable Auto-Speak Replies")
-                                ) {
-                                    appInteractions.lightHaptic()
-                                    onToggleHandsFreeAutoSpeak()
-                                }
-                            }
                         }
                     }
-                    .frame(minHeight: 44).fixedSize(horizontal: false, vertical: true)
+                    .font(.body)
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 5)
+                    .frame(minHeight: 44)
+                    if !showComposerTools { voiceDictationButton }
+                }
 
-                    if isPromptFocused {
-                        Button {
-                            appInteractions.lightHaptic()
-                            dismissKeyboard()
-                        } label: {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(theme.textSecondary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("Ẩn bàn phím", "Dismiss Keyboard"))
-                    }
-
-                    if !isPromptFocused || voiceDictation.isRecording {
-                        voiceDictationButton
-                    }
-
-                    if isBusy {
-                        if canQueueText {
-                            Button {
-                                enqueueCurrentPrompt()
-                            } label: {
-                                Image(systemName: "text.badge.plus")
-                                    .font(.body).foregroundColor(theme.textPrimary)
-                                    .frame(width: 44, height: 44).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.tr("Xếp vào hàng đợi", "Enqueue Prompt"))
-                        }
-
-                        Button {
-                            appInteractions.lightHaptic()
-                            voiceDictation.stop()
-                            onStopGeneration()
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(theme.canvas)
-                                .frame(width: 38, height: 38)
-                                .background(theme.textPrimary)
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
-                                )
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("Dừng tạo phản hồi", "Stop Generation"))
-                    } else {
-                        let sendEnabled = canSend && !isSubmittingPrompt
-                        Button {
-                            handlePrimaryAction()
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(sendEnabled ? theme.canvas : theme.textSecondary)
-                                .frame(width: 38, height: 38)
-                                .background(sendEnabled ? theme.accent : theme.elevatedChip)
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .stroke(
-                                            sendEnabled ? theme.accent : theme.borderStrong,
-                                            lineWidth: 0.5
-                                        )
-                                )
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!sendEnabled)
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .accessibilityLabel(L10n.tr("Gửi tin nhắn", "Send Message"))
-                    }
+                if showComposerTools {
+                    composerToolbar
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.top, 9)
-            .padding(.bottom, 8)
+            .padding(.vertical, 6)
             .background(theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
                     .stroke(pillBorderColor, lineWidth: pillBorderWidth)
             )
             .padding(.horizontal, 12)
@@ -551,7 +435,134 @@ struct AIChatComposerView: View {
         }
     }
 
-    // MARK: - Pending Images Strip
+    // MARK: - Composer tools
+
+    private var composerToolbar: some View {
+        // Keep submit/queue/stop outside the scrolling secondary actions.
+        HStack(spacing: 2) {
+            attachmentPlusMenu
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    modeSelectorMenu
+                    if activeChatMode == .agent {
+                        permissionBadgeMenu
+                        if autonomousFixLoopEnabled {
+                            StudioMicroPillButton(
+                                title: L10n.tr("Vòng lặp sửa lỗi", "Fix Loop"),
+                                icon: "arrow.triangle.2.circlepath",
+                                tone: .positive,
+                                theme: theme,
+                                height: 26,
+                                horizontalPadding: 8
+                            ) {
+                                appInteractions.lightHaptic()
+                                onToggleAutonomousFixLoop()
+                            }
+                            .accessibilityLabel(L10n.tr("Tắt vòng lặp tự sửa", "Disable Autonomous Fix Loop"))
+                        }
+                    }
+                    reasoningEffortMenu
+                    if isPromptFocused && !voiceDictation.isRecording {
+                        voiceDictationButton
+                    }
+                    if handsFreeAutoSpeak {
+                        StudioIconChipButton(
+                            systemImage: "speaker.wave.2.fill",
+                            theme: theme,
+                            size: 26,
+                            iconSize: 11,
+                            tint: theme.accent,
+                            fill: theme.accent.opacity(theme.isDark ? 0.16 : 0.11),
+                            borderColor: theme.accent.opacity(0.30),
+                            accessibilityLabel: L10n.tr("Tắt tự đọc phản hồi", "Disable Auto-Speak Replies")
+                        ) {
+                            appInteractions.lightHaptic()
+                            onToggleHandsFreeAutoSpeak()
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 44).fixedSize(horizontal: false, vertical: true)
+
+            if isPromptFocused {
+                Button {
+                    appInteractions.lightHaptic()
+                    dismissKeyboard()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("Ẩn bàn phím", "Dismiss Keyboard"))
+            }
+
+            if !isPromptFocused || voiceDictation.isRecording {
+                voiceDictationButton
+            }
+
+            if isBusy {
+                if canQueueText {
+                    Button {
+                        enqueueCurrentPrompt()
+                    } label: {
+                        Image(systemName: "text.badge.plus")
+                            .font(.body).foregroundColor(theme.textPrimary)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("Xếp vào hàng đợi", "Enqueue Prompt"))
+                }
+
+                Button {
+                    appInteractions.lightHaptic()
+                    voiceDictation.stop()
+                    onStopGeneration()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(theme.canvas)
+                        .frame(width: 38, height: 38)
+                        .background(theme.textPrimary)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+                        )
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("Dừng tạo phản hồi", "Stop Generation"))
+            } else {
+                let sendEnabled = canSend && !isSubmittingPrompt
+                Button {
+                    handlePrimaryAction()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundColor(sendEnabled ? theme.canvas : theme.textSecondary)
+                        .frame(width: 38, height: 38)
+                        .background(sendEnabled ? theme.accent : theme.elevatedChip)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    sendEnabled ? theme.accent : theme.borderStrong,
+                                    lineWidth: 0.5
+                                )
+                        )
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!sendEnabled)
+                .keyboardShortcut(.return, modifiers: .command)
+                .accessibilityLabel(L10n.tr("Gửi tin nhắn", "Send Message"))
+            }
+        }
+    }
 
     private var pendingImagesStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -845,9 +856,7 @@ struct AIChatComposerView: View {
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundColor(theme.textPrimary)
                 .frame(width: 44, height: 44)
-                .background(theme.elevatedChip)
-                .clipShape(Circle())
-                .overlay(Circle().stroke(theme.border, lineWidth: 0.5))
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(L10n.tr("Đính kèm ảnh hoặc ngữ cảnh", "Attach Image or Context"))
     }

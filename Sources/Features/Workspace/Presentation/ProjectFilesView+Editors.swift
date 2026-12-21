@@ -112,7 +112,7 @@ private struct ProjectSQLPanel:View {
                     Text(item.name).font(.caption).foregroundColor(.secondary)
                     if dirty {
                         TextField(copy("Name"),text:$filename).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                        Button(copy("Save a copy")) { publish() }.buttonStyle(.borderedProminent)
+                        Button(copy("Save a copy")) { publish() }.buttonStyle(.bordered)
                             .disabled(database == nil || busy || filename.isEmpty)
                     }
                     TextEditor(text:$sql).disabled(busy).font(.system(.footnote,design:.monospaced))
@@ -120,7 +120,7 @@ private struct ProjectSQLPanel:View {
                         .frame(minHeight:140).padding(6).overlay(RoundedRectangle(cornerRadius:10).stroke(Color.secondary.opacity(0.35)))
                     ScrollView(.horizontal,showsIndicators:false) {
                         HStack {
-                            Button("SELECT") { run(false) }.buttonStyle(.borderedProminent)
+                            Button("SELECT") { run(false) }.buttonStyle(.bordered)
                             Button("INSERT / UPDATE / DELETE") { confirm = true }.buttonStyle(.bordered)
                         }.disabled(database == nil || busy)
                     }

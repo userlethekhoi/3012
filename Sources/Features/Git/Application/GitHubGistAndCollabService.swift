@@ -1124,6 +1124,15 @@ public final class GitHubGistAndCollabService: ObservableObject {
               WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot else {
             return
         }
+        if boundRemoteDirectory(workspace: workspace, sshService: sshService) == nil, NativeGit.exists(workspace.rootURL) {
+            do {
+                let (state, _) = try await NativeGit.shared.run(.status, root: workspace.rootURL)
+                guard graphLoadRunID == runID, WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRoot else { return }
+                graphCommits = state.graphRows
+                isUsingLocalFallbackGraph = false
+            } catch { errorMessage = error.localizedDescription }
+            return
+        }
         if let activeURL = workspace.activeTab?.fileURL {
             timelineService.loadSnapshots(for: activeURL)
         }
@@ -1146,6 +1155,10 @@ public final class GitHubGistAndCollabService: ObservableObject {
         let cleanSHA = sha.trimmingCharacters(in: .whitespacesAndNewlines)
         guard GitGraphCore.isValidCommitSHA(cleanSHA) else {
             return L10n.tr("Mã commit SHA không hợp lệ.", "Invalid commit SHA.")
+        }
+        if boundRemoteDirectory(workspace: workspace, sshService: sshService) == nil, NativeGit.exists(workspace.rootURL) {
+            do { return try await NativeGit.shared.run(.show(cleanSHA), root: workspace.rootURL).1 }
+            catch { return error.localizedDescription }
         }
         guard let remoteDir = boundRemoteDirectory(workspace: workspace, sshService: sshService) else {
             return L10n.tr(

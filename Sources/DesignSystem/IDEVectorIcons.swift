@@ -24,6 +24,25 @@ public enum IDEButtonProminence {
     case destructive
 }
 
+extension View {
+    /// Keep the visible capsule compact without reducing the tappable area.
+    func ideActionCapsule(_ tint: Color, emphasized: Bool = false, compact: Bool = false,
+                          fullWidth: Bool = false, selected: Bool = false) -> some View {
+        self
+            .font(compact ? .footnote.weight(.medium) : .subheadline.weight(.medium))
+            .foregroundColor(.primary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, compact ? 11 : 14)
+            .padding(.vertical, compact ? 6 : 7)
+            .frame(minHeight: compact ? 32 : 36)
+            .background(tint.opacity(selected ? 0.20 : (emphasized ? 0.14 : 0.08)), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(selected ? 0.65 : 0.16), lineWidth: selected ? 1.25 : 0.5))
+            .frame(minWidth: 44, maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
 public struct IDEActionButton<LabelContent: View>: View {
     private let prominence: IDEButtonProminence
     private let tint: Color
@@ -56,50 +75,11 @@ public struct IDEActionButton<LabelContent: View>: View {
                 label()
             }
             .labelStyle(IDEInlineLabelStyle(spacing: compact ? 5 : 6))
-            .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-            .foregroundColor(foreground)
-            .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .center)
-            .padding(.horizontal, compact ? 12 : 14)
-            .padding(.vertical, compact ? 8 : 10)
-            .frame(minHeight: 44)
-            .background(
-                RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
-                    .fill(backgroundFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
-                    .stroke(borderStroke, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous))
+            .ideActionCapsule(prominence == .destructive ? .red : tint,
+                              emphasized: prominence == .prominent, compact: compact, fullWidth: fullWidth)
             .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
-    }
-
-    private var foreground: Color {
-        switch prominence {
-        case .prominent: return .white
-        case .secondary: return tint
-        case .destructive: return .red
-        }
-    }
-
-    private var backgroundFill: Color {
-        switch prominence {
-        case .prominent: return tint
-        case .secondary: return tint.opacity(0.13)
-        case .destructive: return Color.red.opacity(0.13)
-        }
-    }
-
-    private var borderStroke: Color {
-        switch prominence {
-        case .prominent: return tint.opacity(0.2)
-        case .secondary: return tint.opacity(0.24)
-        case .destructive: return Color.red.opacity(0.28)
-        }
     }
 }
 
@@ -129,43 +109,11 @@ public struct IDEPillButton<LabelContent: View>: View {
                 label()
             }
             .labelStyle(IDEInlineLabelStyle(spacing: 5))
-            .font(.system(size: 12, weight: .semibold))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundColor(foreground)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6.5)
-            .background(Capsule(style: .continuous).fill(backgroundFill))
-            .overlay(Capsule(style: .continuous).stroke(borderStroke, lineWidth: 0.75))
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            .ideActionCapsule(prominence == .destructive ? .red : tint,
+                              emphasized: prominence == .prominent, compact: true)
             .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
-    }
-
-    private var foreground: Color {
-        switch prominence {
-        case .prominent: return .white
-        case .secondary: return tint
-        case .destructive: return .red
-        }
-    }
-
-    private var backgroundFill: Color {
-        switch prominence {
-        case .prominent: return tint
-        case .secondary: return tint.opacity(0.13)
-        case .destructive: return Color.red.opacity(0.13)
-        }
-    }
-
-    private var borderStroke: Color {
-        switch prominence {
-        case .prominent: return Color.clear
-        case .secondary: return tint.opacity(0.24)
-        case .destructive: return Color.red.opacity(0.28)
-        }
     }
 }
 

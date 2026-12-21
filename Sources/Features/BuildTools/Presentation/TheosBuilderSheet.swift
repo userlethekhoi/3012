@@ -243,12 +243,8 @@ public struct TheosBuilderSheet: View {
                                 Button(preferences.tr("Kiểm tra", "Check")) {
                                     Task { await theosService.checkServerHealth() }
                                 }
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
-                                .buttonStyle(.plain)
+                                .font(.footnote.weight(.medium))
+                                .buttonStyle(.bordered)
                             }
                         }
 

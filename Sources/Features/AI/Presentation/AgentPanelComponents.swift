@@ -581,19 +581,18 @@ struct StudioApprovalDock: View {
                     onDeviceAgent.resolvePendingApproval(.approveOnce)
                 } label: {
                     Text(L10n.tr("Cho phép một lần", "Allow once", zh: "仅允许一次", ja: "今回のみ許可", ko: "한 번 허용", ru: "Разрешить один раз", es: "Permitir una vez"))
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundColor(theme.canvas).background(theme.textPrimary, in: RoundedRectangle(cornerRadius: 12))
+                        .ideActionCapsule(theme.accent, emphasized: true)
                 }
                 Button {
                     guard onDeviceAgent.pendingApproval?.id == request.id else { return }
                     appInteractions.lightHaptic()
                     onDeviceAgent.resolvePendingApproval(.deny)
                 } label: {
-                    Text(L10n.tr("Từ chối", "Deny")).font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 10).frame(minHeight: 44).foregroundColor(theme.textPrimary)
+                    Text(L10n.tr("Từ chối", "Deny"))
+                        .ideActionCapsule(theme.destructive)
                 }
                 if tool != .deleteFile && tool != .gitCommit {
+                    Spacer(minLength: 0)
                     Button { confirmingSession = true } label: {
                         Image(systemName: "ellipsis").frame(width: 44, height: 44).foregroundColor(theme.textPrimary)
                     }

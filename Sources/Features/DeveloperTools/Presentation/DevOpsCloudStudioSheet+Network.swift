@@ -42,7 +42,7 @@ extension DevOpsCloudStudioSheet {
                                 Text(L10n.tr("Thăm dò", "Probe"))
                                     .font(.system(size: 12, weight: .semibold))
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                         }
                     }
 
@@ -78,7 +78,7 @@ extension DevOpsCloudStudioSheet {
                             decodeCurrentJWT()
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
 
                         if let err = jwtError {
                             Text(err)
@@ -220,7 +220,7 @@ extension DevOpsCloudStudioSheet {
                             runCryptoTransform()
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
 
                         Spacer()
 
@@ -263,7 +263,7 @@ extension DevOpsCloudStudioSheet {
                             generateCachedQRCode()
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                     }
 
                     if let qrImage = generatedQRImage {

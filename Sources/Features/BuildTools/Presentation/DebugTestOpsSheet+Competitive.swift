@@ -91,7 +91,7 @@ extension DebugTestOpsSheet {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isRunningStress || !allThreeValid || !hasSSHMount)
 
                         Button {
@@ -147,7 +147,7 @@ extension DebugTestOpsSheet {
                             Label(L10n.tr("Phân tích Kết quả", "Parse Output"), systemImage: "magnifyingglass")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(stressOfflinePasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -281,8 +281,8 @@ extension DebugTestOpsSheet {
                                 Label(L10n.tr("Copy Input", "Copy Input"), systemImage: "doc.on.doc")
                                     .font(.system(size: 11, weight: .semibold))
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
 
                         ScrollView(.horizontal, showsIndicators: true) {

@@ -43,6 +43,22 @@ enum InterfaceCopy {
     }()
 
     private static let table = """
+Could not save local Git state.|无法保存本地 Git 状态。|ローカルの Git 状態を保存できません。|로컬 Git 상태를 저장할 수 없습니다.|Не удалось сохранить локальное состояние Git.|No se pudo guardar el estado local de Git.
+Finish pushing before switching branches or remotes.|请先完成推送再切换分支或远端。|ブランチまたはリモートの変更前にプッシュを完了してください。|브랜치 또는 원격 변경 전에 푸시를 완료하세요.|Завершите отправку перед сменой ветки или сервера.|Completa el envío antes de cambiar de rama o remoto.
+Could not verify the GitHub branch.|无法验证 GitHub 分支。|GitHub のブランチを確認できませんでした。|GitHub 브랜치를 확인할 수 없습니다.|Не удалось проверить ветку GitHub.|No se pudo verificar la rama de GitHub.
+Git is busy.|Git 正忙。|Git は処理中です。|Git 작업 중입니다.|Git занят.|Git está ocupado.
+Actions|操作|操作|작업|Действия|Acciones
+Choose a task to prepare a draft|选择任务以起草消息|タスクを選んで下書きを作成|작업을 선택해 초안 작성|Выберите задачу для черновика|Elige una tarea para preparar un borrador
+Ask 3012…|问问 3012…|3012 に質問…|3012에 질문…|Спросить 3012…|Pregunta a 3012…
+Make a plan…|制定计划…|計画を立てる…|계획 세우기…|Составить план…|Crear un plan…
+Message…|发消息…|メッセージ…|메시지…|Сообщение…|Mensaje…
+Push not verified. Check the branch on GitHub.|推送未经验证，请在 GitHub 检查分支。|プッシュ未確認。GitHub でブランチを確認してください。|푸시 미확인. GitHub에서 브랜치를 확인하세요.|Отправка не подтверждена. Проверьте ветку на GitHub.|Envío sin verificar. Revisa la rama en GitHub.
+Remote changed. Review the branch before pushing.|远端有变动，推送前请检查分支。|リモートに変更があります。プッシュ前にブランチを確認してください。|원격에 변경 사항이 있습니다. 푸시 전에 브랜치를 확인하세요.|На сервере есть изменения. Перед отправкой проверьте ветку.|Hay cambios remotos. Revisa la rama antes de enviar.
+Cannot safely push this file|无法安全推送此文件|このファイルは安全にプッシュできません|이 파일을 안전하게 푸시할 수 없습니다|Нельзя безопасно отправить файл|No se puede enviar este archivo de forma segura
+No changes to commit.|没有可提交的更改。|コミットする変更はありません。|커밋할 변경 사항이 없습니다.|Нет изменений для коммита.|No hay cambios para confirmar.
+Unsaved|未保存|未保存|저장되지 않음|Не сохранено|Sin guardar
+Up to date · No new commits|已同步 · 没有新提交|同期済み · 新しいコミットはありません|동기화됨 · 새 커밋 없음|Синхронизировано · Нет новых коммитов|Al día · Sin commits nuevos
+Commit selected files before pushing.|请先提交所选文件。|選択したファイルを先にコミットしてください。|선택한 파일을 먼저 커밋하세요.|Сначала создайте коммит выбранных файлов.|Confirma primero los archivos seleccionados.
 Import folder|导入文件夹|フォルダを読み込む|폴더 가져오기|Импорт папки|Importar carpeta
 Import folder here|将文件夹导入此处|ここにフォルダを読み込む|여기로 폴더 가져오기|Импортировать папку сюда|Importar carpeta aquí
 Hold the destination folder → Import folder here|长按目标文件夹 → 将文件夹导入此处|対象を長押し → ここにフォルダを読み込む|대상 폴더 길게 누르기 → 여기로 폴더 가져오기|Удерживайте папку → Импортировать папку сюда|Mantén pulsada la carpeta → Importar carpeta aquí

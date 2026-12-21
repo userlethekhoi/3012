@@ -141,7 +141,7 @@ extension DevOpsCloudStudioSheet {
                             Label(L10n.tr("Thực thi", "Execute"), systemImage: "play.fill")
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!sshService.isConnected || isRunningDB)
                     }
                 }

@@ -205,11 +205,7 @@ public struct LocalAIAccountHubSection: View {
                         Image(systemName: "safari")
                         Text(L10n.tr("Mở trang xác nhận", "Open Verification Page"))
                     }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.blue))
+                    .ideActionCapsule(.blue, emphasized: true, compact: true, fullWidth: true)
                 }
                 .buttonStyle(.plain)
 

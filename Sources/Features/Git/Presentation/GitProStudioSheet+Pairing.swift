@@ -126,7 +126,7 @@ extension GitProStudioSheet {
                                     Label(preferences.tr("Copy Link", "Copy Link"), systemImage: "doc.on.doc")
                                         .font(.system(size: 12, weight: .semibold))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
 
                                 Button {

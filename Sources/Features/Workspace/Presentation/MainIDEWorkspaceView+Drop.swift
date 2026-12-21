@@ -223,11 +223,7 @@ extension MainIDEWorkspaceView {
                                     Text(preferences.tr("Tải phiên bản mới", "Download Update"))
                                         .font(.system(size: 14, weight: .semibold))
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(10)
+                                .ideActionCapsule(Color(hex: palette.accent), emphasized: true, fullWidth: true)
                             }
                             .buttonStyle(.plain)
                         }

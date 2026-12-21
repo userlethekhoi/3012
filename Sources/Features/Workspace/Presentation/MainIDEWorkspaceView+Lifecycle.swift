@@ -97,7 +97,8 @@ extension MainIDEWorkspaceView {
                     }
                 }
                 scheduleProjectAgentActivation(for: workspace.rootURL)
-                workspace.onFileSavedOrChanged = { [weak liveServer] in
+                workspace.onFileSavedOrChanged = { [weak liveServer, weak workspace] in
+                    workspace?.diskChangeVersion &+= 1
                     liveServer?.notifyFileChanged()
                 }
                 workspace.onAnyTabSavedWithURL = { fileURL, updatedText in

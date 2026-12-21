@@ -1027,7 +1027,7 @@ public struct SettingsAndThemesSheet: View {
                                             .font(.system(size: 13, weight: .semibold))
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .disabled(cloudAccount.isAuthenticating || cloudOTPDraft.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
 
                                 Button(preferences.tr("Đổi email", "Change Email")) {
@@ -1072,7 +1072,7 @@ public struct SettingsAndThemesSheet: View {
                                         .font(.system(size: 13, weight: .semibold))
                                 }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .disabled(cloudAccount.isAuthenticating || !cloudEmailDraft.contains("@"))
                         }
                     }
@@ -1414,7 +1414,7 @@ private struct CloudPasswordLogin: View {
                     _ = await cloud.signInWithPassword(identifier: identifier, password: value)
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .disabled(identifier.isEmpty || password.isEmpty || cloud.isAuthenticating)
             HStack {
                 Button(L10n.tr("Tạo tài khoản", "Register")) { accountFlow = .register }

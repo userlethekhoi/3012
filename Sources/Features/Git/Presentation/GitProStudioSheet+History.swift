@@ -68,7 +68,7 @@ extension GitProStudioSheet {
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(validatedActive == nil || collabService.isLoadingBlame)
             }
@@ -199,7 +199,7 @@ extension GitProStudioSheet {
                             Label(preferences.tr("Chụp mốc", "Snapshot"), systemImage: "plus.circle.fill")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                     .padding(12)

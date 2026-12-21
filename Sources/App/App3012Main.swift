@@ -31,6 +31,7 @@ struct App3012Main: App {
             App3012RootVaultContainer {
                 AccountGate(preferences: preferences, coordinator: coordinator)
             }
+            .buttonBorderShape(.capsule)
             .preferredColorScheme(preferences.activePalette.isDark ? .dark : .light)
             .environment(\.locale, Locale(identifier: preferences.appLanguage.localeIdentifier))
         }

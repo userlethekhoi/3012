@@ -5,6 +5,82 @@ import SwiftTerm
 import ZIPFoundation
 
 extension SwiftTermTerminalContainer.Coordinator {
+    @MainActor
+    private func nativeCommand(_ sub: String, _ args: [String], _ root: URL,
+                               _ emit: @escaping @MainActor (String) -> Void) async {
+        let git = parent.gitService
+        let workspace = parent.workspace
+        guard !git.isBusy, await workspace.saveAllTabsAsync(), workspace.rootURL == root else {
+            emit("Git busy or workspace not saved\n")
+            return
+        }
+        if !NativeGit.exists(root) {
+            git.loadLocalRepoMeta(workspaceRoot: root)
+            guard git.aheadCount == 0 || git.remoteOriginURL.isEmpty else { emit("Push before migration\n"); return }
+            let action = NativeGitAction.initialize(git.remoteOriginURL, git.currentBranch, git.lastSyncedRemoteCommitSHA)
+            guard await git.performNative(action, root: root) != nil else { emit(git.statusBanner + "\n"); return }
+        }
+        guard await git.performNative(.status, root: root) != nil, let state = git.nativeState, workspace.rootURL == root else {
+            emit(git.statusBanner + "\n"); return
+        }
+        let action: NativeGitAction
+        switch sub {
+        case "status", "init":
+            emit("On branch \(state.branch) ↑\(state.ahead) ↓\(state.behind)\n")
+            for file in state.files { emit("\(file.staged ?? " ")\(file.working ?? " ") \(file.path)\n") }
+            if state.files.isEmpty { emit("Working tree clean\n") }
+            return
+        case "add" where !args.isEmpty:
+            action = .stage(args == ["."] || args == ["-A"] ? [] : args)
+        case "restore" where args.first == "--staged" && args.count > 1:
+            action = .unstage(args == ["--staged", "."] ? [] : Array(args.dropFirst()))
+        case "commit" where args.first == "-m" && args.count >= 2:
+            action = .commit(args.dropFirst().joined(separator: " "))
+        case "log":
+            for item in state.history { emit("\(item.id.prefix(8)) \(item.title)\n") }
+            return
+        case "diff":
+            let cached = args.first == "--cached" || args.first == "--staged"
+            let paths = cached ? Array(args.dropFirst()) : args
+            let targets = state.files.filter { (paths.isEmpty || paths.contains($0.path)) && (cached ? $0.staged : $0.working) != nil }
+            for item in targets.prefix(50) {
+                guard let patch = await git.performNative(.diff(item.path, cached), root: root) else { emit(git.statusBanner + "\n"); return }
+                emit(patch + "\n")
+            }
+            return
+        case "branch" where args.isEmpty || args == ["-a"]:
+            for name in state.branches { emit((state.branch == name ? "* " : "  ") + name + "\n") }
+            return
+        case "checkout", "switch":
+            if args.count == 2, args[0] == "-b" || args[0] == "-c" { action = .branch(args[1]) }
+            else if args.count == 1 { action = .checkout(args[0]) }
+            else { emit("git switch [-c] <branch>\n"); return }
+        case "remote" where args.count == 3 && args[0] == "add" && args[1] == "origin":
+            action = .remote(args[2])
+        case "remote" where args.isEmpty || args == ["-v"]:
+            emit("origin \(state.origin)\n"); return
+        case "push", "pull", "fetch":
+            guard args.isEmpty || args == ["origin"] || args == ["origin", state.branch] else {
+                emit("Expected origin \(state.branch). Force push disabled.\n"); return
+            }
+            action = sub == "push" ? .push : sub == "pull" ? .pull : .fetch
+        case "merge" where args.count == 1:
+            action = .merge((args[0].hasPrefix("origin/") ? "refs/remotes/" : "refs/heads/") + args[0])
+        case "stash" where args.isEmpty || args == ["push"]: action = .stash
+        case "stash" where args == ["apply"] && !state.stashes.isEmpty: action = .restore(state.stashes[0])
+        default:
+            emit("Git Native: status, add, restore --staged, diff, commit -m, log, branch, switch, remote, stash, fetch, pull, push\n")
+            return
+        }
+        guard let result = await git.performNative(action, root: root) else { emit(git.statusBanner + "\n"); return }
+        guard workspace.rootURL == root else { return }
+        switch action {
+        case .pull, .checkout, .stash, .restore, .merge, .track: workspace.reloadTree(); workspace.reloadOpenTabsFromDisk()
+        default: break
+        }
+        emit((git.statusBanner.isEmpty ? "✓ \(sub) \(result)" : git.statusBanner) + "\n")
+    }
+
     // MARK: - Git Subcommand Handler
     @MainActor
     func handleGitCommand(
@@ -23,6 +99,10 @@ extension SwiftTermTerminalContainer.Coordinator {
         let sub = args.first?.lowercased() ?? "status"
         let root = parent.workspace.rootURL
 
+        if sub != "clone", NativeGit.exists(root) || sub == "init" {
+            await nativeCommand(sub, Array(args.dropFirst()), root, emit)
+            return
+        }
         switch sub {
         case "status":
             await parent.gitService.refreshStatus(workspaceRoot: root, sshService: nil)
@@ -118,6 +198,10 @@ extension SwiftTermTerminalContainer.Coordinator {
                 emit(ok ? "\u{001B}[32m\(parent.gitService.statusBanner)\u{001B}[0m\n" : "\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
             } else if let targetBranch = rest.first(where: { !$0.hasPrefix("-") }) {
                 parent.gitService.selectBranch(targetBranch, workspaceRoot: root)
+                guard parent.gitService.currentBranch == targetBranch else {
+                    emit("git \(sub): \(parent.gitService.statusBanner)\n")
+                    return
+                }
                 emit("Switched to branch '\(targetBranch)'\n")
             } else {
                 emit("usage: git \(sub) [-b|-c] <branch>\n")
@@ -133,9 +217,17 @@ extension SwiftTermTerminalContainer.Coordinator {
                     emit("origin\t\(parent.gitService.remoteOriginURL) (push)\n")
                 }
             } else if (rest.first == "add" || rest.first == "set-url") && rest.count >= 3 {
+                guard rest[1] == "origin" else {
+                    emit("Only origin is supported for local workspaces.\n")
+                    return
+                }
                 let remoteURL = rest[2]
                 parent.gitService.setRemoteOriginURL(remoteURL, workspaceRoot: root)
-                emit("Remote '\(rest[1])' set to \(remoteURL)\n")
+                guard parent.gitService.remoteOriginURL == remoteURL else {
+                    emit("git remote: \(parent.gitService.statusBanner)\n")
+                    return
+                }
+                emit("Remote 'origin' updated.\n")
             } else {
                 emit("usage: git remote [-v | add origin <url> | set-url origin <url>]\n")
             }
@@ -156,6 +248,14 @@ extension SwiftTermTerminalContainer.Coordinator {
             guard await parent.workspace.saveAllTabsAsync(), parent.workspace.rootURL == root else { return }
             let rest = Array(args.dropFirst())
             let force = rest.contains("-f") || rest.contains("--force")
+            let target = rest.filter { !["-f", "--force", "-u", "--set-upstream"].contains($0) }
+            await parent.gitService.refreshStatus(workspaceRoot: root, sshService: nil)
+            guard parent.workspace.rootURL == root else { return }
+            let branch = parent.gitService.currentBranch
+            guard target.isEmpty || target == ["origin"] || target == ["origin", branch] else {
+                emit("Local push only supports origin \(branch). Check the current branch.\n")
+                return
+            }
             let ok = await parent.gitService.pushToGitHubREST(
                 workspaceRoot: root,
                 commitMessage: "",

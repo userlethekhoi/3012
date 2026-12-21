@@ -2,6 +2,15 @@ import Foundation
 
 extension CoreRegressionTests {
     static func testGitProCore() throws {
+        let pushedSHA = String(repeating: "a", count: 40)
+        let receipt = Data("""
+        {"ref":"refs/heads/feature/ui","object":{"type":"commit","sha":"\(pushedSHA)"}}
+        """.utf8)
+        precondition(GitPushReceipt.matches(receipt, branch: "feature/ui", sha: pushedSHA))
+        precondition(!GitPushReceipt.matches(receipt, branch: "main", sha: pushedSHA))
+        precondition(!GitPushReceipt.matches(receipt, branch: "feature/ui", sha: String(repeating: "b", count: 40)))
+        precondition(!GitPushReceipt.matches(Data(), branch: "feature/ui", sha: pushedSHA))
+
         // 1. GitGraphCore: command, SHA validation, linear + merge multi-lane layout & local fallback
         let logCmd = GitGraphCore.gitLogCommand(limit: 25)
         precondition(logCmd.contains("git log -n 25 --topo-order --decorate=short"))

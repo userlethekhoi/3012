@@ -5,8 +5,46 @@ extension LeftExplorerDrawer {
     // MARK: - 3. Git & GitHub Source Control Section (Phase 2)
     @ViewBuilder
     func gitSourceControlSection(palette: IDEColorPalette) -> some View {
+        if sshService.remoteDirectoryBound(to: workspace.rootURL) == nil && NativeGit.exists(workspace.rootURL) {
+            NativeGitPanel(git: gitService, workspace: workspace, vault: vaultService, palette: palette, openGitHub: onOpenGitHubSheet)
+                .id(workspace.rootURL)
+        } else {
+            legacyGitSection(palette: palette)
+        }
+    }
+
+    private func legacyGitSection(palette: IDEColorPalette) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if sshService.remoteDirectoryBound(to: workspace.rootURL) == nil {
+                    Button { confirmNativeGit = true } label: {
+                        Label("Git Native", systemImage: "arrow.triangle.branch")
+                            .ideActionCapsule(Color(hex: palette.accent), emphasized: true, fullWidth: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(gitService.isBusy || vaultService.isLocked)
+                    .confirmationDialog("Git Native · " + workspace.rootURL.lastPathComponent, isPresented: $confirmNativeGit, titleVisibility: .visible) {
+                        Button("Git Init") {
+                            let root = workspace.rootURL
+                            Task {
+                                guard !vaultService.isLocked, !gitService.isBusy,
+                                      await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
+                                      root == workspace.rootURL else { return }
+                                gitService.loadLocalRepoMeta(workspaceRoot: root)
+                                guard gitService.aheadCount == 0 || gitService.remoteOriginURL.isEmpty else {
+                                    gitService.statusBanner = "Push → Git Init"
+                                    return
+                                }
+                                let action = NativeGitAction.initialize(gitService.remoteOriginURL, gitService.currentBranch, gitService.lastSyncedRemoteCommitSHA)
+                                if await gitService.performNative(action, root: root) != nil { workspace.reloadTree() }
+                            }
+                        }
+                    } message: {
+                        Text(AppLanguage.current == .vietnamese
+                             ? "Tạo .git, giữ nguyên các tệp. Lịch sử snapshot cũ vẫn lưu riêng. Kiểm tra thay đổi trước khi stage."
+                             : "Create .git and keep existing files. Old snapshots remain separate. Review changes before staging.")
+                    }
+                }
                 // GitHub Account Status & Quick Hub
                 VStack(alignment: .leading, spacing: 6) {
                     if let acc = githubAuth.activeAccount {
@@ -100,13 +138,25 @@ extension LeftExplorerDrawer {
                 .cornerRadius(7)
 
                 if !gitService.statusBanner.isEmpty {
-                    Text(gitService.statusBanner)
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .padding(7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(hex: palette.currentLineBackground))
-                        .cornerRadius(10)
+                    HStack(spacing: 6) {
+                        if let url = gitService.verifiedCommitURL {
+                            Link(destination: url) {
+                                Label(gitService.statusBanner, systemImage: "arrow.up.right.square")
+                            }
+                        } else {
+                            Text(gitService.statusBanner)
+                        }
+                        Spacer(minLength: 0)
+                        Button { gitService.statusBanner = "" } label: {
+                            Image(systemName: "xmark").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel(Text(L10n.tr("Đóng", "Close")))
+                    }
+                    .font(.footnote)
+                    .foregroundColor(Color(hex: palette.accent))
+                    .padding(.leading, 10)
+                    .background(Color(hex: palette.currentLineBackground))
+                    .cornerRadius(10)
                 }
 
                 // Commit, Pull & Push Box
@@ -221,6 +271,7 @@ extension LeftExplorerDrawer {
                         Button {
                             guard !isGitActionLocked else { return }
                             StudioKeyboardDismiss.dismiss()
+                            gitService.statusBanner = ""
                             let root = workspace.rootURL
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
@@ -248,11 +299,7 @@ extension LeftExplorerDrawer {
                                     : L10n.tr("Commit tất cả", "Commit All", zh: "全部提交", ja: "すべてコミット", ko: "모두 커밋", ru: "Коммит всех", es: "Confirmar todo"),
                                 systemImage: "checkmark.circle.fill"
                             )
-                                .font(.system(size: 13, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color(hex: palette.foreground))
-                                .foregroundColor(Color(hex: palette.editorBackground))
-                                .cornerRadius(10)
+                                .ideActionCapsule(Color(hex: palette.accent), emphasized: true, fullWidth: true)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
@@ -274,7 +321,8 @@ extension LeftExplorerDrawer {
                                         githubToken: githubAuth.activeToken
                                     )
                                     guard workspace.rootURL == root else { return }
-                                    gitService.statusBanner = res.output
+                                    if res.exitCode == 0 { gitService.showGitSuccess(res.output) }
+                                    else { gitService.statusBanner = res.output }
                                     await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 } else {
                                     let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
@@ -287,11 +335,7 @@ extension LeftExplorerDrawer {
                             }
                         } label: {
                             Label(L10n.tr("Kéo về", "Pull"), systemImage: "icloud.and.arrow.down")
-                                .font(.system(size: 13, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(10)
+                                .ideActionCapsule(Color(hex: palette.accent), emphasized: false, fullWidth: true)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
@@ -300,6 +344,7 @@ extension LeftExplorerDrawer {
                         Button {
                             guard !isGitActionLocked else { return }
                             StudioKeyboardDismiss.dismiss()
+                            gitService.statusBanner = ""
                             let root = workspace.rootURL
                             let msg = commitMessageInput
                             let staged = selectedGitPaths.intersection(Set(gitService.changedFiles.map(\.relativePath)))
@@ -333,10 +378,15 @@ extension LeftExplorerDrawer {
                                         githubToken: githubAuth.activeToken
                                     )
                                     guard workspace.rootURL == root else { return }
-                                    gitService.statusBanner = res.output
+                                    if res.exitCode == 0 { gitService.showGitSuccess(res.output) }
+                                    else { gitService.statusBanner = res.output }
                                     await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
                                 }
                             } else {
+                                if !staged.isEmpty {
+                                    gitService.statusBanner = preferences.tr("Hãy commit các tệp đã chọn trước khi đẩy.", "Commit selected files before pushing.")
+                                    return
+                                }
                                 if gitService.resolvedGitHubToken.isEmpty {
                                     gitService.statusBanner = preferences.tr(
                                         "Kết nối tài khoản GitHub để Push trực tiếp lên repository của bạn.",
@@ -358,9 +408,10 @@ extension LeftExplorerDrawer {
                                     defer { isRunningGitAction = false }
                                     guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
                                           workspace.rootURL == root else { return }
+                                    let usedDraft = gitService.aheadCount == 0
                                     let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg)
                                     guard ok, workspace.rootURL == root else { return }
-                                    if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    if usedDraft && commitMessageInput == msg {
                                         commitMessageInput = ""
                                     }
                                     selectedGitPaths.removeAll()
@@ -369,74 +420,13 @@ extension LeftExplorerDrawer {
                             }
                         } label: {
                             Label(L10n.tr("Đẩy lên", "Push"), systemImage: "arrow.up.to.line")
-                                .font(.system(size: 13, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(10)
+                                .ideActionCapsule(Color(hex: palette.accent), emphasized: false, fullWidth: true)
                         }
                         .buttonStyle(.plain)
                         .disabled(isGitActionLocked)
                         .opacity(isGitActionLocked ? 0.55 : 1.0)
                     }
 
-                    if gitService.lastPushRejectedNonFastForward && sshService.remoteDirectoryBound(to: workspace.rootURL) == nil {
-                        HStack(spacing: 6) {
-                            Button {
-                                guard !isGitActionLocked else { return }
-                                let root = workspace.rootURL
-                                isRunningGitAction = true
-                                Task {
-                                    defer { isRunningGitAction = false }
-                                    let ok = await gitService.pullFromGitHub(into: root, workspace: workspace)
-                                    if ok && workspace.rootURL == root {
-                                        workspace.reloadTree()
-                                        workspace.reloadOpenTabsFromDisk()
-                                        workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
-                                    }
-                                }
-                            } label: {
-                                Label(preferences.tr("Pull Trước", "Pull First"), systemImage: "icloud.and.arrow.down")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(Color.orange.opacity(0.22))
-                                    .foregroundColor(.orange)
-                                    .cornerRadius(5)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isGitActionLocked)
-                            .opacity(isGitActionLocked ? 0.55 : 1.0)
-
-                            Button {
-                                guard !isGitActionLocked else { return }
-                                let root = workspace.rootURL
-                                let msg = commitMessageInput
-                                isRunningGitAction = true
-                                Task {
-                                    defer { isRunningGitAction = false }
-                                    guard await workspace.saveAllTabsAsync(allowed: { !vaultService.isLocked }),
-                                          workspace.rootURL == root else { return }
-                                    let ok = await gitService.pushToGitHubREST(workspaceRoot: root, commitMessage: msg, force: true)
-                                    guard ok, workspace.rootURL == root else { return }
-                                    commitMessageInput = ""
-                                    selectedGitPaths.removeAll()
-                                    workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
-                                }
-                            } label: {
-                                Label(L10n.tr("Ép đẩy lên", "Force Push"), systemImage: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(Color.red.opacity(0.22))
-                                    .foregroundColor(.red)
-                                    .cornerRadius(5)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isGitActionLocked)
-                            .opacity(isGitActionLocked ? 0.55 : 1.0)
-                        }
-                    }
                 }
 
                 Divider().overlay(palette.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10))
