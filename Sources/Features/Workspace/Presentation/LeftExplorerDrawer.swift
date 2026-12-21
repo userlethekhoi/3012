@@ -53,6 +53,7 @@ public struct LeftExplorerDrawer: View {
     @State var commitMessageInput: String = ""
     @State var cloneRepoInput: String = ""
     @State var selectedGitDiffText: String? = nil
+    @State var confirmNativeGit = false
     @State var selectedGitPaths: Set<String> = []
     @State var remoteBranches: [String] = []
     @State var isLoadingBranches: Bool = false

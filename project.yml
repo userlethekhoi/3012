@@ -7,6 +7,9 @@ options:
   generateEmptyDirectories: true
 
 packages:
+  NativeGit:
+    url: https://github.com/ibrahimcetin/libgit2.git
+    revision: 52287b0914f300f916b58fec80e13d8dd8f6824f
   WorkspaceKit:
     path: Modules/WorkspaceKit
   IOSSystemRuntime:
@@ -86,8 +89,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "9.19.1"
-        CURRENT_PROJECT_VERSION: "64"
+        MARKETING_VERSION: "9.20.0"
+        CURRENT_PROJECT_VERSION: "65"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
@@ -179,6 +182,8 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     dependencies:
+      - package: NativeGit
+        product: libgit2
       - package: WorkspaceKit
       - package: IOSSystemRuntime
         product: IOSSystemRuntime

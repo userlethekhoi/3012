@@ -1248,7 +1248,7 @@ struct AIChatMessageRow: View {
                                 icon: "checkmark",
                                 tone: .solidPositive,
                                 theme: theme,
-                                height: 26,
+                                height: 32,
                                 isDisabled: isApplyingEdits
                             ) {
                                 appInteractions.lightHaptic()
@@ -1261,7 +1261,7 @@ struct AIChatMessageRow: View {
                                 icon: "xmark",
                                 tone: .destructive,
                                 theme: theme,
-                                height: 26,
+                                height: 32,
                                 isDisabled: isApplyingEdits
                             ) {
                                 onRejectAllEdits()
@@ -1709,7 +1709,7 @@ struct AIChatMessageRow: View {
                             icon: "checkmark",
                             tone: .solidPositive,
                             theme: theme,
-                            height: 26
+                            height: 32
                         ) {
                             appInteractions.lightHaptic()
                             onAcceptEdits([edit])
@@ -1720,7 +1720,7 @@ struct AIChatMessageRow: View {
                             icon: "xmark",
                             tone: .destructive,
                             theme: theme,
-                            height: 26
+                            height: 32
                         ) {
                             onRejectSingleEdit(edit.id)
                         }

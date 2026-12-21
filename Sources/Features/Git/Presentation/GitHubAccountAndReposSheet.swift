@@ -1087,7 +1087,7 @@ public struct GitHubAccountAndReposSheet: View {
                                 .font(.system(size: 12, weight: .semibold))
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(isLoadingCI || parseOwnerRepo(ciRepoInput) == nil)
                 }
 
@@ -1514,7 +1514,7 @@ public struct GitHubAccountAndReposSheet: View {
                                     }
                                     .font(.system(size: 11.5, weight: .semibold))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
 
                                 if validSafariHTTPURL(pr.htmlURL) != nil {
                                     Button {
@@ -1659,7 +1659,7 @@ public struct GitHubAccountAndReposSheet: View {
                                     .font(.system(size: 12, weight: .bold))
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .tint(.green)
                             .disabled(isSubmittingPROrIssue)
 
@@ -1691,7 +1691,7 @@ public struct GitHubAccountAndReposSheet: View {
                             .font(.system(size: 13, weight: .bold))
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .tint(.purple)
                         .disabled(isSubmittingPROrIssue)
                     }

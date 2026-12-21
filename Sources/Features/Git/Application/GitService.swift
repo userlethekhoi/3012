@@ -6,15 +6,36 @@ import ZIPFoundation
 
 @MainActor
 public final class GitService: ObservableObject {
+    @Published var nativeState: NativeGitState?
+    @Published var nativeRoot: URL?
     @Published public var changedFiles: [GitChangedFile] = []
     @Published public var commits: [GitCommitRecord] = []
     @Published public var currentBranch: String = "main"
     @Published public var remoteOriginURL: String = ""
-    @Published public var statusBanner: String = ""
+    @Published public var statusBanner: String = "" {
+        didSet {
+            bannerExpiry?.cancel()
+            bannerExpiry = nil
+            verifiedCommitURL = nil
+        }
+    }
+    @Published private(set) var verifiedCommitURL: URL?
+    private var bannerExpiry: Task<Void, Never>?
+
+    func showGitSuccess(_ message: String, commitURL: URL? = nil) {
+        statusBanner = message
+        verifiedCommitURL = commitURL
+        bannerExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.statusBanner = ""
+        }
+    }
+
     @Published public internal(set) var isBusy: Bool = false
     @Published public var aheadCount: Int = 0
     @Published public var behindCount: Int = 0
-    @Published public var lastPushRejectedNonFastForward: Bool = false
     @Published public var lastSyncedRemoteCommitSHA: String = ""
     @Published public internal(set) var lastSecretGuardFindings: [SecretFinding] = []
 
@@ -384,6 +405,12 @@ public final class GitService: ObservableObject {
             }
         }
 
+        if NativeGit.exists(workspaceRoot) {
+            _ = await performNative(.status, root: workspaceRoot)
+            return
+        }
+        nativeState = nil
+        nativeRoot = nil
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         let currentDisk = collectWorkspaceTextFiles(at: workspaceRoot)
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
@@ -491,6 +518,16 @@ public final class GitService: ObservableObject {
         selectedPaths: Set<String>? = nil,
         bypassSecretGuard: Bool = false
     ) async -> Bool {
+        if sshService?.remoteDirectoryBound(to: workspaceRoot) == nil && NativeGit.exists(workspaceRoot) {
+            guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  await performNative(.status, root: workspaceRoot) != nil, let state = nativeState else { return false }
+            let staged = Set(state.files.filter { $0.staged != nil }.map(\.path))
+            if let selectedPaths, !selectedPaths.isEmpty, staged != selectedPaths {
+                statusBanner = L10n.tr("Hãy commit các tệp đã chọn trước khi đẩy.", "Commit selected files before pushing.")
+                return false
+            }
+            return await performNative(.commit(message), root: workspaceRoot) != nil
+        }
         guard !isBusy else { return false }
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else {
@@ -553,7 +590,10 @@ public final class GitService: ObservableObject {
             }
             return [:]
         }()
-        let previousSnapshot = commits.first?.snapshotFiles ?? fallbackBaseline
+        let previousSnapshot = commits.first?.snapshotFiles ?? (lastSyncedRemoteCommitSHA.isEmpty ? [:] : fallbackBaseline)
+        let previousID = commits.first?.id
+        let branch = currentBranch
+        let origin = remoteOriginURL
 
         let snapshot: [String: String]
         var mergedDeletes = Set(pendingPushDeletePaths)
@@ -575,7 +615,6 @@ public final class GitService: ObservableObject {
             mergedDeletes.subtract(currentDisk.keys)
             snapshot = currentDisk
         }
-        pendingPushDeletePaths = Array(mergedDeletes).sorted()
 
         let shortSHA = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7))
         let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
@@ -612,6 +651,13 @@ public final class GitService: ObservableObject {
                 GitService.collectWorkspaceBinaryHashes(at: workspaceRoot, excludingTextPaths: snapshotKeys)
             }.value
         }
+        guard lastLoadedMetaWorkspacePath == WorkspaceManager.canonicalPath(workspaceRoot),
+              previousID == commits.first?.id, currentBranch == branch, remoteOriginURL == origin else { return false }
+        guard snapshot != previousSnapshot || binaryHashes != (commits.first?.snapshotBinaryHashes ?? [:]) else {
+            statusBanner = L10n.tr("Không có thay đổi để commit.", "No changes to commit.")
+            return false
+        }
+        pendingPushDeletePaths = Array(mergedDeletes).sorted()
         let record = GitCommitRecord(
             id: shortSHA,
             message: msg,
@@ -624,14 +670,15 @@ public final class GitService: ObservableObject {
         if commits.count > 30 {
             commits = Array(commits.prefix(30))
         }
-        if !remoteOriginURL.isEmpty {
-            aheadCount += 1
+        aheadCount += 1
+        guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else {
+            loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+            return false
         }
-        saveLocalRepoMeta(workspaceRoot: workspaceRoot)
         await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-        statusBanner = activeFilter != nil
+        showGitSuccess(activeFilter != nil
             ? "Committed [\(shortSHA)] (\(activeFilter?.count ?? 0) files): \(msg)"
-            : "Committed [\(shortSHA)]: \(msg)"
+            : "Committed [\(shortSHA)]: \(msg)")
         return true
     }
 

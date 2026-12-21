@@ -102,7 +102,7 @@ extension DevOpsCloudStudioSheet {
                             listRemoteSFTPDirectory(at: sftpPathInput)
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!sshService.isConnected || isLoadingSFTP)
                     }
 
@@ -161,7 +161,7 @@ extension DevOpsCloudStudioSheet {
                             Label(L10n.tr("Áp dụng chmod \(chmodPerms.octalString)", "Apply chmod {0}", values: ["\(chmodPerms.octalString)"]), systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!sshService.isConnected || isLoadingSFTP)
                     }
                 }

@@ -254,7 +254,7 @@ extension DevOpsCloudStudioSheet {
                                     .font(.system(size: 12, weight: .semibold))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!sshService.isConnected || isCheckingSSL)
                     }
 

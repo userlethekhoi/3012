@@ -61,7 +61,7 @@ extension DebugTestOpsSheet {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isRunningDebug || cachedActiveDebugPath == nil || !hasSSHMount)
 
                         Button {
@@ -202,7 +202,7 @@ extension DebugTestOpsSheet {
                                 Label(L10n.tr("Phân tích Snapshot", "Inspect Snapshot"), systemImage: "magnifyingglass")
                                     .font(.system(size: 12, weight: .semibold))
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(debugOfflinePasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 

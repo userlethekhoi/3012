@@ -100,7 +100,7 @@ extension EcosystemMarketplaceSheet {
                                     .font(.system(size: 12, weight: .bold))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isFetchingCatalog)
                     }
                     if !remoteCatalogItems.isEmpty {
@@ -189,7 +189,7 @@ extension EcosystemMarketplaceSheet {
                     Text(installButtonLabel(for: item.kind))
                         .font(.system(size: 11.5, weight: .bold))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .disabled(isInstallingItem && item.kind != .theme)
             }
 

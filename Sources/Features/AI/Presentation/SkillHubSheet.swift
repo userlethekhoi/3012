@@ -177,7 +177,7 @@ public struct SkillHubSheet: View {
                         statusBanner = preferences.tr("Đã cài \(pack.slashCommand) — gõ \(pack.slashCommand) trong khung Agent!", "Installed {0} — type {1} in Agent chat!", values: ["\(pack.slashCommand)", "\(pack.slashCommand)"])
                     }
                     .font(.caption.bold())
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                 }
             }
 

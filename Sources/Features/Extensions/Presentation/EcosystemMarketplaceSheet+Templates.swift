@@ -63,7 +63,7 @@ extension EcosystemMarketplaceSheet {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
 
                         Button(role: .destructive) {
                             clearSandboxToken()
@@ -177,7 +177,7 @@ extension EcosystemMarketplaceSheet {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isRunningSandboxOp)
                     }
                 }
@@ -265,7 +265,7 @@ extension EcosystemMarketplaceSheet {
                     }
                     .font(.system(size: 11.5, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
 
                 if let previewStr = session.previewURL,
                    ecosystemIsSafePublicHTTPSURL(previewStr),
@@ -342,7 +342,7 @@ extension EcosystemMarketplaceSheet {
                     }
                     .font(.system(size: 12.5, weight: .bold))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .disabled(isRunningSandboxOp)
             }
 

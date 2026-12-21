@@ -69,11 +69,8 @@ extension LeftExplorerDrawer {
                                 guard !vaultService.isLocked, !sshService.isConnecting else { return }
                                 Task { await sshService.connect(to: prof) }
                             }
-                            .font(.system(size: 13, weight: .bold))
+                            .buttonStyle(.bordered)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Color(hex: palette.foreground))
-                            .foregroundColor(Color(hex: palette.editorBackground))
-                            .cornerRadius(5)
                             .disabled(vaultService.isLocked || sshService.isConnecting)
                         }
                     }

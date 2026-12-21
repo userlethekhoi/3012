@@ -128,12 +128,19 @@ extension GitService {
             loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         }
         guard self.currentBranch != trimmed else { return }
+        guard !isBusy, aheadCount == 0, pendingPushDeletePaths.isEmpty else {
+            statusBanner = L10n.tr("Hãy hoàn tất Push trước khi chuyển nhánh hoặc đổi remote.", "Finish pushing before switching branches or remotes.")
+            return
+        }
+        statusBanner = ""
         self.currentBranch = trimmed
         self.lastSyncedRemoteCommitSHA = ""
         self.aheadCount = 0
         self.behindCount = 0
-        self.lastPushRejectedNonFastForward = false
-        self.saveLocalRepoMeta(workspaceRoot: workspaceRoot)
+        guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else {
+            loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+            return
+        }
         Task { @MainActor [weak self] () -> Void in
             guard let self else { return }
             await self.refreshRemoteDivergence(workspaceRoot: workspaceRoot)
@@ -146,12 +153,20 @@ extension GitService {
             loadLocalRepoMeta(workspaceRoot: workspaceRoot)
         }
         guard self.remoteOriginURL != trimmed else { return }
+        guard !isBusy, remoteOriginURL.isEmpty || (aheadCount == 0 && pendingPushDeletePaths.isEmpty) else {
+            statusBanner = L10n.tr("Hãy hoàn tất Push trước khi chuyển nhánh hoặc đổi remote.", "Finish pushing before switching branches or remotes.")
+            return
+        }
+        let firstLink = remoteOriginURL.isEmpty && !trimmed.isEmpty
+        statusBanner = ""
         self.remoteOriginURL = trimmed
         self.lastSyncedRemoteCommitSHA = ""
-        self.aheadCount = 0
+        if !firstLink { self.aheadCount = 0 }
         self.behindCount = 0
-        self.lastPushRejectedNonFastForward = false
-        self.saveLocalRepoMeta(workspaceRoot: workspaceRoot)
+        guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else {
+            loadLocalRepoMeta(workspaceRoot: workspaceRoot)
+            return
+        }
         if !trimmed.isEmpty {
             Task { @MainActor [weak self] () -> Void in
                 guard let self else { return }
@@ -163,6 +178,7 @@ extension GitService {
     func loadLocalRepoMeta(workspaceRoot: URL) {
         let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
         let isWorkspaceSwitch = (lastLoadedMetaWorkspacePath != canonRoot)
+        if isWorkspaceSwitch { statusBanner = "" }
         lastLoadedMetaWorkspacePath = canonRoot
 
         let metaURL = metaFileURL(for: workspaceRoot)
@@ -183,7 +199,6 @@ extension GitService {
             if isWorkspaceSwitch {
                 self.changedFiles = []
                 self.behindCount = 0
-                self.lastPushRejectedNonFastForward = false
             }
         } else {
             self.currentBranch = "main"
@@ -195,12 +210,12 @@ extension GitService {
             if isWorkspaceSwitch {
                 self.changedFiles = []
                 self.behindCount = 0
-                self.lastPushRejectedNonFastForward = false
             }
         }
     }
 
-    func saveLocalRepoMeta(workspaceRoot: URL) {
+    @discardableResult
+    func saveLocalRepoMeta(workspaceRoot: URL) -> Bool {
         let meta = StoredRepoMeta(
             branch: currentBranch,
             remoteURL: remoteOriginURL,
@@ -209,8 +224,13 @@ extension GitService {
             localAheadCount: aheadCount,
             pendingPushDeletePaths: pendingPushDeletePaths
         )
-        if let data = try? JSONEncoder().encode(meta) {
-            try? data.write(to: metaFileURL(for: workspaceRoot), options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(meta)
+            try data.write(to: metaFileURL(for: workspaceRoot), options: .atomic)
+            return true
+        } catch {
+            statusBanner = L10n.tr("Không lưu được trạng thái Git trên máy.", "Could not save local Git state.") + " " + error.localizedDescription
+            return false
         }
     }
 }

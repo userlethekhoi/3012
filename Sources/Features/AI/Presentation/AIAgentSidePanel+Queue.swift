@@ -41,19 +41,15 @@ extension AIAgentSidePanel {
                 applyEditsSafely(edits, messageID: messageID)
             } label: {
                 Text(preferences.tr("Áp dụng", "Apply"))
-                    .font(.subheadline.weight(.semibold)).multilineTextAlignment(.center)
-                    .padding(.horizontal, 12).frame(minHeight: 44)
-                    .foregroundColor(theme.canvas)
-                    .background(theme.textPrimary, in: RoundedRectangle(cornerRadius: 12))
+                    .ideActionCapsule(theme.accent, emphasized: true, compact: true)
             }
 
             Button {
                 guard !projectAgent.isApplying, !workspace.isApplyingAgentCheckpoint else { return }
                 aiService.rejectAllEdits(in: messageID)
             } label: {
-                Image(systemName: "xmark").font(.body)
-                    .frame(width: 44, height: 44).foregroundColor(theme.textSecondary)
-                    .contentShape(Rectangle())
+                Image(systemName: "xmark")
+                    .ideActionCapsule(theme.destructive, compact: true)
             }
             .accessibilityLabel(preferences.tr("Từ chối tất cả thay đổi", "Reject All Changes"))
         }
@@ -125,21 +121,16 @@ extension AIAgentSidePanel {
                     )
                 } label: {
                     Text(preferences.tr("Tiếp tục (+8)", "Continue (+8)"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(theme.accent)
-                        .clipShape(Capsule())
+                        .ideActionCapsule(theme.accent, emphasized: true, compact: true)
                 }
                 .buttonStyle(.plain)
                 Button {
                     onDeviceAgent.dismissRunCheckpoint()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.footnote.weight(.medium))
                         .foregroundColor(theme.textSecondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

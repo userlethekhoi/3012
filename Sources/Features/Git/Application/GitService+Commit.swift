@@ -14,9 +14,15 @@ extension GitService {
         pushAllWorkspaceFiles: Bool = false,
         bypassSecretGuard: Bool = false
     ) async -> Bool {
-        guard !isBusy else { return false }
+        if NativeGit.exists(workspaceRoot) {
+            guard !force else { return false }
+            return await performNative(.push, root: workspaceRoot) != nil
+        }
+        guard !isBusy else {
+            statusBanner = L10n.tr("Git đang bận.", "Git is busy.")
+            return false
+        }
         loadLocalRepoMeta(workspaceRoot: workspaceRoot)
-        lastPushRejectedNonFastForward = false
 
         let pat = resolvedGitHubToken
         guard !pat.isEmpty else {
@@ -28,6 +34,14 @@ extension GitService {
             return false
         }
 
+        let branch = currentBranch
+        let origin = remoteOriginURL
+        let base = lastSyncedRemoteCommitSHA
+        let root = WorkspaceManager.canonicalPath(workspaceRoot)
+        let unverified = L10n.tr("Chưa xác minh được Push. Hãy kiểm tra nhánh trên GitHub.", "Push not verified. Check the branch on GitHub.") + " · " + branch
+        func stillCurrent() -> Bool {
+            currentBranch == branch && remoteOriginURL == origin && lastLoadedMetaWorkspacePath == root && resolvedGitHubToken == pat
+        }
         isBusy = true
         statusBanner = L10n.tr("Đang đồng bộ nguyên tử lên \(owner)/\(repo) (\(currentBranch))...", "Pushing atomic commit to {0}/{1} ({2})...", values: ["\(owner)", "\(repo)", "\(currentBranch)"])
         defer { isBusy = false }
@@ -36,23 +50,59 @@ extension GitService {
             await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
         }
 
-        var upsertPaths: [String]
-        var deletePaths: [String]
-        if pushAllWorkspaceFiles {
-            upsertPaths = collectWorkspacePushableRelativePaths(at: workspaceRoot)
-            deletePaths = []
-        } else {
-            var upsertSet = Set(changedFiles.filter { $0.statusBadge != "D" }.map(\.relativePath))
-            var deleteSet = Set(changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath))
-            deleteSet.formUnion(pendingPushDeletePaths)
-
-            if aheadCount > 0 {
-                // User tapped "Commit All" before "Push": include committed workspace files alongside any new working-tree edits
-                upsertSet.formUnion(collectWorkspacePushableRelativePaths(at: workspaceRoot))
+        let pending = !pushAllWorkspaceFiles && aheadCount > 0 ? commits.first : nil
+        let message = pending?.message ?? commitMessage
+        let upsertPaths: [String]
+        let deletePaths: [String]
+        let snapshotFiles: [String: String]
+        let binaryHashes: [String: String]
+        if let pending {
+            // Only send the delta of local commits. Never fold unrelated edits into Push.
+            guard commits.indices.contains(aheadCount) || (base.isEmpty && aheadCount == commits.count && commits.count < 30) else {
+                statusBanner = unverified
+                return false
             }
-            deleteSet.subtract(upsertSet)
-            upsertPaths = Array(upsertSet).sorted()
-            deletePaths = Array(deleteSet).sorted()
+            let previous = commits.indices.contains(aheadCount) ? commits[aheadCount] : nil
+            snapshotFiles = pending.snapshotFiles
+            binaryHashes = pending.snapshotBinaryHashes ?? [:]
+            let text = snapshotFiles.keys.filter { snapshotFiles[$0] != previous?.snapshotFiles[$0] }
+            let binary = binaryHashes.keys.filter { binaryHashes[$0] != previous?.snapshotBinaryHashes?[$0] }
+            let paths = Set(text).union(binary)
+            upsertPaths = paths.sorted()
+            deletePaths = Set(pendingPushDeletePaths).subtracting(paths).sorted()
+        } else {
+            snapshotFiles = collectWorkspaceTextFiles(at: workspaceRoot)
+            let keys = Set(snapshotFiles.keys)
+            binaryHashes = await Task.detached(priority: .utility) {
+                GitService.collectWorkspaceBinaryHashes(at: workspaceRoot, excludingTextPaths: keys)
+            }.value
+            upsertPaths = pushAllWorkspaceFiles ? collectWorkspacePushableRelativePaths(at: workspaceRoot)
+                : changedFiles.filter { $0.statusBadge != "D" }.map(\.relativePath)
+            deletePaths = pushAllWorkspaceFiles ? [] : changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath)
+        }
+
+        let unsafeFile = L10n.tr("Không thể đẩy tệp này an toàn", "Cannot safely push this file")
+        for path in deletePaths {
+            var info = Darwin.stat()
+            guard WorkspaceManager.isSafeRelativeSyncPath(path),
+                  !GitSecretScanHelper.hasSymlinkInRelativeChain(path, under: workspaceRoot),
+                  Darwin.lstat(workspaceRoot.appendingPathComponent(path).path, &info) != 0,
+                  errno == ENOENT else {
+                statusBanner = unsafeFile + " · " + path
+                return false
+            }
+        }
+        func matchesSnapshot(_ data: Data, path: String) -> Bool {
+            if let text = snapshotFiles[path] { return data.elementsEqual(text.utf8) }
+            guard let expected = binaryHashes[path] else { return false }
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == expected
+        }
+        for path in upsertPaths {
+            let read = Self.readBoundedRegularWorkspaceFile(relativePath: path, workspaceRoot: workspaceRoot, maxBytes: 2_000_000)
+            guard let data = read.data, matchesSnapshot(data, path: path) else {
+                statusBanner = unsafeFile + " · " + path + (read.exceededLimit ? " (>2 MB)" : "")
+                return false
+            }
         }
 
         guard !upsertPaths.isEmpty || !deletePaths.isEmpty else {
@@ -79,31 +129,48 @@ extension GitService {
             lastSecretGuardFindings = []
         }
 
+        func finish(_ sha: String, uploaded: Int, deleted: Int) async -> Bool {
+            guard stillCurrent(), let url = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "ref", "heads", branch]) else {
+                statusBanner = unverified
+                return false
+            }
+            var request = makeGitHubRequest(url: url, pat: pat)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (data, response) = try? await performBoundedGitHubRequest(request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  GitPushReceipt.matches(data, branch: branch, sha: sha), stillCurrent() else {
+                statusBanner = unverified
+                return false
+            }
+            let saved = finalizeSuccessfulPush(commitSHA: sha, commitMessage: message, workspaceRoot: workspaceRoot,
+                                   owner: owner, repo: repo, uploadedCount: uploaded, deletedCount: deleted,
+                                   snapshotFiles: snapshotFiles, binaryHashes: binaryHashes)
+            await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
+            return saved
+        }
+
+        guard stillCurrent() else { statusBanner = unverified; return false }
         do {
             guard let (initialCommitSHA, bootstrappedFirstPath) = try await ensureRemoteBranchRefExists(
                 owner: owner,
                 repo: repo,
-                branch: currentBranch,
+                branch: branch,
                 bootstrapCandidates: upsertPaths,
                 workspaceRoot: workspaceRoot,
-                commitMessage: commitMessage,
-                pat: pat
+                commitMessage: message,
+                pat: pat,
+                matchesSnapshot: matchesSnapshot
             ) else {
                 return false
             }
 
+            guard stillCurrent() else { statusBanner = unverified; return false }
+            if !force && !base.isEmpty && base != initialCommitSHA {
+                statusBanner = L10n.tr("Remote đã thay đổi. Hãy kiểm tra nhánh trước khi đẩy.", "Remote changed. Review the branch before pushing.")
+                return false
+            }
             if let bootstrappedFirstPath, upsertPaths.count == 1 && deletePaths.isEmpty && upsertPaths[0] == bootstrappedFirstPath {
-                let ok = await finalizeSuccessfulPush(
-                    commitSHA: initialCommitSHA,
-                    commitMessage: commitMessage,
-                    workspaceRoot: workspaceRoot,
-                    owner: owner,
-                    repo: repo,
-                    uploadedCount: 1,
-                    deletedCount: 0
-                )
-                await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-                return ok
+                return await finish(initialCommitSHA, uploaded: 1, deleted: 0)
             }
 
             // 1. Read commit object -> base tree SHA
@@ -138,12 +205,18 @@ extension GitService {
                 return false
             }
 
+            guard remoteTreeJSON["truncated"] as? Bool == false else {
+                statusBanner = unverified
+                return false
+            }
+            var remoteModes = [String: String]()
             var remotePaths = Set<String>()
             var remoteBlobSHAs: [String: String] = [:]
             for node in remoteNodes {
                 guard (node["type"] as? String) == "blob",
                       let path = node["path"] as? String else { continue }
                 remotePaths.insert(path)
+                remoteModes[path] = node["mode"] as? String
                 if let sha = node["sha"] as? String {
                     remoteBlobSHAs[path] = sha
                 }
@@ -153,7 +226,6 @@ extension GitService {
             guard let blobsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "blobs"]) else { return false }
             var treeEntries: [[String: Any]] = []
             var uploadedCount = 0
-            var skippedLargeCount = 0
 
             for relPath in upsertPaths {
                 let readRes = Self.readBoundedRegularWorkspaceFile(
@@ -161,11 +233,12 @@ extension GitService {
                     workspaceRoot: workspaceRoot,
                     maxBytes: 2_000_000
                 )
-                if readRes.exceededLimit {
-                    skippedLargeCount += 1
-                    continue
+                let mode = remoteModes[relPath] ?? "100644"
+                guard let fileData = readRes.data, matchesSnapshot(fileData, path: relPath),
+                      ["100644", "100755"].contains(mode) else {
+                    statusBanner = unsafeFile + " · " + relPath
+                    return false
                 }
-                guard let fileData = readRes.data else { continue }
                 let localSHA1 = gitBlobSHA1(for: fileData)
                 if remoteBlobSHAs[relPath] == localSHA1 {
                     continue
@@ -191,7 +264,7 @@ extension GitService {
                 }
                 treeEntries.append([
                     "path": relPath,
-                    "mode": "100644",
+                    "mode": mode,
                     "type": "blob",
                     "sha": blobSHA
                 ])
@@ -211,33 +284,17 @@ extension GitService {
 
             if treeEntries.isEmpty {
                 if bootstrappedFirstPath != nil {
-                    let ok = await finalizeSuccessfulPush(
-                        commitSHA: initialCommitSHA,
-                        commitMessage: commitMessage,
-                        workspaceRoot: workspaceRoot,
-                        owner: owner,
-                        repo: repo,
-                        uploadedCount: 1,
-                        deletedCount: 0,
-                        skippedLargeCount: skippedLargeCount
-                    )
-                    await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-                    return ok
+                    return await finish(initialCommitSHA, uploaded: 1, deleted: 0)
                 }
-                if skippedLargeCount > 0 {
-                    statusBanner = L10n.tr(
-                        "Không thể Push qua GitHub REST API: \(skippedLargeCount) file thay đổi vượt quá giới hạn 2 MB. Hãy dùng Git SSH hoặc loại trừ file lớn.",
-                        "Cannot push via GitHub REST API: {0} changed file(s) exceed the 2 MiB REST push limit. Use SSH Git or exclude large files.", values: ["\(skippedLargeCount)"])
-                    return false
-                }
+                guard stillCurrent() else { statusBanner = unverified; return false }
                 aheadCount = 0
                 pendingPushDeletePaths = []
                 lastSyncedRemoteCommitSHA = initialCommitSHA
-                saveLocalRepoMeta(workspaceRoot: workspaceRoot)
+                guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else { return false }
                 await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-                statusBanner = L10n.tr(
+                showGitSuccess(L10n.tr(
                     "Code trên máy đã trùng khớp hoàn toàn với GitHub (\(owner)/\(repo)).",
-                    "Remote {0}/{1} is already up to date.", values: ["\(owner)", "\(repo)"])
+                    "Remote {0}/{1} is already up to date.", values: ["\(owner)", "\(repo)"]))
                 return true
             }
 
@@ -262,9 +319,9 @@ extension GitService {
 
             // 5. Create atomic commit
             guard let createCommitURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "commits"]) else { return false }
-            let finalMessage = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let finalMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Sync from 3012 Mobile IDE"
-                : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+                : message.trimmingCharacters(in: .whitespacesAndNewlines)
             var commitBody: [String: Any] = [
                 "message": finalMessage,
                 "tree": newTreeSHA,
@@ -291,7 +348,8 @@ extension GitService {
             }
 
             // 6. Fast-forward (or force) branch ref
-            let branchSegments = currentBranch.split(separator: "/").map(String.init)
+            guard stillCurrent() else { statusBanner = unverified; return false }
+            let branchSegments = branch.split(separator: "/").map(String.init)
             guard let patchRefURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "refs", "heads"] + branchSegments) else { return false }
             let patchBody: [String: Any] = [
                 "sha": newCommitSHA,
@@ -303,31 +361,16 @@ extension GitService {
 
             let (patchData, patchResp) = try await performBoundedGitHubRequest(patchReq)
             let patchHTTP = (patchResp as? HTTPURLResponse)?.statusCode ?? 0
-            if patchHTTP == 422 && !force {
-                lastPushRejectedNonFastForward = true
-                statusBanner = L10n.tr(
-                    "Push bị từ chối (Non-fast-forward): Remote có commit mới hơn. Hãy Pull trước hoặc bấm Force Push.",
-                    "Push rejected (non-fast-forward): remote has newer commits. Pull first or Force Push."
-                )
-                return false
-            }
             guard (200...299).contains(patchHTTP) else {
                 statusBanner = L10n.tr("Cập nhật nhánh thất bại: \(githubErrorMessage(from: patchData, statusCode: patchHTTP))", "Failed updating branch ref: {0}", values: ["\(githubErrorMessage(from: patchData, statusCode: patchHTTP))"])
                 return false
             }
 
-            let ok = await finalizeSuccessfulPush(
-                commitSHA: newCommitSHA,
-                commitMessage: finalMessage,
-                workspaceRoot: workspaceRoot,
-                owner: owner,
-                repo: repo,
-                uploadedCount: uploadedCount,
-                deletedCount: deletedCount,
-                skippedLargeCount: skippedLargeCount
-            )
-            await refreshStatus(workspaceRoot: workspaceRoot, sshService: nil)
-            return ok
+            guard GitPushReceipt.matches(patchData, branch: branch, sha: newCommitSHA) else {
+                statusBanner = unverified
+                return false
+            }
+            return await finish(newCommitSHA, uploaded: uploadedCount, deleted: deletedCount)
         } catch {
             statusBanner = L10n.tr("Lỗi Git Push: \(error.localizedDescription)", "Git Push error: {0}", values: ["\(error.localizedDescription)"])
             return false
@@ -342,17 +385,13 @@ extension GitService {
         repo: String,
         uploadedCount: Int,
         deletedCount: Int,
-        skippedLargeCount: Int = 0
-    ) async -> Bool {
+        snapshotFiles: [String: String],
+        binaryHashes: [String: String]
+    ) -> Bool {
         let finalMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Sync from 3012 Mobile IDE"
             : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
-        let snapshotFiles = collectWorkspaceTextFiles(at: workspaceRoot)
-        let textKeys = Set(snapshotFiles.keys)
-        let binaryHashes = await Task.detached(priority: .utility) {
-            GitService.collectWorkspaceBinaryHashes(at: workspaceRoot, excludingTextPaths: textKeys)
-        }.value
         let record = GitCommitRecord(
             id: String(commitSHA.prefix(7)),
             message: finalMsg,
@@ -369,16 +408,16 @@ extension GitService {
         aheadCount = 0
         behindCount = 0
         pendingPushDeletePaths = []
-        lastPushRejectedNonFastForward = false
-        saveLocalRepoMeta(workspaceRoot: workspaceRoot)
+        guard saveLocalRepoMeta(workspaceRoot: workspaceRoot) else {
+            statusBanner += " · GitHub \(currentBranch) @ \(commitSHA.prefix(7))"
+            return false
+        }
 
-        var summary = L10n.tr(
+        let summary = L10n.tr(
             "Đã Push 1 commit [\(String(commitSHA.prefix(7)))] (+\(uploadedCount) / -\(deletedCount) file) lên \(owner)/\(repo).",
             "Pushed atomic commit [{0}] (+{1} / -{2}) to {3}/{4}.", values: ["\(String(commitSHA.prefix(7)))", "\(uploadedCount)", "\(deletedCount)", "\(owner)", "\(repo)"])
-        if skippedLargeCount > 0 {
-            summary += L10n.tr(" (Bỏ qua \(skippedLargeCount) file >2MB)", " (Skipped {0} files >2MB)", values: ["\(skippedLargeCount)"])
-        }
-        statusBanner = summary
+        showGitSuccess(summary + " · " + currentBranch,
+                       commitURL: URL(string: "https://github.com/\(owner)/\(repo)/commit/\(commitSHA)"))
         return true
     }
 
@@ -389,7 +428,8 @@ extension GitService {
         bootstrapCandidates: [String],
         workspaceRoot: URL,
         commitMessage: String,
-        pat: String
+        pat: String,
+        matchesSnapshot: (Data, String) -> Bool
     ) async throws -> (commitSHA: String, bootstrappedPath: String?)? {
         let branchSegments = branch.split(separator: "/").map(String.init)
         guard let refURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "ref", "heads"] + branchSegments) else {
@@ -404,6 +444,10 @@ extension GitService {
             return (sha, nil)
         }
 
+        guard (refHTTP == 404 || refHTTP == 409), lastSyncedRemoteCommitSHA.isEmpty else {
+            statusBanner = githubErrorMessage(from: refData, statusCode: refHTTP)
+            return nil
+        }
         // Check if repo has a default branch we can branch from, OR is completely empty
         if let repoURL = githubAPIURL(pathSegments: ["repos", owner, repo]),
            let (repoData, repoResp) = try? await performBoundedGitHubRequest(makeGitHubRequest(url: repoURL, pat: pat)),
@@ -447,7 +491,7 @@ extension GitService {
                     skippedLargeBootstrapCount += 1
                     continue
                 }
-                guard let candidateData = candidateRead.data,
+                guard let candidateData = candidateRead.data, matchesSnapshot(candidateData, candidatePath),
                       let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + candidatePath.split(separator: "/").map(String.init)) else {
                     continue
                 }

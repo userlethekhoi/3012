@@ -95,7 +95,7 @@ extension EcosystemMarketplaceSheet {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
 
                         Button(role: .destructive) {
                             clearGatewayKey()
@@ -147,7 +147,7 @@ extension EcosystemMarketplaceSheet {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                     }
                 }
                 .padding(14)

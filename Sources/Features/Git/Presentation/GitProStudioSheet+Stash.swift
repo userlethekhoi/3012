@@ -70,7 +70,7 @@ extension GitProStudioSheet {
                             Text(L10n.tr("Đẩy lên", "Push"))
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!isSSHMounted || isRunningStashAction)
                     }
 
@@ -142,7 +142,7 @@ extension GitProStudioSheet {
                                     Label(L10n.tr("Lấy ra", "Pop"), systemImage: "arrow.uturn.backward")
                                         .font(.system(size: 11.5, weight: .semibold))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(isRunningStashAction)
 
@@ -390,7 +390,7 @@ extension GitProStudioSheet {
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(selectedIgnorePresets.isEmpty || cachedGitIgnoreAddedCount == 0 || isWritingGitIgnore)
                 }
             }

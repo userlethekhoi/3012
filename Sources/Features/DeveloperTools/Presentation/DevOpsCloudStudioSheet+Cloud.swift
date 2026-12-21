@@ -118,7 +118,7 @@ extension DevOpsCloudStudioSheet {
                             Label(L10n.tr("Trigger Deploy", "Trigger Deploy"), systemImage: "icloud.and.arrow.up")
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isRunningCloud)
                     }
                 }

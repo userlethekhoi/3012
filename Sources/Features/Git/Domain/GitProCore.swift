@@ -37,6 +37,17 @@ public struct GitGraphCommit: Identifiable, Equatable, Sendable {
     }
 }
 
+enum GitPushReceipt {
+    static func matches(_ data: Data, branch: String, sha: String) -> Bool {
+        guard sha.utf8.count == 40, sha.allSatisfy({ $0.isHexDigit }),
+              let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              response["ref"] as? String == "refs/heads/" + branch,
+              let object = response["object"] as? [String: Any],
+              object["type"] as? String == "commit" else { return false }
+        return object["sha"] as? String == sha
+    }
+}
+
 public enum GitGraphCore {
     public static func isValidCommitSHA(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

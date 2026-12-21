@@ -181,100 +181,54 @@ extension AIAgentSidePanel {
         let web = ["html", "htm", "css", "vue", "jsx", "tsx"].contains((safeActiveRel as NSString?)?.pathExtension.lowercased() ?? "")
         let order = web ? ["preview-ui", "fix-bugs", "explain"] : ["explain", "fix-bugs", "write-tests"]
         let sorted = chips.sorted { (order.firstIndex(of: $0.id) ?? 9) < (order.firstIndex(of: $1.id) ?? 9) }
-        let visible = expandedStarters ? sorted : Array(sorted.prefix(4))
-        let columns = starterTypeSize.isAccessibilitySize
-            ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum: 136), spacing: 12)]
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                starterHero(theme, path: safeActiveRel)
-                LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(visible) { chip in
-                        Button {
-                            appInteractions.lightHaptic()
-                            chip.action()
-                        } label: {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    if chip.id == "preview-ui" && isCapturingEmptyStatePreview {
-                                        ProgressView().frame(width: 32, height: 32)
-                                    } else {
-                                        Image(systemName: chip.icon)
-                                            .font(.headline)
-                                            .foregroundColor(theme.accent)
-                                            .frame(width: 32, height: 32)
-                                            .background(theme.accent.opacity(0.13), in: Circle())
-                                    }
-                                    Spacer()
-                                    Image(systemName: "arrow.up.left")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundColor(theme.textSecondary)
-                                }
-                                .accessibilityHidden(true)
-                                Text(chip.title)
-                                    .font(.callout.weight(.semibold))
-                                    .multilineTextAlignment(.leading)
-                                    .foregroundColor(theme.textPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
+        return GeometryReader { bounds in
+            ScrollView {
+                VStack(spacing: 16) {
+                    IDECodeMarkVector(size: 40, showTileBackground: false)
+                        .accessibilityHidden(true)
+                    Text(preferences.tr("Bạn muốn làm gì?", "What would you like to do?"))
+                        .font(.title2.weight(.medium))
+                        .foregroundColor(theme.textPrimary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Menu {
+                        ForEach(sorted) { chip in
+                            Button {
+                                appInteractions.lightHaptic()
+                                chip.action()
+                            } label: {
+                                Label(chip.title, systemImage: chip.icon)
                             }
-                            .padding(14)
-                            .frame(maxWidth: .infinity, minHeight: 106, alignment: .topLeading)
-                            .background(theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(theme.borderStrong))
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy || isCapturingEmptyStatePreview || isSubmittingPrompt)
-                    }
-                }
-                if sorted.count > 4 {
-                    Button {
-                        withAnimation(reduceAgentMotion ? nil : .easeInOut(duration: 0.18)) { expandedStarters.toggle() }
                     } label: {
-                        Label(expandedStarters
-                            ? L10n.tr("Thu gọn", "Show less", zh: "收起", ja: "折りたたむ", ko: "접기", ru: "Свернуть", es: "Ver menos")
-                            : L10n.tr("Tác vụ khác", "More actions", zh: "更多操作", ja: "その他の操作", ko: "더 보기", ru: "Другие действия", es: "Más acciones"),
-                              systemImage: expandedStarters ? "chevron.up" : "chevron.down")
-                            .font(.callout.weight(.semibold)).foregroundColor(theme.accent)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                        HStack(spacing: 7) {
+                            if isCapturingEmptyStatePreview {
+                                ProgressView()
+                            } else {
+                                Text(preferences.tr("Tác vụ", "Actions"))
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 38)
+                        .background(theme.surface, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .disabled(isBusy || isCapturingEmptyStatePreview || isSubmittingPrompt)
+                    .accessibilityHint(preferences.tr("Chọn tác vụ để soạn nháp", "Choose a task to prepare a draft"))
+                    .accessibilityIdentifier("agent.starter.9.19.1")
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: bounds.size.height)
             }
-            .frame(maxWidth: 500)
-            .padding(.horizontal, 14).padding(.vertical, 22)
-            .frame(maxWidth: .infinity)
+            .compatibleInteractiveKeyboardDismiss()
+            .studioTapToDismissKeyboard()
         }
-        .compatibleInteractiveKeyboardDismiss()
-        .studioTapToDismissKeyboard()
-    }
-
-    private func starterHero(_ theme: StudioAIChatTheme, path: String?) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 9) {
-                IDECodeMarkVector(size: 28, showTileBackground: false).accessibilityHidden(true)
-                Text(verbatim: "3012 Agent").font(.headline).foregroundColor(theme.accent)
-            }
-            Text(preferences.tr("Bạn muốn làm gì?", "What would you like to do?"))
-                .font(.title.bold()).foregroundColor(theme.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(L10n.tr("Chọn tác vụ để soạn yêu cầu trước khi gửi.", "Choose a task to draft a request before sending."))
-                .font(.subheadline).foregroundColor(theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let path {
-                Label((path as NSString).lastPathComponent, systemImage: "doc.text")
-                    .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .foregroundColor(theme.textPrimary)
-                    .background(theme.elevatedChip, in: Capsule())
-                    .accessibilityLabel(Text(verbatim: path))
-            }
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LinearGradient(colors: [theme.accent.opacity(0.16), theme.surface],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing))
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(theme.accent.opacity(0.28)))
-        .accessibilityIdentifier("agent.starter.9.19.1")
     }
 
     private func triggerEmptyStatePreviewFix() {

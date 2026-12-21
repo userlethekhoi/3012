@@ -29,9 +29,7 @@ public struct AIAgentSidePanel: View {
     // UI & cached state (NEVER observes streamState, quotaTracker, or mid-run onDeviceAgent updates!)
     @Environment(\.accessibilityReduceMotion) var reduceAgentMotion
     @State var showAgentModels = false
-    @Environment(\.dynamicTypeSize) var starterTypeSize
     @State var starterDraft: AgentStarterDraft?
-    @State var expandedStarters = false
     @State var showHistoryDrawer: Bool = false
     @State var editDraftText: String? = nil
     @State var editDraftImages: [AIAttachmentImage]? = nil

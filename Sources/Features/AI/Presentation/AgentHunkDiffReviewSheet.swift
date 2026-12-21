@@ -324,13 +324,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     tr("Duyệt tất cả Hunk", "Accept All Hunks"),
                     systemImage: "checkmark.circle.fill"
                 )
-                .font(.subheadline.weight(.semibold))
-                .multilineTextAlignment(.center)
-                .padding(5)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color.green.opacity(0.20))
-                .foregroundColor(.green)
-                .cornerRadius(7)
+                .ideActionCapsule(.green, compact: true, fullWidth: true)
             }
             .buttonStyle(.plain)
             .disabled(hunks.isEmpty)
@@ -342,13 +336,7 @@ public struct AgentHunkDiffReviewSheet: View {
                     tr("Từ chối tất cả Hunk", "Reject All Hunks"),
                     systemImage: "xmark.circle.fill"
                 )
-                .font(.subheadline.weight(.semibold))
-                .multilineTextAlignment(.center)
-                .padding(5)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color.red.opacity(0.18))
-                .foregroundColor(.red)
-                .cornerRadius(7)
+                .ideActionCapsule(.red, compact: true, fullWidth: true)
             }
             .buttonStyle(.plain)
             .disabled(hunks.isEmpty)
@@ -501,15 +489,9 @@ public struct AgentHunkDiffReviewSheet: View {
                 } label: {
                     Label(
                         tr("Duyệt Hunk", "Accept Hunk"),
-                        systemImage: "checkmark.circle.fill"
+                        systemImage: isAccepted ? "checkmark.circle.fill" : "checkmark.circle"
                     )
-                    .font(.subheadline.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .padding(5)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(isAccepted ? Color.green : Color.green.opacity(0.16))
-                    .foregroundColor(isAccepted ? .white : .green)
-                    .cornerRadius(6)
+                    .ideActionCapsule(.green, compact: true, fullWidth: true, selected: isAccepted)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isAccepted ? .isSelected : [])
@@ -519,15 +501,9 @@ public struct AgentHunkDiffReviewSheet: View {
                 } label: {
                     Label(
                         tr("Từ chối Hunk", "Reject Hunk"),
-                        systemImage: "xmark.circle.fill"
+                        systemImage: isRejected ? "xmark.circle.fill" : "xmark.circle"
                     )
-                    .font(.subheadline.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .padding(5)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(isRejected ? Color.red : Color.red.opacity(0.16))
-                    .foregroundColor(isRejected ? .white : .red)
-                    .cornerRadius(6)
+                    .ideActionCapsule(.red, compact: true, fullWidth: true, selected: isRejected)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isRejected ? .isSelected : [])
@@ -594,14 +570,10 @@ public struct AgentHunkDiffReviewSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.footnote.weight(.medium))
                     Text(tr("Áp dụng phần đã chọn", "Apply Selected Hunks") + " (\(totalAcceptedHunkCount))")
-                    .font(.system(size: 13, weight: .bold))
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(canApply ? Color(hex: palette.accent) : Color.secondary.opacity(0.22))
-                .foregroundColor(canApply ? .white : .secondary)
-                .cornerRadius(9)
+                .ideActionCapsule(canApply ? Color(hex: palette.accent) : .secondary, emphasized: canApply)
             }
             .buttonStyle(.plain)
             .disabled(!canApply)

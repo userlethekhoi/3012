@@ -67,7 +67,7 @@ extension DevOpsCloudStudioSheet {
                             Label("Compose Up", systemImage: "play.fill")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(!sshService.isConnected || isLoadingDocker)
 
                         Button {
@@ -260,7 +260,7 @@ extension DevOpsCloudStudioSheet {
                         Label(L10n.tr("Bắt đầu", "Start"), systemImage: "play.fill")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(isLoadingDocker)
                 }
 

@@ -136,7 +136,7 @@ extension GitProStudioSheet {
                         }
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(
                         !githubAuth.isSignedIn
                             || collabService.isPublishingGist
@@ -265,7 +265,7 @@ extension GitProStudioSheet {
                                         Label(preferences.tr("Mở & Nhập vào Workspace", "Inspect & Import"), systemImage: "square.and.arrow.down")
                                             .font(.system(size: 11.5, weight: .semibold))
                                     }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.bordered)
                                     .controlSize(.small)
                                     .disabled(collabService.isLoadingGistDetail)
                                 }
@@ -293,9 +293,9 @@ extension GitProStudioSheet {
                                                     Label(preferences.tr("Nhập tệp", "Import File"), systemImage: "square.and.arrow.down")
                                                         .font(.system(size: 11, weight: .semibold))
                                                 }
-                                                .buttonStyle(.borderedProminent)
+                                                .buttonStyle(.bordered)
                                                 .tint(.green)
-                                                .controlSize(.mini)
+                                                .controlSize(.small)
                                                 .disabled(isImportingGistFile || file.isTruncated)
                                             }
                                             if file.isTruncated {

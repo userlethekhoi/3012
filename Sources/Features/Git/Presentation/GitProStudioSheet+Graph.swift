@@ -8,15 +8,16 @@ extension GitProStudioSheet {
 
     @ViewBuilder
     func commitGraphTab(palette: IDEColorPalette) -> some View {
+        let native = !isSSHMounted && NativeGit.exists(workspace.rootURL)
         let commits = collabService.graphCommits
         let railMeta = computeGraphRailMetadata(for: commits)
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: isSSHMounted && !collabService.isUsingLocalFallbackGraph ? "arrow.triangle.branch" : "clock.arrow.circlepath")
-                    .foregroundColor(isSSHMounted && !collabService.isUsingLocalFallbackGraph ? .blue : .orange)
+                Image(systemName: (native || isSSHMounted) && !collabService.isUsingLocalFallbackGraph ? "arrow.triangle.branch" : "clock.arrow.circlepath")
+                    .foregroundColor((native || isSSHMounted) && !collabService.isUsingLocalFallbackGraph ? .blue : .orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isSSHMounted && !collabService.isUsingLocalFallbackGraph
+                    Text(native ? "Git Native" : isSSHMounted && !collabService.isUsingLocalFallbackGraph
                          ? preferences.tr("Đồ thị Git SSH (Topo-Order)", "SSH Git Commit Graph (Topo-Order)")
                          : preferences.tr("Lịch sử Snapshot cục bộ (Fallback)", "Local Snapshot Graph (Fallback)"))
                         .font(.system(size: 13, weight: .semibold))
@@ -25,7 +26,7 @@ extension GitProStudioSheet {
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
-                    } else {
+                    } else if !native {
                         Text(preferences.tr("Mount SSH VPS để xem nhánh, diff, cherry-pick và revert.", "Mount an SSH VPS workspace for branch graph, diffs, cherry-pick & revert."))
                             .font(.caption2)
                             .foregroundColor(.secondary)
@@ -266,9 +267,9 @@ extension GitProStudioSheet {
                     Label(preferences.tr("Xem Diff", "View Diff"), systemImage: "doc.text.magnifyingglass")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!canMutateRemote || isLoadingCommitDiff)
+                .disabled((!canMutateRemote && !NativeGit.exists(workspace.rootURL)) || isLoadingCommitDiff)
 
                 Button {
                     activeAlert = .commitMutation(PendingCommitMutation(

@@ -101,7 +101,7 @@ struct ConnectionsHubSheet: View {
                                         onOpenPCSync()
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                             }
                         }
 

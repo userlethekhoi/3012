@@ -63,7 +63,7 @@ extension DebugTestOpsSheet {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .disabled(isRunningTests || rerunningTestID != nil || !hasSSHMount)
 
                         Button {
@@ -115,7 +115,7 @@ extension DebugTestOpsSheet {
                             Label(L10n.tr("Phân tích Kết quả & LCOV", "Parse Output & LCOV"), systemImage: "magnifyingglass")
                                 .font(.system(size: 12, weight: .semibold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(
                             testOfflineOutputPaste.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

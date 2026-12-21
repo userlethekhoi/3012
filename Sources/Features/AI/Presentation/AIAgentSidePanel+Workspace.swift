@@ -30,10 +30,6 @@ extension AIAgentSidePanel {
                 }
             )
 
-            Rectangle()
-                .fill(theme.border)
-                .frame(height: 0.5)
-
             if !aiService.hasActiveUserMessages {
                 emptyCanvasView(theme: theme)
             } else {
@@ -142,6 +138,15 @@ extension AIAgentSidePanel {
             )
             .padding(.top, 5)
         }
-        .background(theme.canvas)
+        .background {
+            theme.canvas
+                .overlay {
+                    if !aiService.hasActiveUserMessages {
+                        LinearGradient(colors: [.clear, theme.accent.opacity(theme.isDark ? 0.10 : 0.05)],
+                                       startPoint: .center, endPoint: .bottom)
+                        .allowsHitTesting(false)
+                    }
+                }
+        }
     }
 }

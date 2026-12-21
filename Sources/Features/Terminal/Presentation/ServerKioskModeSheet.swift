@@ -166,7 +166,7 @@ public struct ServerKioskModeSheet: View {
                             liveServer.isShareLinkEnabled = true
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .tint(liveServer.isRunning ? .red : .green)
                 }
 
@@ -246,7 +246,7 @@ public struct ServerKioskModeSheet: View {
                     .font(.system(size: 13, weight: .bold))
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .tint(.indigo)
             }
         }
@@ -269,7 +269,7 @@ public struct ServerKioskModeSheet: View {
                         }
                         .font(.system(size: 13, weight: .bold))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(webhookEndpointURL)
@@ -420,7 +420,7 @@ public struct ServerKioskModeSheet: View {
                     .font(.system(size: 13, weight: .bold))
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
             }
         }
     }

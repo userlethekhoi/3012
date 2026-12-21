@@ -587,7 +587,7 @@ extension OnDeviceAgentService {
                 }
                 selectedSet = Set(items)
             }
-            await gitService.commitAll(
+            let didCommit = await gitService.commitAll(
                 message: msg,
                 workspaceRoot: workspace.rootURL,
                 sshService: sshService,
@@ -595,7 +595,7 @@ extension OnDeviceAgentService {
             )
             let banner = gitService.statusBanner
             let blocked = !gitService.lastSecretGuardFindings.isEmpty
-            return (!blocked, banner.isEmpty ? "Commit completed." : banner, [])
+            return (didCommit && !blocked, banner.isEmpty ? (didCommit ? "Commit completed." : "Commit failed.") : banner, [])
 
         case .webFetchDocs:
             let rawURL = (invocation.arguments["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

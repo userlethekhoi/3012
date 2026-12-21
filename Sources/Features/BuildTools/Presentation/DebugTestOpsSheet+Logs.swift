@@ -68,7 +68,7 @@ extension DebugTestOpsSheet {
                                             .font(.system(size: 12, weight: .semibold))
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(!canFetchRemote || isFetchingLogs)
 
@@ -98,7 +98,7 @@ extension DebugTestOpsSheet {
                                 Label(L10n.tr("Phân tích Log", "Parse Logs"), systemImage: "magnifyingglass")
                                     .font(.system(size: 12, weight: .semibold))
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(logOfflinePasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }

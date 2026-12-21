@@ -133,7 +133,7 @@ extension EcosystemMarketplaceSheet {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                         }
                     } else {
                         Text(L10n.tr("Đang chuẩn bị ảnh thẻ...", "Preparing showcase card image..."))
@@ -162,7 +162,7 @@ extension EcosystemMarketplaceSheet {
                             }
                             .font(.system(size: 11.5, weight: .bold))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                     }
 
                     Picker(L10n.tr("Kiểu", "Style"), selection: $selectedShowcaseStyle) {
