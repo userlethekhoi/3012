@@ -90,19 +90,19 @@ public enum AgentToolSchemaBuilder {
             )
         case .readFile:
             return (
-                "Read numbered lines from a UTF-8 text file in the workspace (includes unsaved live editor buffers).",
+                "Live numbered UTF-8 lines. First page may add snippets. Continue via start_line. Reuse identical reads.",
                 schema(
                     properties: [
                         "path": strProp("Workspace-relative file path."),
-                        "start_line": intProp("1-based start line number (default 1)."),
-                        "end_line": intProp("1-based end line number (max 250 lines per read).")
+                        "start_line": intProp("First line (default 1)."),
+                        "end_line": intProp("Last line (1-based, max 250).")
                     ],
                     required: ["path"]
                 )
             )
         case .readMultipleFiles:
             return (
-                "Read up to 5 workspace files in one call (supports 'path:start-end' line ranges).",
+                "Read up to 5 workspace files in one call (supports 'path:start-end' line ranges). Resubmit omitted paths on page limits.",
                 schema(
                     properties: [
                         "paths": [
@@ -117,16 +117,16 @@ public enum AgentToolSchemaBuilder {
             )
         case .searchCode:
             return (
-                "Search text or regex across workspace files with optional directory/glob filter and surrounding context lines.",
+                "Search workspace substring or regex. Flags default false, context_lines 0-3 (default 0), max_matches default 60.",
                 schema(
                     properties: [
-                        "query": strProp("Substring or regex pattern to search for."),
-                        "regex": boolProp("Set true to evaluate 'query' as a regular expression (default false)."),
-                        "directory": strProp("Optional subdirectory prefix to scope search."),
-                        "glob": strProp("Optional glob filter (e.g. '*.swift', 'Sources/**/*.ts')."),
-                        "case_sensitive": boolProp("Case-sensitive match (default false)."),
-                        "context_lines": intProp("Context lines around each match (0-3, default 0)."),
-                        "max_matches": intProp("Max matches to return (default 60).")
+                        "query": ["type": "string"],
+                        "regex": ["type": "boolean"],
+                        "directory": ["type": "string"],
+                        "glob": ["type": "string"],
+                        "case_sensitive": ["type": "boolean"],
+                        "context_lines": ["type": "integer"],
+                        "max_matches": ["type": "integer"]
                     ],
                     required: ["query"]
                 )
@@ -261,10 +261,10 @@ public enum AgentToolSchemaBuilder {
             )
         case .patchFile:
             return (
-                "Apply surgical SEARCH/REPLACE patch blocks (<<<<<<< SEARCH / ======= / >>>>>>> REPLACE) to an existing file with automatic Checkpoint.",
+                "Patch existing file with automatic checkpoint. Reuse returned applied lines instead of rereading unless stale or incomplete.",
                 schema(
                     properties: [
-                        "path": strProp("Workspace-relative path of the existing file."),
+                        "path": strProp("File the user wants changed, never the reference file. If direction is unclear, ask before editing."),
                         "patch": strProp("One or more <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.")
                     ],
                     required: ["path", "patch"]
@@ -406,10 +406,10 @@ public enum AgentToolSchemaBuilder {
             )
         case .runTests:
             return (
-                "Run workspace automated tests via local QuickJS/SQLite file or connected SSH VPS (auto-detects test command if omitted).",
+                "Local .js/.sql tests by relative path or SSH VPS suite (auto command). Report concise results including failures and requested details.",
                 schema(properties: [
-                    "command": strProp("Optional test command override (e.g. 'pytest -q', 'npm test', 'swift test')."),
-                    "path": strProp("Optional workspace-relative local .js or .sql test file path.")
+                    "command": ["type": "string"],
+                    "path": ["type": "string"]
                 ])
             )
         case .runProjectTests:

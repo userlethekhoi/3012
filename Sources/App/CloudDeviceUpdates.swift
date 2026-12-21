@@ -143,6 +143,7 @@ struct ReleasePreferences: View {
     @ObservedObject private var device = CloudDeviceUpdates.shared
     @AppStorage("3012.beta") private var beta = false
     @AppStorage("3012.reportHealth") private var metrics = false
+    @AppStorage("3012.releaseBanner") private var releaseBanner = true
     @AppStorage("3012.releasePush") private var push = false
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -161,14 +162,22 @@ struct ReleasePreferences: View {
                     }
                 }
             Divider()
-            Toggle(L10n.tr("Thông báo bản mới", "Release notifications"), isOn: Binding(get: { push }, set: { enabled in
+            Toggle(L10n.tr("Thông báo bản mới trong app", "In-app release alerts"), isOn: $releaseBanner)
+                .frame(minHeight: 44)
+            Text(L10n.tr("Tắt để ẩn lời nhắc trong trình soạn thảo. Cập nhật bắt buộc vẫn hiển thị.", "Turn off to hide editor reminders. Required updates still appear."))
+                .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Toggle(L10n.tr("Thông báo đẩy qua iOS", "iOS push notifications"), isOn: Binding(get: { push }, set: { enabled in
                 if enabled { Task { await device.requestPush() } }
                 else { push = false; device.activate() }
             }))
                 .frame(minHeight: 44)
                 .disabled(!device.pushReady && !push)
             if !device.pushReady || device.unavailable {
-                Text(L10n.tr("Chưa thể nhận thông báo đẩy. Bạn vẫn có thể kiểm tra trong app.", "Push unavailable. In-app checks still work."))
+                Text(!device.pushReady
+                     ? L10n.tr("3012 Cloud chưa hỗ trợ thông báo đẩy cho bản cài này.", "3012 Cloud push is unavailable for this installation.")
+                     : L10n.tr("Đăng ký thất bại. Kiểm tra quyền thông báo iOS và chữ ký ứng dụng.", "Registration failed. Check iOS notification permissions and app signing."))
                     .font(.caption).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

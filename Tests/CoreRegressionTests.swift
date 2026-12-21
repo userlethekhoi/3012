@@ -75,6 +75,7 @@ enum CoreRegressionTests {
         let dupes = ["a.js", "A.js"].map { CloudHubFile(path: $0, content: "x") }
         precondition((try? CloudHubFile.validate(dupes)) == nil)
         testV917AIAgentSuperchargeRegressions()
+        try testAgentBatchFeedback()
         testLocalUnixTerminalCoreRegressions()
         #if os(Linux)
         try testLinuxRunner()

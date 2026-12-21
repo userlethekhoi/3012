@@ -86,8 +86,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "9.18.0"
-        CURRENT_PROJECT_VERSION: "62"
+        MARKETING_VERSION: "9.19.0"
+        CURRENT_PROJECT_VERSION: "63"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]
@@ -103,6 +103,13 @@ targets:
         CODE_SIGN_IDENTITY: ""
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGNING_ALLOWED: NO
+      configs:
+        Release:
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+          DEAD_CODE_STRIPPING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: all
+          DEPLOYMENT_POSTPROCESSING: YES
     info:
       path: Config/Info.plist
       properties:

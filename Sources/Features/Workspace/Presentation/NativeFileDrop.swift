@@ -87,17 +87,16 @@ struct DropOffer {
             // Providers can vanish when the source app or iCloud transfer is interrupted.
             DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+90) { output.finish() }
             if let folderType {
-                let progress = item.loadInPlaceFileRepresentation(forTypeIdentifier:folderType) { url,_,error in
-                    if error == nil, let url, url.isFileURL, let copy = try? Self.folderCopy(url,name:name) {
+                // Prefer a temporary copy; use in-place access only if unavailable.
+                let progress = item.loadFileRepresentation(forTypeIdentifier:folderType) { temporary, failure in
+                    if failure == nil, let temporary, let copy = try? DropCopy(url:temporary,suggested:name,folderOnly:true) {
                         output.yield(copy)
                         output.finish()
                         return
                     }
-                    // Files may deny in-place access but supply a readable temporary directory.
-                    item.loadFileRepresentation(forTypeIdentifier:folderType) { temporary, failure in
+                    item.loadInPlaceFileRepresentation(forTypeIdentifier:folderType) { url, _, error in
                         defer { output.finish() }
-                        guard failure == nil, let temporary,
-                              let copy = try? DropCopy(url:temporary,suggested:name,folderOnly:true) else { return }
+                        guard error == nil, let url, url.isFileURL, let copy = try? Self.folderCopy(url,name:name) else { return }
                         output.yield(copy)
                     }
                 }

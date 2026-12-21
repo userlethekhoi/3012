@@ -11,6 +11,7 @@ extension OnDeviceAgentService {
     func runTool(
         _ invocation: AgentToolInvocation,
         runID: UUID,
+        lookupKey: String? = nil,
         workspace: WorkspaceManager,
         runner: CodeRunnerService,
         projectAgent: ProjectAgentService,
@@ -66,7 +67,8 @@ extension OnDeviceAgentService {
                 return (false, "Invalid or restricted file path.", [])
             }
             let start = Int(invocation.arguments["start_line"] ?? "") ?? 1
-            let result = await readAgentWindow(target, workspace, start, Int(invocation.arguments["end_line"] ?? ""), 200)
+            let result = await readAgentWindow(target, workspace, start, Int(invocation.arguments["end_line"] ?? ""), 200,
+                                               lookup: invocation.arguments["start_line"] == nil ? lookupKey : nil)
             return (result.0, result.1, [])
 
         case .searchCode:
@@ -176,10 +178,10 @@ extension OnDeviceAgentService {
 
         case .patchFile:
             guard let rawPath = invocation.arguments["path"], let target = resolveSafeFile(rawPath, workspace: workspace) else {
-                return (false, "Invalid or restricted file path.", [])
+                return (false, AgentEditFeedback.blocked, [])
             }
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
-                return (false, "Cannot edit read-only large file: \(target.rel)", [])
+                return (false, AgentEditFeedback.readOnly, [])
             }
             guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before patching \(target.rel).", [])
@@ -200,7 +202,8 @@ extension OnDeviceAgentService {
                 do {
                     try await projectAgent.applyVPSChanges([change], label: "Agent Patch \(target.rel)", workspace: workspace)
                     let (_, added, removed) = BoundedLineDiff.preview(oldText: original, newText: updated)
-                    return (true, "Patched \(target.rel) (+\(added)/-\(removed) lines, checkpoint saved).", [target.rel])
+                    let receipt = AgentEditFeedback.appliedLine(before: original, after: updated, hunks: hunks)
+                    return (true, "Patched \(target.rel) (+\(added)/-\(removed) lines, checkpoint saved)." + receipt, [target.rel])
                 } catch {
                     return (false, "Checkpoint write failed: \(error.localizedDescription)", [])
                 }
@@ -288,10 +291,10 @@ extension OnDeviceAgentService {
 
         case .writeFile:
             guard let rawPath = invocation.arguments["path"], let target = resolveSafeFile(rawPath, workspace: workspace) else {
-                return (false, "Invalid or restricted file path.", [])
+                return (false, AgentEditFeedback.blocked, [])
             }
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
-                return (false, "Cannot overwrite read-only large file: \(target.rel)", [])
+                return (false, AgentEditFeedback.readOnly, [])
             }
             guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before writing \(target.rel).", [])
@@ -686,28 +689,33 @@ extension OnDeviceAgentService {
             }
             let maxLinesPerFile = max(10, min(250, Int(invocation.arguments["max_lines_per_file"] ?? "120") ?? 120))
             let cappedSpecs = Array(specs.prefix(5))
-            var sections: [String] = []
-            for spec in cappedSpecs {
+            let root = workspace.rootURL
+            var sections = AgentFileSections()
+            var anySuccess = false
+            for (index, spec) in cappedSpecs.enumerated() {
                 let parsed = OnDeviceAgentPolicyEvaluator.splitPathAndLineRange(spec)
-                guard let target = resolveSafeFile(parsed.path, workspace: workspace) else {
-                    sections.append("=== \(parsed.path) ===\n[Error: Invalid or restricted file path]")
-                    continue
+                let result: (Bool, String)
+                if let target = resolveSafeFile(parsed.path, workspace: workspace) {
+                    result = await readAgentWindow(target, workspace, parsed.startLine ?? 1, parsed.endLine, maxLinesPerFile)
+                } else {
+                    result = (false, "Path #\(index + 1): Invalid or restricted file path.")
                 }
-                let result = await readAgentWindow(target, workspace, parsed.startLine ?? 1, parsed.endLine, maxLinesPerFile)
-                sections.append(result.1)
+                guard !Task.isCancelled, workspace.rootURL == root else {
+                    return (false, "Workspace changed or cancelled.", [])
+                }
+                guard sections.append(result.1, index: index) else { return (anySuccess, sections.text, []) }
+                anySuccess = anySuccess || result.0
             }
-            if specs.count > 5 {
-                sections.append("(Capped at 5 files per call; \(specs.count - 5) additional path(s) omitted.)")
-            }
-            return (true, sections.joined(separator: "\n\n"), [])
+            let suffix = specs.count > 5 ? "\n(Capped at 5 files per call; \(specs.count - 5) additional path(s) omitted.)" : ""
+            return (anySuccess, sections.text + suffix, [])
 
         case .applyUnifiedDiff:
             guard let rawPath = invocation.arguments["path"],
                   let target = resolveSafeFile(rawPath, workspace: workspace) else {
-                return (false, "Invalid or restricted file path.", [])
+                return (false, AgentEditFeedback.blocked, [])
             }
             guard !isReadOnlyLargeOpenTab(url: target.url, workspace: workspace) else {
-                return (false, "Cannot edit read-only large file: \(target.rel)", [])
+                return (false, AgentEditFeedback.readOnly, [])
             }
             guard await workspace.saveAllTabsAsync() else {
                 return (false, "Could not save open editor tabs before applying diff to \(target.rel).", [])
@@ -1331,14 +1339,15 @@ extension OnDeviceAgentService {
 
 extension OnDeviceAgentService {
     private func readAgentWindow(_ target: (rel: String, url: URL), _ workspace: WorkspaceManager,
-                                 _ first: Int, _ last: Int?, _ count: Int) async -> (Bool, String) {
+                                 _ first: Int, _ last: Int?, _ count: Int, lookup: String? = nil) async -> (Bool, String) {
         let root = workspace.rootURL
         let tab = workspace.openTabs.first { WorkspaceManager.canonicalPath($0.fileURL) == WorkspaceManager.canonicalPath(target.url) }
-        let buffer = tab?.isReadOnlyLargeFile == true ? nil : tab?.content
+        let readOnly = tab?.isReadOnlyLargeFile == true
+        let buffer = readOnly ? nil : tab?.content
         let job = Task.detached(priority: .userInitiated) { () -> (Bool, String) in
             do {
-                let body = try AgentLineWindow.read(target.url, buffer, first, last, count)
-                return (true, "File: \(target.rel)\n\(body)")
+                let body = try AgentLineWindow.readTool(target.url, buffer, first, last, count, lookup: lookup)
+                return (true, AgentLineWindow.fileResult(path: target.rel, body: body, readOnly: readOnly))
             } catch {
                 return (false, "\(target.rel): \(error.localizedDescription)")
             }

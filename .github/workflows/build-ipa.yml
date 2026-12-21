@@ -47,6 +47,8 @@ jobs:
           python3 Tests/run_runtime_fixtures.py build/runtime-fixtures.json --require-all
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
           python3 -m unittest discover -s Tests -p test_codex_bridge.py -v
+          bash Tests/run_agent_review_tests.sh
+          bash Tests/run_binary_folder_tests.sh
 
       - uses: actions/setup-node@v7.2.0
         with:
@@ -84,6 +86,8 @@ jobs:
       - name: Verify architecture and workspace behavior
         run: |
           python3 Tests/test_architecture.py
+          python3 Tests/test_interface_copy.py
+          python3 Tests/verify_quickjs_vendor.py
           swift test --package-path Modules/WorkspaceKit
           swiftc -swift-version 5 -warnings-as-errors \
             Sources/Features/Terminal/Domain/SSHWorkspaceModels.swift \
@@ -174,6 +178,8 @@ jobs:
             -lsqlite3 \
             -o build/core-regression-tests
           build/core-regression-tests
+          swiftc Sources/Features/AI/Domain/AgentLineWindow.swift Tests/AgentLineWindowStandaloneTests.swift -o build/agent-line-window-tests
+          build/agent-line-window-tests
 
       - name: Install XcodeGen
         timeout-minutes: 6
@@ -190,6 +196,7 @@ jobs:
         run: |
           python3 -m unittest discover -s Tests -p test_agent_worker.py -v
           node Tests/commonjs_loader.test.cjs
+          node Tests/daemon_polling.test.cjs
           swiftc -swift-version 5 -warnings-as-errors \
             Sources/Infrastructure/Storage/TextFileTransaction.swift \
             Sources/Features/AI/Domain/ProjectAgentCore.swift \
@@ -300,7 +307,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-spm-ios15-${{ hashFiles('project.yml') }}
 
       - name: Smoke test fresh launch and relaunch on iPhone Simulator
-        if: github.ref == 'refs/heads/codex/ios-stability'
+        if: github.ref == 'refs/heads/codex/ios-stability' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
         timeout-minutes: 40
         run: bash Tests/run_ios_smoke.sh
 
@@ -375,7 +382,25 @@ jobs:
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           codesign --force --deep --sign - --timestamp=none Payload/3012.app
-          zip -qry 3012-Unsigned.ipa Payload
+          codesign --verify --deep --strict Payload/3012.app
+          zip -9qryX 3012-Unsigned.ipa Payload
+          unzip -tq 3012-Unsigned.ipa
+          python3 - <<'PY'
+          import pathlib, plistlib, re, zipfile
+          config = pathlib.Path("project.yml").read_text()
+          with zipfile.ZipFile("3012-Unsigned.ipa") as z:
+              base = "Payload/3012.app/"
+              info = plistlib.loads(z.read(base + "Info.plist"))
+              for key, setting in [("CFBundleVersion", "CURRENT_PROJECT_VERSION"),
+                                   ("CFBundleShortVersionString", "MARKETING_VERSION"),
+                                   ("CFBundleIdentifier", "PRODUCT_BUNDLE_IDENTIFIER")]:
+                  expected = re.search(r'^\s*' + setting + r':\s*"?([\w.]+)', config, re.M)[1]
+                  if info[key] != expected:
+                      raise SystemExit(f"{key}: expected {expected}, found {info[key]}")
+              for name in [info["CFBundleExecutable"], "Assets.car"]:
+                  if z.getinfo(base + name).file_size == 0:
+                      raise SystemExit(f"Empty payload: {name}")
+          PY
           ls -lh 3012-Unsigned.ipa
 
       - name: Build 3012 VS Code Sync Extension (.vsix)
@@ -428,7 +453,7 @@ jobs:
           SHA256_VAL=$(grep '3012-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
 
           cat <<EOF > RELEASE_NOTES.md
-          ## 3012 Mobile IDE — v${APP_VERSION} (Build #${{ github.run_number }})
+          ## 3012 Mobile IDE — v${APP_VERSION} (Build ${BUNDLE_BUILD})
 
           CFBundleVersion: ${BUNDLE_BUILD}
 
@@ -436,7 +461,7 @@ jobs:
 
           | Property | Value |
           | :--- | :--- |
-          | **Version** | \`${APP_VERSION}\` (Build \`#${{ github.run_number }}\`) |
+          | **Version** | \`${APP_VERSION}\` (Build \`${BUNDLE_BUILD}\`) |
           | **Bundle Identifier** | \`com.dev.app3012\` |
           | **Target Platform** | \`iOS 15.0+\` / \`iPadOS 15.0+\` (arm64 — TrollStore & Sideload Ready) |
           | **Package Size** | \`${IPA_SIZE}\` |
@@ -455,7 +480,7 @@ jobs:
           else
             gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt 3012-release.json \
               --repo "${{ github.repository }}" \
-              --title "3012 v${APP_VERSION} (Build #${{ github.run_number }})" \
+              --title "3012 v${APP_VERSION} (Build ${BUNDLE_BUILD})" \
               --notes-file RELEASE_NOTES.md \
               --target "$GITHUB_SHA" --latest
           fi

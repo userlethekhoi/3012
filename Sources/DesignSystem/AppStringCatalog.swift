@@ -19,7 +19,11 @@ enum AppStringCatalog {
     static let rows = AppStringCatalog.decode(source)
 
     private static let source = ###"""
-{" (Skipped {0} files >2MB)":[" (滑动了{0}文件 > 2MB)"," (スキップ{0}ファイル>2MB)"," (스킵 {0} 파일 >2MB)"," (Пропущено {0} файлов >2 МБ)"," (Skipped {0} ficheros √2MB)"],
+{"3012 Cloud push is unavailable for this installation.":["此安装无法使用 3012 Cloud 推送。","この環境では 3012 Cloud のプッシュ通知を利用できません。","이 설치 환경에서는 3012 Cloud 푸시를 사용할 수 없습니다.","Для этой установки недоступны уведомления 3012 Cloud.","Las notificaciones de 3012 Cloud no están disponibles en esta instalación."],
+"In-app release alerts":["应用内版本提醒","アプリ内の更新通知","앱 내 업데이트 알림","Уведомления об обновлениях в приложении","Avisos de actualización en la aplicación"],
+"iOS push notifications":["iOS 推送通知","iOS プッシュ通知","iOS 푸시 알림","Push-уведомления iOS","Notificaciones push de iOS"],
+"Imported. Skipped protected items":["已导入。已跳过受保护项目","読み込み完了。保護された項目をスキップしました","가져오기 완료. 보호된 항목은 건너뛰었습니다","Импорт завершён. Защищённые элементы пропущены","Importación completada. Se omitieron los elementos protegidos"],
+" (Skipped {0} files >2MB)":[" (滑动了{0}文件 > 2MB)"," (スキップ{0}ファイル>2MB)"," (스킵 {0} 파일 >2MB)"," (Пропущено {0} файлов >2 МБ)"," (Skipped {0} ficheros √2MB)"],
 " — missing":[" ——缺失"," ――行方不明"," — 실종"," пропавший"," desaparecidos"],
 "# Select one or more presets above to preview":["# 在上面选择一个或多个预设预览","# プレビューするプリセットを一つ以上選択します","# 미리 보기를 위해 하나 이상의 사전설정을 선택합니다","# Выберите один или несколько предустановок выше для предварительного просмотра","# Seleccione uno o más presets arriba para previsualizar"],
 "(Empty Markdown cell — tap pencil to edit)":["(Empty Markdown 单元格——要编辑的自带铅笔)","(空のマークダウンセル — 鉛筆をタップして編集)","(빈 마크다운 셀 - 편집할 수 있는 탭 연필)","(Empty Markdown cell — нажмите на карандаш, чтобы отредактировать)","(Célula de marcación vacía - lápiz de punción para editar)"],

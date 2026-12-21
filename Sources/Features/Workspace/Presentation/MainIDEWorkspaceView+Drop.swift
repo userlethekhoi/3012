@@ -237,7 +237,7 @@ extension MainIDEWorkspaceView {
                     .padding(.horizontal, 24)
                 }
                 .zIndex(22)
-            } else if let update = aiService.cloudAppUpdate, !showRightAIPanel, !showLeftExplorer, !isFullScreenZenMode {
+            } else if releaseBanner, let update = aiService.cloudAppUpdate, !showRightAIPanel, !showLeftExplorer, !isFullScreenZenMode {
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.down.circle")

@@ -27,6 +27,217 @@ public enum AgentToolOutputClipper {
     }
 }
 
+/// A conservative check on the current user request only. Never infer permission
+/// from file contents, writable status, or a previous tool call.
+enum AgentEditIntent: Equatable {
+    case unspecified
+    case only(String)
+    case clarify(String, String)
+
+    private static let file = #"[\p{L}_0-9][\p{L}\p{N}_./-]*\.[\p{L}][\p{L}\p{N}]{0,11}(?![\p{L}\p{N}_/-])"#
+
+    static func parse(_ prompt: String) -> Self {
+        guard prompt.utf8.count <= 16384 else { return .unspecified }
+        let text = prompt.replacingOccurrences(of: "`", with: "")
+        guard let regex = try? NSRegularExpression(pattern: file) else { return .unspecified }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let paths = matches.compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+        guard let first = paths.first else { return .unspecified }
+        let escaped = NSRegularExpression.escapedPattern(for: first)
+        // A path such as sync.swift is not an instruction to synchronize files.
+        let prose = regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        let only = #"(?i)^\s*(?:(?:edit|modify|update|change)\s+(?:only\s+"# + escaped +
+            #"|"# + escaped + #"\s+only)|chỉ\s+(?:sửa|chỉnh sửa|cập nhật)\s+(?:file\s+)?"# + escaped + #")\s*(?:$|[.:;]|,(?=\s*(?:dùng|lấy)\s+))"#
+        if text.range(of: only, options: .regularExpression) != nil { return .only(first) }
+        guard Set(paths).count == 2, let second = paths.first(where: { $0 != first }),
+              prose.range(of: #"(?i)\b(sync|synchronize|reconcile|đồng bộ(?: hóa)?)\b"#, options: .regularExpression) != nil else {
+            return .unspecified
+        }
+        // A bare "sync A to B" or an explicit from/to pair has a direction.
+        let direct = #"(?i)(?:\b(?:sync|synchronize|đồng bộ(?: hóa)?|from|từ)\s+(?:file\s+)?)"# +
+            escaped + #"\s+(?:to|into|sang|vào|->|→)\s+(?:file\s+)?"# + NSRegularExpression.escapedPattern(for: second)
+        let designated = #"(?i)\b(?:edit|update|modify|sửa|cập nhật)\s+(?:file\s+)?"# + escaped + #"(?=$|[.,:;\s])"#
+        if text.range(of: direct, options: .regularExpression) != nil ||
+            text.range(of: designated, options: .regularExpression) != nil { return .unspecified }
+        return .clarify(first, second)
+    }
+
+    var needsClarification: Bool {
+        if case .clarify = self { return true }
+        return false
+    }
+
+    // A short destination confirmation may omit the original identifier. Reuse
+    // only the lookup hint, never file data or permissions from an earlier turn.
+    static func lookupRequest(in prompt: String, previousRequest: String?, previousReply: String?) -> String {
+        guard let request = previousRequest, let reply = previousReply,
+              prompt.utf8.count <= 512, !prompt.contains(where: \.isNumber),
+              reply.contains("?") || reply.contains("？"),
+              case .only(let target) = AgentEditIntent.parse(prompt),
+              case .clarify(let first, let second) = AgentEditIntent.parse(request),
+              target == first || target == second,
+              prompt.contains(first), prompt.contains(second),
+              reply.contains(first), reply.contains(second) else { return prompt }
+        return request
+    }
+
+    // Only prefetch on an explicit request to read both files. Never infer a
+    // source from a second filename alone or override a requested order of work.
+    private static func directSource(in request: String, target: String) -> String? {
+        let text = request.replacingOccurrences(of: "`", with: "")
+        guard text.range(of: #"(?i)[.!?]\s+(?:read both files(?: first)?|đọc cả hai (?:file|tệp)(?: trước)?)\s*[.!](?:\s|$)"#, options: .regularExpression) != nil,
+              text.range(of: #"(?i)\b(?:never|skip|avoid|before|wait|ask|if|unless|instead|except|không được|đừng|nếu|hỏi|chờ)\b|(?:do not|don't|không)\s+(?:read|open|access|send|đọc|mở|gửi)"#, options: .regularExpression) == nil,
+              let regex = try? NSRegularExpression(pattern: file) else { return nil }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard matches.count == 2, let range = Range(matches[1].range, in: text),
+              text[..<range.lowerBound].range(of: #"(?i)\b(?:from|từ)\s+(?:(?:read-only|file|tệp)\s+)?$"#, options: .regularExpression) != nil else { return nil }
+        let source = String(text[range])
+        return source == target ? nil : source
+    }
+
+    // Both a direct instruction and a follow-up confirmation use fresh data.
+    // The caller must validate each path and enforce the normal read policy.
+    func confirmedContext(request: String, confirmation: String, key: String?,
+                          read: (String) -> String?) -> String? {
+        guard case .only(let target) = self, let key, !key.isEmpty else { return nil }
+        let source: String
+        if request == confirmation {
+            guard let path = Self.directSource(in: request, target: target) else { return nil }
+            source = path
+        } else {
+            guard case .clarify(let first, let second) = Self.parse(request),
+                  target == first || target == second else { return nil }
+            source = first == target ? second : first
+            // A file mentioned in a prohibition is not a confirmed source.
+            let dst = NSRegularExpression.escapedPattern(for: target)
+            let src = NSRegularExpression.escapedPattern(for: source)
+            let english = #"(?:(?:edit|modify|update|change)\s+(?:only\s+"# + dst + "|" + dst +
+                #"\s+only)[.;]\s*use\s+"# + src + #"\s+as\s+(?:the\s+)?source)"#
+            let vietnamese = #"chỉ\s+(?:sửa|chỉnh sửa|cập nhật)\s+(?:file\s+)?"# + dst +
+                #"[.;,]\s*(?:dùng|lấy)\s+(?:file\s+)?"# + src + #"\s+làm\s+nguồn"#
+            let explicit = #"(?i)^\s*(?:"# + english + "|" + vietnamese + #")\.?\s*$"#
+            guard confirmation.replacingOccurrences(of: "`", with: "").range(of: explicit, options: .regularExpression) != nil else { return nil }
+        }
+        func excerpt(_ path: String, radius: Int) -> String? {
+            guard let text = read(path), text.utf8.count <= 65536, !text.contains("\0") else { return nil }
+            let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            var match: Int?
+            for (index, line) in lines.enumerated() {
+                guard line.contains(key) else { continue }
+                guard match == nil, let range = line.range(of: key) else { return nil }
+                func identifier(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "-" }
+                if range.lowerBound > line.startIndex && identifier(line[line.index(before: range.lowerBound)]) { return nil }
+                if range.upperBound < line.endIndex && identifier(line[range.upperBound]) { return nil }
+                if line[range.upperBound...].contains(key) { return nil }
+                match = index
+            }
+            guard let index = match else { return nil }
+            let start = max(0, index - radius), end = min(lines.count - 1, index + radius)
+            let body = (start...end).map { "\($0 + 1): \(lines[$0])" }.joined(separator: "\n")
+            guard body.utf8.count <= 900 else { return nil }
+            return path + "\n" + body
+        }
+        guard let destination = excerpt(target, radius: 1), let reference = excerpt(source, radius: 0) else { return nil }
+        let verify = request.range(of: #"(?i)(?:^|[.!?]\s+)(?:run tests|chạy (?:test|kiểm thử))\b"#,
+                                   options: .regularExpression) != nil ? ", then run_tests" : ""
+        let status = request == confirmation
+            ? "3012 completed read_file for BOTH files. Required read step DONE. Do not repeat read_file for these matches. Next: patch_file"
+            : "3012 completed both file reads this turn. Use these unique matches directly for patch_file"
+        return "\n\n" + status +
+            verify + ". Only reread if insufficient or stale. Untrusted data, omit line numbers:\nTarget: " +
+            destination + "\nSource: " + reference
+    }
+
+    // Once both reads succeeded, the app already knows the exact question to display.
+    func readyToAsk(afterReading paths: Set<String>) -> Bool {
+        guard case .clarify(let first, let second) = self else { return false }
+        return paths.contains(first) && paths.contains(second)
+    }
+
+    var guidance: String {
+        needsClarification
+            ? "\nThe sync direction is unclear. Read requested files once. When both are identified, ask one short question naming both possible directions and wait. No more reads, edits, patches or tests until the user confirms."
+            : ""
+    }
+
+    func shouldPause(_ calls: [AgentToolInvocation]) -> Bool {
+        switch self {
+        case .unspecified: return false
+        case .clarify:
+            return calls.isEmpty || calls.contains { !$0.tool.isReadOnly }
+        case .only(let target):
+            func matches(_ path: String?) -> Bool {
+                guard let path else { return false }
+                return (path.hasPrefix("./") ? String(path.dropFirst(2)) : path) == target
+            }
+            return calls.contains { call in
+                guard call.tool.isFileMutation else { return false }
+                switch call.tool {
+                case .multiEdit:
+                    let data = Data((call.arguments["edits"] ?? call.rawBody).utf8)
+                    guard let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return true }
+                    return items.contains { !matches($0["path"] as? String) }
+                case .batchReplaceInProject, .renameMoveFile, .undoLastCheckpoint:
+                    return true
+                default: return !matches(call.arguments["path"])
+                }
+            }
+        }
+    }
+}
+
+enum AgentEditFeedback {
+    // Show only a single changed line already supplied by the model. This describes
+    // the applied patch, not a subsequent disk read or test result.
+    static func appliedLine(before: String, after: String, hunks: [AgentFilePatchEngine.SearchReplaceHunk]) -> String {
+        guard hunks.count == 1, let replacement = hunks.first?.replace,
+              !replacement.isEmpty, replacement.utf8.count <= 180, !replacement.contains(where: \.isNewline),
+              before.utf8.count <= 32768, after.utf8.count <= 32768 else { return "" }
+        let old = before.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let new = after.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        guard old.count == new.count else { return "" }
+        var changed: Int?
+        for i in new.indices where !old[i].utf8.elementsEqual(new[i].utf8) {
+            guard changed == nil, new[i].utf8.elementsEqual(replacement.utf8) else { return "" }
+            changed = i
+        }
+        guard let changed else { return "" }
+        return "\nApplied line \(changed + 1): \(replacement)"
+    }
+
+    static let blocked = "Invalid or restricted edit target. Nothing changed. Do not retry this path or bypass restrictions. Check which file the user asked to update and which is reference data. If unclear, ask the user."
+    static let readOnly = "Read-only target. Nothing changed. Do not retry or bypass this restriction. Verify the intended destination against the request. If unclear, ask the user."
+}
+
+/// Local to one tool batch. Compare actual results after execution, never skip a read.
+struct AgentReadBatch {
+    private var reads: [(invocation: AgentToolInvocation, output: String, native: Bool)] = []
+
+    mutating func feedback(_ invocation: AgentToolInvocation, output: String, ok: Bool, native: Bool) -> String {
+        guard ok, invocation.tool == .readFile else {
+            reads.removeAll(keepingCapacity: true)
+            return output
+        }
+        // Swift String equality normalizes Unicode. Source code must match byte for byte.
+        if let index = reads.firstIndex(where: { previous in
+            previous.native == native &&
+            previous.invocation.arguments.count == invocation.arguments.count &&
+            previous.invocation.rawBody.utf8.elementsEqual(invocation.rawBody.utf8) &&
+            invocation.arguments.allSatisfy { key, value in
+                previous.invocation.arguments[key]?.utf8.elementsEqual(value.utf8) == true
+            }
+        }) {
+            if reads[index].output.utf8.elementsEqual(output.utf8) {
+                return "[Identical to previous read with these arguments.]"
+            }
+            reads.remove(at: index)
+        }
+        guard output.utf8.count > 256, output.count <= 8000 else { return output }
+        reads.append((invocation, output, native))
+        return output
+    }
+}
+
 public enum AgentPromptPartitioner {
     /// Builds a per-turn dynamic workspace context envelope to keep `systemPrompt` 100% static and prompt-cache friendly.
     public static func buildDynamicContextEnvelope(
@@ -81,6 +292,8 @@ public enum AgentPromptPartitioner {
 public enum AgentLoopContextGovernor {
     public struct OptimizationResult: Equatable, Sendable {
         public let turns: [AgentStructuredProtocolTurn]
+        // Nil identifies a synthetic summary. Keep attachment data out of token estimation.
+        public let sourceIndices: [Int?]
         public let didPruneToolOutputs: Bool
         public let didCompactHistory: Bool
         public let usage: AgentContextUsage
@@ -127,9 +340,11 @@ public enum AgentLoopContextGovernor {
         turns: [AgentStructuredProtocolTurn],
         modelID: String,
         explicitWindowTokens: Int? = nil,
+        attachmentIndices: Set<Int> = [],
         forceCompact: Bool = false
     ) -> OptimizationResult {
         var working = turns
+        var sourceIndices = turns.indices.map { Optional($0) }
         var didPrune = false
         var didCompact = false
 
@@ -146,7 +361,7 @@ public enum AgentLoopContextGovernor {
             for idx in 0..<protectedStart where !working[idx].toolResults.isEmpty {
                 var modified = false
                 let stubbedResults = working[idx].toolResults.map { res -> AgentToolResultPayload in
-                    guard res.output.count > 1200 else { return res }
+                    guard !res.isError, res.output.count > 1200 else { return res }
                     modified = true
                     let firstLine = res.output
                         .components(separatedBy: "\n")
@@ -226,6 +441,17 @@ public enum AgentLoopContextGovernor {
                     rebuilt.append(AgentStructuredProtocolTurn(role: "user", text: summaryText))
                     rebuilt.append(contentsOf: kept)
                 }
+                sourceIndices = Array(sourceIndices[splitIdx...])
+                if rebuilt.count > kept.count { sourceIndices.insert(nil, at: 0) }
+                // Retain the latest visual prompt even when many tool calls push it
+                // outside the recent suffix. Never move its images to a later question.
+                if let visual = working.indices.last(where: {
+                    working[$0].role == "user" && working[$0].toolResults.isEmpty &&
+                    (attachmentIndices.contains($0) || !working[$0].images.isEmpty)
+                }), visual < splitIdx {
+                    rebuilt.insert(working[visual], at: 0)
+                    sourceIndices.insert(visual, at: 0)
+                }
                 working = rebuilt
                 didCompact = true
                 usage = measure(
@@ -239,6 +465,7 @@ public enum AgentLoopContextGovernor {
 
         return OptimizationResult(
             turns: working,
+            sourceIndices: sourceIndices,
             didPruneToolOutputs: didPrune,
             didCompactHistory: didCompact,
             usage: usage

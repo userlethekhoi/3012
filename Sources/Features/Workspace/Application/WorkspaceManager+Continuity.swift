@@ -210,9 +210,6 @@ extension WorkspaceManager {
         for tab in restored where tab.requiresDiskReview {
             stageRecoveryReview(tab)
         }
-        if editorRecoveryMessage == nil {
-            editorRecoveryMessage = "Đã khôi phục \(restored.count) tab, \(restored.filter(\.isRecoveredDraft).count) bản nháp. File gốc chưa bị ghi đè."
-        }
         return true
     }
 

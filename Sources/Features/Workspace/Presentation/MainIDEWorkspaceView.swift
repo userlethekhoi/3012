@@ -46,6 +46,7 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var vaultService = BiometricVaultService.shared
 
     @Environment(\.scenePhase) var scenePhase
+    @AppStorage("3012.releaseBanner") var releaseBanner = true
     @AppStorage(EditorProSettingsKeys.enableStickyScroll) var stickyScrollEnabled: Bool = true
     @AppStorage(EditorProSettingsKeys.enableThreeFingerTabSwipe) private var enableThreeFingerTabSwipe: Bool = true
 

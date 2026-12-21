@@ -116,7 +116,10 @@ extension OnDeviceAgentService {
             return self.readLiveText(url: target.url, workspace: workspace, maxBytes: 256 * 1024)
         }
 
-        let effectivePermission: AgentPermissionLevel = (mode == .agent) ? permissionLevel : .readOnly
+        let editIntent: AgentEditIntent = mode == .agent && permissionLevel != .readOnly
+            ? .parse(userPrompt) : .unspecified
+        let effectivePermission: AgentPermissionLevel = mode == .agent && !editIntent.needsClarification
+            ? permissionLevel : .readOnly
         let isTheosProject = theosService?.isTheosWorkspace(boundRoot) ?? false
         let hasSQLFiles = workspaceHasSQLFiles(workspace)
         let liveTelemetry = Self.livePreviewTelemetryProvider?()
@@ -135,7 +138,9 @@ extension OnDeviceAgentService {
             hasMergeConflicts: hasMergeConflicts,
             compactDeduplicated: true
         ))
-        let enabledTools: [AgentToolKind] = builtInTools.filter { selectedToolNames.contains($0.rawValue) }
+        let enabledTools: [AgentToolKind] = builtInTools.filter {
+            selectedToolNames.contains($0.rawValue) && (!editIntent.needsClarification || $0.isReadOnly)
+        }
         let enabledMCPTools: [MCPToolDescriptor] = (effectivePermission == .readOnly || mode == .ask)
             ? []
             : MCPClientService.shared.allEnabledTools
@@ -168,6 +173,8 @@ extension OnDeviceAgentService {
             mcpTools: enabledMCPTools,
             autonomousFixLoopActive: isAutonomousFixLoopActive
         )
+
+        systemPrompt += editIntent.guidance
 
         let dynamicContextEnvelope = AgentPromptPartitioner.buildDynamicContextEnvelope(
             activeFilePath: activeFileRel,
@@ -276,10 +283,38 @@ extension OnDeviceAgentService {
         }
         var lastCheckpointID: UUID? = nil
         var lastResolvedTurnMetadata: (modelLabel: String, providerLabel: String, providerBrandID: String?)? = nil
+        let previous = turns.dropLast().suffix(2)
+        let lookupRequest = AgentEditIntent.lookupRequest(
+            in: userPrompt,
+            previousRequest: previous.first?.role == .user ? previous.first?.text : nil,
+            previousReply: previous.last?.role == .assistant ? previous.last?.text : nil
+        )
+        let lookupKey = AgentLineWindow.lookupKey(in: lookupRequest)
+        var inspectedForClarification = Set<String>()
+        var restrictedEditTargets = Set<String>()
         var doomDetector = AgentDoomLoopDetector()
         var fileVersionTracker = AgentFileVersionTracker()
         if let rel = activeFileRel, let body = safeActiveFileContent {
             fileVersionTracker.recordRead(path: rel, content: body)
+        }
+
+        if enabledTools.contains(.readFile), turns.last?.role == .user,
+           WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon {
+            var snapshots: [String: String] = [:]
+            let context = editIntent.confirmedContext(request: lookupRequest, confirmation: userPrompt, key: lookupKey) { path in
+                let read = AgentToolInvocation(tool: .readFile, arguments: ["path": path])
+                guard case .allow = OnDeviceAgentPolicyEvaluator.decision(for: read, level: effectivePermission),
+                      let target = resolveSafeFile(path, workspace: workspace),
+                      let text = readLiveText(url: target.url, workspace: workspace, maxBytes: 65536) else { return nil }
+                snapshots[target.rel] = text
+                return text
+            }
+            if let context, let last = turns.last {
+                for (path, text) in snapshots { fileVersionTracker.recordRead(path: path, content: text) }
+                turns[turns.count - 1] = AIChatTurn(role: last.role, text: last.text + context,
+                    attachments: last.attachments, toolCalls: last.toolCalls, toolResults: last.toolResults,
+                    reasoningBlocks: last.reasoningBlocks)
+            }
         }
 
         func convertTurnsForGovernor(_ chatTurns: [AIChatTurn]) -> [AgentStructuredProtocolTurn] {
@@ -302,31 +337,18 @@ extension OnDeviceAgentService {
                 turns: proto,
                 modelID: initialProfile.resolvedModelID,
                 explicitWindowTokens: resolvedContextWindow,
+                attachmentIndices: Set(turns.indices.filter { !turns[$0].attachments.isEmpty }),
                 forceCompact: forceCompact
             )
             guard opt.didPruneToolOutputs || opt.didCompactHistory else { return false }
-            // Preserve user image attachments on the final user turn when rebuilding
-            let tailAttachments: [AIAttachmentImage] = turns.last(where: { $0.role == .user && !$0.attachments.isEmpty })?.attachments ?? []
-            var rebuilt: [AIChatTurn] = opt.turns.map { pt in
+            let rebuilt: [AIChatTurn] = zip(opt.turns, opt.sourceIndices).map { pt, source in
                 AIChatTurn(
                     role: pt.role == "assistant" ? .assistant : .user,
                     text: pt.text,
-                    attachments: [],
+                    attachments: source.map { turns[$0].attachments } ?? [],
                     toolCalls: pt.toolCalls,
                     toolResults: pt.toolResults,
                     reasoningBlocks: pt.reasoningBlocks
-                )
-            }
-            if !tailAttachments.isEmpty,
-               let lastPlainUser = rebuilt.lastIndex(where: { $0.role == .user && $0.toolResults.isEmpty }) {
-                let target = rebuilt[lastPlainUser]
-                rebuilt[lastPlainUser] = AIChatTurn(
-                    role: .user,
-                    text: target.text,
-                    attachments: tailAttachments,
-                    toolCalls: target.toolCalls,
-                    toolResults: target.toolResults,
-                    reasoningBlocks: target.reasoningBlocks
                 )
             }
             turns = rebuilt
@@ -669,6 +691,48 @@ extension OnDeviceAgentService {
                     }
                 }
 
+                func askForDestination() {
+                    let question: String
+                    switch editIntent {
+                    case .clarify(let first, let second):
+                        question = L10n.tr(
+                            "Bạn muốn cập nhật `\(first)` theo `\(second)` hay ngược lại?",
+                            "Should I update `{0}` from `{1}`, or the other way around?",
+                            values: [first, second])
+                    case .only(let path):
+                        question = L10n.tr(
+                            "Bạn yêu cầu chỉ sửa `\(path)`. Thao tác tiếp theo nhắm tới file khác. Bạn muốn sửa file nào?",
+                            "You asked to edit only `{0}`, but the next edit targets another file. Which file should I edit?",
+                            values: [path])
+                    case .unspecified: return
+                    }
+                    let message = fullVisibleNarrative.isEmpty ? question : fullVisibleNarrative + "\n\n" + question
+                    assistantNarrative = message
+                    statusBanner = L10n.tr("Chờ xác nhận file đích", "Waiting for destination confirmation")
+                    liveActivityLabel = ""
+                    lastRunCheckpoint = nil
+                    aiService.mutateMessage(assistantMessageID) {
+                        $0.modelLabel = turnOutput.modelLabel
+                        $0.providerLabel = turnOutput.displayProviderLabel
+                        $0.providerBrandID = turnOutput.providerBrandID
+                        $0.text = message
+                        $0.isStreaming = false
+                    }
+                    if aiService.streamState.activeMessageID == assistantMessageID {
+                        aiService.streamState.setBuffered(text: message, reasoning: fullThinkingNarrative)
+                        aiService.streamState.flushNow()
+                        aiService.streamState.finish()
+                    }
+                    aiService.bumpStreamRevision()
+                }
+
+                // Check the whole batch before either native or XML calls can change files.
+                if editIntent.shouldPause(plannedCalls.map(\.invocation)) ||
+                    (editIntent.needsClarification && turn == effectiveMaxTurns) {
+                    askForDestination()
+                    return
+                }
+
                 // Extract any <execution_plan> block
                 let extractedPlan = (mode == .plan || xmlParsed.cleanedText.contains("<execution_plan"))
                     ? AgentPlanParser.extract(from: xmlParsed.cleanedText)
@@ -785,7 +849,9 @@ extension OnDeviceAgentService {
                         }
                     }
 
+                    // A blocked target needs clarification, not another automated edit attempt.
                     if autoWork, turn < effectiveMaxTurns, review.errors.isEmpty,
+                       tests.failedEdits.isDisjoint(with: restrictedEditTargets),
                        tests.requestReview() {
                         turns.append(AIChatTurn(role:.user,text:"Verification pending. \(tests.failedEdits.count) edits failed, \(tests.outstanding.count) test scopes require a rerun. Review previous tool results, reread stale file regions, repair real failures and rerun affected tests after the latest edits. If the runner is unavailable, explain the blocker. Do not repeat denied actions." + tests.followUp))
                         continue
@@ -920,11 +986,20 @@ extension OnDeviceAgentService {
                 }
                 flushReadWave()
 
+                var readBatch = AgentReadBatch()
                 func recordToolResult(planned: PlannedToolCall, ok: Bool, statusTag: String, rawOutput: String) {
                     let inv = planned.invocation
+                    if editIntent.needsClarification, inv.tool == .readFile, let path = inv.arguments["path"] {
+                        let key = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+                        if ok { inspectedForClarification.insert(key) }
+                        else { inspectedForClarification.remove(key) }
+                    }
                     if inv.tool.isFileMutation {
                         let key = inv.arguments["path"] ?? inv.arguments["file"] ?? inv.tool.rawValue
-                        tests.mutation(key,success:ok,refused:statusTag == "denied")
+                        let restricted = !ok && (rawOutput == AgentEditFeedback.readOnly || rawOutput == AgentEditFeedback.blocked)
+                        if restricted { restrictedEditTargets.insert(key) }
+                        else { restrictedEditTargets.remove(key) }
+                        tests.mutation(key, success: ok, refused: statusTag == "denied")
                     }
                     if inv.tool == .runTests || inv.tool == .runProjectTests {
                         let path = (inv.arguments["path"] ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
@@ -934,7 +1009,8 @@ extension OnDeviceAgentService {
                         refreshEvidencePlan()
                     }
                     let toolLabel = inv.tool == .mcpTool ? (inv.arguments["qualified_name"] ?? inv.tool.rawValue) : inv.tool.rawValue
-                    let clipped = AgentToolOutputClipper.clip(rawOutput, tool: inv.tool, maxChars: 8000)
+                    let feedback = readBatch.feedback(inv, output: rawOutput, ok: ok, native: planned.isNativeCall)
+                    let clipped = AgentToolOutputClipper.clip(feedback, tool: inv.tool, maxChars: 8000)
                     if planned.isNativeCall {
                         nativeToolResults.append(AgentToolResultPayload(
                             callID: planned.callID,
@@ -1055,6 +1131,7 @@ extension OnDeviceAgentService {
                                         let exec = await self.runTool(
                                             item.planned.invocation,
                                             runID: runID,
+                                            lookupKey: lookupKey,
                                             workspace: workspace,
                                             runner: runner,
                                             projectAgent: projectAgent,
@@ -1254,6 +1331,7 @@ extension OnDeviceAgentService {
                         let exec = await runTool(
                             invocation,
                             runID: runID,
+                            lookupKey: lookupKey,
                             workspace: workspace,
                             runner: runner,
                             projectAgent: projectAgent,
@@ -1344,6 +1422,12 @@ extension OnDeviceAgentService {
                 }
 
                 if shouldStopLoop || Task.isCancelled || self.activeRunID != runID { break }
+
+                if editIntent.readyToAsk(afterReading: inspectedForClarification),
+                   WorkspaceManager.canonicalPath(workspace.rootURL) == boundRootCanon {
+                    askForDestination()
+                    return
+                }
 
                 var trailingParts: [String] = []
                 if !xmlToolFeedbackBlocks.isEmpty {

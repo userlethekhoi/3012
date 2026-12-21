@@ -411,7 +411,8 @@ extension AIProviderClient {
             req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
         }
         applyExtraHeaders(extraHeaders, to: &req)
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        // Keep tool schemas byte-stable across turns without reordering messages or tools.
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
 
         var produced = false
         var toolBuilders: [Int: (id: String, name: String, args: String)] = [:]
