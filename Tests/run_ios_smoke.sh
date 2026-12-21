@@ -39,7 +39,9 @@ xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid"
 xcrun simctl install "$udid" "$app"
 for phase in fresh relaunch; do
-    launch=$(xcrun simctl launch "$udid" "$bundle")
+    container=$(xcrun simctl get_app_container "$udid" "$bundle" data)
+    rm -f "$container/tmp/folder-drop.ok"
+    launch=$(SIMCTL_CHILD_APP3012_DROP_SMOKE=1 xcrun simctl launch "$udid" "$bundle")
     pid=$(echo "$launch" | awk -v id="$bundle:" '$1==id {print $2}')
     [[ "$pid" =~ ^[0-9]+$ ]]
     for sample in 1 2 3; do
@@ -50,6 +52,8 @@ for phase in fresh relaunch; do
         fi
         ps -p "$pid" -o pid=,rss=,%cpu=,etime=
     done
+    test "$(cat "$container/tmp/folder-drop.ok")" = ok
+    echo "::notice::Folder provider, nested content and duplicate import passed on $phase"
     rss=$(ps -p "$pid" -o rss= | tr -d ' ')
     echo "::notice::3012 $phase survived 15s on $runtime. Debug simulator RSS $rss KiB"
     xcrun simctl terminate "$udid" "$bundle"

@@ -86,8 +86,8 @@ targets:
         PRODUCT_NAME: "3012"
         PRODUCT_MODULE_NAME: App3012
         PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
-        MARKETING_VERSION: "9.19.0"
-        CURRENT_PROJECT_VERSION: "63"
+        MARKETING_VERSION: "9.19.1"
+        CURRENT_PROJECT_VERSION: "64"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Runtime/AppJavaScript.h
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Vendor/QuickJS"]

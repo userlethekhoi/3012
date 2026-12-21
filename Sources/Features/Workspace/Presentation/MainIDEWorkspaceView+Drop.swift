@@ -70,7 +70,7 @@ extension MainIDEWorkspaceView {
                 canImport: { !vaultService.isLocked && rootDropRunID == runID && workspace.projectEpoch == epoch }
             )
             guard !Task.isCancelled,
-                  rootDropRunID == runID,
+                  rootDropRunID == runID, workspace.projectEpoch == epoch,
                   !vaultService.isLocked,
                   WorkspaceManager.canonicalPath(workspace.rootURL) == capturedRootCanon else { return }
             if !outcome.importedPaths.isEmpty {
@@ -87,6 +87,13 @@ extension MainIDEWorkspaceView {
                     : preferences.tr("Đã nhập \(count) tệp kéo thả vào Workspace", "Imported {0} dropped files into Workspace", values: ["\(count)"])
                 showRootDropToast([msg, outcome.skippedReasons.first].compactMap { $0 }.joined(separator: " · "))
             } else if let firstSkip = outcome.skippedReasons.first {
+                if offers.count == 1, offers[0].folderOnly, !workspace.isApplyingAgentCheckpoint {
+                    folderPickerTarget = destination ?? ""
+                    folderPickerEpoch = epoch
+                    dropFolderPicker = true
+                    showRootDropToast(L10n.tr("Chọn thư mục","Choose folder"))
+                    return
+                }
                 if offers.contains(where: { $0.folderOnly }), destination?.isEmpty == false {
                     showRootDropToast(firstSkip + " · " + L10n.tr("Giữ thư mục đích → Nhập thư mục vào đây","Hold the destination folder → Import folder here"))
                     return

@@ -102,6 +102,7 @@ extension AIAgentSidePanel {
                 activeTabTitle: workspace.activeTab?.title,
                 activeTabRelativePath: activeRel,
                 hasSelectionSnippet: workspace.selectedSnippetInActiveTab() != nil,
+                starterDraft: $starterDraft,
                 editDraftText: $editDraftText,
                 editDraftImages: $editDraftImages,
                 annotatedImageUpdate: $annotatedImageUpdate,
@@ -121,10 +122,10 @@ extension AIAgentSidePanel {
                     dismissKeyboard()
                     activeSheet = .imageAnnotator(img)
                 },
-                onSubmitPrompt: { text, images in
+                onSubmitPrompt: { text, images, autoFix in
                     statusNotice = nil
                     suppressNextQueueDrain = false
-                    executePrompt(text, mode: aiService.activeChatMode, images: images)
+                    executePrompt(text, mode: aiService.activeChatMode, images: images, forceAutonomousFixLoop: autoFix)
                 },
                 onEnqueuePrompt: { text in
                     suppressNextQueueDrain = false

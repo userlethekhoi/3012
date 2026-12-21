@@ -302,8 +302,8 @@ extension AIAgentSidePanel {
             HStack(spacing: 6) {
                 AIProviderLogo(
                     brand: activeBrand,
-                    size: 15,
-                    tint: theme.textPrimary
+                    size: 19,
+                    tint: theme.accent
                 )
 
                 VStack(spacing: 1) {
@@ -322,7 +322,11 @@ extension AIAgentSidePanel {
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(theme.textSecondary)
             }
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .background(theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(theme.borderStrong))
+            .contentShape(Rectangle())
         }
         .accessibilityLabel(preferences.tr("Chọn nhà cung cấp, model và hạn mức", "Select Provider, Model, and Quotas"))
     }

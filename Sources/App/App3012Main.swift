@@ -16,6 +16,14 @@ struct App3012Main: App {
 
     init() {
         UNUserNotificationCenter.current().delegate = App3012NotificationDelegate.shared
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["APP3012_DROP_SMOKE"] == "1" {
+            Task { @MainActor in
+                do { try await FolderDropSmoke.run() }
+                catch { fatalError("Folder drop smoke failed: \(error)") }
+            }
+        }
+        #endif
     }
 
     var body: some Scene {

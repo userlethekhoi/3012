@@ -98,6 +98,10 @@ public enum WorkspaceFileDropImporter {
             }
             defer { withExtendedLifetime(prepared) {} }
             guard !Task.isCancelled, canImport(), workspace.projectEpoch == epoch else { return (rawPaths,skippedReasons) }
+            if prepared == nil, offers.indices.contains(index), offers[index].folderOnly {
+                skippedReasons.append(CocoaError(.fileReadNoPermission).localizedDescription)
+                continue
+            }
             let readyURL = prepared.map { $0.directory.appendingPathComponent($0.name) }
             let offersURL = readyURL != nil || provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
             let url: URL?
@@ -311,18 +315,29 @@ public enum WorkspaceFileDropImporter {
             try TextFileTransaction.moveWithoutReplacing(from:source,to:ProjectFileCatalog.resolve(path,root:root))
             return path
         }
+        // Never re-request a failed directory via loadInPlaceFileRepresentation.
+        if folder == nil && DropOffer.directoryType(provider) != nil {
+            throw CocoaError(.fileReadNoPermission)
+        }
         var sourceURL = url
         if folder == nil && provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             sourceURL = await loadDroppedFileURL(from: provider)
         }
         let isFolder = folder ?? (DropOffer.directoryType(provider) != nil || sourceURL?.hasDirectoryPath == true || sourceURL.flatMap { try? $0.resourceValues(forKeys:[.isDirectoryKey]).isDirectory } == true)
+        if isFolder {
+            guard let sourceURL else { throw CocoaError(.fileReadNoPermission) }
+            let name = provider.suggestedName
+            let copy = try await Task.detached(priority: .userInitiated) {
+                try DropCopy(url: sourceURL, suggested: name, folderOnly: true)
+            }.value
+            return try await importRaw(provider, parent: parent, root: root, prepared: copy, current: current)
+        }
         let types = provider.registeredTypeIdentifiers.filter { id in
             guard let kind = UTType(id), !kind.conforms(to: .url) else { return false }
-            return kind.conforms(to: isFolder ? .folder : .data)
+            return kind.conforms(to: .data) && !kind.conforms(to: .directory)
         }
-        let type = DropOffer.directoryType(provider) ?? types.first(where: { $0 != UTType.data.identifier }) ?? types.first ??
-            (isFolder ? UTType.folder.identifier : UTType.data.identifier)
-        let stage = try await stageItem(provider, url: sourceURL, type: type, folderOnly: isFolder)
+        let type = types.first(where: { $0 != UTType.data.identifier }) ?? UTType.data.identifier
+        let stage = try await stageItem(provider, url: sourceURL, type: type)
         defer { Task.detached { try? FileManager.default.removeItem(at: stage) } }
         let children = try FileManager.default.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil)
         guard let source = children.first, children.count == 1, !Task.isCancelled, current() else {
@@ -346,11 +361,11 @@ public enum WorkspaceFileDropImporter {
         return path
     }
 
-    private static func stageItem(_ provider: NSItemProvider, url: URL?, type: String, folderOnly: Bool) async throws -> URL {
+    private static func stageItem(_ provider: NSItemProvider, url: URL?, type: String) async throws -> URL {
         if let url, url.isFileURL {
             do {
                 return try await Task.detached(priority: .userInitiated) {
-                    try ProjectImport.stage([url], folderOnly: folderOnly)
+                    try ProjectImport.stage([url])
                 }.value
             } catch {
                 guard !Task.isCancelled, provider.hasItemConformingToTypeIdentifier(type) else { throw error }
@@ -366,7 +381,7 @@ public enum WorkspaceFileDropImporter {
                         return
                     }
                     do {
-                        continuation.resume(returning: try ProjectImport.stage([source], folderOnly: folderOnly))
+                        continuation.resume(returning: try ProjectImport.stage([source]))
                     } catch {
                         if inPlace { continuation.resume(returning: nil) }
                         else { continuation.resume(throwing: error) }
@@ -381,7 +396,7 @@ public enum WorkspaceFileDropImporter {
             if let staged { return staged }
         }
         try Task.checkCancellation()
-        guard !folderOnly, let suggested = provider.suggestedName,
+        guard let suggested = provider.suggestedName,
               suggested.lowercased().hasSuffix(".3105"),
               WorkspaceDropImportPolicy.sanitizedImportFileName(suggested) == suggested else {
             throw CocoaError(.fileReadNoPermission)

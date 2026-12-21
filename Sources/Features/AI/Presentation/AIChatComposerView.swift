@@ -24,6 +24,7 @@ struct AIChatComposerView: View {
     let activeTabTitle: String?
     let activeTabRelativePath: String?
     let hasSelectionSnippet: Bool
+    @Binding var starterDraft: AgentStarterDraft?
     @Binding var editDraftText: String?
     @Binding var editDraftImages: [AIAttachmentImage]?
 
@@ -42,7 +43,7 @@ struct AIChatComposerView: View {
     let onOpenSkillCreator: () -> Void
     let onCompact: () -> Void
     let onPreviewImage: (AIAttachmentImage) -> Void
-    let onSubmitPrompt: (String, [AIAttachmentImage]) -> Void
+    let onSubmitPrompt: (String, [AIAttachmentImage], Bool) -> Void
     let onEnqueuePrompt: (String) -> Void
     let onStopGeneration: () -> Void
     let onLoadDraft: (UUID) -> (text: String, images: [AIAttachmentImage])
@@ -58,6 +59,7 @@ struct AIChatComposerView: View {
     @State private var showAllowance = false
     @AppStorage("3012.agent.allowance") private var allowanceOn = false
     @State private var extendedBudget: Int?
+    @State private var autoFixStarter: String?
     @State private var promptInput: String = ""
     @State private var voiceBasePrompt: String = ""
     @StateObject private var voiceDictation = VoiceDictationService()
@@ -86,6 +88,7 @@ struct AIChatComposerView: View {
         activeTabTitle: String?,
         activeTabRelativePath: String?,
         hasSelectionSnippet: Bool,
+        starterDraft: Binding<AgentStarterDraft?>,
         editDraftText: Binding<String?>,
         editDraftImages: Binding<[AIAttachmentImage]?> = .constant(nil),
         sessionID: UUID? = nil,
@@ -102,7 +105,7 @@ struct AIChatComposerView: View {
         onOpenSkillCreator: @escaping () -> Void,
         onCompact: @escaping () -> Void,
         onPreviewImage: @escaping (AIAttachmentImage) -> Void,
-        onSubmitPrompt: @escaping (String, [AIAttachmentImage]) -> Void,
+        onSubmitPrompt: @escaping (String, [AIAttachmentImage], Bool) -> Void,
         onEnqueuePrompt: @escaping (String) -> Void,
         onStopGeneration: @escaping () -> Void,
         onLoadDraft: @escaping (UUID) -> (text: String, images: [AIAttachmentImage]) = { _ in ("", []) },
@@ -127,6 +130,7 @@ struct AIChatComposerView: View {
         self.activeTabTitle = activeTabTitle
         self.activeTabRelativePath = activeTabRelativePath
         self.hasSelectionSnippet = hasSelectionSnippet
+        self._starterDraft = starterDraft
         self._editDraftText = editDraftText
         self._editDraftImages = editDraftImages
         self.sessionID = sessionID
@@ -212,11 +216,11 @@ struct AIChatComposerView: View {
         if voiceDictation.isRecording {
             return theme.destructive.opacity(0.70)
         }
-        return theme.border
+        return isPromptFocused ? theme.accent : theme.borderStrong
     }
 
     private var pillBorderWidth: CGFloat {
-        (voiceDictation.isRecording || isBusy) ? 0.8 : 0.5
+        (voiceDictation.isRecording || isPromptFocused || isBusy) ? 1.6 : 1
     }
 
     var body: some View {
@@ -303,7 +307,8 @@ struct AIChatComposerView: View {
                 .font(.body)
                 .foregroundColor(theme.textPrimary)
                 .padding(.horizontal, 5)
-                .padding(.top, 2)
+                .padding(.top, 5)
+                .frame(minHeight: 44)
 
                 // Keep submit/queue/stop outside the scrolling secondary actions.
                 HStack(spacing: 2) {
@@ -410,14 +415,14 @@ struct AIChatComposerView: View {
                         } label: {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(sendEnabled ? theme.canvas : theme.textSecondary.opacity(0.65))
+                                .foregroundColor(sendEnabled ? theme.canvas : theme.textSecondary)
                                 .frame(width: 38, height: 38)
-                                .background(sendEnabled ? theme.textPrimary : theme.elevatedChip)
+                                .background(sendEnabled ? theme.accent : theme.elevatedChip)
                                 .clipShape(Circle())
                                 .overlay(
                                     Circle()
                                         .stroke(
-                                            sendEnabled ? theme.textPrimary : theme.border,
+                                            sendEnabled ? theme.accent : theme.borderStrong,
                                             lineWidth: 0.5
                                         )
                                 )
@@ -440,6 +445,7 @@ struct AIChatComposerView: View {
                     .stroke(pillBorderColor, lineWidth: pillBorderWidth)
             )
             .padding(.horizontal, 12)
+            .shadow(color: theme.shadow, radius: 10, y: 4)
             .padding(.bottom, 8)
         }
         .sheet(isPresented: $showAllowance) { AgentAllowanceForm() }
@@ -466,6 +472,7 @@ struct AIChatComposerView: View {
             }
         }
         .onChange(of: sessionID) { newSessionID in
+            autoFixStarter = nil
             voiceDictation.stop()
             if let previousID = trackedSessionID, previousID != newSessionID {
                 onSaveDraft(previousID, promptInput, pendingImages)
@@ -482,6 +489,7 @@ struct AIChatComposerView: View {
             }
         }
         .onChange(of: promptInput) { newText in
+            if autoFixStarter != newText { autoFixStarter = nil }
             if let activeID = trackedSessionID ?? sessionID {
                 onSaveDraft(activeID, newText, pendingImages)
             }
@@ -500,6 +508,22 @@ struct AIChatComposerView: View {
             if let activeID = trackedSessionID ?? sessionID {
                 onSaveDraft(activeID, promptInput, pendingImages)
             }
+        }
+        .onChange(of: starterDraft?.id) { _ in
+            guard let draft = starterDraft else { return }
+            starterDraft = nil
+            guard draft.session == sessionID, !isBusy, !isSubmittingPrompt else { return }
+            guard draft.images.count <= remainingImageSlots else {
+                attachmentNotice = L10n.tr("Giới hạn ảnh", "Image limit") + " · \(Self.maxPendingImages)"
+                return
+            }
+            voiceDictation.stop()
+            let empty = promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if empty { onChangeMode(draft.mode) }
+            autoFixStarter = empty && draft.autoFix ? draft.text : nil
+            promptInput = empty ? draft.text : promptInput + "\n\n" + draft.text
+            pendingImages.append(contentsOf: draft.images)
+            isPromptFocused = true
         }
         .onChange(of: editDraftText) { newDraft in
             guard let draft = newDraft else { return }
@@ -1250,7 +1274,9 @@ struct AIChatComposerView: View {
         if let targetSession {
             onSaveDraft(targetSession, "", [])
         }
-        onSubmitPrompt(textToSend, imagesToSend)
+        let autoFix = activeChatMode == .agent && autoFixStarter == textToSend
+        autoFixStarter = nil
+        onSubmitPrompt(textToSend, imagesToSend, autoFix)
     }
 
     private func enqueueCurrentPrompt() {

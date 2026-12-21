@@ -19,7 +19,8 @@ enum AppStringCatalog {
     static let rows = AppStringCatalog.decode(source)
 
     private static let source = ###"""
-{"3012 Cloud push is unavailable for this installation.":["此安装无法使用 3012 Cloud 推送。","この環境では 3012 Cloud のプッシュ通知を利用できません。","이 설치 환경에서는 3012 Cloud 푸시를 사용할 수 없습니다.","Для этой установки недоступны уведомления 3012 Cloud.","Las notificaciones de 3012 Cloud no están disponibles en esta instalación."],
+{"Choose a task to draft a request before sending.":["选择任务，起草请求后再发送。","タスクを選択し、送信前に依頼内容を確認できます。","작업을 선택하고 요청 내용을 작성한 뒤 보내세요.","Выберите задачу и проверьте запрос перед отправкой.","Elige una tarea para preparar la solicitud antes de enviarla."],
+"3012 Cloud push is unavailable for this installation.":["此安装无法使用 3012 Cloud 推送。","この環境では 3012 Cloud のプッシュ通知を利用できません。","이 설치 환경에서는 3012 Cloud 푸시를 사용할 수 없습니다.","Для этой установки недоступны уведомления 3012 Cloud.","Las notificaciones de 3012 Cloud no están disponibles en esta instalación."],
 "In-app release alerts":["应用内版本提醒","アプリ内の更新通知","앱 내 업데이트 알림","Уведомления об обновлениях в приложении","Avisos de actualización en la aplicación"],
 "iOS push notifications":["iOS 推送通知","iOS プッシュ通知","iOS 푸시 알림","Push-уведомления iOS","Notificaciones push de iOS"],
 "Imported. Skipped protected items":["已导入。已跳过受保护项目","読み込み完了。保護された項目をスキップしました","가져오기 완료. 보호된 항목은 건너뛰었습니다","Импорт завершён. Защищённые элементы пропущены","Importación completada. Se omitieron los elementos protegidos"],

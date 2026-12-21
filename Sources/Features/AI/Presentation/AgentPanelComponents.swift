@@ -749,6 +749,7 @@ struct StudioComposerHostView: View {
     let activeTabTitle: String?
     let activeTabRelativePath: String?
     let hasSelectionSnippet: Bool
+    @Binding var starterDraft: AgentStarterDraft?
     @Binding var editDraftText: String?
     @Binding var editDraftImages: [AIAttachmentImage]?
     @Binding var annotatedImageUpdate: AIAnnotatedImageUpdate?
@@ -758,7 +759,7 @@ struct StudioComposerHostView: View {
     let onCompact: () -> Void
     let onPreviewImage: (AIAttachmentImage) -> Void
     let onAnnotateImage: (AIAttachmentImage) -> Void
-    let onSubmitPrompt: (String, [AIAttachmentImage]) -> Void
+    let onSubmitPrompt: (String, [AIAttachmentImage], Bool) -> Void
     let onEnqueuePrompt: (String) -> Void
     let onStopGeneration: () -> Void
 
@@ -780,6 +781,7 @@ struct StudioComposerHostView: View {
             activeTabTitle: activeTabTitle,
             activeTabRelativePath: activeTabRelativePath,
             hasSelectionSnippet: hasSelectionSnippet,
+            starterDraft: $starterDraft,
             editDraftText: $editDraftText,
             editDraftImages: $editDraftImages,
             sessionID: aiService.activeSessionID,

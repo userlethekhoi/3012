@@ -59,18 +59,19 @@ struct DropOffer {
             ?? (provider.hasItemConformingToTypeIdentifier(UTType.folder.identifier) ? UTType.folder.identifier : nil)
     }
 
-    // Keep access alive through enumeration. A directory must never be imported as its thumbnail.
-    private static func folderCopy(_ source:URL, name:String?) throws -> DropCopy {
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        var issue: NSError?
-        var result: Result<DropCopy,Error>?
-        NSFileCoordinator().coordinate(readingItemAt:source,options:.withoutChanges,error:&issue) { readable in
-            result = Result { try DropCopy(url:readable,suggested:name ?? source.lastPathComponent,folderOnly:true) }
+    // Request a URL value, not a coordinated in-place file representation.
+    // Some Files providers abort inside Foundation before their completion runs.
+    static func folderURL(_ value: Any?) -> URL? {
+        let url: URL?
+        if let data = value as? Data {
+            url = URL(dataRepresentation: data, relativeTo: nil)
+        } else if let text = value as? String {
+            url = URL(string: text)
+        } else {
+            url = value as? URL
         }
-        if let result { return try result.get() }
-        if let issue { throw issue }
-        throw CocoaError(.fileReadNoPermission)
+        guard let url, url.isFileURL, url.path.hasPrefix("/"), url.path != "/" else { return nil }
+        return url
     }
 
     init(_ item: NSItemProvider) {
@@ -87,21 +88,23 @@ struct DropOffer {
             // Providers can vanish when the source app or iCloud transfer is interrupted.
             DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+90) { output.finish() }
             if let folderType {
-                // Prefer a temporary copy; use in-place access only if unavailable.
-                let progress = item.loadFileRepresentation(forTypeIdentifier:folderType) { temporary, failure in
-                    if failure == nil, let temporary, let copy = try? DropCopy(url:temporary,suggested:name,folderOnly:true) {
-                        output.yield(copy)
-                        output.finish()
-                        return
-                    }
-                    item.loadInPlaceFileRepresentation(forTypeIdentifier:folderType) { url, _, error in
-                        defer { output.finish() }
-                        guard error == nil, let url, url.isFileURL, let copy = try? Self.folderCopy(url,name:name) else { return }
-                        output.yield(copy)
-                    }
+                let fileURL = UTType.fileURL.identifier
+                let takeDirectory: @Sendable (URL?, Error?) -> Void = { url, error in
+                    defer { output.finish() }
+                    guard error == nil, let url,
+                          let copy = try? DropCopy(url: url, suggested: name, folderOnly: true) else { return }
+                    output.yield(copy)
                 }
-                output.onTermination = { reason in
-                    if case .cancelled = reason { progress.cancel() }
+                if item.hasItemConformingToTypeIdentifier(fileURL) {
+                    item.loadItem(forTypeIdentifier: fileURL, options: nil) { value, error in
+                        takeDirectory(Self.folderURL(value), error)
+                    }
+                } else {
+                    // Folder-only providers can vend a temporary directory. No in-place retry.
+                    let progress = item.loadFileRepresentation(forTypeIdentifier: folderType, completionHandler: takeDirectory)
+                    output.onTermination = { reason in
+                        if case .cancelled = reason { progress.cancel() }
+                    }
                 }
                 return
             }

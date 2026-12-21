@@ -1006,13 +1006,13 @@ struct AIChatMessageRow: View {
 
                 if !message.text.isEmpty {
                     Text(message.text)
-                        .font(.system(size: 14.5))
+                        .font(.body)
                         .foregroundColor(theme.textPrimary)
                         .lineSpacing(4)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(theme.userBubble)
+                        .background(theme.accent.opacity(theme.isDark ? 0.16 : 0.10))
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -1529,12 +1529,9 @@ struct AIChatMessageRow: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(theme.border, lineWidth: 0.5)
-            )
+            .background(theme.codeBody)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.borderStrong))
 
         case .horizontalRule:
             Rectangle()

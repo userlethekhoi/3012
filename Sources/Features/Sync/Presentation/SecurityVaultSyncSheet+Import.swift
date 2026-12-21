@@ -8,7 +8,7 @@ extension SecurityVaultSyncSheet {
 
     func generateSyncBundleExport() {
         let rawMap = readCandidateDefaultsMapForExport()
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.19.0"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "9.19.1"
         let (bundle, scrubbedCount) = CrossDeviceSyncCore.exportBundle(
             from: rawMap,
             appVersion: appVersion
